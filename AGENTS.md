@@ -198,7 +198,33 @@ Any crate outside these boundaries requires explicit approval from the repositor
 
 ---
 
-## 9. Planned Development Roadmap (Gated on Owner Confirmation)
+## 9. Multi-Agent Orchestration & Adversarial Separation
+
+Because `vasn` spans four complex subsystems, multiple ITU-T/3GPP standards, dual ISA SIMD backends, and an adversarial test harness, execution MUST follow a **Lead Orchestrator + Specialized Subagents** model:
+
+### 9.1 Role of the Main Agent (Lead Orchestrator)
+- Owns **architecture alignment with the repository owner**, cross-subsystem interface contracts (`vasn-ir`, `vasn-value`, operator traits), task decomposition, dependency scheduling, integration, and final verification gates.
+- Avoids monolithic single-context implementation of large subsystems; delegates bounded, parallelizable implementation, research, auditing, and testing tasks to specialized subagents with crisp contracts and non-overlapping file ownership.
+- Enforces the **Design Governance Gate**: escalates any non-trivial design/performance trade-off surfaced by a subagent back to the owner before committing to implementation.
+
+### 9.2 Specialized Subagent Roster
+| Subagent Role | Ownership & Mandate |
+| :--- | :--- |
+| **Spec Librarian (`spec-wiki`)** | Fetches local ITU-T X.680~X.683 / X.691~X.693 specs, distills clause-indexed `docs/spec-wiki/`, and audits spec edge cases on demand. |
+| **Compiler / PEG Engineer** | Implements `vasn-peg`, zero-copy Lexer, X.680~X.683 AST, 2-phase `WITH SYNTAX`/IOC lowering, hybrid unrolling planner, and APER/UPER codegen backends. |
+| **Codec / SIMD Engineer** | Implements `vasn-ir`, `vasn-simd` (NEON/SVE/SSE4.2/AVX2/AVX-512/SWAR), `vasn-codec-aper`, `vasn-codec-uper`, and `BumpArena`. |
+| **Tracer / Desktop Engineer** | Implements `vasn-value`, tracing decoder/encoder, `VASN-JSON v1`/XML/Value serializers, CLI tools, and `vasn-desktop` (Tauri v2 bit-inspector). |
+| **Adversarial Tester (`red-team` / `tshark`)** | **Strictly independent from implementing subagents.** Writes hostile boundary/extension/fuzz test cases, runs `tshark` bidirectional differential tests (S1AP / LTE RRC / NR RRC), executes `qemu-aarch64` verification, and actively tries to break spec conformance and `unsafe` invariants. |
+| **Performance & ASM Auditor** | Runs `benches/`, inspects x86_64/aarch64 disassembly (`objdump`/`aarch64-linux-gnu-objdump`), tracks `.text`/`.rodata` & cache/branch counters, and drives the `docs/perf-ledger.md` self-evolution loop. |
+
+### 9.3 Independence & Integration Rules
+1. **No Self-Grading**: A subagent that implements a compiler pass, codec rule, or SIMD kernel MUST NOT be the sole author of its conformance/adversarial tests. An independent **Adversarial Tester** subagent verifies every milestone directly against `docs/spec-wiki/` and `tshark`.
+2. **File-Ownership Partitioning**: Parallel write subagents must be assigned disjoint crate/file scopes by the orchestrator to avoid merge conflicts.
+3. **Contract-First Handoffs**: Before spawning parallel subsystem subagents, lock the shared types/traits in `vasn-ir` / `vasn-value` and pass exact acceptance criteria and verification commands in each subagent prompt.
+
+---
+
+## 10. Planned Development Roadmap (Gated on Owner Confirmation)
 
 - **Phase 0 (Current)**: Dev environment (`rustc`/stable, `clippy`, `rustfmt`, `aarch64` cross-compile + `qemu-aarch64`, `tshark`), GitHub workspace connection, and initial `AGENTS.md`.
 - **Phase 1**: ITU-T X.680~X.683 & X.691~X.693 download script + `docs/spec-wiki/` LLM Knowledge Base + Cargo Workspace skeleton.
