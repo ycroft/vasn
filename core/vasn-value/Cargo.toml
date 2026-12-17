@@ -1,0 +1,14 @@
+[package]
+name = "vasn-value"
+description = "Zero-dependency no_std + alloc flat arena ValueTree with full BitSpan provenance for vasn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vasn-ir.workspace = true
+
+[lints]
+workspace = true

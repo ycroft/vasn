@@ -1,0 +1,15 @@
+[package]
+name = "vasn-codec-uper"
+description = "Zero-dependency no_std Unaligned PER (ITU-T X.691 UPER) runtime, table engine, and BumpArena for vasn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vasn-ir.workspace = true
+vasn-simd.workspace = true
+
+[lints]
+workspace = true

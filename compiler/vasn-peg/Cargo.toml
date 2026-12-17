@@ -1,0 +1,13 @@
+[package]
+name = "vasn-peg"
+description = "Zero-dependency custom LL(1) + bounded-backtracking PEG engine for ASN.1 X.680-X.683 grammars"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

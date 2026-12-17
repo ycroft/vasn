@@ -1,0 +1,13 @@
+[package]
+name = "vasn-simd"
+description = "Zero-dependency no_std compile-time SIMD dispatch and ASN.1/telecom vector operators for vasn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

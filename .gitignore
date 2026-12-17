@@ -1,0 +1,28 @@
+# Rust / Cargo build artifacts
+/target
+**/*.rs.bk
+*.profraw
+*.profdata
+
+# Local ITU-T specification PDFs (copyrighted — NEVER commit; see AGENTS.md §8.1)
+.specs/
+
+# Packet captures & benchmark profiler artifacts
+*.pcap
+*.pcapng
+perf.data
+perf.data.old
+
+# Desktop client (Phase 4 Tauri v2)
+vasn-desktop/node_modules/
+vasn-desktop/dist/
+vasn-desktop/src-tauri/target/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

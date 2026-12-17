@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "core/vasn-ir",
+    "core/vasn-value",
+    "compiler/vasn-peg",
+    "compiler/vasn-compiler",
+    "compiler/vasn-compiler-cli",
+    "codec/vasn-simd",
+    "codec/vasn-codec-aper",
+    "codec/vasn-codec-uper",
+    "tracer/vasn-tracer",
+    "tracer/vasn-tracer-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ycroft/vasn"
+
+[workspace.dependencies]
+vasn-ir = { path = "core/vasn-ir" }
+vasn-value = { path = "core/vasn-value" }
+vasn-peg = { path = "compiler/vasn-peg" }
+vasn-compiler = { path = "compiler/vasn-compiler" }
+vasn-simd = { path = "codec/vasn-simd" }
+vasn-tracer = { path = "tracer/vasn-tracer" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"

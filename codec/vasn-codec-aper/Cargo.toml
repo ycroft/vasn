@@ -1,0 +1,15 @@
+[package]
+name = "vasn-codec-aper"
+description = "Zero-dependency no_std Aligned PER (ITU-T X.691 APER) runtime, table engine, and BumpArena for vasn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vasn-ir.workspace = true
+vasn-simd.workspace = true
+
+[lints]
+workspace = true

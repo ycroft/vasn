@@ -1,0 +1,16 @@
+[package]
+name = "vasn-tracer"
+description = "In-memory ASN.1 compiler + bit-provenance tracing APER/UPER codec and VASN-JSON/XML/Value serializers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vasn-ir.workspace = true
+vasn-value.workspace = true
+vasn-compiler.workspace = true
+
+[lints]
+workspace = true

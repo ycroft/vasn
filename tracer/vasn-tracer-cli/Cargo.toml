@@ -1,0 +1,14 @@
+[package]
+name = "vasn-tracer-cli"
+description = "CLI tool for rapid APER/UPER bitstream <-> VASN-JSON/XML/Value inspection and verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vasn-tracer.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "vasn-ir"
+description = "Zero-dependency no_std static intermediate representation (T/M tables, constraints, IOC dispatch) for vasn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

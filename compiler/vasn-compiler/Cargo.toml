@@ -1,0 +1,15 @@
+[package]
+name = "vasn-compiler"
+description = "Zero-dependency ASN.1 (X.680-X.683) compiler frontend, IOC/WITH SYNTAX lowering, and hybrid APER/UPER planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vasn-ir.workspace = true
+vasn-peg.workspace = true
+
+[lints]
+workspace = true
