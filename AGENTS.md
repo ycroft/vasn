@@ -1,0 +1,208 @@
+# `vasn` — Vectorized ASN.1 Codec Engineering & Architecture Guide (`AGENTS.md`)
+
+> **Single Source of Truth for AI Agents and Contributors.**
+> Read this entire document before proposing designs, modifying code, adding dependencies, or running optimizations.
+
+---
+
+## 1. Project Mission & Non-Negotiable Principles
+
+**`vasn`** (Vectorized ASN.1) is an ultra-high-performance ASN.1 compiler, codec, tracer, and bit-level desktop workbench written in **Rust**, engineered from the ground up to exploit **ARM `NEON` / `SVE`** and **x86 `SSE4.2` / `AVX2` / `AVX-512`** vector instructions (with a portable 64-bit `SWAR` fallback).
+
+### Target Standards & Domain
+- **ASN.1 Notation & Semantics**: ITU-T **X.680, X.681, X.682, X.683** — including full support for Information Object Classes (`CLASS`, `WITH SYNTAX`), Information Object Sets, Table Constraints & Component Relation Constraints (`({Set}{@field})`), and Parameterization (`ProtocolIE-Container { ... }`).
+- **Primary Wireless Protocol Targets**: 3GPP **S1AP (TS 36.413)**, **LTE RRC (TS 36.331)**, and **NR RRC (TS 38.331)**.
+- **Encoding Rules (Strict Scope)**: **APER (Aligned PER)** and **UPER (Unaligned PER)** per ITU-T **X.691**.
+  - **No BER / CER / DER.**
+  - Future extensibility must **never** impose runtime branches, trait-object indirection, or layout bloat on APER/UPER hot paths.
+
+### Core Engineering Tenets
+1. **Performance First (Duplication Tolerated)**: APER and UPER have fundamentally different bit-alignment semantics. Completely separate compilation spaces, table layouts, and codec engines are explicitly preferred over unified branch-heavy code.
+2. **Design Governance Gate (Mandatory)**: The repository owner tightly controls architectural and performance details. **Never** start implementing a non-trivial subsystem, table layout, unrolling policy, SIMD operator API, or `unsafe` optimization without first presenting a concrete design proposal and getting explicit owner confirmation.
+3. **Safe Rust First, Controlled `unsafe` Where Measurable**:
+   - Prefer zero-cost safe Rust abstractions (const generics, upfront slice length validation, split slices).
+   - `unsafe` is permitted on proven hot paths (SIMD intrinsics, padded-buffer unchecked bit loads, arena pointer bumps, compiler-verified unchecked table lookups) **only** when:
+     1. Backed by measurable benchmark gains;
+     2. Accompanied by a concise `// SAFETY:` invariant proof on every `unsafe` block;
+     3. Wrapped behind a safe API boundary wherever zero-cost;
+     4. Verified by unit/fuzz tests, `qemu-aarch64` cross-arch tests, and MIRI on scalar/SWAR paths.
+4. **Documentation Integrity**: Preserve existing comments, spec clause citations (`X.691 §11.5`, etc.), and `// SAFETY:` notes unless directly invalidated by a change.
+
+---
+
+## 2. Workspace & Subsystem Architecture
+
+`vasn` consists of **four main subsystems** built atop a thin, zero-dependency **shared core foundation (`core/`)**:
+
+```text
+vasn/
+├── core/
+│   ├── vasn-ir/           # no_std, 0-dep: #[repr(C)] static T/M tables, constraints, IOC dispatch IR
+│   └── vasn-value/        # alloc, 0-dep: flat arena ValueTree + full BitSpan provenance
+├── compiler/
+│   ├── vasn-peg/          # 0-dep custom LL(1)+backtrack PEG engine (NO peg-rs / pest)
+│   ├── vasn-compiler/     # Library: Lexer, X.680~X.683 AST, 2-phase WITH SYNTAX, hybrid planner, Rust/C backends
+│   └── vasn-compiler-cli/ # CLI wrapper around vasn-compiler
+├── codec/
+│   ├── vasn-simd/         # no_std, 0-dep: compile-time SIMD dispatch & ASN.1/telecom vector operators
+│   ├── vasn-codec-aper/   # no_std, 0-dep: dedicated APER runtime, table engine & BumpArena
+│   └── vasn-codec-uper/   # no_std, 0-dep: dedicated UPER runtime, table engine & BumpArena
+├── tracer/
+│   ├── vasn-tracer/       # Library: in-memory compile + tracing decoder/encoder + VASN-JSON/XML/Value serializers
+│   └── vasn-tracer-cli/   # CLI tool for rapid bitstream <-> JSON/XML/Value inspection & verification
+├── vasn-desktop/          # Tauri v2 (Rust core calling compiler+tracer libs + Web bit-inspector frontend)
+├── benches/               # Performance self-evolution harness & corpus benchmarks
+├── tests/                 # Adversarial tshark differential tests & 3GPP S1AP/RRC conformance suites
+└── docs/
+    ├── spec-wiki/         # Clause-indexed ITU-T X.680~X.683 / X.691~X.693 LLM quick-reference wiki
+    └── perf-ledger.md     # Hypothesis -> ASM/Metric delta -> Keep/Revert optimization log
+```
+
+### Hard Dependency Isolation Rules
+- `codec/*` depends **ONLY** on `core/vasn-ir` (never `vasn-value`, never `compiler`, never `std` by default). Splitting `vasn-ir` and `vasn-value` into separate crates physically prevents Cargo feature unification from leaking `alloc`/tracing code into production `codec`.
+- `compiler` produces `vasn-ir` both **in memory** (for `tracer` / `vasn-desktop`, without generating `.rs` files or invoking `rustc`) and **ahead-of-time** as generated static tables + unrolled source code (Rust backend first; C backend later).
+- `tracer` and `vasn-desktop` depend on `vasn-ir`, `vasn-value`, and `vasn-compiler` (lib).
+
+---
+
+## 3. Compiler Architecture (`compiler/`)
+
+### 3.1 Frontend: Zero-Copy Lexer + Custom `vasn-peg` + Two-Phase `WITH SYNTAX`
+- **No third-party parser generators** (do not use `peg`, `pest`, `nom`, `lalrpop`, etc.).
+- Build our own zero-dependency **`vasn-peg`** library combining:
+  - **LL(1) first-set prediction fast path** (eliminates Packrat memoization overhead on deterministic productions);
+  - **Cut operators & bounded backtracking** for genuinely ambiguous ASN.1 productions;
+  - Declarative Rust combinators/macros that directly mirror ITU-T X.680~X.683 grammar rules for auditability.
+- **Two-Phase Parsing for X.681 `WITH SYNTAX`**:
+  1. **Phase 1 (Syntax -> CST/AST)**: Hand-written zero-copy Lexer + `vasn-peg` parses modules, imports/exports, type/value/class/object-set assignments. For `CLASS` object definitions whose grammar is defined by `WITH SYNTAX`, Phase 1 captures the balanced token slice (`RawSyntaxTokens`).
+  2. **Phase 2 (Semantic, IOC & Parameterization Lowering)**: Resolves multi-file `IMPORTS`, monomorphizes X.683 parameterized templates (e.g., `ProtocolIE-Container { ... }`), dynamically compiles each `CLASS`'s `WITH SYNTAX` clause via `vasn-peg` to parse object/object-set definitions, resolves X.682 table & component-relation constraints, and lowers everything into flat, cache-friendly `vasn-ir` tables.
+
+### 3.2 Backend: Separate APER/UPER Spaces & 3-Tier Hybrid Table + Hot-Path Unrolling
+To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses a **3-Tier Hybrid Strategy** across strictly separate **APER** and **UPER** compilation spaces:
+
+- **Tier 0 — Cold / Rare / Extension Additions (`...`) -> Pure `T/M` Table-Driven Interpreter**:
+  - Zero per-type generated codec functions. Executed via compact `#[repr(C)]` `TypeTable` (`T`) and `MemberTable` (`M`) static tables in `.rodata`.
+  - Minimizes binary size and keeps cold paths out of L1i cache.
+- **Tier 1 — Warm / Structural Containers -> Budget-Bounded Partial Unrolling**:
+  - Generates a specialized codec function for the container, inlining trivial primitive leaves (fixed-width constrained ints, booleans, enums, preamble bitmap reads, aligned copies) while keeping cold sub-members table-driven or outlined.
+  - Controlled by a configurable **per-function I-cache byte budget** and **max unroll depth** (default 2–3 levels).
+- **Tier 2 — Hot / Profile-Marked & PGO Paths -> Path-Specialized Deep Unrolling + Operator Fusion**:
+  - Driven by declarative hot-path profiles (`.vasn-profile` naming hot root PDUs / S1AP ProcedureCodes / RRC branches) or PGO telemetry collected from real packet corpora.
+  - Applies domain-aware fusions:
+    - Fuses consecutive fixed-width fields into single 64-bit/128-bit bit-window loads + shift/extract;
+    - Collapses `OPTIONAL`/`DEFAULT` preamble bitmaps into single-word bitmask scatter;
+    - Specializes S1AP `ProtocolIE-Container` open-type loops with direct ProcedureCode/IE-ID jump tables or vectorized IE-ID matching;
+    - Lowers homogeneous fixed-width `SEQUENCE OF` arrays to SIMD batch pack/unpack operators;
+    - **Cold-branch outlining**: Even inside Tier 2 functions, rare `OPTIONAL` fields and extension additions (`...`) are strictly outlined (`#[cold]`) to Tier 0/1 to preserve dense straight-line execution.
+
+---
+
+## 4. Codec Runtime & SIMD Architecture (`codec/`)
+
+### 4.1 Production Memory & Ownership Model (`no_std`, Zero `malloc`)
+- Production `vasn-codec-aper` and `vasn-codec-uper` default to `#![no_std]` with **zero heap allocation per packet**:
+  - Byte-aligned `OCTET STRING`, `BIT STRING`, and string payloads borrow **`&'a [u8]`** directly from the input buffer (zero-copy).
+  - Variable-length `SEQUENCE OF` slices (`&'a [T]`) and recursive IE pointers (`&'a SubIe<'a>`) allocate from a caller-supplied, reusable **`BumpArena`** (O(1) pointer bump, O(1) reset between packets).
+
+### 4.2 SIMD ISA Dispatch Policy
+- **Default: Compile-Time Static Dispatch (Zero Overhead)** via `#[cfg(target_arch)]` and `#[cfg(target_feature)]`:
+  - **ARM64 (`aarch64`)**: `SVE` (compile-time feature / `core::arch::asm!`) -> `NEON` (stable default) -> `SWAR`;
+  - **x86_64**: `AVX-512` (compile-time feature / `core::arch::asm!` where needed) -> `AVX2` -> `SSE4.2` (stable defaults) -> `SWAR`;
+  - **Portable Fallback**: 64-bit `SWAR` (SIMD Within A Register) scalar kernels.
+- Default stable Rust builds MUST compile cleanly on both `x86_64` and `aarch64` without requiring nightly; SVE and any unstable AVX-512 paths must be cleanly gated behind compile-time features or inline `core::arch::asm!`.
+- **Optional Runtime Dispatch**: Permitted **only** at the top-level PDU entry point for general-purpose `tracer` / `vasn-desktop` binaries (never inside per-field or per-bit loops).
+
+### 4.3 Planned Domain & ASN.1 SIMD Operator Library (`vasn-simd`)
+1. **Sliding 64-bit Bit-Accumulator Kernel**: Refill-amortized bitstream reader/writer with a padded-buffer fast path that proves bounds upfront to eliminate per-field bounds checks inside inner loops.
+2. **Batch $k$-bit Pack/Unpack (`SEQUENCE OF` Constrained Integers)**: Vectorized extraction/packing of 3/4/5/6/7/9/10/12/16-bit arrays (common in RRC measurement/cell/PRB lists) via NEON `vtbl`/`vshl`, SVE variable-width gather/shift, AVX2 `vpshufb`/`vpsrlvd`, and BMI2 `pext`/`pdep`.
+3. **Unaligned Bit-Shift & Splice Bulk Copy**: Fast UPER non-byte-aligned `OCTET STRING` / `BIT STRING` copying across 16/32/64-byte lanes (`vextq_u8`+`vsriq_n_u8` / `vpalignr` / SVE `splice`).
+4. **Preamble Bitmap Scanner**: Single-instruction `ctz` / `popcnt` / bitmask LUT dispatch for `OPTIONAL` / `DEFAULT` presence bitmaps and extension-addition bitmaps.
+5. **S1AP `ProtocolIE-Container` Vectorized IE-ID Dispatch & Framing**: SIMD parallel comparison of 16-bit `ProtocolIE-ID`s + fast APER length-determinant decode & skip for unknown extensions.
+6. **Restricted Character String Validator & Packer**: SIMD nibble-LUT range validation and 4-bit/7-bit packing/unpacking (`IA5String`, `PrintableString`, `NumericString`, `VisibleString`, `UTF8String`).
+
+---
+
+## 5. Tracer, `ValueTree` & Serialization Standards (`tracer/`)
+
+- **Zero Impact on Production Codec**: `tracer` runs a dedicated **Tracing Decoder/Encoder** over in-memory `vasn-ir` tables compiled by `vasn-compiler`. Production `vasn-codec-*` paths contain zero tracing branches.
+- **Full Bit-Level Provenance (`vasn-value`)**:
+  - Every `ValueTree` node stores `type_id`, `member_id`, and exact `value_span: BitSpan { start_bit: u32, bit_len: u32 }`.
+  - Structural overhead bits are explicitly recorded as typed span annotations: **Preamble optional bitmap bits**, **Extension marker bits**, **CHOICE index bits**, **Length determinant bits**, and **APER alignment padding bits**.
+- **Supported Formats**:
+  1. **`VASN-JSON v1`** (ITU-T X.697 JER-inspired + unambiguous lossless telecom extensions):
+     - `SEQUENCE` -> JSON Object `{ "field": ... }`; `SEQUENCE OF` -> JSON Array `[...]`.
+     - `CHOICE` -> single-key JSON Object `{ "alternativeName": value }`.
+     - `OCTET STRING` -> hexadecimal string (e.g. `"0A1B2C"`).
+     - `BIT STRING` -> explicit bit-length lossless representation (binary string `"010110"` for short/unaligned bitstrings, or `{ "hex": "...", "bitLen": N }` for long bitstrings; exact canonical rules documented in `docs/vasn-json-spec.md`).
+     - `INTEGER` -> JSON Number when within IEEE-754 safe range `±(2^53 - 1)`; exact decimal string outside that range for lossless round-tripping.
+     - `ENUMERATED` -> named identifier string for known values; `{ "$ext": N }` for unknown extension values.
+     - `OPEN TYPE` -> inline decoded JSON object when resolved via IOC/Table constraint; `{ "$rawHex": "...", "$bitLen": N }` fallback for unknown IE IDs to guarantee 100% lossless re-encoding.
+     - Optional `--with-spans` export attaching bit-offset provenance metadata.
+  2. **XML**: ITU-T X.693 (XER) aligned.
+  3. **ASN.1 Value Notation**: ITU-T X.680 aligned.
+
+---
+
+## 6. Desktop Client (`vasn-desktop/`)
+
+- **Stack**: **Tauri v2** (Rust core directly embedding `vasn-compiler` + `vasn-tracer` libraries; Web frontend strictly isolated inside `vasn-desktop/`).
+- **Core Capabilities**:
+  - Compile & manage ASN.1 protocol workspaces (multi-module 3GPP S1AP / LTE RRC / NR RRC) directly in-app.
+  - Decode/encode bitstreams to/from `VASN-JSON v1`, XML, and ASN.1 Value Notation.
+  - **Bit-Level Inspector UX**:
+    - Left protocol tree displays every member alongside its exact `[start_bit..end_bit]` range and bit length;
+    - Synchronized virtualized **Hex + Binary Bit-Grid** view;
+    - Bidirectional real-time mouse hover highlighting between Tree nodes, Bit-Grid cells, and Hex bytes, visually distinguishing **Value bits** vs **Preamble / Extension / CHOICE index / Length determinant / APER Alignment Padding** bits.
+
+---
+
+## 7. Third-Party Dependency Whitelist Policy
+
+Keep the dependency tree minimal, auditable, and fast to compile:
+
+| Scope | Policy |
+| :--- | :--- |
+| `vasn-ir`, `vasn-value`, `vasn-peg`, `vasn-simd`, `vasn-codec-aper`, `vasn-codec-uper`, `vasn-compiler` (core) | **Zero external runtime dependencies** (pure `core` / `alloc` / `std`). |
+| `vasn-tracer`, `vasn-compiler-cli`, `vasn-tracer-cli` | Minimal, top-tier Rust ecosystem crates allowed only when justified (e.g., `clap`, `serde`, `serde_json`). |
+| `dev-dependencies` (tests, fuzzers, benchmarks) | Well-known testing/benchmark crates allowed (e.g., `rand`, `criterion`). |
+| `vasn-desktop` | Tauri v2 + minimal Web UI dependencies strictly isolated inside `vasn-desktop/`. |
+
+Any crate outside these boundaries requires explicit approval from the repository owner before adding to `Cargo.toml`.
+
+---
+
+## 8. Standards Wiki, Adversarial Conformance Testing & Performance Self-Evolution
+
+### 8.1 ITU-T Spec Knowledge Base (LLM Wiki)
+- **Public Repository Copyright Rule**: Raw ITU-T PDFs (`X.680~X.683`, `X.691~X.693`) MUST NOT be committed to Git. Store them locally in gitignored `.specs/` via a reproducible fetch script.
+- **Structured LLM Wiki (`docs/spec-wiki/`)**: Build a concise, clause-indexed Markdown reference covering exact X.680~X.683 syntax/IOC/constraint rules and X.691 APER/UPER formulas & edge cases **before** beginning `compiler` and `codec` implementation. Cite exact clause numbers in implementation comments and tests.
+
+### 8.2 Adversarial Conformance Testing (`tshark`)
+- Use `tshark` (Wireshark S1AP / LTE RRC / NR RRC dissectors) as an independent adversarial oracle:
+  - **Forward differential test**: `vasn` encodes test/fuzz messages -> wrap in synthetic PCAP -> `tshark -V -T json` -> compare decoded field values and structure.
+  - **Reverse differential test**: Real & synthetic 3GPP PCAPs decoded by both `tshark` and `vasn-tracer`.
+  - **Canonical round-trip test**: `decode(bytes) -> encode() == bytes` (bit-for-bit identity for APER and UPER).
+- **Cross-Architecture Test Gate**: Every codec/SIMD PR must verify:
+  - Native `x86_64` tests (`SWAR`, `SSE4.2`, `AVX2`);
+  - Cross-compiled `aarch64-unknown-linux-gnu` tests executed under `qemu-aarch64` (`SWAR`, `NEON`);
+  - Disassembly inspection (`objdump` / `aarch64-linux-gnu-objdump`) for SIMD hot kernels.
+
+### 8.3 Performance Self-Evolution Engineering
+- Maintain a dedicated benchmark & telemetry suite under `benches/` and an optimization ledger at `docs/perf-ledger.md`.
+- Every optimization iteration must record:
+  1. **Hypothesis** (target bottleneck: bit-unpacking, I-cache misses, branch mispredicts, IE-ID dispatch, etc.);
+  2. **Assembly Diff** (`x86_64` and `aarch64`);
+  3. **Quantitative Delta**: latency (`ns/msg`), throughput (`Mpps` & `Gbps`), binary footprint (`.text` + `.rodata` bytes), and hardware counters (`perf stat` L1i/L1d/branch-miss when available);
+  4. **Conformance Gate**: 100% pass on unit + `tshark` adversarial + `qemu-aarch64` tests;
+  5. **Decision**: Keep or Revert, with rationale logged in `docs/perf-ledger.md`.
+
+---
+
+## 9. Planned Development Roadmap (Gated on Owner Confirmation)
+
+- **Phase 0 (Current)**: Dev environment (`rustc`/stable, `clippy`, `rustfmt`, `aarch64` cross-compile + `qemu-aarch64`, `tshark`), GitHub workspace connection, and initial `AGENTS.md`.
+- **Phase 1**: ITU-T X.680~X.683 & X.691~X.693 download script + `docs/spec-wiki/` LLM Knowledge Base + Cargo Workspace skeleton.
+- **Phase 2**: `core/` (`vasn-ir`, `vasn-value`) + custom `vasn-peg` + `compiler` frontend (full X.680~X.683 + 3GPP S1AP / LTE RRC / NR RRC parsing & IOC lowering).
+- **Phase 3**: `codec` (`vasn-simd`, `vasn-codec-aper`, `vasn-codec-uper`) + `compiler` hybrid APER/UPER Rust backend + `tracer` (`VASN-JSON v1`/XML/Value) + `tshark` adversarial conformance suite.
+- **Phase 4**: `vasn-desktop` (Tauri v2 compile & bit-level trace workbench).
+- **Phase 5**: Performance self-evolution loop (hot-path unroll tuning, NEON/SVE & SSE/AVX2/AVX-512 operator specialization, L1i/binary-size Pareto optimization) + future C backend.
