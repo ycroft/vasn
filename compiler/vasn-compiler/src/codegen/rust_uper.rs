@@ -2248,9 +2248,14 @@ fn emit_decode_uper_int(
     }
 }
 
-/// Checks if a UPER `SEQUENCE OF`/`SET OF` qualifies for `decode_batch_constrained_u16` /
-/// `encode_batch_constrained_u16` (`vasn_simd::ops::batch_int`!).
-fn uper_batch_u16_params(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> Option<(u16, u32)> {
+enum UperBatchIntParams {
+    U8 { lb: u8, range: u16 },
+    U16 { lb: u16, range: u32 },
+}
+
+/// Checks if a UPER `SEQUENCE OF`/`SET OF` qualifies for `decode_batch_constrained_{u8,u16}` /
+/// `encode_batch_constrained_{u8,u16}` (`vasn_simd::ops::batch_int`!).
+fn uper_batch_int_params(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> Option<UperBatchIntParams> {
     let desc = ctx.tables.uper_type(tid)?;
     if desc.simd_hint() != Some(SimdOpHint::BatchConstrainedInt) {
         return None;
@@ -2262,19 +2267,29 @@ fn uper_batch_u16_params(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> Option<(
         return None;
     }
     let elem_tid = resolve_alias(ctx.tables, TypeId::new(desc.payload_start));
-    if int_scalar_for(ctx.tables, elem_tid) != IntScalar::U16 {
-        return None;
-    }
     let elem_desc = ctx.tables.uper_type(elem_tid)?;
     if elem_desc.is_extensible() || elem_desc.payload_start != NO_PAYLOAD {
         return None;
     }
-    let lb = u16::try_from(elem_desc.lb_or_aux).ok()?;
-    let range = elem_desc.range_or_ub;
-    if range == 0 || range > 65536 || (lb as u32) + (range - 1) > u16::MAX as u32 {
-        return None;
+    match int_scalar_for(ctx.tables, elem_tid) {
+        IntScalar::U8 => {
+            let lb = u8::try_from(elem_desc.lb_or_aux).ok()?;
+            let range = u16::try_from(elem_desc.range_or_ub).ok()?;
+            if range == 0 || range > 256 || (lb as u16) + (range - 1) > u8::MAX as u16 {
+                return None;
+            }
+            Some(UperBatchIntParams::U8 { lb, range })
+        }
+        IntScalar::U16 => {
+            let lb = u16::try_from(elem_desc.lb_or_aux).ok()?;
+            let range = elem_desc.range_or_ub;
+            if range == 0 || range > 65536 || (lb as u32) + (range - 1) > u16::MAX as u32 {
+                return None;
+            }
+            Some(UperBatchIntParams::U16 { lb, range })
+        }
+        _ => None,
     }
-    Some((lb, range))
 }
 
 fn emit_decode_uper_seq_of(
@@ -2319,11 +2334,16 @@ fn emit_decode_uper_seq_of(
         }
     };
 
-    // SIMD `batch_int` specialization for homogeneous constrained-u16 `SEQUENCE OF`!
-    if let Some((e_lb, e_range)) = uper_batch_u16_params(ctx, tid) {
-        return format!(
-            "{{ let __cnt = {len_decode}; decode_batch_constrained_u16({reader}, {arena}, __cnt, {e_lb}u16, {e_range}u32)? }}"
-        );
+    // SIMD `batch_int` specialization for homogeneous constrained-{u8,u16} `SEQUENCE OF`!
+    if let Some(params) = uper_batch_int_params(ctx, tid) {
+        return match params {
+            UperBatchIntParams::U8 { lb: e_lb, range: e_range } => format!(
+                "{{ let __cnt = {len_decode}; decode_batch_constrained_u8({reader}, {arena}, __cnt, {e_lb}u8, {e_range}u16)? }}"
+            ),
+            UperBatchIntParams::U16 { lb: e_lb, range: e_range } => format!(
+                "{{ let __cnt = {len_decode}; decode_batch_constrained_u16({reader}, {arena}, __cnt, {e_lb}u16, {e_range}u32)? }}"
+            ),
+        };
     }
 
     if is_static_cap {
@@ -2563,12 +2583,18 @@ fn emit_encode_uper_seq_of(
     };
 
     let encode_chunk = |sub_slice: &str| -> String {
-        if let Some((e_lb, e_range)) = uper_batch_u16_params(ctx, tid) {
-            format!("encode_batch_constrained_u16({writer}, {sub_slice}, {e_lb}u16, {e_range}u32)?;")
-        } else {
-            let elem_stmt =
-                emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
-            format!("for __item in {sub_slice} {{ {elem_stmt} }}")
+        match uper_batch_int_params(ctx, tid) {
+            Some(UperBatchIntParams::U8 { lb: e_lb, range: e_range }) => {
+                format!("encode_batch_constrained_u8({writer}, {sub_slice}, {e_lb}u8, {e_range}u16)?;")
+            }
+            Some(UperBatchIntParams::U16 { lb: e_lb, range: e_range }) => {
+                format!("encode_batch_constrained_u16({writer}, {sub_slice}, {e_lb}u16, {e_range}u32)?;")
+            }
+            None => {
+                let elem_stmt =
+                    emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
+                format!("for __item in {sub_slice} {{ {elem_stmt} }}")
+            }
         }
     };
 

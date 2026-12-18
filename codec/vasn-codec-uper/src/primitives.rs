@@ -1210,11 +1210,98 @@ pub fn encode_octet_string_slice(
 }
 
 // ===========================================================================
-// 7. SIMD Batch Constrained `u16` (`SEQUENCE OF INTEGER`, RRC Hot Path!)
+// 7. SIMD Batch Constrained `u16` & `u8` (`SEQUENCE OF INTEGER`, RRC Hot Path!)
 // ===========================================================================
 
+/// Outlined multi-tile unaligned UPER `u16` batch decoder (`total_bits > 512`).
+#[inline(never)]
+fn decode_batch_u16_unaligned_large<'a>(
+    reader: &mut BitReader<'a>,
+    out_uninit: &'a mut [core::mem::MaybeUninit<u16>],
+    k: u32,
+) -> Result<&'a mut [u16], CodecError> {
+    const TILE_ELEMS: usize = 128; // 128 * k bits is ALWAYS a multiple of 8 and <= 256 bytes.
+    let mut tile_buf = [0u8; TILE_ELEMS * 2];
+    let count = out_uninit.len();
+    let mut idx = 0usize;
+    while idx < count {
+        let take = (count - idx).min(TILE_ELEMS);
+        let tile_bits = take * (k as usize);
+        let full_bytes = tile_bits >> 3;
+        let rem_bits = (tile_bits & 7) as u32;
+        let tile_bytes = full_bytes + usize::from(rem_bits != 0);
+        if full_bytes > 0 {
+            reader.read_unaligned_bytes(&mut tile_buf[..full_bytes])?;
+        }
+        if rem_bits > 0 {
+            let tail = reader.read_bits(rem_bits)? as u8;
+            tile_buf[full_bytes] = tail << (8 - rem_bits);
+        }
+        let _ = batch_int::unpack_kbit_u16_uninit(
+            &tile_buf[..tile_bytes],
+            0,
+            k,
+            &mut out_uninit[idx..idx + take],
+        )?;
+        idx += take;
+    }
+    // SAFETY: Every element `0..count` of `out_uninit` has been initialized by `unpack_kbit_u16_uninit`.
+    Ok(unsafe {
+        core::slice::from_raw_parts_mut(out_uninit.as_mut_ptr().cast::<u16>(), count)
+    })
+}
+
+/// Outlined multi-tile UPER `u16` batch encoder (`lb == 0`, `total_bits > 512`).
+#[inline(never)]
+fn encode_batch_u16_large_zero_lb(
+    writer: &mut BitWriter<'_>,
+    values: &[u16],
+    k: u32,
+) -> Result<(), CodecError> {
+    const TILE_ELEMS: usize = 128;
+    let mut tile_buf = [0u8; TILE_ELEMS * 2];
+    let mut idx = 0usize;
+    while idx < values.len() {
+        let take = (values.len() - idx).min(TILE_ELEMS);
+        let tile_bits = take * (k as usize);
+        let tile_bytes = tile_bits.div_ceil(8);
+        tile_buf[tile_bytes - 1] = 0;
+        batch_int::pack_kbit_u16(&values[idx..idx + take], k, &mut tile_buf[..tile_bytes], 0)?;
+        write_raw_bits_from_bytes(writer, &tile_buf[..tile_bytes], tile_bits)?;
+        idx += take;
+    }
+    Ok(())
+}
+
+/// Outlined UPER `u16` batch encoder when `lb != 0`.
+#[inline(never)]
+fn encode_batch_u16_shifted_lb(
+    writer: &mut BitWriter<'_>,
+    values: &[u16],
+    lb: u16,
+    k: u32,
+) -> Result<(), CodecError> {
+    const TILE_ELEMS: usize = 128;
+    let mut tile_buf = [0u8; TILE_ELEMS * 2];
+    let mut offsets = [0u16; TILE_ELEMS];
+    let mut idx = 0usize;
+    while idx < values.len() {
+        let take = (values.len() - idx).min(TILE_ELEMS);
+        let tile_bits = take * (k as usize);
+        let tile_bytes = tile_bits.div_ceil(8);
+        for i in 0..take {
+            offsets[i] = values[idx + i].wrapping_sub(lb);
+        }
+        tile_buf[tile_bytes - 1] = 0;
+        batch_int::pack_kbit_u16(&offsets[..take], k, &mut tile_buf[..tile_bytes], 0)?;
+        write_raw_bits_from_bytes(writer, &tile_buf[..tile_bytes], tile_bits)?;
+        idx += take;
+    }
+    Ok(())
+}
+
 /// Decodes `count` packed UPER constrained integers in `[lb ..= lb + range - 1]` (`range <= 65536`)
-/// directly via `vasn_simd::ops::batch_int::unpack_kbit_u16` into `arena` and adds `lb`.
+/// directly via `vasn_simd::ops::batch_int::unpack_kbit_u16_uninit` into `arena` and adds `lb`.
 ///
 /// Designed for 3GPP LTE/NR RRC `SEQUENCE (SIZE(1..N)) OF INTEGER (lb..ub)` lists (e.g.,
 /// `PCI-Range`, `PRB-Id`, `MeasObjectNR` cell lists).
@@ -1247,49 +1334,52 @@ pub fn decode_batch_constrained_u16<'a>(
         return Err(CodecError::UnexpectedEof);
     }
 
-    // Allocate output `u16` slice once in `arena`.
-    let out = arena.alloc_slice_with(count, |_| Ok(0u16))?;
+    // Allocate uninitialized `u16` slice once in `arena` (zero `memset`!).
+    let byte_len = count.checked_mul(2).ok_or(CodecError::ArenaOom)?;
+    let raw_ptr = arena.alloc_raw(byte_len, core::mem::align_of::<u16>())?;
+    // SAFETY: `alloc_raw` returned a non-null, 2-byte aligned, disjoint region of `count * 2`
+    // writable bytes valid for `'a`. Forming `&'a mut [MaybeUninit<u16>]` requires no pre-zeroing.
+    let out_uninit: &'a mut [core::mem::MaybeUninit<u16>] = unsafe {
+        core::slice::from_raw_parts_mut(raw_ptr.cast::<core::mem::MaybeUninit<u16>>(), count)
+    };
 
-    if reader.is_octet_aligned() && (total_bits & 7) == 0 {
+    let out: &'a mut [u16] = if reader.is_octet_aligned() && (total_bits & 7) == 0 {
         // Zero-copy straight from input buffer into SIMD unpack kernel!
         let raw = reader.read_aligned_bytes(total_bits >> 3)?;
-        batch_int::unpack_kbit_u16(raw, 0, k, out)?;
-    } else {
-        // Stream in 128-element tiles (128 * k bits is ALWAYS an exact multiple of 8 bits and
-        // <= 256 bytes), hitting the aligned `start_bit = 0` SIMD path in `unpack_kbit_u16`!
-        const TILE_ELEMS: usize = 128;
-        let mut tile_buf = [0u8; TILE_ELEMS * 2];
-        let mut idx = 0usize;
-        while idx < count {
-            let take = (count - idx).min(TILE_ELEMS);
-            let tile_bits = take * (k as usize);
-            let full_bytes = tile_bits >> 3;
-            let rem_bits = (tile_bits & 7) as u32;
-            if full_bytes > 0 {
-                reader.read_unaligned_bytes(&mut tile_buf[..full_bytes])?;
-            }
-            if rem_bits > 0 {
-                let tail = reader.read_bits(rem_bits)? as u8;
-                tile_buf[full_bytes] = tail << (8 - rem_bits);
-            }
-            let tile_bytes = tile_bits.div_ceil(8);
-            batch_int::unpack_kbit_u16(&tile_buf[..tile_bytes], 0, k, &mut out[idx..idx + take])?;
-            idx += take;
+        batch_int::unpack_kbit_u16_uninit(raw, 0, k, out_uninit)?
+    } else if total_bits <= 64 * 8 {
+        // Single-tile fast path (<= 64B, e.g. 32x10b = 40B, 32x12b = 48B, 32x16b = 64B):
+        // constant 64-byte stack buffer avoids `memset@PLT` completely!
+        let mut small = [0u8; 64];
+        let full_bytes = total_bits >> 3;
+        let rem_bits = (total_bits & 7) as u32;
+        let tile_bytes = full_bytes + usize::from(rem_bits != 0);
+        if full_bytes > 0 {
+            reader.read_unaligned_bytes(&mut small[..full_bytes])?;
         }
-    }
+        if rem_bits > 0 {
+            let tail = reader.read_bits(rem_bits)? as u8;
+            small[full_bytes] = tail << (8 - rem_bits);
+        }
+        batch_int::unpack_kbit_u16_uninit(&small[..tile_bytes], 0, k, out_uninit)?
+    } else {
+        decode_batch_u16_unaligned_large(reader, out_uninit, k)?
+    };
 
-    // Validate offsets if `range` is not an exact power of 2.
+    // Branchless auto-vectorizable range validation if `range` is not an exact power of 2.
     if (range & (range - 1)) != 0 {
         let max_off = (range - 1) as u16;
+        let mut max_seen = 0u16;
         for &v in out.iter() {
-            if v > max_off {
-                return Err(CodecError::InvalidConstraint);
-            }
+            max_seen = max_seen.max(v);
+        }
+        if max_seen > max_off {
+            return Err(CodecError::InvalidConstraint);
         }
     }
     if lb != 0 {
         for v in out.iter_mut() {
-            *v += lb;
+            *v = v.wrapping_add(lb);
         }
     }
     Ok(out)
@@ -1312,41 +1402,276 @@ pub fn encode_batch_constrained_u16(
     if values.is_empty() {
         return Ok(());
     }
-    let max_val = (lb as u32 + (range - 1)) as u16;
-    for &v in values {
-        if v < lb || v > max_val {
+
+    // Branchless auto-vectorizable range validation (`lb <= v <= lb + range - 1`).
+    if lb == 0 && range == 65536 {
+        // Full `u16` domain: all values are valid.
+    } else if lb == 0 && (range & (range - 1)) == 0 {
+        let mut acc = 0u16;
+        for &v in values {
+            acc |= v;
+        }
+        if (acc as u32) >= range {
+            return Err(CodecError::InvalidConstraint);
+        }
+    } else {
+        let limit = (range - 1) as u16;
+        let mut max_off = 0u16;
+        for &v in values {
+            max_off = max_off.max(v.wrapping_sub(lb));
+        }
+        if max_off > limit {
             return Err(CodecError::InvalidConstraint);
         }
     }
+
     if range == 1 {
         return Ok(());
     }
 
     let k = uper_bit_width(range as u64);
-    const TILE_ELEMS: usize = 128;
-    let mut tile_buf = [0u8; TILE_ELEMS * 2];
-    let mut offsets = [0u16; TILE_ELEMS];
+    if lb != 0 {
+        return encode_batch_u16_shifted_lb(writer, values, lb, k);
+    }
 
+    let total_bits = values.len() * (k as usize);
+    if total_bits <= 64 * 8 {
+        let mut small = [0u8; 64];
+        let tile_bytes = total_bits.div_ceil(8);
+        batch_int::pack_kbit_u16(values, k, &mut small[..tile_bytes], 0)?;
+        write_raw_bits_from_bytes(writer, &small[..tile_bytes], total_bits)
+    } else {
+        encode_batch_u16_large_zero_lb(writer, values, k)
+    }
+}
+
+/// Outlined multi-tile unaligned UPER `u8` batch decoder (`k <= 7`, `total_bits > 512`).
+#[inline(never)]
+fn decode_batch_u8_unaligned_large(
+    reader: &mut BitReader<'_>,
+    out: &mut [u8],
+    k: u32,
+) -> Result<(), CodecError> {
+    const TILE_ELEMS: usize = 256; // 256 * k bits is ALWAYS a multiple of 8 and <= 224 bytes.
+    let mut tile_buf = [0u8; TILE_ELEMS];
+    let count = out.len();
+    let mut idx = 0usize;
+    while idx < count {
+        let take = (count - idx).min(TILE_ELEMS);
+        let tile_bits = take * (k as usize);
+        let full_bytes = tile_bits >> 3;
+        let rem_bits = (tile_bits & 7) as u32;
+        let tile_bytes = full_bytes + usize::from(rem_bits != 0);
+        if full_bytes > 0 {
+            reader.read_unaligned_bytes(&mut tile_buf[..full_bytes])?;
+        }
+        if rem_bits > 0 {
+            let tail = reader.read_bits(rem_bits)? as u8;
+            tile_buf[full_bytes] = tail << (8 - rem_bits);
+        }
+        batch_int::unpack_kbit_u8(&tile_buf[..tile_bytes], 0, k, &mut out[idx..idx + take])?;
+        idx += take;
+    }
+    Ok(())
+}
+
+/// Outlined multi-tile UPER `u8` batch encoder (`lb == 0`, `k <= 7`, `total_bits > 512`).
+#[inline(never)]
+fn encode_batch_u8_large_zero_lb(
+    writer: &mut BitWriter<'_>,
+    values: &[u8],
+    k: u32,
+) -> Result<(), CodecError> {
+    const TILE_ELEMS: usize = 256;
+    let mut tile_buf = [0u8; TILE_ELEMS];
     let mut idx = 0usize;
     while idx < values.len() {
         let take = (values.len() - idx).min(TILE_ELEMS);
         let tile_bits = take * (k as usize);
         let tile_bytes = tile_bits.div_ceil(8);
         tile_buf[tile_bytes - 1] = 0;
-
-        if lb == 0 {
-            batch_int::pack_kbit_u16(&values[idx..idx + take], k, &mut tile_buf[..tile_bytes], 0)?;
-        } else {
-            for i in 0..take {
-                offsets[i] = values[idx + i] - lb;
-            }
-            batch_int::pack_kbit_u16(&offsets[..take], k, &mut tile_buf[..tile_bytes], 0)?;
-        }
-
+        batch_int::pack_kbit_u8(&values[idx..idx + take], k, &mut tile_buf[..tile_bytes], 0)?;
         write_raw_bits_from_bytes(writer, &tile_buf[..tile_bytes], tile_bits)?;
         idx += take;
     }
     Ok(())
+}
+
+/// Outlined UPER `u8` batch encoder when `lb != 0`.
+#[inline(never)]
+fn encode_batch_u8_shifted_lb(
+    writer: &mut BitWriter<'_>,
+    values: &[u8],
+    lb: u8,
+    k: u32,
+) -> Result<(), CodecError> {
+    const TILE_ELEMS: usize = 256;
+    let mut tile_buf = [0u8; TILE_ELEMS];
+    let mut offsets = [0u8; TILE_ELEMS];
+    let mut idx = 0usize;
+    while idx < values.len() {
+        let take = (values.len() - idx).min(TILE_ELEMS);
+        let tile_bits = take * (k as usize);
+        let tile_bytes = tile_bits.div_ceil(8);
+        for i in 0..take {
+            offsets[i] = values[idx + i].wrapping_sub(lb);
+        }
+        if k == 8 {
+            writer.write_unaligned_bytes(&offsets[..take])?;
+        } else {
+            tile_buf[tile_bytes - 1] = 0;
+            batch_int::pack_kbit_u8(&offsets[..take], k, &mut tile_buf[..tile_bytes], 0)?;
+            write_raw_bits_from_bytes(writer, &tile_buf[..tile_bytes], tile_bits)?;
+        }
+        idx += take;
+    }
+    Ok(())
+}
+
+/// Decodes `count` packed UPER constrained `u8` integers in `[lb ..= lb + range - 1]`
+/// (`range <= 256`, `k in 1..=8`) directly via `vasn_simd::ops::batch_int::unpack_kbit_u8` into
+/// `arena` and adds `lb`.
+///
+/// Zero-copy borrows from the input buffer when `lb == 0 && range == 256` and `reader` is
+/// octet-aligned.
+pub fn decode_batch_constrained_u8<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    lb: u8,
+    range: u16,
+) -> Result<&'a [u8], CodecError> {
+    if range == 0 || range > 256 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if (lb as u16) + (range - 1) > u8::MAX as u16 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if range == 1 {
+        let out = arena.alloc_bytes(count, 1)?;
+        out.fill(lb);
+        return Ok(out);
+    }
+
+    let k = uper_bit_width(range as u64);
+    let total_bits = count
+        .checked_mul(k as usize)
+        .ok_or(CodecError::UnexpectedEof)?;
+    if total_bits > reader.remaining_bits() {
+        return Err(CodecError::UnexpectedEof);
+    }
+
+    // Zero-copy fast path for full-byte `INTEGER (0..255)` when octet-aligned!
+    if lb == 0 && range == 256 && reader.is_octet_aligned() {
+        return reader.read_aligned_bytes(count);
+    }
+
+    let out = arena.alloc_bytes(count, 1)?;
+
+    if k == 8 {
+        reader.read_unaligned_bytes(out)?;
+    } else if reader.is_octet_aligned() && (total_bits & 7) == 0 {
+        let raw = reader.read_aligned_bytes(total_bits >> 3)?;
+        batch_int::unpack_kbit_u8(raw, 0, k, out)?;
+    } else if total_bits <= 64 * 8 {
+        let mut small = [0u8; 64];
+        let full_bytes = total_bits >> 3;
+        let rem_bits = (total_bits & 7) as u32;
+        let tile_bytes = full_bytes + usize::from(rem_bits != 0);
+        if full_bytes > 0 {
+            reader.read_unaligned_bytes(&mut small[..full_bytes])?;
+        }
+        if rem_bits > 0 {
+            let tail = reader.read_bits(rem_bits)? as u8;
+            small[full_bytes] = tail << (8 - rem_bits);
+        }
+        batch_int::unpack_kbit_u8(&small[..tile_bytes], 0, k, out)?;
+    } else {
+        decode_batch_u8_unaligned_large(reader, out, k)?;
+    }
+
+    if (range & (range - 1)) != 0 {
+        let max_off = (range - 1) as u8;
+        let mut max_seen = 0u8;
+        for &v in out.iter() {
+            max_seen = max_seen.max(v);
+        }
+        if max_seen > max_off {
+            return Err(CodecError::InvalidConstraint);
+        }
+    }
+    if lb != 0 {
+        for v in out.iter_mut() {
+            *v = v.wrapping_add(lb);
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes `values` as packed UPER constrained `u8` integers in `[lb ..= lb + range - 1]`
+/// (`range <= 256`, `k in 1..=8`) directly via `vasn_simd::ops::batch_int::pack_kbit_u8` after
+/// subtracting `lb`.
+pub fn encode_batch_constrained_u8(
+    writer: &mut BitWriter<'_>,
+    values: &[u8],
+    lb: u8,
+    range: u16,
+) -> Result<(), CodecError> {
+    if range == 0 || range > 256 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if (lb as u16) + (range - 1) > u8::MAX as u16 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+
+    if lb == 0 && range == 256 {
+        return writer.write_unaligned_bytes(values);
+    } else if lb == 0 && (range & (range - 1)) == 0 {
+        let mut acc = 0u8;
+        for &v in values {
+            acc |= v;
+        }
+        if (acc as u16) >= range {
+            return Err(CodecError::InvalidConstraint);
+        }
+    } else {
+        let limit = (range - 1) as u8;
+        let mut max_off = 0u8;
+        for &v in values {
+            max_off = max_off.max(v.wrapping_sub(lb));
+        }
+        if max_off > limit {
+            return Err(CodecError::InvalidConstraint);
+        }
+    }
+
+    if range == 1 {
+        return Ok(());
+    }
+
+    let k = uper_bit_width(range as u64);
+    if lb != 0 {
+        return encode_batch_u8_shifted_lb(writer, values, lb, k);
+    }
+    if k == 8 {
+        return writer.write_unaligned_bytes(values);
+    }
+
+    let total_bits = values.len() * (k as usize);
+    if total_bits <= 64 * 8 {
+        let mut small = [0u8; 64];
+        let tile_bytes = total_bits.div_ceil(8);
+        batch_int::pack_kbit_u8(values, k, &mut small[..tile_bytes], 0)?;
+        write_raw_bits_from_bytes(writer, &small[..tile_bytes], total_bits)
+    } else {
+        encode_batch_u8_large_zero_lb(writer, values, k)
+    }
 }
 
 // ===========================================================================
@@ -2065,4 +2390,100 @@ pub fn finish_uper_pdu<'a>(writer: &mut BitWriter<'a>) -> Result<&'a [u8], Codec
         writer.write_bits(0, 8)?;
     }
     writer.finish_bytes()
+}
+
+#[cfg(test)]
+mod batch_int_tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::*;
+
+    #[test]
+    fn batch_constrained_u8_all_widths_offsets_and_zero_copy() {
+        // Zero-copy fast path when aligned + lb=0 + range=256.
+        let raw_bytes: Vec<u8> = (0..64).map(|i| (i * 19 + 5) as u8).collect();
+        let mut wire = [0u8; 128];
+        let mut w = BitWriter::new(&mut wire);
+        encode_batch_constrained_u8(&mut w, &raw_bytes, 0, 256).unwrap();
+        let enc = finish_uper_pdu(&mut w).unwrap();
+        assert_eq!(enc, raw_bytes.as_slice());
+
+        let mut arena_buf = [0u8; 128];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(enc);
+        let dec = decode_batch_constrained_u8(&mut r, &mut arena, 64, 0, 256).unwrap();
+        assert_eq!(dec, raw_bytes.as_slice());
+        assert_eq!(arena.used(), 0, "aligned u8 (0..255) must zero-copy borrow");
+
+        // Sweep k = 1..=8 (pow2 & non-pow2, lb=0 & lb>0) across all 8 bit offsets + cross-tile (>256).
+        let cases: &[(u8, u16, usize)] = &[
+            (5, 1, 17),     // k=0 (single value)
+            (0, 2, 33),     // k=1
+            (3, 13, 35),    // k=4, non-pow2, lb>0
+            (0, 16, 64),    // k=4, pow2, lb=0
+            (10, 100, 41),  // k=7, non-pow2, lb>0
+            (0, 128, 32),   // k=7, pow2, lb=0
+            (20, 200, 300), // k=8, non-pow2, cross-tile (>256)
+            (0, 256, 260),  // k=8, full u8, cross-tile
+        ];
+        for &(lb, range, count) in cases {
+            let vals: Vec<u8> = (0..count)
+                .map(|i| lb + ((i as u16 * 29 + 3) % range) as u8)
+                .collect();
+            for lead_bits in 0..8u32 {
+                let lead_val = if lead_bits == 0 {
+                    0
+                } else {
+                    (1u64 << lead_bits) - 1
+                };
+                let mut buf = vec![0u8; count + 32];
+                let mut wb = BitWriter::new(&mut buf);
+                wb.write_bits(lead_val, lead_bits).unwrap();
+                encode_batch_constrained_u8(&mut wb, &vals, lb, range).unwrap();
+                wb.write_bits(0b101, 3).unwrap();
+                let (encoded, _) = wb.finish_bit_len().unwrap();
+
+                // Verify bit-for-bit equality against scalar `encode_constrained_int`.
+                let mut sbuf = vec![0u8; count + 32];
+                let mut ws = BitWriter::new(&mut sbuf);
+                ws.write_bits(lead_val, lead_bits).unwrap();
+                for &v in &vals {
+                    encode_constrained_int(&mut ws, lb as i64, range as u64, v as i64).unwrap();
+                }
+                ws.write_bits(0b101, 3).unwrap();
+                let (senc, _) = ws.finish_bit_len().unwrap();
+                assert_eq!(
+                    encoded, senc,
+                    "u8 batch encode mismatch: lb={lb}, range={range}, count={count}, lead={lead_bits}"
+                );
+
+                // Decode back and verify trailing sentinel bits.
+                let mut abuf = vec![0u8; count + 64];
+                let mut a = BumpArena::new(&mut abuf);
+                let mut rd = BitReader::new(encoded);
+                assert_eq!(rd.read_bits(lead_bits).unwrap(), lead_val);
+                let decoded = decode_batch_constrained_u8(&mut rd, &mut a, count, lb, range)
+                    .unwrap();
+                assert_eq!(decoded, vals.as_slice());
+                assert_eq!(rd.read_bits(3).unwrap(), 0b101);
+            }
+        }
+
+        // Out-of-range value rejection on encode (below lb and above lb + range - 1).
+        let mut ebuf = [0u8; 32];
+        let mut we = BitWriter::new(&mut ebuf);
+        assert_eq!(
+            encode_batch_constrained_u8(&mut we, &[10, 9, 12], 10, 20),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            encode_batch_constrained_u8(&mut we, &[10, 30, 12], 10, 20),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            encode_batch_constrained_u8(&mut we, &[0, 128], 0, 128),
+            Err(CodecError::InvalidConstraint)
+        );
+    }
 }
