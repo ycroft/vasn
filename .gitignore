@@ -21,6 +21,8 @@ vasn-desktop/src-tauri/target/
 vasn-desktop/src-tauri/gen/
 
 # OS & editor clutter
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db
 *.swp

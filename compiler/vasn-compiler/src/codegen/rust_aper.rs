@@ -1199,6 +1199,7 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
     let tier = ctx.plan.tier_of(tid);
+    let outline_ext = tier == UnrollTier::Tier2HotFused;
     let inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
         UnrollTier::Tier1Partial => "#[inline]",
@@ -1213,6 +1214,11 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
         "pub fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
     } else {
         "pub fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+    };
+    let cold_dec_sig = if has_lt {
+        "fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+    } else {
+        "fn __decode_ext_cold<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
     };
 
     let start = desc.payload_start as usize;
@@ -1232,47 +1238,15 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
     let _ = writeln!(out, "        let _ = (&reader, &arena);");
 
     if extensible {
-        let _ = writeln!(out, "        if decode_bool(reader)? {{");
-        let _ = writeln!(
-            out,
-            "            let __ext_idx = decode_normally_small_nonneg_int(reader)?;"
-        );
-        let _ = writeln!(
-            out,
-            "            let __raw = decode_open_type_slice(reader, arena)?;"
-        );
-        if ext_cnt > 0 {
-            let _ = writeln!(out, "            return match __ext_idx {{");
-            for e in 0..ext_cnt {
-                let offset = root_cnt + e;
-                let m = ctx.tables.members[start + offset];
-                let vname = &variants[offset];
-                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
-                let payload_ty =
-                    rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
-                if payload_ty == "()" {
-                    let _ = writeln!(out, "                {e} => Ok(Self::{vname}),");
-                } else {
-                    let expr =
-                        emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
-                    let _ = writeln!(
-                        out,
-                        "                {e} => {{ let mut __sub = BitReader::new(__raw); Ok(Self::{vname}({expr})) }}"
-                    );
-                }
-            }
-            let _ = writeln!(
-                out,
-                "                idx => Ok(Self::UnknownExt {{ index: idx, raw: __raw }}),"
-            );
-            let _ = writeln!(out, "            }};");
+        if outline_ext {
+            let _ = writeln!(out, "        if decode_bool(reader)? {{");
+            let _ = writeln!(out, "            return Self::__decode_ext_cold(reader, arena);");
+            let _ = writeln!(out, "        }}");
         } else {
-            let _ = writeln!(
-                out,
-                "            return Ok(Self::UnknownExt {{ index: __ext_idx, raw: __raw }});"
-            );
+            let _ = writeln!(out, "        if decode_bool(reader)? {{");
+            emit_choice_ext_decode_body(out, ctx, tid, "            ");
+            let _ = writeln!(out, "        }}");
         }
-        let _ = writeln!(out, "        }}");
     }
 
     if root_cnt == 0 {
@@ -1316,6 +1290,15 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
     }
     let _ = writeln!(out, "    }}\n");
 
+    if extensible && outline_ext {
+        let _ = writeln!(out, "    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(out, "    {cold_dec_sig} {{");
+        let _ = writeln!(out, "        let _ = (&reader, &arena);");
+        emit_choice_ext_decode_body(out, ctx, tid, "        ");
+        let _ = writeln!(out, "    }}\n");
+    }
+
     // --- ENCODE ---
     let _ = writeln!(out, "    {inline_attr}");
     let _ = writeln!(
@@ -1323,38 +1306,11 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
         "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
-    let _ = writeln!(out, "        match self {{");
-    for offset in 0..root_cnt {
-        let m = ctx.tables.members[start + offset];
-        let vname = &variants[offset];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
-        let payload_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'_");
-        let pat = if payload_ty == "()" {
-            format!("Self::{vname}")
-        } else {
-            format!("Self::{vname}(v)")
-        };
-        let _ = writeln!(out, "            {pat} => {{");
-        if extensible {
-            let _ = writeln!(out, "                encode_bool(writer, false)?;");
-        }
-        if root_cnt > 1 {
-            let _ = writeln!(
-                out,
-                "                encode_constrained_int(writer, {offset}, 0, {root_cnt})?;"
-            );
-        }
-        if payload_ty != "()" {
-            let stmt =
-                emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "writer", "predictor", false);
-            let _ = writeln!(out, "                {stmt}");
-        }
-        let _ = writeln!(out, "                Ok(())");
-        let _ = writeln!(out, "            }}");
-    }
-    if extensible {
-        for e in 0..ext_cnt {
-            let offset = root_cnt + e;
+    if extensible && outline_ext && root_cnt == 0 && ext_cnt > 0 {
+        let _ = writeln!(out, "        self.__encode_ext_cold(writer, predictor)");
+    } else {
+        let _ = writeln!(out, "        match self {{");
+        for offset in 0..root_cnt {
             let m = ctx.tables.members[start + offset];
             let vname = &variants[offset];
             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
@@ -1365,48 +1321,186 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
             } else {
                 format!("Self::{vname}(v)")
             };
-            let pred_id = (tid.as_u32().wrapping_mul(37) ^ (e as u32)) & 1023;
             let _ = writeln!(out, "            {pat} => {{");
-            let _ = writeln!(out, "                encode_bool(writer, true)?;");
-            let _ = writeln!(
-                out,
-                "                encode_normally_small_nonneg_int(writer, {e})?;"
-            );
-            if payload_ty == "()" {
-                let _ = writeln!(out, "                encode_open_type_empty(writer)");
-            } else {
+            if extensible {
+                let _ = writeln!(out, "                encode_bool(writer, false)?;");
+            }
+            if root_cnt > 1 {
+                let _ = writeln!(
+                    out,
+                    "                encode_constrained_int(writer, {offset}, 0, {root_cnt})?;"
+                );
+            }
+            if payload_ty != "()" {
                 let stmt = emit_encode_value_stmt(
                     ctx,
                     m.type_id,
                     boxed,
                     "v",
-                    "__sub",
-                    "__pred",
+                    "writer",
+                    "predictor",
                     false,
                 );
+                let _ = writeln!(out, "                {stmt}");
+            }
+            let _ = writeln!(out, "                Ok(())");
+            let _ = writeln!(out, "            }}");
+        }
+        if extensible {
+            if outline_ext {
+                if ext_cnt == 0 {
+                    let _ = writeln!(
+                        out,
+                        "            Self::UnknownExt {{ index, raw }} => Self::__encode_unknown_ext_cold(writer, *index, raw),"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "            _ => self.__encode_ext_cold(writer, predictor),"
+                    );
+                }
+            } else {
+                emit_choice_ext_encode_arms(out, ctx, tid, "            ");
+            }
+        }
+        let _ = writeln!(out, "        }}");
+    }
+    let _ = writeln!(out, "    }}");
+
+    if extensible && outline_ext {
+        if ext_cnt == 0 {
+            let _ = writeln!(out, "\n    #[cold]");
+            let _ = writeln!(out, "    #[inline(never)]");
+            let _ = writeln!(
+                out,
+                "    fn __encode_unknown_ext_cold(writer: &mut BitWriter<'_>, index: u64, raw: &[u8]) -> Result<(), CodecError> {{"
+            );
+            let _ = writeln!(out, "        encode_bool(writer, true)?;");
+            let _ = writeln!(out, "        encode_normally_small_nonneg_int(writer, index)?;");
+            let _ = writeln!(out, "        encode_open_type_raw(writer, raw)");
+            let _ = writeln!(out, "    }}");
+        } else {
+            let _ = writeln!(out, "\n    #[cold]");
+            let _ = writeln!(out, "    #[inline(never)]");
+            let _ = writeln!(
+                out,
+                "    fn __encode_ext_cold(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+            );
+            let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+            let _ = writeln!(out, "        match self {{");
+            emit_choice_ext_encode_arms(out, ctx, tid, "            ");
+            if root_cnt > 0 {
+                let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
+            }
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }}");
+        }
+    }
+
+    emit_pdu_convenience_methods(out, has_lt);
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_choice_ext_decode_body(
+    out: &mut String,
+    ctx: &AperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    indent: &str,
+) {
+    let desc = ctx.tables.aper_types[tid.index()];
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let ext_cnt = usize::from(desc.ext_count);
+    let variants = &ctx.names.choice_variants[&tid];
+    let _ = writeln!(
+        out,
+        "{indent}let __ext_idx = decode_normally_small_nonneg_int(reader)?;"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}let __raw = decode_open_type_slice(reader, arena)?;"
+    );
+    if ext_cnt > 0 {
+        let _ = writeln!(out, "{indent}return match __ext_idx {{");
+        for e in 0..ext_cnt {
+            let offset = root_cnt + e;
+            let m = ctx.tables.members[start + offset];
+            let vname = &variants[offset];
+            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let payload_ty =
+                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
+            if payload_ty == "()" {
+                let _ = writeln!(out, "{indent}    {e} => Ok(Self::{vname}),");
+            } else {
+                let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
                 let _ = writeln!(
                     out,
-                    "                encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
+                    "{indent}    {e} => {{ let mut __sub = BitReader::new(__raw); Ok(Self::{vname}({expr})) }}"
                 );
             }
-            let _ = writeln!(out, "            }}");
         }
         let _ = writeln!(
             out,
-            "            Self::UnknownExt {{ index, raw }} => {{"
+            "{indent}    idx => Ok(Self::UnknownExt {{ index: idx, raw: __raw }}),"
         );
-        let _ = writeln!(out, "                encode_bool(writer, true)?;");
+        let _ = writeln!(out, "{indent}}};");
+    } else {
         let _ = writeln!(
             out,
-            "                encode_normally_small_nonneg_int(writer, *index)?;"
+            "{indent}return Ok(Self::UnknownExt {{ index: __ext_idx, raw: __raw }});"
         );
-        let _ = writeln!(out, "                encode_open_type_raw(writer, raw)");
-        let _ = writeln!(out, "            }}");
     }
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
-    emit_pdu_convenience_methods(out, has_lt);
-    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_choice_ext_encode_arms(
+    out: &mut String,
+    ctx: &AperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    indent: &str,
+) {
+    let desc = ctx.tables.aper_types[tid.index()];
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let ext_cnt = usize::from(desc.ext_count);
+    let variants = &ctx.names.choice_variants[&tid];
+    for e in 0..ext_cnt {
+        let offset = root_cnt + e;
+        let m = ctx.tables.members[start + offset];
+        let vname = &variants[offset];
+        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+        let payload_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'_");
+        let pat = if payload_ty == "()" {
+            format!("Self::{vname}")
+        } else {
+            format!("Self::{vname}(v)")
+        };
+        let pred_id = (tid.as_u32().wrapping_mul(37) ^ (e as u32)) & 1023;
+        let _ = writeln!(out, "{indent}{pat} => {{");
+        let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
+        let _ = writeln!(
+            out,
+            "{indent}    encode_normally_small_nonneg_int(writer, {e})?;"
+        );
+        if payload_ty == "()" {
+            let _ = writeln!(out, "{indent}    encode_open_type_empty(writer)");
+        } else {
+            let stmt =
+                emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "__sub", "__pred", false);
+            let _ = writeln!(
+                out,
+                "{indent}    encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
+            );
+        }
+        let _ = writeln!(out, "{indent}}}");
+    }
+    let _ = writeln!(out, "{indent}Self::UnknownExt {{ index, raw }} => {{");
+    let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
+    let _ = writeln!(
+        out,
+        "{indent}    encode_normally_small_nonneg_int(writer, *index)?;"
+    );
+    let _ = writeln!(out, "{indent}    encode_open_type_raw(writer, raw)");
+    let _ = writeln!(out, "{indent}}}");
 }
 
 // ---------------------------------------------------------------------------

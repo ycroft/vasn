@@ -621,10 +621,21 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
     let tier = ctx.plan.tier_of(tid);
     let is_tier0 = tier == UnrollTier::Tier0Table;
     let is_tier2 = tier == UnrollTier::Tier2HotFused;
-    let inline_attr = match tier {
+    let dec_inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
         UnrollTier::Tier1Partial => "#[inline]",
         UnrollTier::Tier2HotFused => "#[inline(always)]",
+    };
+    let enc_inline_attr = match tier {
+        UnrollTier::Tier0Table => "#[inline(never)]",
+        UnrollTier::Tier1Partial => "#[inline]",
+        UnrollTier::Tier2HotFused => {
+            if is_pure_leaf_uper_seq(ctx, tid) {
+                "#[inline(always)]"
+            } else {
+                "#[inline]"
+            }
+        }
     };
 
     let start = desc.payload_start as usize;
@@ -652,7 +663,7 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
     let _ = writeln!(out, "{impl_hdr} {{");
 
     // --- DECODE ---
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {dec_inline_attr}");
     let _ = writeln!(out, "    {dec_sig} {{");
     if is_recursive {
         let _ = writeln!(out, "        reader.enter_depth()?;");
@@ -818,7 +829,7 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
     }
 
     // --- ENCODE ---
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {enc_inline_attr}");
     let _ = writeln!(
         out,
         "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
@@ -954,7 +965,18 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
         let _ = writeln!(out, "    }}");
     }
 
-    emit_pdu_convenience_methods(out, has_lt);
+    if let Some(child_fname) = seq_delegates_split_encode_pdu(ctx, tid) {
+        emit_decode_pdu_method(out, has_lt);
+        let _ = writeln!(out, "\n    #[inline]");
+        let _ = writeln!(
+            out,
+            "    pub fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
+        );
+        let _ = writeln!(out, "        self.{child_fname}.encode_pdu(buf, predictor)");
+        let _ = writeln!(out, "    }}");
+    } else {
+        emit_pdu_convenience_methods(out, has_lt);
+    }
     let _ = writeln!(out, "}}\n");
 }
 
@@ -1177,10 +1199,15 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
     let tier = ctx.plan.tier_of(tid);
-    let inline_attr = match tier {
+    let outline_ext = tier == UnrollTier::Tier2HotFused;
+    let dec_inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
         UnrollTier::Tier1Partial => "#[inline]",
         UnrollTier::Tier2HotFused => "#[inline(always)]",
+    };
+    let enc_inline_attr = match tier {
+        UnrollTier::Tier0Table => "#[inline(never)]",
+        UnrollTier::Tier1Partial | UnrollTier::Tier2HotFused => "#[inline]",
     };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -1192,6 +1219,11 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
     } else {
         "pub fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
     };
+    let cold_dec_sig = if has_lt {
+        "fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+    } else {
+        "fn __decode_ext_cold<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+    };
 
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
@@ -1201,7 +1233,7 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
 
     let is_recursive = ctx.plan.is_recursive(tid);
     let _ = writeln!(out, "{impl_hdr} {{");
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {dec_inline_attr}");
     let _ = writeln!(out, "    {dec_sig} {{");
     if is_recursive {
         let _ = writeln!(out, "        reader.enter_depth()?;");
@@ -1210,47 +1242,15 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
     let _ = writeln!(out, "        let _ = (&reader, &arena);");
 
     if extensible {
-        let _ = writeln!(out, "        if decode_bool(reader)? {{");
-        let _ = writeln!(
-            out,
-            "            let __ext_idx = decode_normally_small_nonneg_int(reader)?;"
-        );
-        let _ = writeln!(
-            out,
-            "            let __raw = decode_open_type_slice(reader, arena)?;"
-        );
-        if ext_cnt > 0 {
-            let _ = writeln!(out, "            return match __ext_idx {{");
-            for e in 0..ext_cnt {
-                let offset = root_cnt + e;
-                let m = ctx.tables.members[start + offset];
-                let vname = &variants[offset];
-                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
-                let payload_ty =
-                    rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
-                if payload_ty == "()" {
-                    let _ = writeln!(out, "                {e} => Ok(Self::{vname}),");
-                } else {
-                    let expr =
-                        emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
-                    let _ = writeln!(
-                        out,
-                        "                {e} => {{ let mut __sub = BitReader::new(__raw); Ok(Self::{vname}({expr})) }}"
-                    );
-                }
-            }
-            let _ = writeln!(
-                out,
-                "                idx => Ok(Self::UnknownExt {{ index: idx, raw: __raw }}),"
-            );
-            let _ = writeln!(out, "            }};");
+        if outline_ext {
+            let _ = writeln!(out, "        if decode_bool(reader)? {{");
+            let _ = writeln!(out, "            return Self::__decode_ext_cold(reader, arena);");
+            let _ = writeln!(out, "        }}");
         } else {
-            let _ = writeln!(
-                out,
-                "            return Ok(Self::UnknownExt {{ index: __ext_idx, raw: __raw }});"
-            );
+            let _ = writeln!(out, "        if decode_bool(reader)? {{");
+            emit_choice_ext_decode_body(out, ctx, tid, "            ");
+            let _ = writeln!(out, "        }}");
         }
-        let _ = writeln!(out, "        }}");
     }
 
     if root_cnt == 0 {
@@ -1294,44 +1294,27 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
     }
     let _ = writeln!(out, "    }}\n");
 
+    if extensible && outline_ext {
+        let _ = writeln!(out, "    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(out, "    {cold_dec_sig} {{");
+        let _ = writeln!(out, "        let _ = (&reader, &arena);");
+        emit_choice_ext_decode_body(out, ctx, tid, "        ");
+        let _ = writeln!(out, "    }}\n");
+    }
+
     // --- ENCODE ---
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {enc_inline_attr}");
     let _ = writeln!(
         out,
         "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
-    let _ = writeln!(out, "        match self {{");
-    for offset in 0..root_cnt {
-        let m = ctx.tables.members[start + offset];
-        let vname = &variants[offset];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
-        let payload_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'_");
-        let pat = if payload_ty == "()" {
-            format!("Self::{vname}")
-        } else {
-            format!("Self::{vname}(v)")
-        };
-        let _ = writeln!(out, "            {pat} => {{");
-        if extensible {
-            let _ = writeln!(out, "                encode_bool(writer, false)?;");
-        }
-        if root_cnt > 1 {
-            let _ = writeln!(
-                out,
-                "                encode_constrained_int(writer, 0, {root_cnt}, {offset})?;"
-            );
-        }
-        if payload_ty != "()" {
-            let stmt = emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "writer", "predictor");
-            let _ = writeln!(out, "                {stmt}");
-        }
-        let _ = writeln!(out, "                Ok(())");
-        let _ = writeln!(out, "            }}");
-    }
-    if extensible {
-        for e in 0..ext_cnt {
-            let offset = root_cnt + e;
+    if extensible && outline_ext && root_cnt == 0 && ext_cnt > 0 {
+        let _ = writeln!(out, "        self.__encode_ext_cold(writer, predictor)");
+    } else {
+        let _ = writeln!(out, "        match self {{");
+        for offset in 0..root_cnt {
             let m = ctx.tables.members[start + offset];
             let vname = &variants[offset];
             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
@@ -1342,47 +1325,457 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
             } else {
                 format!("Self::{vname}(v)")
             };
-            let pred_id = (tid.as_u32().wrapping_mul(37) ^ (e as u32)) & 1023;
             let _ = writeln!(out, "            {pat} => {{");
-            let _ = writeln!(out, "                encode_bool(writer, true)?;");
+            if extensible {
+                let _ = writeln!(out, "                encode_bool(writer, false)?;");
+            }
+            if root_cnt > 1 {
+                let _ = writeln!(
+                    out,
+                    "                encode_constrained_int(writer, 0, {root_cnt}, {offset})?;"
+                );
+            }
+            if payload_ty != "()" {
+                let stmt =
+                    emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "writer", "predictor");
+                let _ = writeln!(out, "                {stmt}");
+            }
+            let _ = writeln!(out, "                Ok(())");
+            let _ = writeln!(out, "            }}");
+        }
+        if extensible {
+            if outline_ext {
+                if ext_cnt == 0 {
+                    let _ = writeln!(
+                        out,
+                        "            Self::UnknownExt {{ index, raw }} => Self::__encode_unknown_ext_cold(writer, *index, raw),"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "            _ => self.__encode_ext_cold(writer, predictor),"
+                    );
+                }
+            } else {
+                emit_choice_ext_encode_arms(out, ctx, tid, "            ");
+            }
+        }
+        let _ = writeln!(out, "        }}");
+    }
+    let _ = writeln!(out, "    }}");
+
+    if extensible && outline_ext {
+        if ext_cnt == 0 {
+            let _ = writeln!(out, "\n    #[cold]");
+            let _ = writeln!(out, "    #[inline(never)]");
             let _ = writeln!(
                 out,
-                "                encode_normally_small_nonneg_int(writer, {e})?;"
+                "    fn __encode_unknown_ext_cold(writer: &mut BitWriter<'_>, index: u64, raw: &[u8]) -> Result<(), CodecError> {{"
             );
-            if payload_ty == "()" {
-                let _ = writeln!(out, "                encode_open_type_empty(writer)");
+            let _ = writeln!(out, "        encode_bool(writer, true)?;");
+            let _ = writeln!(out, "        encode_normally_small_nonneg_int(writer, index)?;");
+            let _ = writeln!(out, "        encode_open_type_raw(writer, raw)");
+            let _ = writeln!(out, "    }}");
+        } else {
+            let _ = writeln!(out, "\n    #[cold]");
+            let _ = writeln!(out, "    #[inline(never)]");
+            let _ = writeln!(
+                out,
+                "    fn __encode_ext_cold(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+            );
+            let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+            let _ = writeln!(out, "        match self {{");
+            emit_choice_ext_encode_arms(out, ctx, tid, "            ");
+            if root_cnt > 0 {
+                let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
+            }
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }}");
+        }
+    }
+
+    if choice_has_split_encode_pdu(ctx, tid) {
+        emit_decode_pdu_method(out, has_lt);
+        let _ = writeln!(out, "\n    #[inline]");
+        let _ = writeln!(
+            out,
+            "    pub fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
+        );
+        let _ = writeln!(out, "        let _ = predictor;");
+        let _ = writeln!(out, "        match self {{");
+        for offset in 0..root_cnt {
+            let m = ctx.tables.members[start + offset];
+            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            if boxed || !is_pure_uper_bitwriter_type(ctx, m.type_id, 0) {
+                continue;
+            }
+            let vname = &variants[offset];
+            let payload_ty =
+                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, false, "'_");
+            let pat = if payload_ty == "()" {
+                format!("Self::{vname}")
             } else {
+                format!("Self::{vname}(v)")
+            };
+            let _ = writeln!(out, "            {pat} => {{");
+            let _ = writeln!(out, "                let mut writer = BitWriter::new(buf);");
+            if extensible {
+                let _ = writeln!(out, "                encode_bool(&mut writer, false)?;");
+            }
+            if root_cnt > 1 {
+                let _ = writeln!(
+                    out,
+                    "                encode_constrained_int(&mut writer, 0, {root_cnt}, {offset})?;"
+                );
+            }
+            if payload_ty != "()" {
                 let stmt = emit_encode_value_stmt(
                     ctx,
                     m.type_id,
-                    boxed,
+                    false,
                     "v",
-                    "__sub",
-                    "__pred",
+                    "&mut writer",
+                    "predictor",
                 );
-                let _ = writeln!(
-                    out,
-                    "                encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
-                );
+                let _ = writeln!(out, "                {stmt}");
             }
+            let _ = writeln!(out, "                finish_uper_pdu(&mut writer)");
             let _ = writeln!(out, "            }}");
         }
         let _ = writeln!(
             out,
-            "            Self::UnknownExt {{ index, raw }} => {{"
+            "            _ => self.__encode_pdu_slow(buf, predictor),"
         );
-        let _ = writeln!(out, "                encode_bool(writer, true)?;");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "\n    #[inline(never)]");
         let _ = writeln!(
             out,
-            "                encode_normally_small_nonneg_int(writer, *index)?;"
+            "    fn __encode_pdu_slow<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
         );
-        let _ = writeln!(out, "                encode_open_type_raw(writer, raw)");
-        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        let mut writer = BitWriter::new(buf);");
+        let _ = writeln!(out, "        self.encode(&mut writer, predictor)?;");
+        let _ = writeln!(out, "        finish_uper_pdu(&mut writer)");
+        let _ = writeln!(out, "    }}");
+    } else {
+        emit_pdu_convenience_methods(out, has_lt);
     }
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
-    emit_pdu_convenience_methods(out, has_lt);
     let _ = writeln!(out, "}}\n");
+}
+
+fn emit_choice_ext_decode_body(
+    out: &mut String,
+    ctx: &UperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    indent: &str,
+) {
+    let desc = ctx.tables.uper_types[tid.index()];
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let ext_cnt = usize::from(desc.ext_count);
+    let variants = &ctx.names.choice_variants[&tid];
+    let _ = writeln!(
+        out,
+        "{indent}let __ext_idx = decode_normally_small_nonneg_int(reader)?;"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}let __raw = decode_open_type_slice(reader, arena)?;"
+    );
+    if ext_cnt > 0 {
+        let _ = writeln!(out, "{indent}return match __ext_idx {{");
+        for e in 0..ext_cnt {
+            let offset = root_cnt + e;
+            let m = ctx.tables.members[start + offset];
+            let vname = &variants[offset];
+            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let payload_ty =
+                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
+            if payload_ty == "()" {
+                let _ = writeln!(out, "{indent}    {e} => Ok(Self::{vname}),");
+            } else {
+                let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
+                let _ = writeln!(
+                    out,
+                    "{indent}    {e} => {{ let mut __sub = BitReader::new(__raw); Ok(Self::{vname}({expr})) }}"
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "{indent}    idx => Ok(Self::UnknownExt {{ index: idx, raw: __raw }}),"
+        );
+        let _ = writeln!(out, "{indent}}};");
+    } else {
+        let _ = writeln!(
+            out,
+            "{indent}return Ok(Self::UnknownExt {{ index: __ext_idx, raw: __raw }});"
+        );
+    }
+}
+
+fn emit_choice_ext_encode_arms(
+    out: &mut String,
+    ctx: &UperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    indent: &str,
+) {
+    let desc = ctx.tables.uper_types[tid.index()];
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let ext_cnt = usize::from(desc.ext_count);
+    let variants = &ctx.names.choice_variants[&tid];
+    for e in 0..ext_cnt {
+        let offset = root_cnt + e;
+        let m = ctx.tables.members[start + offset];
+        let vname = &variants[offset];
+        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+        let payload_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'_");
+        let pat = if payload_ty == "()" {
+            format!("Self::{vname}")
+        } else {
+            format!("Self::{vname}(v)")
+        };
+        let pred_id = (tid.as_u32().wrapping_mul(37) ^ (e as u32)) & 1023;
+        let _ = writeln!(out, "{indent}{pat} => {{");
+        let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
+        let _ = writeln!(
+            out,
+            "{indent}    encode_normally_small_nonneg_int(writer, {e})?;"
+        );
+        if payload_ty == "()" {
+            let _ = writeln!(out, "{indent}    encode_open_type_empty(writer)");
+        } else {
+            let stmt =
+                emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "__sub", "__pred");
+            let _ = writeln!(
+                out,
+                "{indent}    encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
+            );
+        }
+        let _ = writeln!(out, "{indent}}}");
+    }
+    let _ = writeln!(out, "{indent}Self::UnknownExt {{ index, raw }} => {{");
+    let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
+    let _ = writeln!(
+        out,
+        "{indent}    encode_normally_small_nonneg_int(writer, *index)?;"
+    );
+    let _ = writeln!(out, "{indent}    encode_open_type_raw(writer, raw)");
+    let _ = writeln!(out, "{indent}}}");
+}
+
+/// Returns `true` if `tid` is a tiny non-extensible leaf `SEQUENCE`/`SET` whose root members are
+/// exclusively scalar bitfield primitives (ideal for `#[inline(always)]` `FixedBitWindow` encode).
+fn is_pure_leaf_uper_seq(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> bool {
+    if ctx.plan.is_recursive(tid) || ctx.struct_indices.contains_key(&tid) {
+        return false;
+    }
+    let Some(desc) = ctx.tables.uper_type(tid) else {
+        return false;
+    };
+    if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set))
+        || desc.is_extensible()
+        || desc.ext_count > 0
+    {
+        return false;
+    }
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    if root_cnt > 8 {
+        return false;
+    }
+    for i in 0..root_cnt {
+        if ctx.plan.is_boxed(tid, BoxEdge::Member(i))
+            || seq_member_open_type_key(ctx.tables, tid, i).is_some()
+        {
+            return false;
+        }
+        let m = ctx.tables.members[start + i];
+        let concrete = resolve_alias(ctx.tables, m.type_id);
+        let Some(mdesc) = ctx.tables.uper_type(concrete) else {
+            return false;
+        };
+        let is_leaf_prim = match mdesc.type_kind() {
+            Some(TypeKind::Boolean | TypeKind::Null) => true,
+            Some(TypeKind::Enumerated) => !mdesc.is_extensible(),
+            Some(TypeKind::Integer) => {
+                !mdesc.is_extensible()
+                    && mdesc.payload_start == NO_PAYLOAD
+                    && matches!(
+                        mdesc.regime(),
+                        Some(UperRegime::ZeroBits | UperRegime::ConstrainedBitField)
+                    )
+            }
+            Some(TypeKind::BitString) => {
+                is_inline_bit_string(ctx.tables, concrete).is_some_and(|bits| bits <= 64)
+            }
+            _ => false,
+        };
+        if !is_leaf_prim {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if encoding `raw_tid` in UPER uses only inline fixed-bitfield writes
+/// (no variable slices, no `SEQUENCE OF`, no `OpenType`, no Tier 0 table calls, no extensions),
+/// guaranteeing zero `&mut BitWriter` escapes and full register SROA.
+fn is_pure_uper_bitwriter_type(ctx: &UperEmitCtx<'_, '_, '_>, raw_tid: TypeId, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let tid = resolve_alias(ctx.tables, raw_tid);
+    if ctx.struct_indices.contains_key(&tid)
+        || ctx.plan.tier_of(tid) == UnrollTier::Tier0Table
+        || ctx.plan.is_recursive(tid)
+    {
+        return false;
+    }
+    let Some(desc) = ctx.tables.uper_type(tid) else {
+        return false;
+    };
+    let Some(kind) = desc.type_kind() else {
+        return false;
+    };
+    match kind {
+        TypeKind::Boolean | TypeKind::Null => true,
+        TypeKind::Enumerated => !desc.is_extensible(),
+        TypeKind::Integer => {
+            !desc.is_extensible()
+                && desc.payload_start == NO_PAYLOAD
+                && matches!(
+                    desc.regime(),
+                    Some(UperRegime::ZeroBits | UperRegime::ConstrainedBitField)
+                )
+        }
+        TypeKind::BitString => {
+            is_inline_bit_string(ctx.tables, tid).is_some_and(|bits| bits <= 64)
+        }
+        TypeKind::Sequence | TypeKind::Set => {
+            if desc.is_extensible() || desc.ext_count > 0 {
+                return false;
+            }
+            let start = desc.payload_start as usize;
+            let root_cnt = usize::from(desc.payload_count);
+            if root_cnt > 8 {
+                return false;
+            }
+            for i in 0..root_cnt {
+                if ctx.plan.is_boxed(tid, BoxEdge::Member(i))
+                    || seq_member_open_type_key(ctx.tables, tid, i).is_some()
+                {
+                    return false;
+                }
+                let m = ctx.tables.members[start + i];
+                if !is_pure_uper_bitwriter_type(ctx, m.type_id, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        TypeKind::Choice => {
+            if desc.is_extensible() || desc.ext_count > 0 {
+                return false;
+            }
+            let start = desc.payload_start as usize;
+            let root_cnt = usize::from(desc.payload_count);
+            if root_cnt == 0 || root_cnt > 8 {
+                return false;
+            }
+            for i in 0..root_cnt {
+                if ctx.plan.is_boxed(tid, BoxEdge::Member(i)) {
+                    return false;
+                }
+                let m = ctx.tables.members[start + i];
+                if !is_pure_uper_bitwriter_type(ctx, m.type_id, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` if a Tier 2 UPER `CHOICE` mixes at least one pure-register arm with at least
+/// one escaping/heavy arm (or extension), so splitting `encode_pdu` isolates pure arms from
+/// `&mut BitWriter` stack spills.
+fn choice_has_split_encode_pdu(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> bool {
+    if ctx.plan.tier_of(tid) != UnrollTier::Tier2HotFused || ctx.plan.is_recursive(tid) {
+        return false;
+    }
+    let Some(desc) = ctx.tables.uper_type(tid) else {
+        return false;
+    };
+    if desc.type_kind() != Some(TypeKind::Choice) {
+        return false;
+    }
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    if root_cnt == 0 {
+        return false;
+    }
+    let mut pure_cnt = 0usize;
+    let mut non_pure_cnt = usize::from(desc.is_extensible());
+    for offset in 0..root_cnt {
+        let m = ctx.tables.members[start + offset];
+        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+        if !boxed && is_pure_uper_bitwriter_type(ctx, m.type_id, 0) {
+            pure_cnt += 1;
+        } else {
+            non_pure_cnt += 1;
+        }
+    }
+    pure_cnt > 0 && non_pure_cnt > 0
+}
+
+/// Returns `Some(field_name)` if `tid` is a Tier 2 non-extensible single-mandatory-field wrapper
+/// `SEQUENCE` whose sole field is a split-`encode_pdu` `CHOICE` (or another such wrapper), so
+/// `encode_pdu` can delegate directly with zero added framing bits.
+fn seq_delegates_split_encode_pdu<'n>(
+    ctx: &UperEmitCtx<'_, '_, 'n>,
+    tid: TypeId,
+) -> Option<&'n str> {
+    seq_delegates_split_encode_pdu_inner(ctx, tid, 0)
+}
+
+fn seq_delegates_split_encode_pdu_inner<'n>(
+    ctx: &UperEmitCtx<'_, '_, 'n>,
+    tid: TypeId,
+    depth: usize,
+) -> Option<&'n str> {
+    if depth > 4
+        || ctx.plan.tier_of(tid) != UnrollTier::Tier2HotFused
+        || ctx.struct_indices.contains_key(&tid)
+        || ctx.plan.is_recursive(tid)
+    {
+        return None;
+    }
+    let desc = ctx.tables.uper_type(tid)?;
+    if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set))
+        || desc.is_extensible()
+        || desc.payload_count != 1
+        || desc.ext_count != 0
+    {
+        return None;
+    }
+    let m = ctx.tables.members[desc.payload_start as usize];
+    if m.has_preamble_bit()
+        || ctx.plan.is_boxed(tid, BoxEdge::Member(0))
+        || seq_member_open_type_key(ctx.tables, tid, 0).is_some()
+    {
+        return None;
+    }
+    let child = resolve_alias(ctx.tables, m.type_id);
+    if choice_has_split_encode_pdu(ctx, child)
+        || seq_delegates_split_encode_pdu_inner(ctx, child, depth + 1).is_some()
+    {
+        Some(ctx.names.field_names[&tid][0].as_str())
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1397,10 +1790,14 @@ fn emit_open_type_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: Ty
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
     let tier = ctx.plan.tier_of(tid);
-    let inline_attr = match tier {
+    let dec_inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
         UnrollTier::Tier1Partial => "#[inline]",
         UnrollTier::Tier2HotFused => "#[inline(always)]",
+    };
+    let enc_inline_attr = match tier {
+        UnrollTier::Tier0Table => "#[inline(never)]",
+        UnrollTier::Tier1Partial | UnrollTier::Tier2HotFused => "#[inline]",
     };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -1420,7 +1817,7 @@ fn emit_open_type_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: Ty
         .is_some_and(vasn_ir::IocSetEntry::is_extensible);
 
     let _ = writeln!(out, "{impl_hdr} {{");
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {dec_inline_attr}");
     let _ = writeln!(out, "    {dec_sig} {{");
     let _ = writeln!(
         out,
@@ -1479,7 +1876,7 @@ fn emit_open_type_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: Ty
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
 
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {enc_inline_attr}");
     let _ = writeln!(
         out,
         "    pub fn encode_with_key(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, key: i64) -> Result<(), CodecError> {{"
@@ -2267,7 +2664,7 @@ fn open_type_key_expr(
     }
 }
 
-fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool) {
+fn emit_decode_pdu_method(out: &mut String, has_lt: bool) {
     if has_lt {
         let _ = writeln!(out, "\n    #[inline]");
         let _ = writeln!(
@@ -2287,6 +2684,10 @@ fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool) {
         let _ = writeln!(out, "        Self::decode(&mut reader, arena)");
         let _ = writeln!(out, "    }}");
     }
+}
+
+fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool) {
+    emit_decode_pdu_method(out, has_lt);
     let _ = writeln!(out, "\n    #[inline]");
     let _ = writeln!(
         out,
