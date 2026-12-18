@@ -1,0 +1,21 @@
+-- Negative test fixture: cyclic X.683 parameterized type instantiation.
+-- Expected compiler behavior: emit a clean cycle-detection diagnostic without
+-- stack overflow or panic.
+
+Negative-Circular-Param DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+-- Direct mutual recursion between parameterized templates during instantiation
+WrapA { T } ::= SEQUENCE {
+    inner   WrapB { T }
+}
+
+WrapB { U } ::= SEQUENCE {
+    back    WrapA { U }
+}
+
+-- Instantiating WrapA { INTEGER } causes non-terminating template expansion
+RootCycle ::= WrapA { INTEGER (0..255) }
+
+END

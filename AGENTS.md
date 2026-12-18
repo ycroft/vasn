@@ -99,10 +99,13 @@ To balance **peak throughput** against **binary `.text` size & L1i cache hit rat
 
 ## 4. Codec Runtime & SIMD Architecture (`codec/`)
 
-### 4.1 Production Memory & Ownership Model (`no_std`, Zero `malloc`)
-- Production `vasn-codec-aper` and `vasn-codec-uper` default to `#![no_std]` with **zero heap allocation per packet**:
-  - Byte-aligned `OCTET STRING`, `BIT STRING`, and string payloads borrow **`&'a [u8]`** directly from the input buffer (zero-copy).
-  - Variable-length `SEQUENCE OF` slices (`&'a [T]`) and recursive IE pointers (`&'a SubIe<'a>`) allocate from a caller-supplied, reusable **`BumpArena`** (O(1) pointer bump, O(1) reset between packets).
+### 4.1 Production Memory, Data Representation & Ownership Model (`no_std`, Zero `malloc`)
+- Production `vasn-codec-aper` and `vasn-codec-uper` default to `#![no_std]` with **zero dynamic heap allocation (`Vec`/`String`/`Box` forbidden)** in generated high-performance business structs:
+  - **Inline Register-Friendly Fixed Types**: Small fixed-size `BIT STRING (SIZE(k))` (`k <= 8/16/32/64/128`, e.g., S1AP `MacroENB-ID (SIZE(20))`) MUST map to inline scalars (`u8`/`u16`/`u32`/`u64`/`u128`), and small fixed-size `OCTET STRING (SIZE(n))` (`n <= 16`, e.g., `PLMNidentity (SIZE(3))`, `TAC (SIZE(2))`) MUST map to inline `[u8; n]` — zero pointer indirection and ideal for Tier 2 bit-window fusion.
+  - **Zero-Copy Borrowed Slices**: Byte-aligned variable `OCTET STRING`, `BIT STRING`, and character strings borrow **`&'a [u8]`** directly from the input buffer.
+  - **Compiler-Configurable Variable Container Storage (`Pool` vs `StaticCap`)**: Variable-length `SEQUENCE OF` / recursive IEs MUST NEVER use `Vec` and MUST NEVER blindly allocate static arrays using absurd 3GPP spec upper bounds (e.g., `maxProtocolIEs = 65535`). Instead, the compiler accepts explicit CLI/profile storage policies (global default + per-type-path overrides, recorded in `vasn-ir` via `StorageRepr` + `static_cap`):
+    1. **`Pool` (Default)**: Reusable `BumpArena` / fixed-block memory pool slices (`&'a [T]`, O(1) bump, O(1) reset between packets, zero `malloc`/`free`);
+    2. **`StaticCap(cap)`**: Custom inline fixed-capacity container `FixedVec<T, const CAP: usize>` (`len` + `[MaybeUninit<T>; CAP]`) ONLY when the user explicitly supplies the capacity bound `cap`.
 
 ### 4.2 SIMD ISA Dispatch Policy
 - **Default: Compile-Time Static Dispatch (Zero Overhead)** via `#[cfg(target_arch)]` and `#[cfg(target_feature)]`:
@@ -124,7 +127,7 @@ To balance **peak throughput** against **binary `.text` size & L1i cache hit rat
 
 ## 5. Tracer, `ValueTree` & Serialization Standards (`tracer/`)
 
-- **Zero Impact on Production Codec**: `tracer` runs a dedicated **Tracing Decoder/Encoder** over in-memory `vasn-ir` tables compiled by `vasn-compiler`. Production `vasn-codec-*` paths contain zero tracing branches.
+- **Zero Impact on Production Codec & Ergonomics First**: `tracer` runs a dedicated **Tracing Decoder/Encoder** over in-memory `vasn-ir` tables compiled by `vasn-compiler`. Production `vasn-codec-*` paths use generated structs and contain zero tracing branches. Because `vasn-value` serves tracing/debugging/desktop inspection rather than line-rate business codecs, its public API prioritizes **ergonomics and clarity first** atop a clean flat arena + monotonic `BitSpanEntry` representation.
 - **Full Bit-Level Provenance (`vasn-value`)**:
   - Every `ValueTree` node stores `type_id`, `member_id`, and exact `value_span: BitSpan { start_bit: u32, bit_len: u32 }`.
   - Structural overhead bits are explicitly recorded as typed span annotations: **Preamble optional bitmap bits**, **Extension marker bits**, **CHOICE index bits**, **Length determinant bits**, and **APER alignment padding bits**.

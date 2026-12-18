@@ -1,0 +1,13 @@
+-- Negative test fixture: malformed / abruptly truncated ASN.1 syntax.
+-- Expected compiler behavior: emit clean lexer/parser syntax diagnostics with
+-- accurate source spans and recover or exit gracefully without panicking.
+
+Negative-Bad-Syntax-Cut DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+BrokenSequence ::= SEQUENCE {
+    validField      INTEGER (0..15),
+    missingType     ,
+    danglingRange   INTEGER (0..),
+    /* Unterminated nested /* block comment cut off at EOF

@@ -1,0 +1,218 @@
+-- Self-authored, zero-copyright X.680 (02/2021) regression fixture for vasn.
+-- Exercises core lexical rules, primitive types, constructed types,
+-- extensibility, versioned extension addition groups, restricted character
+-- strings, CONTAINING constraints, and subtype set algebra.
+
+/* Outer block comment
+   /* Nested block comment per ITU-T X.680 §12.6.3 */
+   still inside outer comment */
+
+X680-Core-Fixtures {
+    iso (1) identified-organization (3) dod (6) internet (1)
+    private (4) enterprise (1) 55555 vasn (1) x680-core (1)
+}
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+-- =========================================================================
+-- 1. Constants & Value Assignments
+-- =========================================================================
+
+maxItems        INTEGER ::= 16
+minTemp         INTEGER ::= -60
+maxTemp         INTEGER ::= 85
+defaultFlag     BOOLEAN ::= TRUE
+defaultMask     BIT STRING ::= '10101010'B
+defaultTagBytes OCTET STRING ::= 'CAFE'H
+
+-- =========================================================================
+-- 2. Primitive Types: BOOLEAN, NULL, OBJECT IDENTIFIER, INTEGER
+-- =========================================================================
+
+SimpleFlag ::= BOOLEAN
+EmptyMarker ::= NULL
+VendorOid ::= OBJECT IDENTIFIER
+
+-- Unsigned & signed constrained integers
+UnsignedByte ::= INTEGER (0..255)
+SignedTemp ::= INTEGER (minTemp..maxTemp)
+NegOnlyRange ::= INTEGER (-60..-13)
+
+-- 64-bit unsigned range (exceeds i64::MAX, matching real 3GPP S1AP usage)
+WideCounter64 ::= INTEGER (0..18446744073709551615)
+
+-- Extensible integer & NamedNumberList
+PriorityCode ::= INTEGER {
+    spare       (0),
+    highest     (1),
+    normal      (7),
+    lowest      (14),
+    no-priority (15)
+} (0..15)
+
+ExtensiblePort ::= INTEGER (1..65535, ...)
+ExtensibleWithAdditions ::= INTEGER (0..15, ..., 16..255)
+
+-- Unconstrained & semi-constrained integers
+UnconstrainedInt ::= INTEGER
+SemiConstrainedInt ::= INTEGER (0..MAX)
+UpperBoundedInt ::= INTEGER (MIN..1000)
+
+-- =========================================================================
+-- 3. ENUMERATED (root, explicit values, and strictly ascending extensions)
+-- =========================================================================
+
+SimpleColor ::= ENUMERATED {
+    red,
+    green,
+    blue
+}
+
+ExplicitRootEnum ::= ENUMERATED {
+    idle      (0),
+    active    (10),
+    suspended (5)
+}
+
+ExtensibleStatus ::= ENUMERATED {
+    ok,
+    degraded,
+    failed,
+    ...,
+    restarting,
+    maintenance
+}
+
+ExtensibleNumberedEnum ::= ENUMERATED {
+    init     (2),
+    ready    (0),
+    busy     (4),
+    ...,
+    draining (10),
+    halted   (20),
+    retired  (100)
+}
+
+-- =========================================================================
+-- 4. BIT STRING & OCTET STRING
+-- =========================================================================
+
+FixedBits20 ::= BIT STRING (SIZE (20))
+VariableBits ::= BIT STRING (SIZE (1..64))
+ExtensibleBits ::= BIT STRING (SIZE (8, ...))
+UnconstrainedBits ::= BIT STRING
+
+FeatureFlags ::= BIT STRING {
+    supportsIpv6    (0),
+    supportsTls13   (1),
+    supportsQuic    (2),
+    supportsBatch   (3)
+} (SIZE (4..16))
+
+FixedOctets3 ::= OCTET STRING (SIZE (3))
+FixedOctets2 ::= OCTET STRING (SIZE (2))
+BoundedOctets ::= OCTET STRING (SIZE (1..256))
+ExtensibleOctets ::= OCTET STRING (SIZE (4..16, ...))
+UnconstrainedOctets ::= OCTET STRING
+
+-- =========================================================================
+-- 5. Restricted Character Strings & FROM(...) Permitted Alphabet
+-- =========================================================================
+
+DialDigits ::= NumericString (SIZE (1..15))
+NodeLabel ::= PrintableString (SIZE (1..64, ...))
+AsciiUri ::= IA5String (SIZE (1..128))
+HexVisible ::= VisibleString (FROM ("0".."9" | "A".."F")) (SIZE (2..32))
+DisplayUtf8 ::= UTF8String (SIZE (1..100))
+WideBmpLabel ::= BMPString (FROM ("A".."Z" | "0".."9" | " ")) (SIZE (1..40))
+
+-- =========================================================================
+-- 6. Subtype Set Algebra (|, ^, EXCEPT, ALL EXCEPT, exclusive bounds)
+-- =========================================================================
+
+UnionInt ::= INTEGER (1..10 | 20..30 | 40 | 50, ...)
+IntersectInt ::= INTEGER ((0..100) ^ (50..150))
+ExceptInt ::= INTEGER (0..100 EXCEPT 50)
+AllExceptZero ::= INTEGER (ALL EXCEPT 0)
+ExclusiveBoundsInt ::= INTEGER (0<..<100)
+HalfOpenInt ::= INTEGER (0..<256)
+CombinedCharSet ::= IA5String (FROM ("a".."z" | "A".."Z" | "0".."9" EXCEPT "0")) (SIZE (1..16))
+
+-- =========================================================================
+-- 7. SEQUENCE (OPTIONAL, DEFAULT, COMPONENTS OF, empty, ..., [[ 2: ... ]])
+-- =========================================================================
+
+EmptySequence ::= SEQUENCE {}
+
+CommonHeader ::= SEQUENCE {
+    seqNumber   UnsignedByte,
+    timestamp   INTEGER (0..4294967295)
+}
+
+/* Note: inline -- comment -- immediately followed by tokens on the same line */
+TelemetryRecord::= SEQUENCE {
+    COMPONENTS OF CommonHeader,
+    enabled     BOOLEAN DEFAULT TRUE,
+    mask        BIT STRING (SIZE (8)) DEFAULT '10101010'B,
+    tagBytes    OCTET STRING (SIZE (2)) DEFAULT 'CAFE'H,
+    status      ExtensibleStatus DEFAULT ok,
+    note        NodeLabel OPTIONAL, -- inline comment --
+    -- Inline comment before closing punctuation test --
+    marker      EmptyMarker OPTIONAL,
+    ...,
+    [[ 2:
+        temperature SignedTemp OPTIONAL,
+        counter64   WideCounter64 OPTIONAL
+    ]],
+    [[ 3:
+        extraFlags  FeatureFlags OPTIONAL,
+        nonCritExt  EmptySequence OPTIONAL
+    ]]
+}
+
+-- =========================================================================
+-- 8. SEQUENCE OF Constraint Precedence
+-- =========================================================================
+
+-- Constraint on SEQUENCE OF length vs constraint on element type
+BoundedListOfBoundedInt ::= SEQUENCE (SIZE (1..maxItems)) OF INTEGER (0..255)
+UnboundedListOfBoundedInt ::= SEQUENCE OF INTEGER (0..255)
+FixedListOfRecords ::= SEQUENCE (SIZE (4)) OF CommonHeader
+NestedMatrix ::= SEQUENCE (SIZE (1..4)) OF SEQUENCE (SIZE (1..8)) OF UnsignedByte
+
+-- =========================================================================
+-- 9. CHOICE (root, extensions, and versioned extension addition groups)
+-- =========================================================================
+
+PayloadChoice ::= CHOICE {
+    flagVal     BOOLEAN,
+    intVal      SignedTemp,
+    bitsVal     FixedBits20,
+    textVal     HexVisible,
+    ...,
+    [[ 2:
+        wideVal WideCounter64,
+        oidVal  VendorOid
+    ]],
+    extRaw      BoundedOctets
+}
+
+-- =========================================================================
+-- 10. CONTAINING Contents Constraints
+-- =========================================================================
+
+InnerPayload ::= SEQUENCE {
+    id      UnsignedByte,
+    code    ExtensibleStatus
+}
+
+OctetContainer ::= OCTET STRING (CONTAINING InnerPayload)
+BitContainer ::= BIT STRING (CONTAINING InnerPayload)
+
+Envelope ::= SEQUENCE {
+    rawOctets   OctetContainer,
+    rawBits     BitContainer OPTIONAL
+}
+
+END

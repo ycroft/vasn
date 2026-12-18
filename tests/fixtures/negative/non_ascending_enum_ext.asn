@@ -1,0 +1,20 @@
+-- Negative test fixture: ITU-T X.680 §20.5 violation.
+-- Enumeration extension additions MUST have strictly ascending values.
+-- Expected compiler behavior: emit a clean semantic diagnostic pointing at
+-- `extDecreasing (5)` (5 <= 10) without panicking.
+
+Negative-NonAscending-EnumExt DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+BadExtEnum ::= ENUMERATED {
+    rootZero    (0),
+    rootTwo     (2),
+    rootOne     (1),
+    ...,
+    extFirst        (10),
+    extDecreasing   (5),
+    extLast         (20)
+}
+
+END

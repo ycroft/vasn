@@ -1,0 +1,144 @@
+-- Self-authored, zero-copyright UPER RRC-style regression fixture for vasn.
+-- Exercises multi-level CHOICE c1 trees, nested [[ ... ]] extension addition
+-- groups, BIT STRING (CONTAINING ...), OCTET STRING (CONTAINING ...),
+-- homogeneous SEQUENCE (SIZE(1..32)) OF INTEGER (0..1023) SIMD batch target,
+-- empty SEQUENCE {} nonCriticalExtension markers, WITH COMPONENTS, and
+-- 3GPP-style Need/Cond comments and tight ::= formatting.
+
+RRC-Mini-Definitions DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+-- =========================================================================
+-- Constants
+-- =========================================================================
+
+maxBatchSamples INTEGER ::= 32
+maxCells        INTEGER ::= 8
+
+-- =========================================================================
+-- Top-Level Multi-Level CHOICE c1 Tree (UPER RRC Pattern)
+-- =========================================================================
+
+Mini-DL-DCCH-Message ::= SEQUENCE {
+    message     Mini-DL-DCCH-MessageType
+}
+
+Mini-DL-DCCH-MessageType ::= CHOICE {
+    c1 CHOICE {
+        rrcReconfiguration      MiniRRCReconfiguration,
+        securityModeCommand     MiniSecurityModeCommand,
+        ueCapabilityEnquiry     MiniCapabilityEnquiry,
+        spare5                  NULL,
+        spare4                  NULL,
+        spare3                  NULL,
+        spare2                  NULL,
+        spare1                  NULL
+    },
+    messageClassExtension SEQUENCE {}
+}
+
+MiniRRCReconfiguration ::= SEQUENCE {
+    rrc-TransactionIdentifier   INTEGER (0..3),
+    criticalExtensions CHOICE {
+        c1 CHOICE {
+            rrcReconfiguration-r1   MiniRRCReconfiguration-IEs,
+            spare3                  NULL,
+            spare2                  NULL,
+            spare1                  NULL
+        },
+        criticalExtensionsFuture SEQUENCE {}
+    }
+}
+
+-- =========================================================================
+-- Nested [[ ... ]] Extension Addition Groups & CONTAINING Payloads
+-- =========================================================================
+
+MiniRRCReconfiguration-IEs ::= SEQUENCE {
+    radioBearerConfig           OCTET STRING (CONTAINING MiniRadioBearerConfig) OPTIONAL, -- Need M
+    measBatchSamples            MiniMeasurementBatch                            OPTIONAL, -- Need N
+    bitEncodedControl           BIT STRING (CONTAINING MiniFastControlBlock)    OPTIONAL, -- Cond FastCtrl
+    lateNonCriticalExtension    OCTET STRING                                    OPTIONAL,
+    nonCriticalExtension        MiniRRCReconfiguration-v2-IEs                   OPTIONAL
+}
+
+MiniRRCReconfiguration-v2-IEs::= SEQUENCE {
+    masterCellGroup             OCTET STRING (CONTAINING MiniCellGroupConfig)   OPTIONAL, -- Need M
+    nonCriticalExtension        SEQUENCE {}                                     OPTIONAL
+}
+
+-- Exercises nested extension addition groups inside inner SEQUENCE fields
+MiniCellGroupConfig ::= SEQUENCE {
+    cellGroupId     INTEGER (0..3),
+    servingCell     SEQUENCE {
+        physCellId      INTEGER (0..1007),
+        carrierFreq     INTEGER (0..3279165),
+        ...,
+        [[
+            subcarrierSpacing   ENUMERATED { kHz15, kHz30, kHz60, kHz120 } OPTIONAL, -- Need S
+            bwpConfig           SEQUENCE {
+                bwpId               INTEGER (1..4),
+                ...,
+                [[
+                    cyclicPrefix    ENUMERATED { extended }     OPTIONAL, -- Need R
+                    powerBoostDb    INTEGER (-12..12) DEFAULT 0
+                ]]
+            } OPTIONAL -- Need M
+        ]],
+        [[ 2:
+            beamFailureTimer    ENUMERATED { ms10, ms20, ms50, ms100 } OPTIONAL
+        ]]
+    },
+    ...,
+    [[
+        secondaryCells  SEQUENCE (SIZE (1..maxCells)) OF INTEGER (0..1007) OPTIONAL
+    ]]
+}
+
+-- =========================================================================
+-- SIMD Batch Target: Homogeneous Fixed-Width Packed Integer Sequence
+-- =========================================================================
+
+MiniMeasurementBatch ::= SEQUENCE (SIZE (1..maxBatchSamples)) OF INTEGER (0..1023)
+
+-- Also direct literal bound form for compiler pattern matching
+MiniDirectSimdSamples ::= SEQUENCE (SIZE (1..32)) OF INTEGER (0..1023)
+
+-- =========================================================================
+-- CONTAINING Inner Types & WITH COMPONENTS Constraint
+-- =========================================================================
+
+MiniRadioBearerConfig ::= SEQUENCE {
+    drbIdentity     INTEGER (1..32),
+    reestablish     BOOLEAN                 OPTIONAL, -- Need N
+    srbMask         BIT STRING (SIZE (4))   DEFAULT '1001'B,
+    ...,
+    [[
+        discardTimer    ENUMERATED { ms10, ms20, ms50, infinity } OPTIONAL
+    ]]
+}
+
+MiniFastControlBlock ::= SEQUENCE {
+    slotOffset      INTEGER (0..31),
+    ackRequired     BOOLEAN,
+    mcsIndex        INTEGER (0..28)
+}
+
+MiniSecurityModeCommand ::= SEQUENCE {
+    rrc-TransactionIdentifier   INTEGER (0..3),
+    cipheringAlgorithm          ENUMERATED { nea0, nea1, nea2, nea3, ... },
+    integrityAlgorithm          ENUMERATED { nia0, nia1, nia2, nia3, ... },
+    nonCriticalExtension        SEQUENCE {} OPTIONAL
+}
+
+MiniCapabilityEnquiry ::= SEQUENCE {
+    rrc-TransactionIdentifier   INTEGER (0..3),
+    ratRequest                  ENUMERATED { nr, eutra, eutra-nr, ... },
+    constrainedReconfig         MiniRRCReconfiguration-v2-IEs (WITH COMPONENTS {
+                                    ...,
+                                    nonCriticalExtension ABSENT
+                                }) OPTIONAL
+}
+
+END

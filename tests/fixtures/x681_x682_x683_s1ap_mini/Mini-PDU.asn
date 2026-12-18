@@ -1,0 +1,216 @@
+-- Self-authored, zero-copyright X.681/X.682/X.683 multi-module fixture.
+-- Module 3 of 3: Mini-PDU (MINI-PROCEDURE with optional WITH SYNTAX groups,
+-- top-level PDU CHOICE, @.. outer-level component relation, object set
+/* composition, empty extensible object sets, and inline -- ... --}| quirk). */
+
+Mini-PDU {
+    iso (1) identified-organization (3) dod (6) internet (1)
+    private (4) enterprise (1) 55555 vasn (1) mini-s1ap (2) pdu (3)
+}
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+IMPORTS
+    MiniCriticality,
+    MiniPresence,
+    MiniProcedureCode,
+    maxMiniNodes,
+    id-MiniSetup,
+    id-MiniHeartbeat,
+    id-MiniNodeId,
+    id-MiniNodeName,
+    id-MiniCause,
+    id-MiniExtraTag
+FROM Mini-Common
+
+    MINI-PROTOCOL-IES,
+    MINI-PROTOCOL-EXTENSION,
+    ProtocolIE-Container,
+    ProtocolIE-ContainerList,
+    ProtocolExtensionContainer
+FROM Mini-Containers;
+
+-- =========================================================================
+-- Elementary Procedure Class with Optional WITH SYNTAX Groups & DEFAULT
+-- =========================================================================
+
+MINI-PROCEDURE ::= CLASS {
+    &InitiatingMessage,
+    &SuccessfulOutcome                      OPTIONAL,
+    &UnsuccessfulOutcome                    OPTIONAL,
+    &procedureCode      MiniProcedureCode   UNIQUE,
+    &criticality        MiniCriticality     DEFAULT ignore
+}
+WITH SYNTAX {
+    INITIATING MESSAGE      &InitiatingMessage
+    [SUCCESSFUL OUTCOME     &SuccessfulOutcome]
+    [UNSUCCESSFUL OUTCOME   &UnsuccessfulOutcome]
+    PROCEDURE CODE          &procedureCode
+    [CRITICALITY            &criticality]
+}
+
+-- =========================================================================
+-- Top-Level PDU & Nested Outer-Level AtNotation (@..procedureCode)
+-- =========================================================================
+
+Mini-PDU ::= CHOICE {
+    initiatingMessage   MiniInitiatingMessage,
+    successfulOutcome   MiniSuccessfulOutcome,
+    unsuccessfulOutcome MiniUnsuccessfulOutcome,
+    ...
+}
+
+MiniInitiatingMessage ::= SEQUENCE {
+    procedureCode   MINI-PROCEDURE.&procedureCode       ({MiniProcedures}),
+    criticality     MINI-PROCEDURE.&criticality         ({MiniProcedures}{@procedureCode}),
+    value           MINI-PROCEDURE.&InitiatingMessage   ({MiniProcedures}{@procedureCode})
+}
+
+MiniSuccessfulOutcome ::= SEQUENCE {
+    procedureCode   MINI-PROCEDURE.&procedureCode       ({MiniProcedures}),
+    criticality     MINI-PROCEDURE.&criticality         ({MiniProcedures}{@procedureCode}),
+    value           MINI-PROCEDURE.&SuccessfulOutcome   ({MiniProcedures}{@procedureCode})
+}
+
+MiniUnsuccessfulOutcome ::= SEQUENCE {
+    procedureCode   MINI-PROCEDURE.&procedureCode       ({MiniProcedures}),
+    criticality     MINI-PROCEDURE.&criticality         ({MiniProcedures}{@procedureCode}),
+    value           MINI-PROCEDURE.&UnsuccessfulOutcome ({MiniProcedures}{@procedureCode})
+}
+
+-- Exercises X.682 §10.10(b) outer-level component-relation constraint (@..procedureCode):
+-- moving 1 enclosing SEQUENCE level upward from `envelope` to `MiniAuditWrapper`.
+MiniAuditWrapper ::= SEQUENCE {
+    procedureCode   MINI-PROCEDURE.&procedureCode       ({MiniProcedures}),
+    envelope        SEQUENCE {
+        auditTag    OCTET STRING (SIZE (2)),
+        payload     MINI-PROCEDURE.&InitiatingMessage   ({MiniProcedures}{@..procedureCode})
+    }
+}
+
+-- =========================================================================
+-- IE Value Types & Extension Object Sets
+-- =========================================================================
+
+MiniNodeId ::= BIT STRING (SIZE (20))
+MiniNodeName ::= PrintableString (SIZE (1..64, ...))
+
+MiniCause ::= CHOICE {
+    radioCause      ENUMERATED { overload, timeout, ... },
+    transportCause  ENUMERATED { unreachable, ... },
+    ...
+}
+
+MiniExtraTag ::= SEQUENCE {
+    tagId           INTEGER (0..255),
+    iE-Extensions   ProtocolExtensionContainer { {MiniExtraTag-ExtIEs} } OPTIONAL,
+    ...
+}
+
+-- Empty extensible object set (matches real S1AP-IEs.asn pattern)
+MiniExtraTag-ExtIEs MINI-PROTOCOL-EXTENSION ::= {
+    ...
+}
+
+MiniNodeDescriptor ::= SEQUENCE {
+    nodeId          MiniNodeId,
+    nodeName        MiniNodeName OPTIONAL,
+    iE-Extensions   ProtocolExtensionContainer { {MiniNodeDescriptor-ExtIEs} } OPTIONAL,
+    ...
+}
+
+MiniNodeDescriptor-ExtIEs MINI-PROTOCOL-EXTENSION ::= {
+    { ID id-MiniExtraTag    CRITICALITY ignore  EXTENSION MiniExtraTag  PRESENCE optional },
+    ...
+}
+
+-- =========================================================================
+-- Procedure Messages & IE Object Sets
+-- =========================================================================
+
+MiniSetupRequest ::= SEQUENCE {
+    protocolIEs     ProtocolIE-Container { {MiniSetupRequest-IEs} },
+    ...
+}
+
+/* Exercises inline -- ... --}| closing comment immediately followed by }| (real S1AP quirk!) */
+MiniSetupRequest-IEs MINI-PROTOCOL-IES ::= {
+    { ID id-MiniNodeId      CRITICALITY reject  TYPE MiniNodeId     PRESENCE mandatory
+    -- Mandatory identifier for setup --}|
+    { ID id-MiniNodeName    CRITICALITY ignore  TYPE MiniNodeName   PRESENCE optional },
+    ...
+}
+
+MiniSetupResponse ::= SEQUENCE {
+    protocolIEs     ProtocolIE-Container { {MiniSetupResponse-IEs} },
+    nodeList        ProtocolIE-ContainerList { 1, maxMiniNodes, {MiniNodeItem-IEs} } OPTIONAL,
+    ...
+}
+
+MiniSetupResponse-IEs MINI-PROTOCOL-IES ::= {
+    { ID id-MiniNodeName    CRITICALITY ignore  TYPE MiniNodeName   PRESENCE optional },
+    ...
+}
+
+MiniNodeItem-IEs MINI-PROTOCOL-IES ::= {
+    { ID id-MiniNodeId      CRITICALITY reject  TYPE MiniNodeDescriptor PRESENCE mandatory },
+    ...
+}
+
+MiniSetupFailure ::= SEQUENCE {
+    protocolIEs     ProtocolIE-Container { {MiniSetupFailure-IEs} },
+    ...
+}
+
+MiniSetupFailure-IEs MINI-PROTOCOL-IES ::= {
+    { ID id-MiniCause       CRITICALITY ignore  TYPE MiniCause      PRESENCE mandatory },
+    ...
+}
+
+MiniHeartbeatInd ::= SEQUENCE {
+    protocolIEs     ProtocolIE-Container { {MiniHeartbeatInd-IEs} },
+    ...
+}
+
+MiniHeartbeatInd-IEs MINI-PROTOCOL-IES ::= {
+    { ID id-MiniNodeId      CRITICALITY ignore  TYPE MiniNodeId     PRESENCE mandatory },
+    ...
+}
+
+-- =========================================================================
+-- Information Objects & Composed Extensible Object Sets
+-- =========================================================================
+
+miniSetup MINI-PROCEDURE ::= {
+    INITIATING MESSAGE      MiniSetupRequest
+    SUCCESSFUL OUTCOME      MiniSetupResponse
+    UNSUCCESSFUL OUTCOME    MiniSetupFailure
+    PROCEDURE CODE          id-MiniSetup
+    CRITICALITY             reject
+}
+
+-- Uses omitted optional outcomes AND omitted CRITICALITY (uses DEFAULT ignore)
+miniHeartbeat MINI-PROCEDURE ::= {
+    INITIATING MESSAGE      MiniHeartbeatInd
+    PROCEDURE CODE          id-MiniHeartbeat
+}
+
+MiniProcedures-Class1 MINI-PROCEDURE ::= {
+    miniSetup,
+    ...
+}
+
+MiniProcedures-Class2 MINI-PROCEDURE ::= {
+    ...,
+    miniHeartbeat
+}
+
+MiniProcedures MINI-PROCEDURE ::= {
+    MiniProcedures-Class1 |
+    MiniProcedures-Class2,
+    ...
+}
+
+END

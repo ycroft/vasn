@@ -1,0 +1,98 @@
+-- Self-authored, zero-copyright X.681/X.682/X.683 multi-module fixture.
+-- Module 2 of 3: Mini-Containers (CLASS, WITH SYNTAX, X.683 parameterization,
+-- X.682 component-relation constraints).
+
+Mini-Containers {
+    iso (1) identified-organization (3) dod (6) internet (1)
+    private (4) enterprise (1) 55555 vasn (1) mini-s1ap (2) containers (2)
+}
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+EXPORTS
+    MINI-PROTOCOL-IES,
+    MINI-PROTOCOL-EXTENSION,
+    ProtocolIE-Container,
+    ProtocolIE-SingleContainer,
+    ProtocolIE-Field,
+    ProtocolIE-ContainerList,
+    ProtocolExtensionContainer,
+    ProtocolExtensionField;
+
+IMPORTS
+    MiniCriticality,
+    MiniPresence,
+    MiniProtocolIE-ID,
+    MiniExtensionID,
+    maxMiniIEs,
+    maxMiniExtensions
+FROM Mini-Common;
+
+-- =========================================================================
+-- X.681 Information Object Classes with WITH SYNTAX
+-- =========================================================================
+
+MINI-PROTOCOL-IES ::= CLASS {
+    &id             MiniProtocolIE-ID   UNIQUE,
+    &criticality    MiniCriticality,
+    &Value,
+    &presence       MiniPresence
+}
+WITH SYNTAX {
+    ID              &id
+    CRITICALITY     &criticality
+    TYPE            &Value
+    PRESENCE        &presence
+}
+
+MINI-PROTOCOL-EXTENSION ::= CLASS {
+    &id             MiniExtensionID     UNIQUE,
+    &criticality    MiniCriticality,
+    &Extension,
+    &presence       MiniPresence
+}
+WITH SYNTAX {
+    ID              &id
+    CRITICALITY     &criticality
+    EXTENSION       &Extension
+    PRESENCE        &presence
+}
+
+-- =========================================================================
+-- X.683 Parameterized Containers & X.682 Component-Relation Constraints
+-- =========================================================================
+
+ProtocolIE-Container { MINI-PROTOCOL-IES : IEsSetParam } ::=
+    SEQUENCE (SIZE (0..maxMiniIEs)) OF
+    ProtocolIE-Field {{ IEsSetParam }}
+
+ProtocolIE-SingleContainer { MINI-PROTOCOL-IES : IEsSetParam } ::=
+    ProtocolIE-Field {{ IEsSetParam }}
+
+ProtocolIE-Field { MINI-PROTOCOL-IES : IEsSetParam } ::= SEQUENCE {
+    id          MINI-PROTOCOL-IES.&id           ({IEsSetParam}),
+    criticality MINI-PROTOCOL-IES.&criticality  ({IEsSetParam}{@id}),
+    value       MINI-PROTOCOL-IES.&Value        ({IEsSetParam}{@id})
+}
+
+-- Multi-parameter X.683 container list (value governors + object set governor)
+ProtocolIE-ContainerList {
+    INTEGER : lowerBound,
+    INTEGER : upperBound,
+    MINI-PROTOCOL-IES : IEsSetParam
+} ::= SEQUENCE (SIZE (lowerBound..upperBound)) OF
+    ProtocolIE-SingleContainer {{ IEsSetParam }}
+
+ProtocolExtensionContainer { MINI-PROTOCOL-EXTENSION : ExtSetParam } ::=
+    SEQUENCE (SIZE (1..maxMiniExtensions)) OF
+    ProtocolExtensionField {{ ExtSetParam }}
+
+ProtocolExtensionField { MINI-PROTOCOL-EXTENSION : ExtSetParam } ::= SEQUENCE {
+    id              MINI-PROTOCOL-EXTENSION.&id             ({ExtSetParam}),
+    criticality     MINI-PROTOCOL-EXTENSION.&criticality    ({ExtSetParam}{@id}),
+    extensionValue  MINI-PROTOCOL-EXTENSION.&Extension      ({ExtSetParam}{@id})
+}
+
+END

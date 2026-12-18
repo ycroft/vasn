@@ -1,0 +1,19 @@
+-- Negative test fixture: unresolved cross-module IMPORTS reference.
+-- Expected compiler behavior: emit a clean module/symbol resolution diagnostic
+-- for missing module `NonExistent-Module` and symbol `GhostType` without panicking.
+
+Negative-Unresolved-Import DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+IMPORTS
+    GhostType,
+    ghostConstant
+FROM NonExistent-Module;
+
+BrokenWrapper ::= SEQUENCE {
+    payload     GhostType,
+    count       INTEGER (0..ghostConstant)
+}
+
+END

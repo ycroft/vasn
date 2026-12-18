@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-vasn-ir.workspace = true
+vasn-ir = { workspace = true, features = ["alloc"] }
 vasn-peg.workspace = true
 
 [lints]

@@ -31,6 +31,7 @@ name = "vasn-compiler-cli"
 version = "0.1.0"
 dependencies = [
  "vasn-compiler",
+ "vasn-ir",
 ]
 
 [[package]]

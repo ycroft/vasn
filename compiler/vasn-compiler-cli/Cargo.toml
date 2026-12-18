@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 vasn-compiler.workspace = true
+vasn-ir = { workspace = true, features = ["alloc"] }
 
 [lints]
 workspace = true

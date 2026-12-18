@@ -1,0 +1,67 @@
+-- Self-authored, zero-copyright X.681/X.682/X.683 multi-module fixture.
+-- Module 1 of 3: Mini-Common (constants, common datatypes, EXPORTS).
+
+Mini-Common {
+    iso (1) identified-organization (3) dod (6) internet (1)
+    private (4) enterprise (1) 55555 vasn (1) mini-s1ap (2) common (1)
+}
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+EXPORTS
+    MiniCriticality,
+    MiniPresence,
+    MiniProcedureCode,
+    MiniProtocolIE-ID,
+    MiniExtensionID,
+    maxMiniIEs,
+    maxMiniExtensions,
+    maxMiniNodes,
+    id-MiniSetup,
+    id-MiniHeartbeat,
+    id-MiniNodeId,
+    id-MiniNodeName,
+    id-MiniCause,
+    id-MiniExtraTag;
+
+-- =========================================================================
+-- Common Data Types
+-- =========================================================================
+
+MiniCriticality ::= ENUMERATED {
+    reject,
+    ignore,
+    notify
+}
+
+MiniPresence ::= ENUMERATED {
+    optional,
+    conditional,
+    mandatory
+}
+
+MiniProcedureCode ::= INTEGER (0..255)
+MiniProtocolIE-ID ::= INTEGER (0..65535)
+MiniExtensionID   ::= INTEGER (0..65535)
+
+-- =========================================================================
+-- Constants
+-- =========================================================================
+
+maxMiniIEs        INTEGER ::= 65535
+maxMiniExtensions INTEGER ::= 65535
+maxMiniNodes      INTEGER ::= 16
+
+-- Procedure codes
+id-MiniSetup      MiniProcedureCode ::= 1
+id-MiniHeartbeat  MiniProcedureCode ::= 2
+
+-- Protocol IE & Extension IDs
+id-MiniNodeId     MiniProtocolIE-ID ::= 10
+id-MiniNodeName   MiniProtocolIE-ID ::= 11
+id-MiniCause      MiniProtocolIE-ID ::= 12
+id-MiniExtraTag   MiniExtensionID   ::= 100
+
+END
