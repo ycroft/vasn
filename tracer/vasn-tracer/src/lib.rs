@@ -4,6 +4,20 @@
 //! tracing decoder/encoder over [`vasn_ir`] tables compiled by [`vasn_compiler`] and emitting
 //! provenance-rich [`vasn_value`] trees (see `AGENTS.md §5`).
 
+pub mod bits;
+pub mod common;
+pub mod decode_aper;
+pub mod decode_uper;
+pub mod encode_aper;
+pub mod encode_uper;
+pub mod error;
+pub mod format;
+pub mod session;
+
+pub use bits::{bytes_to_upper_hex, parse_hex_string};
+pub use error::TracerError;
+pub use session::{EncodingRule, OutputFormat, TracerSession};
+
 /// Verified `vasn-ir` schema version shared across IR, value provenance, and compiler.
 pub const TRACER_IR_SCHEMA_VERSION: u32 = vasn_ir::IR_SCHEMA_VERSION;
 

@@ -1,0 +1,1199 @@
+//! Reachability closure, recursive cycle-breaking, IR compaction, 3-tier hybrid unrolling
+//! planner, and lifetime `'a` analysis (`AGENTS.md §3.2, §4.1`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use vasn_ir::{
+    AlphabetEntry, AperTypeDesc, EnumValueEntry, ExtGroupEntry, IocDispatchKind, IocSetEntry,
+    IocSetId, IrTables, MemberEntry, MemberFlags, NO_CRITICALITIES, NO_DEFAULT_OR_IOC,
+    NO_EXT_GROUP, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind, UnrollTier, UperTypeDesc,
+    WideRangeEntry,
+};
+
+use crate::codegen::profile::{CodegenConfig, CodegenError, CodegenRule};
+
+/// Identifies a specific value-containment edge out of a parent type for cycle breaking.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BoxEdge {
+    /// Member or `CHOICE` alternative at `member_offset` (`0..root_count + ext_count`).
+    Member(usize),
+    /// Concrete target in an `OpenType` enum for IOC key `key`.
+    IocKey(i64),
+    /// Element of a `StaticCapVec` `SEQUENCE OF`/`SET OF`.
+    SeqOfElem,
+}
+
+/// Compacted, remapped subset of `IrTables` containing ONLY types and auxiliary tables
+/// reachable from the configured roots.
+#[derive(Clone, Debug, Default)]
+pub struct CompactedIr {
+    /// Reachable APER type descriptors (populated only for [`CodegenRule::Aper`]).
+    pub aper_types: Vec<AperTypeDesc>,
+    /// Reachable UPER type descriptors (populated only for [`CodegenRule::Uper`]).
+    pub uper_types: Vec<UperTypeDesc>,
+    /// Remapped member/alternative entries for reachable composites.
+    pub members: Vec<MemberEntry>,
+    /// Remapped `[[ ... ]]` extension addition groups for reachable sequences/sets.
+    pub ext_groups: Vec<ExtGroupEntry>,
+    /// Enumeration value entries for reachable `ENUMERATED` types.
+    pub enum_values: Vec<EnumValueEntry>,
+    /// Wide integer bounds referenced by reachable integers.
+    pub wide_ranges: Vec<WideRangeEntry>,
+    /// Permitted alphabets referenced by reachable known-multiplier strings.
+    pub alphabets: Vec<AlphabetEntry>,
+    /// Canonical codepoints referenced by [`Self::alphabets`].
+    pub alphabet_chars: Vec<u32>,
+    /// Remapped IOC set descriptors.
+    pub ioc_sets: Vec<IocSetEntry>,
+    /// Sorted `u16` keys for `SimdSoaU16` IOC sets.
+    pub ioc_keys_u16: Vec<u16>,
+    /// Sorted `i64` keys for `SortedI64` IOC sets.
+    pub ioc_keys_i64: Vec<i64>,
+    /// Remapped IOC target [`TypeId`]s.
+    pub ioc_types: Vec<TypeId>,
+    /// Optional parallel IOC criticalities.
+    pub ioc_criticalities: Vec<u8>,
+    /// Remapped root [`TypeId`]s.
+    pub root_types: Vec<TypeId>,
+    /// Mapping from original `IrTables` [`TypeId`] to compacted [`TypeId`].
+    pub old_to_new_tid: BTreeMap<TypeId, TypeId>,
+    /// Mapping from original `IrTables` [`IocSetId`] to compacted [`IocSetId`].
+    pub old_to_new_ioc: BTreeMap<IocSetId, IocSetId>,
+}
+
+/// Complete codegen plan produced by [`plan_codegen`].
+#[derive(Clone, Debug)]
+pub struct CodegenPlan {
+    /// Target encoding rule (`Aper` or `Uper`).
+    pub rule: CodegenRule,
+    /// Ordered root [`TypeId`]s (in original `IrTables` ID space).
+    pub roots: Vec<TypeId>,
+    /// Deterministic sorted list of all reachable [`TypeId`]s (original `IrTables` ID space).
+    pub reachable: Vec<TypeId>,
+    /// Assigned [`UnrollTier`] for each reachable [`TypeId`].
+    pub tiers: BTreeMap<TypeId, UnrollTier>,
+    /// Edges broken via arena-allocated `&'a Target<'a>` references to prevent infinite struct sizes.
+    pub boxed_edges: BTreeSet<(TypeId, BoxEdge)>,
+    /// Reachable composite [`TypeId`]s participating in any runtime recursion cycle (guarded via
+    /// `BitReader::enter_depth` / `exit_depth` against stack-overflow DoS inputs).
+    pub recursive_types: BTreeSet<TypeId>,
+    /// Reachable [`TypeId`]s whose generated Rust type requires a lifetime parameter `<'a>`.
+    pub needs_lifetime: BTreeSet<TypeId>,
+    /// Tier 0 `SEQUENCE`/`SET` types eligible for `table::decode_struct` / `table::encode_struct`.
+    pub table_eligible: BTreeSet<TypeId>,
+    /// Compacted `.rodata` IR tables covering only reachable types and referenced auxiliary tables.
+    pub compact: CompactedIr,
+}
+
+impl CodegenPlan {
+    /// Returns the assigned [`UnrollTier`] for `tid` (defaulting to `Tier0Table`).
+    #[inline]
+    pub fn tier_of(&self, tid: TypeId) -> UnrollTier {
+        self.tiers
+            .get(&tid)
+            .copied()
+            .unwrap_or(UnrollTier::Tier0Table)
+    }
+
+    /// Returns `true` if the value edge `(parent, edge)` must be arena-indirected as `&'a Child`.
+    #[inline]
+    pub fn is_boxed(&self, parent: TypeId, edge: BoxEdge) -> bool {
+        self.boxed_edges.contains(&(parent, edge))
+    }
+
+    /// Returns `true` if `tid` participates in any runtime recursion cycle and needs depth guarding.
+    #[inline]
+    pub fn is_recursive(&self, tid: TypeId) -> bool {
+        self.recursive_types.contains(&tid)
+    }
+
+    /// Returns `true` if `tid`'s generated Rust type requires `<'a>`.
+    #[inline]
+    pub fn has_lifetime(&self, tid: TypeId) -> bool {
+        self.needs_lifetime.contains(&tid)
+    }
+
+    /// Returns `true` if `tid` uses the Tier 0 `#[repr(C)]` `table::decode_struct` engine.
+    #[inline]
+    pub fn uses_table_engine(&self, tid: TypeId) -> bool {
+        self.table_eligible.contains(&tid)
+    }
+}
+
+/// Resolves any `TypeKind::Alias` chain (bounded to 16 hops) to the concrete target [`TypeId`].
+pub fn resolve_alias(tables: &IrTables<'_>, mut tid: TypeId) -> TypeId {
+    for _ in 0..16 {
+        let Some(desc) = tables.aper_type(tid) else {
+            break;
+        };
+        if desc.type_kind() == Some(TypeKind::Alias) {
+            let next = TypeId::new(desc.payload_start);
+            if !next.is_valid() || next == tid {
+                break;
+            }
+            tid = next;
+        } else {
+            break;
+        }
+    }
+    tid
+}
+
+/// Returns all `(key, target_tid)` entries in an [`IocSetId`], sorted deterministically by key.
+pub fn ioc_entries(tables: &IrTables<'_>, sid: IocSetId) -> Vec<(i64, TypeId)> {
+    let Some(set) = tables.ioc.set(sid) else {
+        return Vec::new();
+    };
+    let Some(kind) = set.dispatch_kind() else {
+        return Vec::new();
+    };
+    let types = tables.ioc.types_slice(sid).unwrap_or(&[]);
+    let mut out = Vec::new();
+    match kind {
+        IocDispatchKind::Empty => {}
+        IocDispatchKind::DenseLut => {
+            let base = set.base_or_keys_start as i64;
+            for (i, &tid) in types.iter().enumerate() {
+                if tid.is_valid() {
+                    out.push((base + i as i64, tid));
+                }
+            }
+        }
+        IocDispatchKind::SimdSoaU16 => {
+            let keys = tables.ioc.keys_u16_slice(sid).unwrap_or(&[]);
+            for (&k, &tid) in keys.iter().zip(types.iter()) {
+                if tid.is_valid() {
+                    out.push((k as i64, tid));
+                }
+            }
+        }
+        IocDispatchKind::SortedI64 => {
+            let keys = tables.ioc.keys_i64_slice(sid).unwrap_or(&[]);
+            for (&k, &tid) in keys.iter().zip(types.iter()) {
+                if tid.is_valid() {
+                    out.push((k, tid));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `Some(IocSetId)` if `tid` is an `OpenType` bound to a non-empty IOC set.
+pub fn open_type_ioc_set(tables: &IrTables<'_>, tid: TypeId) -> Option<IocSetId> {
+    let concrete = resolve_alias(tables, tid);
+    let desc = tables.aper_type(concrete)?;
+    if desc.type_kind() != Some(TypeKind::OpenType) || desc.payload_start == NO_PAYLOAD {
+        return None;
+    }
+    let sid = IocSetId::new(desc.payload_start);
+    if ioc_entries(tables, sid).is_empty() {
+        None
+    } else {
+        Some(sid)
+    }
+}
+
+/// Returns `Some((key_member_offset_abs, IocSetId))` if member `member_offset` of `seq_tid` is a
+/// keyed `OpenType` bound to a non-empty IOC set whose `@key` sibling precedes it in the same
+/// `SEQUENCE`/`SET` root list.
+pub fn seq_member_open_type_key(
+    tables: &IrTables<'_>,
+    seq_tid: TypeId,
+    member_offset: usize,
+) -> Option<(usize, IocSetId)> {
+    let desc = tables.aper_type(seq_tid)?;
+    let start = desc.payload_start as usize;
+    let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+    if member_offset >= total {
+        return None;
+    }
+    let m = tables.members.get(start + member_offset)?;
+    let sid = if MemberFlags::has(m.flags, MemberFlags::OPEN_TYPE)
+        && m.default_or_ioc != NO_DEFAULT_OR_IOC
+    {
+        let s = IocSetId::new(m.default_or_ioc);
+        if ioc_entries(tables, s).is_empty() {
+            return None;
+        }
+        s
+    } else {
+        open_type_ioc_set(tables, m.type_id)?
+    };
+
+    let set = tables.ioc.set(sid)?;
+    if set.key_member_offset >= 0 {
+        return None;
+    }
+    let key_idx = (member_offset as isize) + (set.key_member_offset as isize);
+    if key_idx < 0 || (key_idx as usize) >= usize::from(desc.payload_count) {
+        return None;
+    }
+    Some((key_idx as usize, sid))
+}
+
+/// Returns `true` if `tid` (`BitString`) uses an inline scalar `u8..u128` (`AGENTS.md §4.1`).
+pub fn is_inline_bit_string(tables: &IrTables<'_>, tid: TypeId) -> Option<u32> {
+    let concrete = resolve_alias(tables, tid);
+    let desc = tables.aper_type(concrete)?;
+    if desc.type_kind() != Some(TypeKind::BitString) {
+        return None;
+    }
+    if desc.is_extensible()
+        || desc.payload_start != NO_PAYLOAD
+        || !TypeFlags::has(desc.flags, TypeFlags::HAS_SIZE_CONSTRAINT)
+    {
+        return None;
+    }
+    let lb = u32::try_from(desc.lb_or_aux).ok()?;
+    let ub = desc.range_or_ub;
+    if lb == ub && lb <= 128 && desc.storage() == Some(StorageRepr::InlineScalar) {
+        Some(lb)
+    } else {
+        None
+    }
+}
+
+/// Returns `Some(n)` if `tid` (`OctetString`) uses an inline byte array `[u8; n]` (`AGENTS.md §4.1`).
+pub fn is_inline_octet_string(tables: &IrTables<'_>, tid: TypeId) -> Option<usize> {
+    let concrete = resolve_alias(tables, tid);
+    let desc = tables.aper_type(concrete)?;
+    if desc.type_kind() != Some(TypeKind::OctetString) {
+        return None;
+    }
+    if desc.is_extensible()
+        || desc.payload_start != NO_PAYLOAD
+        || !TypeFlags::has(desc.flags, TypeFlags::HAS_SIZE_CONSTRAINT)
+    {
+        return None;
+    }
+    let lb = u32::try_from(desc.lb_or_aux).ok()?;
+    let ub = desc.range_or_ub;
+    if lb == ub && lb <= 16 && desc.storage() == Some(StorageRepr::InlineBytes) {
+        Some(lb as usize)
+    } else {
+        None
+    }
+}
+
+/// Builds the complete [`CodegenPlan`] from `tables` and `config`.
+pub fn plan_codegen(
+    tables: &IrTables<'_>,
+    config: &CodegenConfig,
+) -> Result<CodegenPlan, CodegenError> {
+    if tables.aper_types.len() != tables.uper_types.len() {
+        return Err(CodegenError::InvalidIr(
+            "aper_types and uper_types table length mismatch".to_owned(),
+        ));
+    }
+
+    // 1. Resolve root TypeIds.
+    let roots = resolve_roots(tables, &config.roots)?;
+
+    // 2. Compute deterministic reachable closure.
+    let reachable = compute_reachable(tables, &roots);
+
+    // 3. Detect value-containment cycles (layout boxing) and all runtime recursion cycles (depth guard).
+    let boxed_edges = detect_cycles(tables, &roots, &reachable);
+    let recursive_types = detect_recursive_types(tables, &reachable);
+
+    // 4. Assign 3-tier hybrid UnrollTier per reachable TypeId.
+    let tiers = assign_tiers(tables, config, &roots, &reachable);
+
+    // 5. Compute lifetime `'a` fixed-point across reachable types.
+    let needs_lifetime = compute_lifetimes(tables, &reachable, &boxed_edges);
+
+    // 6. Identify Tier 0 table-engine eligible SEQUENCE/SET structs.
+    let table_eligible = compute_table_eligible(tables, &reachable, &tiers);
+
+    // 7. Compact and remap IR tables for `.rodata` emission.
+    let compact = compact_ir(tables, config.rule, &roots, &reachable, &tiers);
+
+    Ok(CodegenPlan {
+        rule: config.rule,
+        roots,
+        reachable,
+        tiers,
+        boxed_edges,
+        recursive_types,
+        needs_lifetime,
+        table_eligible,
+        compact,
+    })
+}
+
+fn resolve_roots(
+    tables: &IrTables<'_>,
+    requested: &[String],
+) -> Result<Vec<TypeId>, CodegenError> {
+    if requested.is_empty() {
+        if !tables.root_types.is_empty() {
+            return Ok(tables.root_types.to_vec());
+        }
+        // Fallback: all valid types if root_types is empty.
+        return Ok((0..tables.aper_types.len())
+            .map(|i| TypeId::new(i as u32))
+            .collect());
+    }
+
+    let Some(debug) = tables.debug else {
+        return Err(CodegenError::InvalidConfig(
+            "cannot resolve named `--root` types when IrTables has no DebugMeta".to_owned(),
+        ));
+    };
+
+    let mut roots = Vec::with_capacity(requested.len());
+    for name in requested {
+        let mut found = None;
+        for idx in 0..tables.aper_types.len() {
+            let tid = TypeId::new(idx as u32);
+            if debug.type_name(tid) == Some(name.as_str()) {
+                found = Some(tid);
+                break;
+            }
+        }
+        let Some(tid) = found else {
+            return Err(CodegenError::UnknownRootType(name.clone()));
+        };
+        if !roots.contains(&tid) {
+            roots.push(tid);
+        }
+    }
+    Ok(roots)
+}
+
+fn compute_reachable(tables: &IrTables<'_>, roots: &[TypeId]) -> Vec<TypeId> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+
+    for &r in roots {
+        if r.is_valid() && r.index() < tables.aper_types.len() && visited.insert(r) {
+            queue.push_back(r);
+        }
+    }
+
+    while let Some(tid) = queue.pop_front() {
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        let Some(kind) = desc.type_kind() else {
+            continue;
+        };
+
+        let mut enqueue = |child: TypeId| {
+            if child.is_valid() && child.index() < tables.aper_types.len() && visited.insert(child)
+            {
+                queue.push_back(child);
+            }
+        };
+
+        match kind {
+            TypeKind::Alias | TypeKind::SequenceOf | TypeKind::SetOf => {
+                enqueue(TypeId::new(desc.payload_start));
+            }
+            TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+                let start = desc.payload_start as usize;
+                let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                if let Some(members) = tables.members.get(start..start + total) {
+                    for m in members {
+                        enqueue(m.type_id);
+                        if m.default_or_ioc != NO_DEFAULT_OR_IOC {
+                            if MemberFlags::has(m.flags, MemberFlags::OPEN_TYPE) {
+                                let sid = IocSetId::new(m.default_or_ioc);
+                                for (_, target) in ioc_entries(tables, sid) {
+                                    enqueue(target);
+                                }
+                            } else if MemberFlags::has(m.flags, MemberFlags::CONTAINING) {
+                                enqueue(TypeId::new(m.default_or_ioc));
+                            }
+                        }
+                    }
+                }
+            }
+            TypeKind::OpenType => {
+                if desc.payload_start != NO_PAYLOAD {
+                    let sid = IocSetId::new(desc.payload_start);
+                    for (_, target) in ioc_entries(tables, sid) {
+                        enqueue(target);
+                    }
+                }
+            }
+            TypeKind::BitString | TypeKind::OctetString if desc.payload_start != NO_PAYLOAD => {
+                enqueue(TypeId::new(desc.payload_start));
+            }
+            _ => {}
+        }
+    }
+
+    visited.into_iter().collect()
+}
+
+/// Detects recursive value-containment cycles and returns the back-edges that must be boxed
+/// (`&'a Child<'a>` via `BumpArena::alloc_one`) to guarantee finite Rust struct/enum sizes.
+fn detect_cycles(
+    tables: &IrTables<'_>,
+    roots: &[TypeId],
+    reachable: &[TypeId],
+) -> BTreeSet<(TypeId, BoxEdge)> {
+    let mut boxed = BTreeSet::new();
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+
+    fn dfs(
+        tables: &IrTables<'_>,
+        raw_tid: TypeId,
+        visiting: &mut BTreeSet<TypeId>,
+        visited: &mut BTreeSet<TypeId>,
+        boxed: &mut BTreeSet<(TypeId, BoxEdge)>,
+    ) {
+        let tid = resolve_alias(tables, raw_tid);
+        if visited.contains(&tid) || visiting.contains(&tid) {
+            return;
+        }
+        let Some(desc) = tables.aper_type(tid) else {
+            return;
+        };
+        let Some(kind) = desc.type_kind() else {
+            return;
+        };
+
+        visiting.insert(tid);
+
+        match kind {
+            TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+                let start = desc.payload_start as usize;
+                let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                if let Some(members) = tables.members.get(start..start + total) {
+                    for (idx, m) in members.iter().enumerate() {
+                        let target = resolve_alias(tables, m.type_id);
+                        if visiting.contains(&target) {
+                            boxed.insert((tid, BoxEdge::Member(idx)));
+                        } else if !visited.contains(&target) {
+                            dfs(tables, target, visiting, visited, boxed);
+                        }
+                    }
+                }
+            }
+            TypeKind::SequenceOf | TypeKind::SetOf => {
+                // `PooledSlice` (`&'a [Elem]`) ALREADY provides indirection; only `StaticCapVec`
+                // (`FixedVec<Elem, CAP>`) embeds `Elem` inline by value!
+                if desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0 {
+                    let elem = resolve_alias(tables, TypeId::new(desc.payload_start));
+                    if visiting.contains(&elem) {
+                        boxed.insert((tid, BoxEdge::SeqOfElem));
+                    } else if !visited.contains(&elem) {
+                        dfs(tables, elem, visiting, visited, boxed);
+                    }
+                }
+            }
+            TypeKind::OpenType => {
+                if let Some(sid) = open_type_ioc_set(tables, tid) {
+                    for (key, target_raw) in ioc_entries(tables, sid) {
+                        let target = resolve_alias(tables, target_raw);
+                        if visiting.contains(&target) {
+                            boxed.insert((tid, BoxEdge::IocKey(key)));
+                        } else if !visited.contains(&target) {
+                            dfs(tables, target, visiting, visited, boxed);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        visiting.remove(&tid);
+        visited.insert(tid);
+    }
+
+    for &r in roots {
+        dfs(tables, r, &mut visiting, &mut visited, &mut boxed);
+    }
+    for &t in reachable {
+        dfs(tables, t, &mut visiting, &mut visited, &mut boxed);
+    }
+
+    boxed
+}
+
+/// Identifies every reachable composite [`TypeId`] that can reach itself in the full runtime
+/// decode call graph (including `SEQUENCE`/`SET`, `CHOICE`, `SEQUENCE OF`/`SET OF` regardless of
+/// storage representation, and `OpenType` IOC targets).
+fn detect_recursive_types(tables: &IrTables<'_>, reachable: &[TypeId]) -> BTreeSet<TypeId> {
+    let mut adj: BTreeMap<TypeId, Vec<TypeId>> = BTreeMap::new();
+    for &raw_tid in reachable {
+        let tid = resolve_alias(tables, raw_tid);
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        let Some(kind) = desc.type_kind() else {
+            continue;
+        };
+        let entry = adj.entry(tid).or_default();
+        match kind {
+            TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+                let start = desc.payload_start as usize;
+                let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                if let Some(members) = tables.members.get(start..start + total) {
+                    for m in members {
+                        entry.push(resolve_alias(tables, m.type_id));
+                    }
+                }
+            }
+            TypeKind::SequenceOf | TypeKind::SetOf => {
+                entry.push(resolve_alias(tables, TypeId::new(desc.payload_start)));
+            }
+            TypeKind::OpenType => {
+                if let Some(sid) = open_type_ioc_set(tables, tid) {
+                    for (_, target) in ioc_entries(tables, sid) {
+                        entry.push(resolve_alias(tables, target));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut recursive = BTreeSet::new();
+    for &start_tid in adj.keys() {
+        let Some(desc) = tables.aper_type(start_tid) else {
+            continue;
+        };
+        if !matches!(
+            desc.type_kind(),
+            Some(TypeKind::Sequence | TypeKind::Set | TypeKind::Choice)
+        ) {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<TypeId> = adj.get(&start_tid).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if cur == start_tid {
+                recursive.insert(start_tid);
+                break;
+            }
+            if seen.insert(cur) {
+                if let Some(nexts) = adj.get(&cur) {
+                    stack.extend(nexts.iter().copied());
+                }
+            }
+        }
+    }
+    recursive
+}
+
+/// Estimates operation count for Tier 1 budget-bounded partial unrolling.
+fn estimate_op_cost(tables: &IrTables<'_>, tid: TypeId) -> usize {
+    let Some(desc) = tables.aper_type(tid) else {
+        return 0;
+    };
+    match desc.type_kind() {
+        Some(TypeKind::Sequence | TypeKind::Set) => {
+            usize::from(desc.payload_count) * 2 + usize::from(desc.ext_count) * 3 + 2
+        }
+        Some(TypeKind::Choice) => {
+            usize::from(desc.payload_count) * 2 + usize::from(desc.ext_count) * 3 + 2
+        }
+        Some(TypeKind::SequenceOf | TypeKind::SetOf) => 6,
+        Some(TypeKind::OpenType) => {
+            if let Some(sid) = open_type_ioc_set(tables, tid) {
+                ioc_entries(tables, sid).len() * 2 + 4
+            } else {
+                2
+            }
+        }
+        _ => 1,
+    }
+}
+
+fn assign_tiers(
+    tables: &IrTables<'_>,
+    config: &CodegenConfig,
+    roots: &[TypeId],
+    reachable: &[TypeId],
+) -> BTreeMap<TypeId, UnrollTier> {
+    let mut tiers = BTreeMap::new();
+
+    if let Some(forced) = config.profile.force_tier {
+        for &tid in reachable {
+            tiers.insert(tid, forced);
+        }
+        return tiers;
+    }
+
+    // Default everything to Tier 0 (cold/table-driven).
+    for &tid in reachable {
+        tiers.insert(tid, UnrollTier::Tier0Table);
+    }
+
+    // Pass 1: Tier 1 budget-bounded partial unrolling from roots up to `tier1_depth`.
+    let mut visited_t1 = BTreeSet::new();
+    let mut q_t1: VecDeque<(TypeId, u8)> = VecDeque::new();
+    for &r in roots {
+        let c = resolve_alias(tables, r);
+        if visited_t1.insert(c) {
+            q_t1.push_back((c, 0));
+        }
+    }
+    while let Some((tid, depth)) = q_t1.pop_front() {
+        if estimate_op_cost(tables, tid) <= config.profile.tier1_budget {
+            tiers.insert(tid, UnrollTier::Tier1Partial);
+        }
+        if depth >= config.profile.tier1_depth {
+            continue;
+        }
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        match desc.type_kind() {
+            Some(TypeKind::Sequence | TypeKind::Set) => {
+                // Only propagate Tier 1 to root non-extension components; extensions stay Tier 0.
+                let start = desc.payload_start as usize;
+                let root_cnt = usize::from(desc.payload_count);
+                if let Some(members) = tables.members.get(start..start + root_cnt) {
+                    for m in members {
+                        let child = resolve_alias(tables, m.type_id);
+                        if visited_t1.insert(child) {
+                            q_t1.push_back((child, depth + 1));
+                        }
+                    }
+                }
+            }
+            Some(TypeKind::Choice) => {
+                let start = desc.payload_start as usize;
+                let root_cnt = usize::from(desc.payload_count);
+                if let Some(members) = tables.members.get(start..start + root_cnt) {
+                    for m in members {
+                        let child = resolve_alias(tables, m.type_id);
+                        if visited_t1.insert(child) {
+                            q_t1.push_back((child, depth + 1));
+                        }
+                    }
+                }
+            }
+            Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+                let elem = resolve_alias(tables, TypeId::new(desc.payload_start));
+                if visited_t1.insert(elem) {
+                    q_t1.push_back((elem, depth + 1));
+                }
+            }
+            Some(TypeKind::OpenType) => {
+                if let Some(sid) = open_type_ioc_set(tables, tid) {
+                    let entries = ioc_entries(tables, sid);
+                    if entries.len() <= 16 {
+                        for (_, target) in entries {
+                            let c = resolve_alias(tables, target);
+                            if visited_t1.insert(c) {
+                                q_t1.push_back((c, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 2: Tier 2 hot-path propagation from `profile.hot_types` up to `hot_depth`.
+    // Propagates along mandatory/hot paths while leaving rare optional/extension branches cold!
+    if !config.profile.hot_types.is_empty() {
+        let mut hot_seeds = Vec::new();
+        if let Some(debug) = tables.debug {
+            for &tid in reachable {
+                if let Some(name) = debug.type_name(tid) {
+                    if config.profile.hot_types.iter().any(|h| h == name) {
+                        hot_seeds.push(resolve_alias(tables, tid));
+                    }
+                }
+            }
+        }
+
+        let mut visited_t2 = BTreeSet::new();
+        let mut q_t2: VecDeque<(TypeId, u8)> = VecDeque::new();
+        for seed in hot_seeds {
+            if visited_t2.insert(seed) {
+                q_t2.push_back((seed, 0));
+            }
+        }
+
+        while let Some((tid, depth)) = q_t2.pop_front() {
+            tiers.insert(tid, UnrollTier::Tier2HotFused);
+            if depth >= config.profile.hot_depth {
+                continue;
+            }
+            let Some(desc) = tables.aper_type(tid) else {
+                continue;
+            };
+            match desc.type_kind() {
+                Some(TypeKind::Sequence | TypeKind::Set) => {
+                    // Propagate Tier 2 ONLY along mandatory root members (keep optional & extension
+                    // subtrees cold in Tier 0 / Tier 1 per AGENTS.md §3.2!).
+                    let start = desc.payload_start as usize;
+                    let root_cnt = usize::from(desc.payload_count);
+                    if let Some(members) = tables.members.get(start..start + root_cnt) {
+                        for m in members {
+                            if !m.has_preamble_bit() && !m.is_extension() {
+                                let child = resolve_alias(tables, m.type_id);
+                                if visited_t2.insert(child) {
+                                    q_t2.push_back((child, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(TypeKind::Choice) => {
+                    let start = desc.payload_start as usize;
+                    let root_cnt = usize::from(desc.payload_count);
+                    if let Some(members) = tables.members.get(start..start + root_cnt) {
+                        for m in members {
+                            let child = resolve_alias(tables, m.type_id);
+                            if visited_t2.insert(child) {
+                                q_t2.push_back((child, depth + 1));
+                            }
+                        }
+                    }
+                }
+                Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+                    let elem = resolve_alias(tables, TypeId::new(desc.payload_start));
+                    if visited_t2.insert(elem) {
+                        q_t2.push_back((elem, depth + 1));
+                    }
+                }
+                Some(TypeKind::OpenType) => {
+                    // Propagate Tier 2 into small IOC sets (e.g. per-message IE sets <= 16 entries);
+                    // large PDU-level IOC sets only specialize procedures explicitly marked hot!
+                    if let Some(sid) = open_type_ioc_set(tables, tid) {
+                        let entries = ioc_entries(tables, sid);
+                        if entries.len() <= 16 {
+                            for (_, target) in entries {
+                                let c = resolve_alias(tables, target);
+                                if visited_t2.insert(c) {
+                                    q_t2.push_back((c, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Mirror resolved tier back onto any Alias pointing to a concrete type.
+    for &tid in reachable {
+        let concrete = resolve_alias(tables, tid);
+        if concrete != tid {
+            if let Some(&t) = tiers.get(&concrete) {
+                tiers.insert(tid, t);
+            }
+        }
+    }
+
+    tiers
+}
+
+/// Fixed-point lifetime `'a` analysis over all reachable types.
+fn compute_lifetimes(
+    tables: &IrTables<'_>,
+    reachable: &[TypeId],
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+) -> BTreeSet<TypeId> {
+    let mut needs = BTreeSet::new();
+
+    // Base cases.
+    for &tid in reachable {
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        let Some(kind) = desc.type_kind() else {
+            continue;
+        };
+        let base_borrows = match kind {
+            TypeKind::BitString => is_inline_bit_string(tables, tid).is_none(),
+            TypeKind::OctetString => is_inline_octet_string(tables, tid).is_none(),
+            k if k.is_character_string() => true,
+            TypeKind::ObjectIdentifier
+            | TypeKind::RelativeOid
+            | TypeKind::Real
+            | TypeKind::External => true,
+            TypeKind::SequenceOf | TypeKind::SetOf => {
+                if desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0 {
+                    boxed_edges.contains(&(tid, BoxEdge::SeqOfElem))
+                } else {
+                    true
+                }
+            }
+            TypeKind::Choice => desc.is_extensible(),
+            TypeKind::OpenType => {
+                if let Some(sid) = open_type_ioc_set(tables, tid) {
+                    tables.ioc.set(sid).is_some_and(IocSetEntry::is_extensible)
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+        if base_borrows {
+            needs.insert(tid);
+        }
+    }
+
+    // Any parent with a boxed edge directly borrows `'a`.
+    for &(parent, _) in boxed_edges {
+        needs.insert(parent);
+    }
+
+    // Fixed-point propagation.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &tid in reachable {
+            if needs.contains(&tid) {
+                continue;
+            }
+            let Some(desc) = tables.aper_type(tid) else {
+                continue;
+            };
+            let Some(kind) = desc.type_kind() else {
+                continue;
+            };
+            let borrows_child = match kind {
+                TypeKind::Alias => needs.contains(&TypeId::new(desc.payload_start)),
+                TypeKind::SequenceOf | TypeKind::SetOf => {
+                    needs.contains(&TypeId::new(desc.payload_start))
+                }
+                TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+                    let start = desc.payload_start as usize;
+                    let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                    tables
+                        .members
+                        .get(start..start + total)
+                        .is_some_and(|ms| ms.iter().any(|m| needs.contains(&m.type_id)))
+                }
+                TypeKind::OpenType => {
+                    if let Some(sid) = open_type_ioc_set(tables, tid) {
+                        ioc_entries(tables, sid)
+                            .iter()
+                            .any(|&(_, target)| needs.contains(&target))
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            if borrows_child && needs.insert(tid) {
+                changed = true;
+            }
+        }
+    }
+
+    needs
+}
+
+/// Identifies Tier 0 `SEQUENCE`/`SET` types eligible for the shared `table::decode_struct` engine.
+///
+/// Eligibility rules:
+/// 1. Assigned [`UnrollTier::Tier0Table`];
+/// 2. `ext_count == 0` (no known extension addition fields that would be skipped on encode);
+/// 3. No keyed `OpenType` member bound to a non-empty `IocSet` (which requires reading a sibling
+///    key field to select the concrete open-type decoder).
+fn compute_table_eligible(
+    tables: &IrTables<'_>,
+    reachable: &[TypeId],
+    tiers: &BTreeMap<TypeId, UnrollTier>,
+) -> BTreeSet<TypeId> {
+    let mut eligible = BTreeSet::new();
+    for &tid in reachable {
+        if tiers.get(&tid).copied() != Some(UnrollTier::Tier0Table) {
+            continue;
+        }
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
+            continue;
+        }
+        if desc.ext_count > 0 {
+            continue;
+        }
+        let root_count = usize::from(desc.payload_count);
+        let has_keyed_open_type = (0..root_count)
+            .any(|idx| seq_member_open_type_key(tables, tid, idx).is_some());
+        if has_keyed_open_type {
+            continue;
+        }
+        eligible.insert(tid);
+    }
+    eligible
+}
+
+/// Compacts `tables` down to ONLY reachable types and their referenced auxiliary slices.
+fn compact_ir(
+    tables: &IrTables<'_>,
+    rule: CodegenRule,
+    roots: &[TypeId],
+    reachable: &[TypeId],
+    tiers: &BTreeMap<TypeId, UnrollTier>,
+) -> CompactedIr {
+    let mut out = CompactedIr::default();
+
+    for (new_idx, &old_tid) in reachable.iter().enumerate() {
+        out.old_to_new_tid
+            .insert(old_tid, TypeId::new(new_idx as u32));
+    }
+
+    let remap_tid = |old: TypeId, map: &BTreeMap<TypeId, TypeId>| -> TypeId {
+        if !old.is_valid() {
+            return TypeId::INVALID;
+        }
+        map.get(&old).copied().unwrap_or(TypeId::INVALID)
+    };
+
+    // Collect referenced auxiliary IDs in deterministic order.
+    let mut wide_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut alpha_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut ioc_map: BTreeMap<IocSetId, IocSetId> = BTreeMap::new();
+
+    let alloc_wide = |old_idx: u32,
+                      wide_map: &mut BTreeMap<u32, u32>,
+                      out_wide: &mut Vec<WideRangeEntry>|
+     -> u32 {
+        if old_idx == NO_PAYLOAD {
+            return NO_PAYLOAD;
+        }
+        if let Some(&mapped) = wide_map.get(&old_idx) {
+            return mapped;
+        }
+        if let Some(&entry) = tables.wide_ranges.get(old_idx as usize) {
+            let new_idx = out_wide.len() as u32;
+            out_wide.push(entry);
+            wide_map.insert(old_idx, new_idx);
+            new_idx
+        } else {
+            NO_PAYLOAD
+        }
+    };
+
+    let alloc_alpha = |old_idx: u32,
+                       alpha_map: &mut BTreeMap<u32, u32>,
+                       out_alphas: &mut Vec<AlphabetEntry>,
+                       out_chars: &mut Vec<u32>|
+     -> u32 {
+        if old_idx == NO_PAYLOAD {
+            return NO_PAYLOAD;
+        }
+        if let Some(&mapped) = alpha_map.get(&old_idx) {
+            return mapped;
+        }
+        if let Some(&entry) = tables.alphabets.get(old_idx as usize) {
+            let new_chars_start = out_chars.len() as u32;
+            let s = entry.chars_start as usize;
+            let e = s + entry.char_count as usize;
+            if let Some(slice) = tables.alphabet_chars.get(s..e) {
+                out_chars.extend_from_slice(slice);
+            }
+            let new_idx = out_alphas.len() as u32;
+            out_alphas.push(AlphabetEntry {
+                chars_start: new_chars_start,
+                ..entry
+            });
+            alpha_map.insert(old_idx, new_idx);
+            new_idx
+        } else {
+            NO_PAYLOAD
+        }
+    };
+
+    let alloc_ioc = |old_sid: IocSetId,
+                     ioc_map: &mut BTreeMap<IocSetId, IocSetId>,
+                     out: &mut CompactedIr|
+     -> IocSetId {
+        if !old_sid.is_valid() {
+            return IocSetId::INVALID;
+        }
+        if let Some(&mapped) = ioc_map.get(&old_sid) {
+            return mapped;
+        }
+        let Some(&set) = tables.ioc.set(old_sid) else {
+            return IocSetId::INVALID;
+        };
+        let kind = set.dispatch_kind().unwrap_or(IocDispatchKind::Empty);
+        let new_base_or_keys = match kind {
+            IocDispatchKind::Empty | IocDispatchKind::DenseLut => set.base_or_keys_start,
+            IocDispatchKind::SimdSoaU16 => {
+                let start = out.ioc_keys_u16.len() as u32;
+                if let Some(ks) = tables.ioc.keys_u16_slice(old_sid) {
+                    out.ioc_keys_u16.extend_from_slice(ks);
+                }
+                start
+            }
+            IocDispatchKind::SortedI64 => {
+                let start = out.ioc_keys_i64.len() as u32;
+                if let Some(ks) = tables.ioc.keys_i64_slice(old_sid) {
+                    out.ioc_keys_i64.extend_from_slice(ks);
+                }
+                start
+            }
+        };
+        let new_types_start = out.ioc_types.len() as u32;
+        if let Some(ts) = tables.ioc.types_slice(old_sid) {
+            for &t in ts {
+                out.ioc_types.push(remap_tid(t, &out.old_to_new_tid));
+            }
+        }
+        let new_crits_start = if set.has_criticalities() {
+            let start = out.ioc_criticalities.len() as u32;
+            if let Some(cs) = tables.ioc.criticalities_slice(old_sid) {
+                out.ioc_criticalities.extend_from_slice(cs);
+            }
+            start
+        } else {
+            NO_CRITICALITIES
+        };
+        let new_sid = IocSetId::new(out.ioc_sets.len() as u32);
+        out.ioc_sets.push(IocSetEntry {
+            kind: set.kind,
+            extensible: set.extensible,
+            key_member_offset: set.key_member_offset,
+            _pad: 0,
+            base_or_keys_start: new_base_or_keys,
+            types_start: new_types_start,
+            count: set.count,
+            criticalities_start: new_crits_start,
+        });
+        ioc_map.insert(old_sid, new_sid);
+        new_sid
+    };
+
+    for &old_tid in reachable {
+        let mut aper = tables.aper_types[old_tid.index()];
+        let mut uper = tables.uper_types[old_tid.index()];
+        let tier = tiers
+            .get(&old_tid)
+            .copied()
+            .unwrap_or(UnrollTier::Tier0Table);
+        aper.unroll_tier = tier.as_u8();
+        uper.unroll_tier = tier.as_u8();
+
+        let kind = aper.type_kind().unwrap_or(TypeKind::Null);
+        let new_payload_start = match kind {
+            TypeKind::Alias | TypeKind::SequenceOf | TypeKind::SetOf => {
+                remap_tid(TypeId::new(aper.payload_start), &out.old_to_new_tid).as_u32()
+            }
+            TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+                let start = aper.payload_start as usize;
+                let total = usize::from(aper.payload_count) + usize::from(aper.ext_count);
+                let new_start = out.members.len() as u32;
+                let mut local_group_map: BTreeMap<u16, u16> = BTreeMap::new();
+                if let Some(ms) = tables.members.get(start..start + total) {
+                    for (offset, &m) in ms.iter().enumerate() {
+                        let new_ext_group = if m.ext_group_idx != NO_EXT_GROUP {
+                            if let Some(&mapped_g) = local_group_map.get(&m.ext_group_idx) {
+                                mapped_g
+                            } else if let Some(&g) =
+                                tables.ext_groups.get(usize::from(m.ext_group_idx))
+                            {
+                                let new_g_idx = out.ext_groups.len() as u16;
+                                out.ext_groups.push(ExtGroupEntry {
+                                    member_start: new_start + offset as u32,
+                                    ..g
+                                });
+                                local_group_map.insert(m.ext_group_idx, new_g_idx);
+                                new_g_idx
+                            } else {
+                                NO_EXT_GROUP
+                            }
+                        } else {
+                            NO_EXT_GROUP
+                        };
+
+                        let new_aux = if m.default_or_ioc == NO_DEFAULT_OR_IOC {
+                            NO_DEFAULT_OR_IOC
+                        } else if MemberFlags::has(m.flags, MemberFlags::OPEN_TYPE) {
+                            let new_sid =
+                                alloc_ioc(IocSetId::new(m.default_or_ioc), &mut ioc_map, &mut out);
+                            if new_sid.is_valid() {
+                                new_sid.as_u32()
+                            } else {
+                                NO_DEFAULT_OR_IOC
+                            }
+                        } else if MemberFlags::has(m.flags, MemberFlags::CONTAINING) {
+                            let new_t =
+                                remap_tid(TypeId::new(m.default_or_ioc), &out.old_to_new_tid);
+                            if new_t.is_valid() {
+                                new_t.as_u32()
+                            } else {
+                                NO_DEFAULT_OR_IOC
+                            }
+                        } else {
+                            m.default_or_ioc
+                        };
+
+                        out.members.push(MemberEntry {
+                            type_id: remap_tid(m.type_id, &out.old_to_new_tid),
+                            default_or_ioc: new_aux,
+                            tag_canonical: m.tag_canonical,
+                            flags: m.flags,
+                            ext_group_idx: new_ext_group,
+                        });
+                    }
+                }
+                new_start
+            }
+            TypeKind::Enumerated => {
+                let start = aper.payload_start as usize;
+                let total = usize::from(aper.payload_count) + usize::from(aper.ext_count);
+                let new_start = out.enum_values.len() as u32;
+                if let Some(evs) = tables.enum_values.get(start..start + total) {
+                    out.enum_values.extend_from_slice(evs);
+                }
+                new_start
+            }
+            TypeKind::Integer => alloc_wide(aper.payload_start, &mut wide_map, &mut out.wide_ranges),
+            TypeKind::OpenType => {
+                if aper.payload_start == NO_PAYLOAD {
+                    NO_PAYLOAD
+                } else {
+                    let new_sid =
+                        alloc_ioc(IocSetId::new(aper.payload_start), &mut ioc_map, &mut out);
+                    if new_sid.is_valid() {
+                        new_sid.as_u32()
+                    } else {
+                        NO_PAYLOAD
+                    }
+                }
+            }
+            TypeKind::BitString | TypeKind::OctetString => {
+                if aper.payload_start == NO_PAYLOAD {
+                    NO_PAYLOAD
+                } else {
+                    remap_tid(TypeId::new(aper.payload_start), &out.old_to_new_tid).as_u32()
+                }
+            }
+            k if k.is_known_multiplier_string() => alloc_alpha(
+                aper.payload_start,
+                &mut alpha_map,
+                &mut out.alphabets,
+                &mut out.alphabet_chars,
+            ),
+            _ => aper.payload_start,
+        };
+
+        aper.payload_start = new_payload_start;
+        uper.payload_start = new_payload_start;
+
+        // Emit ONLY the active encoding rule's type descriptor table for strict APER/UPER isolation!
+        match rule {
+            CodegenRule::Aper => out.aper_types.push(aper),
+            CodegenRule::Uper => out.uper_types.push(uper),
+        }
+    }
+
+    for &r in roots {
+        let mapped = remap_tid(r, &out.old_to_new_tid);
+        if mapped.is_valid() {
+            out.root_types.push(mapped);
+        }
+    }
+    out.old_to_new_ioc = ioc_map;
+    out
+}

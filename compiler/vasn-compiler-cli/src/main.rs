@@ -4,17 +4,23 @@
 //! - `check <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]`
 //! - `stats <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]`
 //! - `dump-ir <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]`
+//! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--force-tier tier0|tier1|tier2] [--storage ...] [--cap ...]`
 
 use std::env;
 use std::fmt::Write as _;
+use std::fs;
 use std::mem::size_of;
 use std::process::ExitCode;
 
-use vasn_compiler::{CompiledSchema, CompilerConfig, StoragePolicy, compile_files};
+use vasn_compiler::{
+    CodegenConfig, CodegenRule, CompiledSchema, CompilerConfig, HotProfile, StoragePolicy,
+    compile_files, generate_rust, parse_unroll_tier,
+};
 use vasn_ir::{
     AlphabetEntry, AperTypeDesc, EnumValueEntry, ExtGroupEntry, IocDispatchKind, IocSetEntry,
     IocSetId, IrTables, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD,
-    SimdOpHint, StorageRepr, StrSpan, TypeFlags, TypeId, TypeKind, UperTypeDesc, WideRangeEntry,
+    SimdOpHint, StorageRepr, StrSpan, TypeFlags, TypeId, TypeKind, UnrollTier, UperTypeDesc,
+    WideRangeEntry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +47,16 @@ enum Command {
         rule: RuleKind,
         type_filter: Option<String>,
     },
+    GenRust {
+        files: Vec<String>,
+        config: CompilerConfig,
+        rule: CodegenRule,
+        out_path: String,
+        roots: Vec<String>,
+        profile_path: Option<String>,
+        hot_types: Vec<String>,
+        force_tier: Option<UnrollTier>,
+    },
 }
 
 /// Returns the formatted CLI banner string referencing the linked compiler metadata.
@@ -56,9 +72,10 @@ fn usage() -> String {
     format!(
         "{}\n\n\
          USAGE:\n  \
-           vasn-compiler-cli check   <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
-           vasn-compiler-cli stats   <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
-           vasn-compiler-cli dump-ir <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n",
+           vasn-compiler-cli check    <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
+           vasn-compiler-cli stats    <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
+           vasn-compiler-cli dump-ir  <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n  \
+           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--force-tier tier0|tier1|tier2] [--storage ...] [--cap ...]\n",
         banner()
     )
 }
@@ -77,7 +94,13 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut files = Vec::new();
     let mut config = CompilerConfig::default();
     let mut rule = RuleKind::Aper;
+    let mut rule_explicit = false;
     let mut type_filter: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut roots: Vec<String> = Vec::new();
+    let mut profile_path: Option<String> = None;
+    let mut hot_types: Vec<String> = Vec::new();
+    let mut force_tier: Option<UnrollTier> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -111,9 +134,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     .get(i)
                     .ok_or_else(|| "missing `aper|uper` after `--rule`".to_owned())?;
                 rule = parse_rule(val)?;
+                rule_explicit = true;
             }
             s if s.starts_with("--rule=") => {
                 rule = parse_rule(&s["--rule=".len()..])?;
+                rule_explicit = true;
             }
             "--type" => {
                 i += 1;
@@ -124,6 +149,56 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             }
             s if s.starts_with("--type=") => {
                 type_filter = Some(s["--type=".len()..].to_owned());
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing output path after `--out`".to_owned())?;
+                out_path = Some(val.clone());
+            }
+            s if s.starts_with("--out=") => {
+                out_path = Some(s["--out=".len()..].to_owned());
+            }
+            "--root" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing type name after `--root`".to_owned())?;
+                roots.push(val.clone());
+            }
+            s if s.starts_with("--root=") => {
+                roots.push(s["--root=".len()..].to_owned());
+            }
+            "--profile" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing file path after `--profile`".to_owned())?;
+                profile_path = Some(val.clone());
+            }
+            s if s.starts_with("--profile=") => {
+                profile_path = Some(s["--profile=".len()..].to_owned());
+            }
+            "--hot" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing type name after `--hot`".to_owned())?;
+                hot_types.push(val.clone());
+            }
+            s if s.starts_with("--hot=") => {
+                hot_types.push(s["--hot=".len()..].to_owned());
+            }
+            "--force-tier" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing `tier0|tier1|tier2` after `--force-tier`".to_owned())?;
+                force_tier = Some(parse_unroll_tier(val)?);
+            }
+            s if s.starts_with("--force-tier=") => {
+                force_tier = Some(parse_unroll_tier(&s["--force-tier=".len()..])?);
             }
             "--strict-imports" => {
                 config.strict_unused_imports = true;
@@ -151,7 +226,29 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             rule,
             type_filter,
         }),
-        other => Err(format!("unknown subcommand `{other}` (expected check, stats, or dump-ir)")),
+        "gen-rust" => {
+            if !rule_explicit {
+                return Err("`gen-rust` requires `--rule aper|uper`".to_owned());
+            }
+            let out = out_path.ok_or_else(|| "`gen-rust` requires `--out <file.rs>`".to_owned())?;
+            let codegen_rule = match rule {
+                RuleKind::Aper => CodegenRule::Aper,
+                RuleKind::Uper => CodegenRule::Uper,
+            };
+            Ok(Command::GenRust {
+                files,
+                config,
+                rule: codegen_rule,
+                out_path: out,
+                roots,
+                profile_path,
+                hot_types,
+                force_tier,
+            })
+        }
+        other => Err(format!(
+            "unknown subcommand `{other}` (expected check, stats, dump-ir, or gen-rust)"
+        )),
     }
 }
 
@@ -789,6 +886,56 @@ fn run(args: &[String]) -> Result<String, String> {
             let schema = compile_files(&files, &config).map_err(|e| format!("error: {e}"))?;
             format_dump_ir(&schema.tables.as_view(), rule, type_filter.as_deref())
         }
+        Command::GenRust {
+            files,
+            config,
+            rule,
+            out_path,
+            roots,
+            profile_path,
+            hot_types,
+            force_tier,
+        } => {
+            let mut profile = if let Some(path) = profile_path {
+                let raw = fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read profile `{path}`: {e}"))?;
+                HotProfile::parse(&raw).map_err(|e| format!("error: {e}"))?
+            } else {
+                HotProfile::default()
+            };
+            for h in hot_types {
+                if !profile.hot_types.iter().any(|existing| existing == &h) {
+                    profile.hot_types.push(h);
+                }
+            }
+            if let Some(ft) = force_tier {
+                profile.force_tier = Some(ft);
+            }
+
+            let schema = compile_files(&files, &config).map_err(|e| format!("error: {e}"))?;
+            let cg_cfg = CodegenConfig {
+                rule,
+                roots,
+                profile,
+                no_std_header: true,
+            };
+            let generated = generate_rust(&schema.tables.as_view(), &cg_cfg)
+                .map_err(|e| format!("error: {e}"))?;
+            fs::write(&out_path, &generated.source)
+                .map_err(|e| format!("failed to write `{out_path}`: {e}"))?;
+            let st = &generated.stats;
+            Ok(format!(
+                "OK: generated `{out_path}` (rule={}, types={}, structs={}, choices={}, tier0={}, tier1={}, tier2={}, bytes={})",
+                rule.as_str(),
+                st.emitted_types,
+                st.emitted_structs,
+                st.emitted_choices,
+                st.tier0_count,
+                st.tier1_count,
+                st.tier2_count,
+                generated.source.len(),
+            ))
+        }
     }
 }
 
@@ -885,5 +1032,50 @@ mod tests {
             uper_dump.contains("member[0] code:") && uper_dump.contains("fixed_bits=8"),
             "UPER dump should show fixed_bits=8 on unaligned 8-bit integer:\n{uper_dump}"
         );
+    }
+
+    #[test]
+    fn cli_arg_parser_handles_gen_rust_options() {
+        let args: Vec<String> = [
+            "gen-rust",
+            "s1ap.asn",
+            "--rule",
+            "aper",
+            "--out",
+            "/tmp/out.rs",
+            "--root",
+            "S1AP-PDU",
+            "--hot",
+            "S1SetupRequest",
+            "--force-tier",
+            "tier2",
+            "--cap",
+            "S1SetupRequest.protocolIEs=16",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let cmd = parse_args(&args).expect("parse gen-rust args");
+        match cmd {
+            Command::GenRust {
+                files,
+                config,
+                rule,
+                out_path,
+                roots,
+                hot_types,
+                force_tier,
+                ..
+            } => {
+                assert_eq!(files, vec!["s1ap.asn"]);
+                assert_eq!(rule, CodegenRule::Aper);
+                assert_eq!(out_path, "/tmp/out.rs");
+                assert_eq!(roots, vec!["S1AP-PDU"]);
+                assert_eq!(hot_types, vec!["S1SetupRequest"]);
+                assert_eq!(force_tier, Some(UnrollTier::Tier2HotFused));
+                assert_eq!(config.path_caps.get("S1SetupRequest.protocolIEs"), Some(&16));
+            }
+            other => panic!("expected GenRust, got {other:?}"),
+        }
     }
 }

@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 vasn-tracer.workspace = true
+clap = { version = "4", features = ["derive"] }
 
 [lints]
 workspace = true

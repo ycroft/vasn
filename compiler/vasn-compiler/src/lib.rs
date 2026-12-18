@@ -4,6 +4,7 @@
 //! `vasn-desktop`) as well as ahead-of-time hybrid APER/UPER Rust/C code (see `AGENTS.md §3`).
 
 pub mod ast;
+pub mod codegen;
 pub mod lexer;
 pub mod parser;
 pub mod sema;
@@ -19,6 +20,10 @@ pub use ast::{
     SetAssignment, SetAssignmentBody, SubtypeElement, SymbolRef, SyntaxTokenOrGroup, Tag,
     TagClass, TagDefault, TagMode, Type, TypeAssignment, TypeKind, Value, ValueKind,
     ValueOrObjectAssignment, ValueOrRawObject,
+};
+pub use codegen::{
+    BoxEdge, CodegenConfig, CodegenError, CodegenPlan, CodegenRule, CodegenStats, CompactedIr,
+    GeneratedCode, HotProfile, generate_rust, parse_unroll_tier, plan_codegen,
 };
 pub use lexer::{Keyword, LexError, LexErrorKind, Token, TokenKind, lex, line_col};
 pub use parser::{ParseError, ParseErrorKind, parse_module, parse_module_named, parse_modules};

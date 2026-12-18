@@ -2,8 +2,19 @@
 //!
 //! Strictly isolated from APER (`vasn-codec-aper`) and heap/tracing crates (`vasn-value`,
 //! `vasn-tracer`) to keep UPER hot paths branch-free and zero-allocation (see `AGENTS.md §1`, `§4`).
+//!
+//! Generated Rust codecs only need `use vasn_codec_uper::*;` to access all UPER primitives,
+//! the Tier 0 `#[repr(C)]` `offset_of!` table engine, `BitReader`/`BitWriter`/`PaddedSlice`,
+//! and runtime containers (`BumpArena`, `FixedVec`, `AsnOpt`, `BitSlice`, `OpenTypeLenPredictor`,
+//! `CodecError`).
 
 #![no_std]
+
+#[cfg(test)]
+extern crate alloc;
+
+pub mod primitives;
+pub mod table;
 
 /// Active compile-time SIMD backend compiled into the UPER codec runtime.
 pub const UPER_SIMD_BACKEND: &str = vasn_simd::ACTIVE_BACKEND;
@@ -11,13 +22,1883 @@ pub const UPER_SIMD_BACKEND: &str = vasn_simd::ACTIVE_BACKEND;
 /// `vasn-ir` schema version supported by this UPER runtime.
 pub const UPER_IR_SCHEMA_VERSION: u32 = vasn_ir::IR_SCHEMA_VERSION;
 
+pub use primitives::*;
+pub use table::*;
+pub use vasn_ir::{IocLookupResult, IocSetId, IocTables, IrTables, TypeId};
+pub use vasn_simd::{
+    AsnOpt, BitReader, BitSlice, BitWriter, BumpArena, CodecError, FixedVec, MAX_NESTING_DEPTH,
+    OpenTypeLenPredictor, PaddedSlice,
+};
+
 #[cfg(test)]
 mod tests {
-    use super::{UPER_IR_SCHEMA_VERSION, UPER_SIMD_BACKEND};
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::mem::{align_of, offset_of, size_of};
+
+    use vasn_ir::{
+        AlphabetCompactFlags, AlphabetEntry, IocDispatchKind, IocSetEntry, NO_CRITICALITIES,
+        TypeFlags, TypeKind, UperRegime, UperTypeDesc, WideRangeEntry,
+    };
+
+    use super::*;
 
     #[test]
     fn uper_links_ir_and_simd_in_no_std() {
         assert_eq!(UPER_IR_SCHEMA_VERSION, vasn_ir::IR_SCHEMA_VERSION);
         assert_eq!(UPER_SIMD_BACKEND, vasn_simd::ACTIVE_BACKEND);
+    }
+
+    // -----------------------------------------------------------------------
+    // 1. Constrained, Wide, Semi-Constrained, Unconstrained, Normally Small,
+    //    and Extensible INTEGER Primitives
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn constrained_int_unaligned_boundaries_including_over_64k_and_u64_max() {
+        let mut buf = [0u8; 256];
+        let mut w = BitWriter::new(&mut buf);
+
+        // Start off-byte boundary (3 bits) to verify zero octet-alignment anywhere.
+        w.write_bits(0b101, 3).unwrap();
+
+        // Single value (range == 1): 0 bits!
+        let pos_before = w.bit_pos();
+        encode_constrained_int(&mut w, 42, 1, 42).unwrap();
+        assert_eq!(w.bit_pos(), pos_before);
+
+        // 0..255 (range = 256) -> 8 unaligned bits.
+        encode_constrained_int(&mut w, 0, 256, 200).unwrap();
+        assert_eq!(w.bit_pos(), pos_before + 8);
+
+        // 0..256 (range = 257) -> 9 unaligned bits (APER uses 16 aligned bits!).
+        encode_constrained_int(&mut w, 0, 257, 256).unwrap();
+        assert_eq!(w.bit_pos(), pos_before + 8 + 9);
+
+        // 0..65536 (range = 65537) -> 17 unaligned bits (NO 64K ceiling in UPER!).
+        encode_constrained_int(&mut w, 0, 65_537, 65_536).unwrap();
+        assert_eq!(w.bit_pos(), pos_before + 8 + 9 + 17);
+
+        // Negative lower bound: (-1000..=1000, range = 2001 -> 11 bits).
+        encode_constrained_int(&mut w, -1000, 2001, -1000).unwrap();
+        encode_constrained_int(&mut w, -1000, 2001, 1000).unwrap();
+
+        // S1AP BitRate ::= INTEGER (0..10_000_000_000) -> 34 unaligned bits.
+        encode_constrained_int(&mut w, 0, 10_000_000_001, 9_876_543_210).unwrap();
+
+        // Wide constrained: 0..=u64::MAX -> 64 unaligned bits!
+        let pos_u64 = w.bit_pos();
+        encode_wide_constrained_int(&mut w, 0, u64::MAX as i128, u64::MAX as i128).unwrap();
+        assert_eq!(w.bit_pos(), pos_u64 + 64);
+
+        // Wide constrained: negative to positive > 64-bit span (100 bits).
+        let lb128: i128 = -(1i128 << 99);
+        let ub128: i128 = (1i128 << 99) - 1;
+        let val128: i128 = 0x1234_5678_9ABC_DEF0_1122_3344i128;
+        let pos_128 = w.bit_pos();
+        encode_wide_constrained_int(&mut w, lb128, ub128, val128).unwrap();
+        assert_eq!(w.bit_pos(), pos_128 + 100);
+
+        let encoded = finish_uper_pdu(&mut w).unwrap();
+        let mut r = BitReader::new(encoded);
+        assert_eq!(r.read_bits(3).unwrap(), 0b101);
+        assert_eq!(decode_constrained_int(&mut r, 42, 1).unwrap(), 42);
+        assert_eq!(decode_constrained_int(&mut r, 0, 256).unwrap(), 200);
+        assert_eq!(decode_constrained_int(&mut r, 0, 257).unwrap(), 256);
+        assert_eq!(decode_constrained_int(&mut r, 0, 65_537).unwrap(), 65_536);
+        assert_eq!(decode_constrained_int(&mut r, -1000, 2001).unwrap(), -1000);
+        assert_eq!(decode_constrained_int(&mut r, -1000, 2001).unwrap(), 1000);
+        assert_eq!(
+            decode_constrained_int(&mut r, 0, 10_000_000_001).unwrap(),
+            9_876_543_210
+        );
+        assert_eq!(
+            decode_wide_constrained_int(&mut r, 0, u64::MAX as i128).unwrap(),
+            u64::MAX as i128
+        );
+        assert_eq!(
+            decode_wide_constrained_int(&mut r, lb128, ub128).unwrap(),
+            val128
+        );
+
+        // Out-of-range wire value must be rejected (range = 3 -> 2 bits, wire 0b11 invalid).
+        let mut r_bad = BitReader::new(&[0b1100_0000]);
+        assert_eq!(
+            decode_constrained_int(&mut r_bad, 10, 3),
+            Err(CodecError::InvalidConstraint)
+        );
+    }
+
+    #[test]
+    fn semi_unconstrained_normally_small_and_extensible_ints() {
+        let mut buf = [0u8; 256];
+        let mut w = BitWriter::new(&mut buf);
+
+        // Unaligned prefix bit.
+        encode_bool(&mut w, true).unwrap();
+
+        // Semi-constrained (lb = -10).
+        for &v in &[-10i64, 0, 245, 246, 65_525, 65_526, i64::MAX] {
+            encode_semi_constrained_int(&mut w, -10, v).unwrap();
+        }
+
+        // Unconstrained minimal 2's-complement boundaries.
+        let unconstrained_vals = [
+            i64::MIN,
+            -32_769,
+            -32_768,
+            -129,
+            -128,
+            -1,
+            0,
+            1,
+            127,
+            128,
+            32_767,
+            32_768,
+            i64::MAX,
+        ];
+        for &v in &unconstrained_vals {
+            encode_unconstrained_int(&mut w, v).unwrap();
+        }
+
+        // Normally small non-negative whole number (X.691 §11.6).
+        for &v in &[0u64, 1, 63, 64, 127, 255, 256, 65_535, u64::MAX] {
+            encode_normally_small_nonneg_int(&mut w, v).unwrap();
+        }
+
+        // Extensible integer (0..10, ...): root vs negative/large extension.
+        encode_extensible_int(&mut w, 0, 11, 0).unwrap();
+        encode_extensible_int(&mut w, 0, 11, 10).unwrap();
+        encode_extensible_int(&mut w, 0, 11, -1).unwrap();
+        encode_extensible_int(&mut w, 0, 11, 100_000).unwrap();
+
+        let encoded = finish_uper_pdu(&mut w).unwrap();
+        let mut r = BitReader::new(encoded);
+        assert!(decode_bool(&mut r).unwrap());
+
+        for &v in &[-10i64, 0, 245, 246, 65_525, 65_526, i64::MAX] {
+            assert_eq!(decode_semi_constrained_int(&mut r, -10).unwrap(), v);
+        }
+        for &v in &unconstrained_vals {
+            assert_eq!(decode_unconstrained_int(&mut r).unwrap(), v);
+        }
+        for &v in &[0u64, 1, 63, 64, 127, 255, 256, 65_535, u64::MAX] {
+            assert_eq!(decode_normally_small_nonneg_int(&mut r).unwrap(), v);
+        }
+        assert_eq!(decode_extensible_int(&mut r, 0, 11).unwrap(), 0);
+        assert_eq!(decode_extensible_int(&mut r, 0, 11).unwrap(), 10);
+        assert_eq!(decode_extensible_int(&mut r, 0, 11).unwrap(), -1);
+        assert_eq!(decode_extensible_int(&mut r, 0, 11).unwrap(), 100_000);
+
+        // Spec wiki worked example: normally small n = 64 in UPER = 1_00000001_01000000 (17 bits).
+        let mut b64 = [0u8; 4];
+        let mut w64 = BitWriter::new(&mut b64);
+        encode_normally_small_nonneg_int(&mut w64, 64).unwrap();
+        let (out64, bits64) = w64.finish_bit_len().unwrap();
+        assert_eq!(bits64, 17);
+        assert_eq!(out64, &[0b1000_0000, 0b1010_0000, 0b0000_0000]);
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. Fragmentation (16K / 32K / 64K + 0x00 terminator) at Unaligned Offsets
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn unaligned_fragmentation_16k_32k_64k_and_exact_terminator() {
+        for &len in &[0usize, 1, 127, 128, 16_383, 16_384, 32_768, 65_536, 70_000] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+            for &lead_bits in &[0u32, 3, 7] {
+                let mut wire = vec![0u8; len + 128];
+                let mut w = BitWriter::new(&mut wire);
+                let lead_val = if lead_bits == 0 {
+                    0
+                } else {
+                    (1u64 << lead_bits) - 1
+                };
+                w.write_bits(lead_val, lead_bits).unwrap();
+                encode_octet_string_slice(&mut w, &payload, 0, None, false).unwrap();
+                w.write_bits(0b1011, 4).unwrap();
+                let encoded = finish_uper_pdu(&mut w).unwrap();
+
+                // Verify exact-multiple 16K/32K/64K emits the mandatory 0x00 terminator!
+                if len == 16_384 && lead_bits == 0 {
+                    assert_eq!(encoded[0], 0xC1);
+                    assert_eq!(encoded[1 + 16_384], 0x00);
+                } else if len == 32_768 && lead_bits == 0 {
+                    assert_eq!(encoded[0], 0xC2);
+                    assert_eq!(encoded[1 + 32_768], 0x00);
+                } else if len == 65_536 && lead_bits == 0 {
+                    assert_eq!(encoded[0], 0xC4);
+                    assert_eq!(encoded[1 + 65_536], 0x00);
+                }
+
+                let mut arena_buf = vec![0u8; len + 64];
+                let mut arena = BumpArena::new(&mut arena_buf);
+                let mut r = BitReader::new(encoded);
+                assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                let decoded = decode_octet_string_slice(&mut r, &mut arena, 0, None, false).unwrap();
+                assert_eq!(decoded, payload.as_slice());
+                assert_eq!(r.read_bits(4).unwrap(), 0b1011);
+            }
+        }
+
+        // Also test BIT STRING unaligned fragmentation (exact 16384 bits + 0x00, and 32768 + 5 bits).
+        for &bit_len in &[16_384usize, 32_773] {
+            let byte_len = bit_len.div_ceil(8);
+            let mut raw: Vec<u8> = (0..byte_len).map(|i| ((i * 53 + 3) & 0xFF) as u8).collect();
+            let rem = bit_len & 7;
+            if rem != 0 {
+                raw[byte_len - 1] &= !((1u8 << (8 - rem)) - 1);
+            }
+            let bs = BitSlice::from_bytes(&raw, bit_len as u32);
+
+            let mut wire = vec![0u8; byte_len + 64];
+            let mut w = BitWriter::new(&mut wire);
+            w.write_bits(0b101, 3).unwrap();
+            encode_bit_string_slice(&mut w, bs, 0, None, false).unwrap();
+            w.write_bits(0b11001, 5).unwrap();
+            let encoded = finish_uper_pdu(&mut w).unwrap();
+
+            let mut arena_buf = vec![0u8; byte_len + 64];
+            let mut arena = BumpArena::new(&mut arena_buf);
+            let mut r = BitReader::new(encoded);
+            assert_eq!(r.read_bits(3).unwrap(), 0b101);
+            let dec = decode_bit_string_slice(&mut r, &mut arena, 0, None, false).unwrap();
+            assert_eq!(dec.bit_len, bit_len as u32);
+            assert_eq!(dec.bytes, raw.as_slice());
+            assert_eq!(r.read_bits(5).unwrap(), 0b11001);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. BIT STRING (CONTAINING T) vs OCTET STRING (CONTAINING T) (§11.1.3.2 vs §11.1.3.1)
+    //    + Empty Outermost PDU (0x00)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn containing_bit_string_vs_containing_octet_string_and_empty_pdu() {
+        // Empty outermost PDU -> 1 zero octet `0x00` per X.691 §11.1.3.1.
+        let mut empty_buf = [0xFFu8; 8];
+        let mut w_empty = BitWriter::new(&mut empty_buf);
+        let empty_pdu = finish_uper_pdu(&mut w_empty).unwrap();
+        assert_eq!(empty_pdu, &[0x00]);
+
+        // Spec wiki Example 2 (`x691-uper.md`):
+        // Inner ::= SEQUENCE { a BOOLEAN, b INTEGER (0..3) } -> { a TRUE, b 2 } = 3 bits `110`.
+        let mut scratch = [0u8; 32];
+
+        // WrapBits ::= BIT STRING (CONTAINING Inner) -> length=3 (`0x03`) + `110` + 5 pad bits = `03 C0`.
+        let mut wire_bits = [0u8; 16];
+        let mut wb = BitWriter::new(&mut wire_bits);
+        encode_containing_bit_string(&mut wb, &mut scratch, 0, None, false, |sub| {
+            encode_bool(sub, true)?;
+            encode_constrained_int(sub, 0, 4, 2)
+        })
+        .unwrap();
+        let enc_bits = finish_uper_pdu(&mut wb).unwrap();
+        assert_eq!(enc_bits, &[0x03, 0xC0]);
+
+        // WrapOctets ::= OCTET STRING (CONTAINING Inner) -> length=1 (`0x01`) + `0xC0` = `01 C0`.
+        let mut wire_octets = [0u8; 16];
+        let mut wo = BitWriter::new(&mut wire_octets);
+        encode_containing_octet_string(&mut wo, &mut scratch, 0, None, false, |sub| {
+            encode_bool(sub, true)?;
+            encode_constrained_int(sub, 0, 4, 2)
+        })
+        .unwrap();
+        let enc_octets = finish_uper_pdu(&mut wo).unwrap();
+        assert_eq!(enc_octets, &[0x01, 0xC0]);
+
+        // Decode both back and confirm identical logical fields, while raw bit lengths differ (3b vs 8b)!
+        let mut arena_buf = [0u8; 128];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut rb = BitReader::new(enc_bits);
+        let (a1, b1) = decode_containing_bit_string(&mut rb, &mut arena, 0, None, false, |ir, _| {
+            assert_eq!(ir.remaining_bits(), 3);
+            Ok((decode_bool(ir)?, decode_constrained_int(ir, 0, 4)?))
+        })
+        .unwrap();
+        assert_eq!((a1, b1), (true, 2));
+
+        let mut ro = BitReader::new(enc_octets);
+        let (a2, b2) =
+            decode_containing_octet_string(&mut ro, &mut arena, 0, None, false, |ir, _| {
+                assert_eq!(ir.remaining_bits(), 8);
+                Ok((decode_bool(ir)?, decode_constrained_int(ir, 0, 4)?))
+            })
+            .unwrap();
+        assert_eq!((a2, b2), (true, 2));
+
+        // Empty inner type `InnerEmpty ::= SEQUENCE {}` (0 bits!):
+        // BIT STRING (CONTAINING InnerEmpty) -> X.691 §11.1.3.2: 1 zero bit -> length=1 (`0x01`) + `0` + 7 pad = `01 00` (1 bit!).
+        let mut wire_eb = [0u8; 16];
+        let mut web = BitWriter::new(&mut wire_eb);
+        encode_containing_bit_string(&mut web, &mut scratch, 0, None, false, |_sub| Ok(()))
+            .unwrap();
+        let enc_eb = finish_uper_pdu(&mut web).unwrap();
+        assert_eq!(enc_eb, &[0x01, 0x00]);
+
+        // Verify raw BIT STRING bit_len is 1 (NOT 8!).
+        let mut reb = BitReader::new(enc_eb);
+        let raw_bs = decode_bit_string_slice(&mut reb, &mut arena, 0, None, false).unwrap();
+        assert_eq!(raw_bs.bit_len, 1);
+        assert!(!raw_bs.get_bit(0));
+
+        // OCTET STRING (CONTAINING InnerEmpty) -> X.691 §11.1.3.1: 1 zero octet -> `01 00` (8 bits!).
+        let mut wire_eo = [0u8; 16];
+        let mut weo = BitWriter::new(&mut wire_eo);
+        encode_containing_octet_string(&mut weo, &mut scratch, 0, None, false, |_sub| Ok(()))
+            .unwrap();
+        let enc_eo = finish_uper_pdu(&mut weo).unwrap();
+        assert_eq!(enc_eo, &[0x01, 0x00]);
+        let mut reo = BitReader::new(enc_eo);
+        let raw_os = decode_octet_string_slice(&mut reo, &mut arena, 0, None, false).unwrap();
+        assert_eq!(raw_os, &[0x00]);
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. Restricted Character Strings (4-bit Numeric, 7-bit IA5/Visible/Printable,
+    //    6-bit Custom Alphabet, UTF8String)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn restricted_character_strings_4bit_7bit_custom_and_utf8() {
+        let mut buf = [0u8; 2048];
+        let mut w = BitWriter::new(&mut buf);
+
+        // Start unaligned (5 bits).
+        w.write_bits(0b10101, 5).unwrap();
+
+        // NumericString (4-bit compacted: ' '=0, '0'=1..'9'=10), odd length 11.
+        let pos_num = w.bit_pos();
+        encode_known_multiplier_string(
+            &mut w,
+            KnownMultiplierKind::Numeric,
+            " 0123456789",
+            11,
+            Some(11),
+            false,
+        )
+        .unwrap();
+        assert_eq!(w.bit_pos(), pos_num + 11 * 4);
+
+        // IA5String (7-bit raw, variable 0..32 -> 6b len + 7*len bits).
+        let ia5_sample = "Hello-UPER/7bit!";
+        let pos_ia5 = w.bit_pos();
+        encode_known_multiplier_string(
+            &mut w,
+            KnownMultiplierKind::Ia5,
+            ia5_sample,
+            0,
+            Some(32),
+            false,
+        )
+        .unwrap();
+        assert_eq!(w.bit_pos(), pos_ia5 + 6 + ia5_sample.len() * 7);
+
+        // VisibleString & PrintableString (7-bit raw).
+        encode_known_multiplier_string(
+            &mut w,
+            KnownMultiplierKind::Visible,
+            "~Visible~123!",
+            1,
+            Some(64),
+            true,
+        )
+        .unwrap();
+        encode_known_multiplier_string(
+            &mut w,
+            KnownMultiplierKind::Printable,
+            "3GPP TS 38.331 (NR-RRC): OK?",
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Custom compacted 2-bit alphabet: FROM("ABCD") -> 4 chars -> b_U = 2, compacted = true.
+        let custom_chars = [b'A' as u32, b'B' as u32, b'C' as u32, b'D' as u32];
+        let custom_alpha = AlphabetEntry {
+            chars_start: 0,
+            char_count: 4,
+            aper_bits: 2,
+            uper_bits: 2,
+            compacted: AlphabetCompactFlags::APER | AlphabetCompactFlags::UPER,
+            _pad: 0,
+            max_code: b'D' as u32,
+        };
+        let pos_custom = w.bit_pos();
+        encode_custom_alphabet_string(
+            &mut w,
+            &custom_alpha,
+            &custom_chars,
+            "DCBAAD",
+            6,
+            Some(6),
+            false,
+        )
+        .unwrap();
+        assert_eq!(w.bit_pos(), pos_custom + 6 * 2);
+
+        // UTF8String (unconstrained unaligned octets).
+        let utf8_sample = "NR-RRC 5G 基站 🚀";
+        encode_utf8_string(&mut w, utf8_sample).unwrap();
+
+        let encoded = finish_uper_pdu(&mut w).unwrap();
+
+        let mut arena_buf = [0u8; 2048];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(encoded);
+        assert_eq!(r.read_bits(5).unwrap(), 0b10101);
+        assert_eq!(
+            decode_known_multiplier_string(
+                &mut r,
+                &mut arena,
+                KnownMultiplierKind::Numeric,
+                11,
+                Some(11),
+                false,
+            )
+            .unwrap(),
+            " 0123456789"
+        );
+        assert_eq!(
+            decode_known_multiplier_string(
+                &mut r,
+                &mut arena,
+                KnownMultiplierKind::Ia5,
+                0,
+                Some(32),
+                false,
+            )
+            .unwrap(),
+            ia5_sample
+        );
+        assert_eq!(
+            decode_known_multiplier_string(
+                &mut r,
+                &mut arena,
+                KnownMultiplierKind::Visible,
+                1,
+                Some(64),
+                true,
+            )
+            .unwrap(),
+            "~Visible~123!"
+        );
+        assert_eq!(
+            decode_known_multiplier_string(
+                &mut r,
+                &mut arena,
+                KnownMultiplierKind::Printable,
+                0,
+                None,
+                false,
+            )
+            .unwrap(),
+            "3GPP TS 38.331 (NR-RRC): OK?"
+        );
+        assert_eq!(
+            decode_custom_alphabet_string(
+                &mut r,
+                &mut arena,
+                &custom_alpha,
+                &custom_chars,
+                6,
+                Some(6),
+                false,
+            )
+            .unwrap(),
+            "DCBAAD"
+        );
+        assert_eq!(decode_utf8_string(&mut r, &mut arena).unwrap(), utf8_sample);
+
+        // Invalid character rejection.
+        let mut err_buf = [0u8; 32];
+        let mut we = BitWriter::new(&mut err_buf);
+        assert_eq!(
+            encode_known_multiplier_string(
+                &mut we,
+                KnownMultiplierKind::Printable,
+                "bad@char",
+                0,
+                Some(16),
+                false,
+            ),
+            Err(CodecError::InvalidCharacter)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. SIMD Batch Constrained `u16` (RRC `SEQUENCE (SIZE(1..32)) OF INTEGER (0..1023)`)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn simd_batch_constrained_u16_rrc_sequence_of_integer() {
+        // RRC pattern: SEQUENCE (SIZE(1..32)) OF INTEGER (0..1023) (5-bit len + 10-bit packed elements).
+        let values: Vec<u16> = (0..32).map(|i| ((i * 31 + 17) & 1023) as u16).collect();
+        for lead_bits in 0..8u32 {
+            let mut buf = [0u8; 256];
+            let mut w = BitWriter::new(&mut buf);
+            let lead_val = if lead_bits == 0 {
+                0
+            } else {
+                (1u64 << lead_bits) - 1
+            };
+            w.write_bits(lead_val, lead_bits).unwrap();
+            encode_length_constrained(&mut w, 1, 32, values.len()).unwrap();
+            encode_batch_constrained_u16(&mut w, &values, 0, 1024).unwrap();
+            w.write_bits(0b101, 3).unwrap();
+
+            let (encoded, total_bits) = w.finish_bit_len().unwrap();
+            assert_eq!(total_bits, (lead_bits as usize) + 5 + 32 * 10 + 3);
+
+            // Verify bit-for-bit equality against scalar per-element encode!
+            let mut scalar_buf = [0u8; 256];
+            let mut ws = BitWriter::new(&mut scalar_buf);
+            ws.write_bits(lead_val, lead_bits).unwrap();
+            encode_length_constrained(&mut ws, 1, 32, values.len()).unwrap();
+            for &v in &values {
+                encode_constrained_int(&mut ws, 0, 1024, v as i64).unwrap();
+            }
+            ws.write_bits(0b101, 3).unwrap();
+            let (scalar_enc, _) = ws.finish_bit_len().unwrap();
+            assert_eq!(encoded, scalar_enc);
+
+            // Decode with SIMD batch kernel into BumpArena.
+            let mut arena_buf = [0u8; 512];
+            let mut arena = BumpArena::new(&mut arena_buf);
+            let mut r = BitReader::new(encoded);
+            assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+            let count = decode_length_constrained(&mut r, 1, 32).unwrap();
+            assert_eq!(count, 32);
+            let decoded = decode_batch_constrained_u16(&mut r, &mut arena, count, 0, 1024).unwrap();
+            assert_eq!(decoded, values.as_slice());
+            assert_eq!(r.read_bits(3).unwrap(), 0b101);
+        }
+
+        // Cross-tile (>128 elements) with non-zero lower bound & non-power-of-two range (k=4, 8, 12, 16).
+        for &(lb, range, count) in &[
+            (10u16, 15u32, 257usize),    // k=4, non-pow2
+            (100, 200, 130),             // k=8, non-pow2
+            (500, 3300, 200),            // k=12, RRC 0..3299 shifted
+            (0, 65_536, 150),            // k=16, full u16
+        ] {
+            let vals: Vec<u16> = (0..count)
+                .map(|i| lb + ((i as u32 * 37 + 5) % range) as u16)
+                .collect();
+            let mut buf = vec![0u8; count * 2 + 16];
+            let mut w = BitWriter::new(&mut buf);
+            w.write_bits(0b11, 2).unwrap();
+            encode_batch_constrained_u16(&mut w, &vals, lb, range).unwrap();
+            let enc = finish_uper_pdu(&mut w).unwrap();
+
+            let mut arena_buf = vec![0u8; count * 2 + 64];
+            let mut arena = BumpArena::new(&mut arena_buf);
+            let mut r = BitReader::new(enc);
+            assert_eq!(r.read_bits(2).unwrap(), 0b11);
+            let dec = decode_batch_constrained_u16(&mut r, &mut arena, count, lb, range).unwrap();
+            assert_eq!(dec, vals.as_slice());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 6. ENUMERATED, Open Type & SIMD IOC Lookup
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn enumerated_open_type_and_ioc_lookup() {
+        let mut buf = [0u8; 256];
+        let mut w = BitWriter::new(&mut buf);
+        let mut pred = OpenTypeLenPredictor::new();
+
+        encode_enumerated(&mut w, 1, false, EnumIndex::Root(0)).unwrap(); // 0 bits!
+        assert_eq!(w.bit_pos(), 0);
+        encode_enumerated(&mut w, 8, false, EnumIndex::Root(5)).unwrap(); // 3 bits
+        encode_enumerated(&mut w, 3, true, EnumIndex::Root(2)).unwrap(); // 1 + 2 = 3 bits
+        encode_enumerated(&mut w, 3, true, EnumIndex::Extension(0)).unwrap(); // 1 + 7 = 8 bits
+        encode_enumerated(&mut w, 3, true, EnumIndex::Extension(64)).unwrap(); // 1 + 17 = 18 bits
+
+        // Unaligned Open Type containing 3-bit value (padded to 1 octet `0xA0`).
+        encode_open_type_predicted(&mut w, 7, &mut pred, |sub| {
+            encode_bool(sub, true)?;
+            encode_constrained_int(sub, 0, 4, 1)
+        })
+        .unwrap();
+
+        // Unaligned empty Open Type -> MUST emit len=1, 0x00!
+        encode_open_type_predicted(&mut w, 8, &mut pred, |_sub| Ok(())).unwrap();
+
+        let enc = finish_uper_pdu(&mut w).unwrap();
+        let mut arena_buf = [0u8; 128];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(enc);
+
+        assert_eq!(decode_enumerated(&mut r, 1, false).unwrap(), EnumIndex::Root(0));
+        assert_eq!(decode_enumerated(&mut r, 8, false).unwrap(), EnumIndex::Root(5));
+        assert_eq!(decode_enumerated(&mut r, 3, true).unwrap(), EnumIndex::Root(2));
+        assert_eq!(
+            decode_enumerated(&mut r, 3, true).unwrap(),
+            EnumIndex::Extension(0)
+        );
+        assert_eq!(
+            decode_enumerated(&mut r, 3, true).unwrap(),
+            EnumIndex::Extension(64)
+        );
+        let ot1 = decode_open_type_slice(&mut r, &mut arena).unwrap();
+        assert_eq!(ot1, &[0b1010_0000]);
+        let ot2 = decode_open_type_slice(&mut r, &mut arena).unwrap();
+        assert_eq!(ot2, &[0x00]);
+
+        // IOC lookup across DenseLut, SimdSoaU16 (using vasn-simd!), and SortedI64.
+        let sets = [
+            IocSetEntry {
+                kind: IocDispatchKind::DenseLut.as_u8(),
+                extensible: 1,
+                key_member_offset: -2,
+                _pad: 0,
+                base_or_keys_start: 10,
+                types_start: 0,
+                count: 3,
+                criticalities_start: NO_CRITICALITIES,
+            },
+            IocSetEntry {
+                kind: IocDispatchKind::SimdSoaU16.as_u8(),
+                extensible: 0,
+                key_member_offset: -2,
+                _pad: 0,
+                base_or_keys_start: 0,
+                types_start: 3,
+                count: 4,
+                criticalities_start: NO_CRITICALITIES,
+            },
+            IocSetEntry {
+                kind: IocDispatchKind::SortedI64.as_u8(),
+                extensible: 1,
+                key_member_offset: -1,
+                _pad: 0,
+                base_or_keys_start: 0,
+                types_start: 7,
+                count: 2,
+                criticalities_start: NO_CRITICALITIES,
+            },
+        ];
+        let keys_u16 = [2u16, 17, 59, 105];
+        let keys_i64 = [-50i64, 1_000_000];
+        let types = [
+            TypeId::new(10),
+            TypeId::INVALID,
+            TypeId::new(12),
+            TypeId::new(20),
+            TypeId::new(21),
+            TypeId::new(22),
+            TypeId::new(23),
+            TypeId::new(30),
+            TypeId::new(31),
+        ];
+        let ioc = IocTables {
+            sets: &sets,
+            keys_u16: &keys_u16,
+            keys_i64: &keys_i64,
+            types: &types,
+            criticalities: &[],
+        };
+        assert_eq!(
+            lookup_ioc_uper(&ioc, IocSetId::new(0), 10),
+            IocLookupResult::Matched(TypeId::new(10))
+        );
+        assert_eq!(
+            lookup_ioc_uper(&ioc, IocSetId::new(0), 11),
+            IocLookupResult::UnknownExtensible
+        );
+        assert_eq!(
+            lookup_ioc_uper(&ioc, IocSetId::new(1), 59),
+            IocLookupResult::Matched(TypeId::new(22))
+        );
+        assert_eq!(
+            lookup_ioc_uper(&ioc, IocSetId::new(1), 60),
+            IocLookupResult::UnknownReject
+        );
+        assert_eq!(
+            lookup_ioc_uper(&ioc, IocSetId::new(2), -50),
+            IocLookupResult::Matched(TypeId::new(30))
+        );
+        assert_eq!(
+            lookup_ioc_uper(&ioc, IocSetId::new(2), 999),
+            IocLookupResult::UnknownExtensible
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. REAL `tshark 4.2.2` LTE RRC `RRCConnectionRequest` (`412deadbeef6`)
+    //    AND NR RRC `RRCSetupRequest` (`154aaccef108`) — BOTH Direct UPER
+    //    Primitives AND Tier 0 `#[repr(C)]` `offset_of!` Table Engine!
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn real_tshark_lte_rrc_connection_request_direct_and_table_engine() {
+        // Real tshark 4.2.2 verified LTE RRC UL-CCCH-Message:
+        // Hex: 41 2d ea db ee f6 (48 bits)
+        //   UL-CCCH-Message.message = c1 (0, 1b)
+        //   c1 = rrcConnectionRequest (1, 1b)
+        //   criticalExtensions = rrcConnectionRequest-r8 (0, 1b)
+        //   ue-Identity = s-TMSI (0, 1b) { mmec: 0x12 (8b), m-TMSI: 0xDEADBEEF (32b) }
+        //   establishmentCause = mo-Signalling (3, 3b)
+        //   spare = 0 (1b)
+        const WIRE: [u8; 6] = [0x41, 0x2D, 0xEA, 0xDB, 0xEE, 0xF6];
+
+        // --- A. Direct UPER Primitives Decode & Bit-for-Bit Re-Encode ---
+        let mut r = BitReader::new(&WIRE);
+        let msg_choice = decode_constrained_int(&mut r, 0, 2).unwrap();
+        let c1_choice = decode_constrained_int(&mut r, 0, 2).unwrap();
+        let crit_ext = decode_constrained_int(&mut r, 0, 2).unwrap();
+        let ue_id_choice = decode_constrained_int(&mut r, 0, 2).unwrap();
+        let mmec = decode_bit_string_fixed_u64(&mut r, 8).unwrap();
+        let m_tmsi = decode_bit_string_fixed_u64(&mut r, 32).unwrap();
+        let est_cause = decode_enumerated(&mut r, 8, false).unwrap();
+        let spare = decode_bit_string_fixed_u64(&mut r, 1).unwrap();
+        assert_eq!(r.remaining_bits(), 0);
+
+        assert_eq!(msg_choice, 0); // c1
+        assert_eq!(c1_choice, 1); // rrcConnectionRequest
+        assert_eq!(crit_ext, 0); // rrcConnectionRequest-r8
+        assert_eq!(ue_id_choice, 0); // s-TMSI
+        assert_eq!(mmec, 0x12);
+        assert_eq!(m_tmsi, 0xDEAD_BEEF);
+        assert_eq!(est_cause, EnumIndex::Root(3)); // mo-Signalling
+        assert_eq!(spare, 0);
+
+        let mut out_direct = [0u8; 16];
+        let mut wd = BitWriter::new(&mut out_direct);
+        encode_constrained_int(&mut wd, 0, 2, msg_choice).unwrap();
+        encode_constrained_int(&mut wd, 0, 2, c1_choice).unwrap();
+        encode_constrained_int(&mut wd, 0, 2, crit_ext).unwrap();
+        encode_constrained_int(&mut wd, 0, 2, ue_id_choice).unwrap();
+        encode_bit_string_fixed_u64(&mut wd, 8, mmec).unwrap();
+        encode_bit_string_fixed_u64(&mut wd, 32, m_tmsi).unwrap();
+        encode_enumerated(&mut wd, 8, false, est_cause).unwrap();
+        encode_bit_string_fixed_u64(&mut wd, 1, spare).unwrap();
+        assert_eq!(finish_uper_pdu(&mut wd).unwrap(), &WIRE);
+
+        // --- B. Tier 0 `#[repr(C)]` `offset_of!` Table Engine Decode & Re-Encode ---
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct STmsi {
+            mmec: u8,
+            m_tmsi: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct InitialUeIdentity {
+            tag: u8, // 0 = s-TMSI, 1 = randomValue
+            s_tmsi: STmsi,
+            random_value: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct RrcConnectionRequestR8 {
+            ue_identity: InitialUeIdentity,
+            establishment_cause: u8,
+            spare: u8,
+        }
+
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct LteUlCcchRrcConnReq {
+            msg_choice: u8,
+            c1_choice: u8,
+            crit_ext_choice: u8,
+            r8: RrcConnectionRequestR8,
+        }
+
+        unsafe fn decode_lte_ue_id<'a>(
+            reader: &mut BitReader<'a>,
+            _arena: &mut BumpArena<'a>,
+            dst: *mut u8,
+        ) -> Result<(), CodecError> {
+            let tag = decode_constrained_int(reader, 0, 2)? as u8;
+            let val = if tag == 0 {
+                let mmec = decode_bit_string_fixed_u64(reader, 8)? as u8;
+                let m_tmsi = decode_bit_string_fixed_u64(reader, 32)? as u32;
+                InitialUeIdentity {
+                    tag: 0,
+                    s_tmsi: STmsi { mmec, m_tmsi },
+                    random_value: 0,
+                }
+            } else {
+                let rand40 = decode_bit_string_fixed_u64(reader, 40)?;
+                InitialUeIdentity {
+                    tag: 1,
+                    s_tmsi: STmsi { mmec: 0, m_tmsi: 0 },
+                    random_value: rand40,
+                }
+            };
+            // SAFETY: Table engine validated `dst` for `InitialUeIdentity`.
+            unsafe { custom_write(dst, val) };
+            Ok(())
+        }
+
+        unsafe fn encode_lte_ue_id(
+            writer: &mut BitWriter<'_>,
+            _predictor: &mut OpenTypeLenPredictor,
+            src: *const u8,
+        ) -> Result<(), CodecError> {
+            // SAFETY: Table engine validated `src` points to an initialized `InitialUeIdentity`.
+            let val: &InitialUeIdentity = unsafe { custom_read_ref(src) };
+            encode_constrained_int(writer, 0, 2, val.tag as i64)?;
+            if val.tag == 0 {
+                encode_bit_string_fixed_u64(writer, 8, val.s_tmsi.mmec as u64)?;
+                encode_bit_string_fixed_u64(writer, 32, val.s_tmsi.m_tmsi as u64)
+            } else {
+                encode_bit_string_fixed_u64(writer, 40, val.random_value)
+            }
+        }
+
+        // Type table:
+        // 0: INTEGER (0..1) [choice index, 1 bit]
+        // 1: ENUMERATED (8 items, 3 bits)
+        // 2: BIT STRING (SIZE(1))
+        // 3: SEQUENCE (placeholder for structs)
+        let mut t_bit1 = UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ConstrainedBitField);
+        t_bit1.lb_or_aux = 0;
+        t_bit1.range_or_ub = 2;
+        t_bit1.bit_width = 1;
+
+        let mut t_est = UperTypeDesc::new_primitive(TypeKind::Enumerated, UperRegime::ConstrainedBitField);
+        t_est.payload_count = 8;
+        t_est.range_or_ub = 8;
+        t_est.bit_width = 3;
+
+        let mut t_spare = UperTypeDesc::new_primitive(TypeKind::BitString, UperRegime::FixedSize);
+        t_spare.lb_or_aux = 1;
+        t_spare.range_or_ub = 1;
+
+        let t_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+
+        let uper_types = [t_bit1, t_est, t_spare, t_seq];
+        let ir = IrTables {
+            uper_types: &uper_types,
+            ..IrTables::empty()
+        };
+
+        let custom_codecs = [CustomCodecEntry {
+            decode: decode_lte_ue_id,
+            encode: encode_lte_ue_id,
+            field_size: size_of::<InitialUeIdentity>() as u16,
+            field_align: align_of::<InitialUeIdentity>() as u16,
+        }];
+
+        let fields = [
+            // Struct 0: RrcConnectionRequestR8
+            FieldLayoutEntry::mandatory(
+                offset_of!(RrcConnectionRequestR8, ue_identity),
+                TypeId::INVALID,
+                FieldStorageKind::Custom,
+                align_of::<InitialUeIdentity>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RrcConnectionRequestR8, establishment_cause),
+                TypeId::new(1),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RrcConnectionRequestR8, spare),
+                TypeId::new(2),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            // Struct 1: LteUlCcchRrcConnReq (nested Struct 0!)
+            FieldLayoutEntry::mandatory(
+                offset_of!(LteUlCcchRrcConnReq, msg_choice),
+                TypeId::new(0),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(LteUlCcchRrcConnReq, c1_choice),
+                TypeId::new(0),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(LteUlCcchRrcConnReq, crit_ext_choice),
+                TypeId::new(0),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(LteUlCcchRrcConnReq, r8),
+                TypeId::new(3),
+                FieldStorageKind::NestedStruct,
+                align_of::<RrcConnectionRequestR8>(),
+                0,
+            ),
+        ];
+
+        let structs = [
+            StructLayout {
+                type_id: TypeId::new(3),
+                fields_start: 0,
+                root_field_count: 3,
+                preamble_bits: 0,
+                struct_size: size_of::<RrcConnectionRequestR8>() as u16,
+                struct_align: align_of::<RrcConnectionRequestR8>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+            StructLayout {
+                type_id: TypeId::new(3),
+                fields_start: 3,
+                root_field_count: 4,
+                preamble_bits: 0,
+                struct_size: size_of::<LteUlCcchRrcConnReq>() as u16,
+                struct_align: align_of::<LteUlCcchRrcConnReq>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+        ];
+
+        let schema = UperTableSchema {
+            ir,
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &custom_codecs,
+        };
+
+        let mut arena_buf = [0u8; 256];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut rt = BitReader::new(&WIRE);
+        // SAFETY: `schema.structs[1]` matches `LteUlCcchRrcConnReq`'s exact `#[repr(C)]` layout.
+        let decoded: LteUlCcchRrcConnReq =
+            unsafe { decode_struct(&mut rt, &mut arena, &schema, 1) }.unwrap();
+        assert_eq!(rt.remaining_bits(), 0);
+        assert_eq!(decoded.msg_choice, 0);
+        assert_eq!(decoded.c1_choice, 1);
+        assert_eq!(decoded.crit_ext_choice, 0);
+        assert_eq!(decoded.r8.ue_identity.tag, 0);
+        assert_eq!(decoded.r8.ue_identity.s_tmsi.mmec, 0x12);
+        assert_eq!(decoded.r8.ue_identity.s_tmsi.m_tmsi, 0xDEAD_BEEF);
+        assert_eq!(decoded.r8.establishment_cause, 3);
+        assert_eq!(decoded.r8.spare, 0);
+
+        let mut out_table = [0u8; 16];
+        let mut wt = BitWriter::new(&mut out_table);
+        let mut pred = OpenTypeLenPredictor::new();
+        // SAFETY: `schema.structs[1]` matches `LteUlCcchRrcConnReq`'s exact `#[repr(C)]` layout.
+        unsafe { encode_struct(&mut wt, &mut pred, &schema, 1, &decoded) }.unwrap();
+        assert_eq!(finish_uper_pdu(&mut wt).unwrap(), &WIRE);
+    }
+
+    #[test]
+    fn real_tshark_nr_rrc_setup_request_direct_and_table_engine() {
+        // Real tshark 4.2.2 verified NR RRC UL-CCCH-Message:
+        // Hex: 15 4a ac ce f1 08 (48 bits)
+        //   UL-CCCH-Message.message = c1 (0, 1b)
+        //   c1 = rrcSetupRequest (0, 2b -> 4 alternatives)
+        //   ue-Identity = randomValue (1, 1b) -> 39-bit value 181821405064 (0x2A55667888)
+        //   establishmentCause = mo-Data (4, 4b -> 16 items)
+        //   spare = 0 (1b)
+        const WIRE: [u8; 6] = [0x15, 0x4A, 0xAC, 0xCE, 0xF1, 0x08];
+        const EXPECTED_RAND39: u64 = 181_821_405_064; // 0x2A55667888
+
+        // --- A. Direct UPER Primitives ---
+        let mut r = BitReader::new(&WIRE);
+        let msg_choice = decode_constrained_int(&mut r, 0, 2).unwrap();
+        let c1_choice = decode_constrained_int(&mut r, 0, 4).unwrap();
+        let ue_id_choice = decode_constrained_int(&mut r, 0, 2).unwrap();
+        let rand39 = decode_bit_string_fixed_u64(&mut r, 39).unwrap();
+        let est_cause = decode_enumerated(&mut r, 16, false).unwrap();
+        let spare = decode_bit_string_fixed_u64(&mut r, 1).unwrap();
+        assert_eq!(r.remaining_bits(), 0);
+
+        assert_eq!(msg_choice, 0);
+        assert_eq!(c1_choice, 0);
+        assert_eq!(ue_id_choice, 1);
+        assert_eq!(rand39, EXPECTED_RAND39);
+        assert_eq!(est_cause, EnumIndex::Root(4)); // mo-Data
+        assert_eq!(spare, 0);
+
+        let mut out_direct = [0u8; 16];
+        let mut wd = BitWriter::new(&mut out_direct);
+        encode_constrained_int(&mut wd, 0, 2, msg_choice).unwrap();
+        encode_constrained_int(&mut wd, 0, 4, c1_choice).unwrap();
+        encode_constrained_int(&mut wd, 0, 2, ue_id_choice).unwrap();
+        encode_bit_string_fixed_u64(&mut wd, 39, rand39).unwrap();
+        encode_enumerated(&mut wd, 16, false, est_cause).unwrap();
+        encode_bit_string_fixed_u64(&mut wd, 1, spare).unwrap();
+        assert_eq!(finish_uper_pdu(&mut wd).unwrap(), &WIRE);
+
+        // --- B. Tier 0 `#[repr(C)]` `offset_of!` Table Engine ---
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct NrUlCcchRrcSetupReq {
+            msg_choice: u8,
+            c1_choice: u8,
+            ue_id_choice: u8,
+            ue_id_bits39: u64,
+            establishment_cause: u8,
+            spare: u8,
+        }
+
+        let mut t_ch2 = UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ConstrainedBitField);
+        t_ch2.range_or_ub = 2;
+        t_ch2.bit_width = 1;
+
+        let mut t_ch4 = UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ConstrainedBitField);
+        t_ch4.range_or_ub = 4;
+        t_ch4.bit_width = 2;
+
+        let mut t_bs39 = UperTypeDesc::new_primitive(TypeKind::BitString, UperRegime::FixedSize);
+        t_bs39.lb_or_aux = 39;
+        t_bs39.range_or_ub = 39;
+
+        let mut t_est16 = UperTypeDesc::new_primitive(TypeKind::Enumerated, UperRegime::ConstrainedBitField);
+        t_est16.payload_count = 16;
+        t_est16.range_or_ub = 16;
+        t_est16.bit_width = 4;
+
+        let mut t_bs1 = UperTypeDesc::new_primitive(TypeKind::BitString, UperRegime::FixedSize);
+        t_bs1.lb_or_aux = 1;
+        t_bs1.range_or_ub = 1;
+
+        let t_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+
+        let uper_types = [t_ch2, t_ch4, t_bs39, t_est16, t_bs1, t_seq];
+        let ir = IrTables {
+            uper_types: &uper_types,
+            ..IrTables::empty()
+        };
+
+        let fields = [
+            FieldLayoutEntry::mandatory(
+                offset_of!(NrUlCcchRrcSetupReq, msg_choice),
+                TypeId::new(0),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(NrUlCcchRrcSetupReq, c1_choice),
+                TypeId::new(1),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(NrUlCcchRrcSetupReq, ue_id_choice),
+                TypeId::new(0),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(NrUlCcchRrcSetupReq, ue_id_bits39),
+                TypeId::new(2),
+                FieldStorageKind::U64,
+                align_of::<u64>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(NrUlCcchRrcSetupReq, establishment_cause),
+                TypeId::new(3),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(NrUlCcchRrcSetupReq, spare),
+                TypeId::new(4),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+        ];
+
+        let structs = [StructLayout {
+            type_id: TypeId::new(5),
+            fields_start: 0,
+            root_field_count: 6,
+            preamble_bits: 0,
+            struct_size: size_of::<NrUlCcchRrcSetupReq>() as u16,
+            struct_align: align_of::<NrUlCcchRrcSetupReq>() as u8,
+            flags: StructLayoutFlags::NONE,
+        }];
+
+        let schema = UperTableSchema {
+            ir,
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &[],
+        };
+
+        let mut arena_buf = [0u8; 256];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut rt = BitReader::new(&WIRE);
+        // SAFETY: `schema.structs[0]` matches `NrUlCcchRrcSetupReq`'s exact `#[repr(C)]` layout.
+        let decoded: NrUlCcchRrcSetupReq =
+            unsafe { decode_struct(&mut rt, &mut arena, &schema, 0) }.unwrap();
+        assert_eq!(rt.remaining_bits(), 0);
+        assert_eq!(
+            decoded,
+            NrUlCcchRrcSetupReq {
+                msg_choice: 0,
+                c1_choice: 0,
+                ue_id_choice: 1,
+                ue_id_bits39: EXPECTED_RAND39,
+                establishment_cause: 4,
+                spare: 0,
+            }
+        );
+
+        let mut out_table = [0u8; 16];
+        let mut wt = BitWriter::new(&mut out_table);
+        let mut pred = OpenTypeLenPredictor::new();
+        // SAFETY: `schema.structs[0]` matches `NrUlCcchRrcSetupReq`'s exact `#[repr(C)]` layout.
+        unsafe { encode_struct(&mut wt, &mut pred, &schema, 0, &decoded) }.unwrap();
+        assert_eq!(finish_uper_pdu(&mut wt).unwrap(), &WIRE);
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Tier 0 Engine: `AsnOpt<T>`, Nested Structs, and Skipping Unknown
+    //    `[[ ... ]]` Extension Groups (`x691-uper.md` Example 1: `8E8326718080D000`)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn table_engine_asn_opt_nested_and_skip_unknown_extensions() {
+        // Worked Example 1 from `docs/spec-wiki/x691-uper.md`:
+        // RRCReconfigurationComplete with `[[ needForGapsInfoNR-r16, otherFlag-r16 ]]` extension group!
+        const WIRE: [u8; 8] = [0x8E, 0x83, 0x26, 0x71, 0x80, 0x80, 0xD0, 0x00];
+
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct NonCriticalExtRoot<'a> {
+            // SEQUENCE (SIZE(1..4)) OF INTEGER (0..3299) OPTIONAL
+            uplink_tx_dc_list: AsnOpt<&'a [u16]>,
+        }
+
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct ReconfigCompleteIes<'a> {
+            late_non_crit_ext: AsnOpt<&'a [u8]>,
+            non_crit_ext: AsnOpt<NonCriticalExtRoot<'a>>,
+        }
+
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct ReconfigComplete<'a> {
+            tx_id: u8,
+            crit_ext_choice: u8,
+            ies: ReconfigCompleteIes<'a>,
+        }
+
+        unsafe fn decode_u16_list<'a>(
+            reader: &mut BitReader<'a>,
+            arena: &mut BumpArena<'a>,
+            dst: *mut u8,
+        ) -> Result<(), CodecError> {
+            let count = decode_length_constrained(reader, 1, 4)?;
+            let slice = decode_batch_constrained_u16(reader, arena, count, 0, 3300)?;
+            // SAFETY: Table engine validated `dst` for `&'a [u16]`.
+            unsafe { custom_write(dst, slice) };
+            Ok(())
+        }
+
+        unsafe fn encode_u16_list(
+            writer: &mut BitWriter<'_>,
+            _predictor: &mut OpenTypeLenPredictor,
+            src: *const u8,
+        ) -> Result<(), CodecError> {
+            // SAFETY: Table engine validated `src` points to an initialized `&[u16]`.
+            let slice: &&[u16] = unsafe { custom_read_ref(src) };
+            encode_length_constrained(writer, 1, 4, slice.len())?;
+            encode_batch_constrained_u16(writer, slice, 0, 3300)
+        }
+
+        let mut t_tx = UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ConstrainedBitField);
+        t_tx.range_or_ub = 4;
+        t_tx.bit_width = 2;
+
+        let mut t_ch2 = UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ConstrainedBitField);
+        t_ch2.range_or_ub = 2;
+        t_ch2.bit_width = 1;
+
+        let t_octets = UperTypeDesc::new_primitive(TypeKind::OctetString, UperRegime::VariableUnconstrained);
+        let mut t_ext_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+        t_ext_seq.flags = TypeFlags::EXTENSIBLE;
+        let t_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+
+        let uper_types = [t_tx, t_ch2, t_octets, t_ext_seq, t_seq];
+        let ir = IrTables {
+            uper_types: &uper_types,
+            ..IrTables::empty()
+        };
+
+        let custom_codecs = [CustomCodecEntry {
+            decode: decode_u16_list,
+            encode: encode_u16_list,
+            field_size: size_of::<&[u16]>() as u16,
+            field_align: align_of::<&[u16]>() as u16,
+        }];
+
+        let fields = [
+            // Struct 0: NonCriticalExtRoot (extensible! skips the unknown `[[ ... ]]` group!)
+            FieldLayoutEntry::optional(
+                offset_of!(NonCriticalExtRoot<'_>, uplink_tx_dc_list),
+                AsnOpt::<&[u16]>::VALUE_OFFSET,
+                TypeId::INVALID,
+                FieldStorageKind::Custom,
+                align_of::<&[u16]>(),
+                0,
+            ),
+            // Struct 1: ReconfigCompleteIes
+            FieldLayoutEntry::optional(
+                offset_of!(ReconfigCompleteIes<'_>, late_non_crit_ext),
+                AsnOpt::<&[u8]>::VALUE_OFFSET,
+                TypeId::new(2),
+                FieldStorageKind::ByteSlice,
+                align_of::<&[u8]>(),
+                0,
+            ),
+            FieldLayoutEntry::optional(
+                offset_of!(ReconfigCompleteIes<'_>, non_crit_ext),
+                AsnOpt::<NonCriticalExtRoot<'_>>::VALUE_OFFSET,
+                TypeId::new(3),
+                FieldStorageKind::NestedStruct,
+                align_of::<NonCriticalExtRoot<'_>>(),
+                0,
+            ),
+            // Struct 2: ReconfigComplete
+            FieldLayoutEntry::mandatory(
+                offset_of!(ReconfigComplete<'_>, tx_id),
+                TypeId::new(0),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(ReconfigComplete<'_>, crit_ext_choice),
+                TypeId::new(1),
+                FieldStorageKind::U8,
+                align_of::<u8>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(ReconfigComplete<'_>, ies),
+                TypeId::new(4),
+                FieldStorageKind::NestedStruct,
+                align_of::<ReconfigCompleteIes<'_>>(),
+                1,
+            ),
+        ];
+
+        let structs = [
+            StructLayout {
+                type_id: TypeId::new(3),
+                fields_start: 0,
+                root_field_count: 1,
+                preamble_bits: 1,
+                struct_size: size_of::<NonCriticalExtRoot<'_>>() as u16,
+                struct_align: align_of::<NonCriticalExtRoot<'_>>() as u8,
+                flags: StructLayoutFlags::EXTENSIBLE,
+            },
+            StructLayout {
+                type_id: TypeId::new(4),
+                fields_start: 1,
+                root_field_count: 2,
+                preamble_bits: 2,
+                struct_size: size_of::<ReconfigCompleteIes<'_>>() as u16,
+                struct_align: align_of::<ReconfigCompleteIes<'_>>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+            StructLayout {
+                type_id: TypeId::new(4),
+                fields_start: 3,
+                root_field_count: 3,
+                preamble_bits: 0,
+                struct_size: size_of::<ReconfigComplete<'_>>() as u16,
+                struct_align: align_of::<ReconfigComplete<'_>>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+        ];
+
+        let schema = UperTableSchema {
+            ir,
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &custom_codecs,
+        };
+
+        let mut arena_buf = [0u8; 512];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(&WIRE);
+        // SAFETY: `schema.structs[2]` matches `ReconfigComplete<'_>`'s exact `#[repr(C)]` layout
+        // and arena/reader borrow lifetime.
+        let decoded: ReconfigComplete<'_> =
+            unsafe { decode_struct(&mut r, &mut arena, &schema, 2) }.unwrap();
+
+        // After skipping the unknown `[[ ... ]]` Open Type group, exactly 7 trailing PDU pad bits remain!
+        assert_eq!(r.remaining_bits(), 7);
+        assert_eq!(decoded.tx_id, 2);
+        assert_eq!(decoded.crit_ext_choice, 0);
+        assert!(decoded.ies.late_non_crit_ext.is_none());
+        let nce = decoded.ies.non_crit_ext.as_ref().unwrap();
+        assert_eq!(nce.uplink_tx_dc_list.as_ref().copied(), Some(&[100u16, 3299][..]));
+
+        // Re-encode root-only and verify clean round-trip!
+        let mut out_buf = [0u8; 32];
+        let mut w = BitWriter::new(&mut out_buf);
+        let mut pred = OpenTypeLenPredictor::new();
+        // SAFETY: `schema.structs[2]` matches `ReconfigComplete<'_>`'s exact `#[repr(C)]` layout.
+        unsafe { encode_struct(&mut w, &mut pred, &schema, 2, &decoded) }.unwrap();
+        let reencoded = finish_uper_pdu(&mut w).unwrap();
+
+        let mut arena_buf2 = [0u8; 512];
+        let mut arena2 = BumpArena::new(&mut arena_buf2);
+        let mut r2 = BitReader::new(reencoded);
+        // SAFETY: `schema.structs[2]` matches `ReconfigComplete<'_>`'s exact `#[repr(C)]` layout.
+        let rt: ReconfigComplete<'_> =
+            unsafe { decode_struct(&mut r2, &mut arena2, &schema, 2) }.unwrap();
+        assert_eq!(rt, decoded);
+    }
+
+    #[test]
+    fn table_engine_all_storage_kinds_and_layout_guards() {
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct RichColdSeq<'a> {
+            flag: bool,
+            plmn: [u8; 3],
+            wide_counter: u64,
+            cause: EnumIndex,
+            label: &'a str,
+            bits: BitSlice<'a>,
+            empty_null: (),
+            opt_utf8: AsnOpt<&'a str>,
+        }
+
+        let t_bool = UperTypeDesc::new_primitive(TypeKind::Boolean, UperRegime::None);
+
+        let mut t_plmn = UperTypeDesc::new_primitive(TypeKind::OctetString, UperRegime::FixedSize);
+        t_plmn.lb_or_aux = 3;
+        t_plmn.range_or_ub = 3;
+
+        let mut t_wide =
+            UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ConstrainedBitField);
+        t_wide.payload_start = 0; // WideRangeId(0)
+        t_wide.bit_width = 64;
+
+        let mut t_enum =
+            UperTypeDesc::new_primitive(TypeKind::Enumerated, UperRegime::ConstrainedBitField);
+        t_enum.payload_count = 3;
+        t_enum.flags = TypeFlags::EXTENSIBLE;
+
+        let mut t_vis =
+            UperTypeDesc::new_primitive(TypeKind::VisibleString, UperRegime::VariableConstrained);
+        t_vis.lb_or_aux = 1;
+        t_vis.range_or_ub = 16;
+
+        let mut t_bits =
+            UperTypeDesc::new_primitive(TypeKind::BitString, UperRegime::VariableConstrained);
+        t_bits.lb_or_aux = 1;
+        t_bits.range_or_ub = 32;
+
+        let t_null = UperTypeDesc::new_primitive(TypeKind::Null, UperRegime::None);
+        let t_utf8 =
+            UperTypeDesc::new_primitive(TypeKind::Utf8String, UperRegime::VariableUnconstrained);
+        let t_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+
+        let uper_types = [
+            t_bool, t_plmn, t_wide, t_enum, t_vis, t_bits, t_null, t_utf8, t_seq,
+        ];
+        let wide_ranges = [WideRangeEntry {
+            lb: 0,
+            ub: u64::MAX as i128,
+        }];
+        let ir = IrTables {
+            uper_types: &uper_types,
+            wide_ranges: &wide_ranges,
+            ..IrTables::empty()
+        };
+
+        let fields = [
+            FieldLayoutEntry::mandatory(
+                offset_of!(RichColdSeq<'_>, flag),
+                TypeId::new(0),
+                FieldStorageKind::Bool,
+                align_of::<bool>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RichColdSeq<'_>, plmn),
+                TypeId::new(1),
+                FieldStorageKind::InlineBytes,
+                1,
+                3,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RichColdSeq<'_>, wide_counter),
+                TypeId::new(2),
+                FieldStorageKind::U64,
+                align_of::<u64>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RichColdSeq<'_>, cause),
+                TypeId::new(3),
+                FieldStorageKind::EnumIndex,
+                align_of::<EnumIndex>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RichColdSeq<'_>, label),
+                TypeId::new(4),
+                FieldStorageKind::StrSlice,
+                align_of::<&str>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RichColdSeq<'_>, bits),
+                TypeId::new(5),
+                FieldStorageKind::BitSlice,
+                align_of::<BitSlice<'_>>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(RichColdSeq<'_>, empty_null),
+                TypeId::new(6),
+                FieldStorageKind::Null,
+                1,
+                0,
+            ),
+            FieldLayoutEntry::optional(
+                offset_of!(RichColdSeq<'_>, opt_utf8),
+                AsnOpt::<&str>::VALUE_OFFSET,
+                TypeId::new(7),
+                FieldStorageKind::StrSlice,
+                align_of::<&str>(),
+                0,
+            ),
+        ];
+
+        let structs = [StructLayout {
+            type_id: TypeId::new(8),
+            fields_start: 0,
+            root_field_count: 8,
+            preamble_bits: 1,
+            struct_size: size_of::<RichColdSeq<'_>>() as u16,
+            struct_align: align_of::<RichColdSeq<'_>>() as u8,
+            flags: StructLayoutFlags::NONE,
+        }];
+
+        let schema = UperTableSchema {
+            ir,
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &[],
+        };
+
+        let sample = RichColdSeq {
+            flag: true,
+            plmn: [0x00, 0xF1, 0x10],
+            wide_counter: u64::MAX - 7,
+            cause: EnumIndex::Extension(5),
+            label: "gNB-01",
+            bits: BitSlice::from_bytes(&[0b1011_0100], 6),
+            empty_null: (),
+            opt_utf8: AsnOpt::some("5G-SA"),
+        };
+
+        let mut wire = [0u8; 128];
+        let mut w = BitWriter::new(&mut wire);
+        let mut pred = OpenTypeLenPredictor::new();
+        // SAFETY: `schema.structs[0]` matches `RichColdSeq<'_>`'s exact `#[repr(C)]` layout.
+        unsafe { encode_struct(&mut w, &mut pred, &schema, 0, &sample) }.unwrap();
+        let encoded = finish_uper_pdu(&mut w).unwrap();
+
+        let mut arena_buf = [0u8; 512];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(encoded);
+        // SAFETY: `schema.structs[0]` matches `RichColdSeq<'_>`'s exact `#[repr(C)]` layout
+        // and arena/reader borrow lifetime.
+        let decoded: RichColdSeq<'_> =
+            unsafe { decode_struct(&mut r, &mut arena, &schema, 0) }.unwrap();
+        assert_eq!(decoded, sample);
+
+        // Wrong target type size/align MUST fail cleanly with InvalidLayout before touching memory.
+        let mut r_bad = BitReader::new(encoded);
+        // SAFETY: `size_of::<u64>() != schema.structs[0].struct_size`, so `decode_struct` returns
+        // `Err(CodecError::InvalidLayout)` immediately before any pointer write.
+        let res: Result<u64, CodecError> =
+            unsafe { decode_struct(&mut r_bad, &mut arena, &schema, 0) };
+        assert_eq!(res, Err(CodecError::InvalidLayout));
+    }
+
+    // -----------------------------------------------------------------------
+    // 9. Wave 4 Red-Team Regression Tests (CRITICAL-2, HIGH-1, MEDIUM-1, MEDIUM-2)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn critical2_table_engine_rejects_overlapping_asn_opt_value_rel_offset_zero() {
+        assert_eq!(MAX_NESTING_DEPTH, vasn_simd::MAX_NESTING_DEPTH);
+
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct BadOptSeq {
+            opt_val: AsnOpt<u8>,
+        }
+
+        let mut t_u8 =
+            UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ConstrainedBitField);
+        t_u8.lb_or_aux = 0;
+        t_u8.range_or_ub = 256;
+        t_u8.bit_width = 8;
+        let t_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+        let uper_types = [t_u8, t_seq];
+        let ir = IrTables {
+            uper_types: &uper_types,
+            ..IrTables::empty()
+        };
+
+        // Malformed optional field entry with `value_rel_offset == 0` (would overlap `present`).
+        let fields = [FieldLayoutEntry::optional(
+            offset_of!(BadOptSeq, opt_val),
+            0, // ILLEGAL: overlaps `AsnOpt::present`!
+            TypeId::new(0),
+            FieldStorageKind::U8,
+            align_of::<u8>(),
+            0,
+        )];
+        let structs = [StructLayout {
+            type_id: TypeId::new(1),
+            fields_start: 0,
+            root_field_count: 1,
+            preamble_bits: 1,
+            struct_size: size_of::<BadOptSeq>() as u16,
+            struct_align: align_of::<BadOptSeq>() as u8,
+            flags: StructLayoutFlags::NONE,
+        }];
+        let schema = UperTableSchema {
+            ir,
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &[],
+        };
+
+        let mut arena_buf = [0u8; 64];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(&[0x80, 0x2A]);
+        // SAFETY: `validate_field_offsets` rejects `value_rel_offset == 0` with `InvalidLayout`
+        // before any raw pointer write occurs.
+        let dec_res: Result<BadOptSeq, CodecError> =
+            unsafe { decode_struct(&mut r, &mut arena, &schema, 0) };
+        assert_eq!(dec_res, Err(CodecError::InvalidLayout));
+
+        let mut out = [0u8; 8];
+        let mut w = BitWriter::new(&mut out);
+        let mut pred = OpenTypeLenPredictor::new();
+        let sample = BadOptSeq {
+            opt_val: AsnOpt::some(42),
+        };
+        // SAFETY: `validate_field_offsets` rejects `value_rel_offset == 0` with `InvalidLayout`
+        // before any raw pointer read occurs.
+        let enc_res = unsafe { encode_struct(&mut w, &mut pred, &schema, 0, &sample) };
+        assert_eq!(enc_res, Err(CodecError::InvalidLayout));
+    }
+
+    #[test]
+    fn high1_table_engine_extensible_semi_constrained_unconstrained_and_wide_bounds() {
+        // Repro from Wave 4 Audit:
+        // SemiExtInt ::= SEQUENCE { flag BOOLEAN, v INTEGER (0..MAX, ...) }
+        // { flag: true, v: 42 } MUST encode to exact canonical UPER bytes `[0x80, 0x4A, 0x80]`!
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct SemiExtInt {
+            flag: bool,
+            v: i64,
+        }
+
+        let t_bool = UperTypeDesc::new_primitive(TypeKind::Boolean, UperRegime::None);
+        let mut t_semi_ext =
+            UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::SemiConstrained);
+        t_semi_ext.lb_or_aux = 0;
+        t_semi_ext.flags = TypeFlags::EXTENSIBLE;
+        let t_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+
+        let uper_types = [t_bool, t_semi_ext, t_seq];
+        let ir = IrTables {
+            uper_types: &uper_types,
+            ..IrTables::empty()
+        };
+        let fields = [
+            FieldLayoutEntry::mandatory(
+                offset_of!(SemiExtInt, flag),
+                TypeId::new(0),
+                FieldStorageKind::Bool,
+                align_of::<bool>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(SemiExtInt, v),
+                TypeId::new(1),
+                FieldStorageKind::I64,
+                align_of::<i64>(),
+                0,
+            ),
+        ];
+        let structs = [StructLayout {
+            type_id: TypeId::new(2),
+            fields_start: 0,
+            root_field_count: 2,
+            preamble_bits: 0,
+            struct_size: size_of::<SemiExtInt>() as u16,
+            struct_align: align_of::<SemiExtInt>() as u8,
+            flags: StructLayoutFlags::NONE,
+        }];
+        let schema = UperTableSchema {
+            ir,
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &[],
+        };
+
+        // Case 1: Root value `v = 42 >= 0` -> exact `[0x80, 0x4A, 0x80]`.
+        let root_sample = SemiExtInt { flag: true, v: 42 };
+        let mut buf = [0u8; 16];
+        let mut w = BitWriter::new(&mut buf);
+        let mut pred = OpenTypeLenPredictor::new();
+        // SAFETY: `schema.structs[0]` matches `SemiExtInt`'s exact `#[repr(C)]` layout.
+        unsafe { encode_struct(&mut w, &mut pred, &schema, 0, &root_sample) }.unwrap();
+        let wire = finish_uper_pdu(&mut w).unwrap();
+        assert_eq!(wire, &[0x80, 0x4A, 0x80]);
+
+        let mut arena_buf = [0u8; 64];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(wire);
+        // SAFETY: `schema.structs[0]` matches `SemiExtInt`'s exact `#[repr(C)]` layout.
+        let decoded: SemiExtInt = unsafe { decode_struct(&mut r, &mut arena, &schema, 0) }.unwrap();
+        assert_eq!(decoded, root_sample);
+
+        // Case 2: Extension value `v = -5 < 0` -> `flag=1, ext=1, len=0x01, val=0xFB` -> `[0xC0, 0x7E, 0xC0]`.
+        let ext_sample = SemiExtInt { flag: true, v: -5 };
+        let mut buf_ext = [0u8; 16];
+        let mut w_ext = BitWriter::new(&mut buf_ext);
+        // SAFETY: `schema.structs[0]` matches `SemiExtInt`'s exact `#[repr(C)]` layout.
+        unsafe { encode_struct(&mut w_ext, &mut pred, &schema, 0, &ext_sample) }.unwrap();
+        let wire_ext = finish_uper_pdu(&mut w_ext).unwrap();
+        assert_eq!(wire_ext, &[0xC0, 0x7E, 0xC0]);
+
+        let mut r_ext = BitReader::new(wire_ext);
+        // SAFETY: `schema.structs[0]` matches `SemiExtInt`'s exact `#[repr(C)]` layout.
+        let decoded_ext: SemiExtInt =
+            unsafe { decode_struct(&mut r_ext, &mut arena, &schema, 0) }.unwrap();
+        assert_eq!(decoded_ext, ext_sample);
+
+        // Case 3: Extensible Unconstrained + Wide `i128` ZeroBits & Wide `i128` SemiConstrained!
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct WideIntSeq {
+            ext_unconstrained: i128,
+            wide_zero_ext: i128,
+            wide_semi_ext: i128,
+        }
+
+        let wide_lb_zero: i128 = i128::from(i64::MAX) + 500;
+        let wide_lb_semi: i128 = i128::from(i64::MAX) + 1000;
+        let wide_ranges = [
+            WideRangeEntry {
+                lb: wide_lb_zero,
+                ub: wide_lb_zero,
+            },
+            WideRangeEntry {
+                lb: wide_lb_semi,
+                ub: i128::MAX,
+            },
+        ];
+
+        let mut t_uncon_ext =
+            UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::Unconstrained);
+        t_uncon_ext.flags = TypeFlags::EXTENSIBLE;
+
+        let mut t_zero_wide = UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::ZeroBits);
+        t_zero_wide.payload_start = 0;
+        t_zero_wide.flags = TypeFlags::EXTENSIBLE;
+
+        let mut t_semi_wide =
+            UperTypeDesc::new_primitive(TypeKind::Integer, UperRegime::SemiConstrained);
+        t_semi_wide.payload_start = 1;
+        t_semi_wide.flags = TypeFlags::EXTENSIBLE;
+
+        let uper_types_w = [t_uncon_ext, t_zero_wide, t_semi_wide, t_seq];
+        let ir_w = IrTables {
+            uper_types: &uper_types_w,
+            wide_ranges: &wide_ranges,
+            ..IrTables::empty()
+        };
+        let fields_w = [
+            FieldLayoutEntry::mandatory(
+                offset_of!(WideIntSeq, ext_unconstrained),
+                TypeId::new(0),
+                FieldStorageKind::I128,
+                align_of::<i128>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(WideIntSeq, wide_zero_ext),
+                TypeId::new(1),
+                FieldStorageKind::I128,
+                align_of::<i128>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(WideIntSeq, wide_semi_ext),
+                TypeId::new(2),
+                FieldStorageKind::I128,
+                align_of::<i128>(),
+                0,
+            ),
+        ];
+        let structs_w = [StructLayout {
+            type_id: TypeId::new(3),
+            fields_start: 0,
+            root_field_count: 3,
+            preamble_bits: 0,
+            struct_size: size_of::<WideIntSeq>() as u16,
+            struct_align: align_of::<WideIntSeq>() as u8,
+            flags: StructLayoutFlags::NONE,
+        }];
+        let schema_w = UperTableSchema {
+            ir: ir_w,
+            structs: &structs_w,
+            fields: &fields_w,
+            custom_codecs: &[],
+        };
+
+        for sample_w in [
+            WideIntSeq {
+                ext_unconstrained: i128::from(i64::MIN) - 9999,
+                wide_zero_ext: wide_lb_zero,        // root hit (0 value bits!)
+                wide_semi_ext: wide_lb_semi + 7777, // root hit (semi-constrained i128)
+            },
+            WideIntSeq {
+                ext_unconstrained: i128::from(i64::MAX) + 123_456,
+                wide_zero_ext: wide_lb_zero + 1, // ext hit (unconstrained i128)
+                wide_semi_ext: wide_lb_semi - 1, // ext hit (unconstrained i128)
+            },
+        ] {
+            let mut b = [0u8; 64];
+            let mut bw = BitWriter::new(&mut b);
+            // SAFETY: `schema_w.structs[0]` matches `WideIntSeq`'s exact `#[repr(C)]` layout.
+            unsafe { encode_struct(&mut bw, &mut pred, &schema_w, 0, &sample_w) }.unwrap();
+            let enc = finish_uper_pdu(&mut bw).unwrap();
+            let mut arena_w_buf = [0u8; 64];
+            let mut arena_w = BumpArena::new(&mut arena_w_buf);
+            let mut br = BitReader::new(enc);
+            // SAFETY: `schema_w.structs[0]` matches `WideIntSeq`'s exact `#[repr(C)]` layout.
+            let dec: WideIntSeq =
+                unsafe { decode_struct(&mut br, &mut arena_w, &schema_w, 0) }.unwrap();
+            assert_eq!(dec, sample_w);
+        }
+    }
+
+    #[test]
+    fn medium1_decode_open_type_slice_rejects_illegal_zero_byte_open_type() {
+        let mut arena_buf = [0u8; 64];
+        let mut arena = BumpArena::new(&mut arena_buf);
+
+        // Octet-aligned illegal 0-byte Open Type (`0x00` length determinant) MUST fail!
+        let mut r_aligned = BitReader::new(&[0x00]);
+        assert_eq!(
+            decode_open_type_slice(&mut r_aligned, &mut arena),
+            Err(CodecError::InvalidConstraint)
+        );
+
+        // Unaligned illegal 0-byte Open Type (3 prefix bits + 8-bit `0x00`) MUST also fail!
+        let mut r_unaligned = BitReader::new(&[0b1010_0000, 0b0000_0000]);
+        assert_eq!(r_unaligned.read_bits(3).unwrap(), 0b101);
+        assert_eq!(
+            decode_open_type_slice(&mut r_unaligned, &mut arena),
+            Err(CodecError::InvalidConstraint)
+        );
+    }
+
+    #[test]
+    fn medium2_wide_i128_semi_constrained_and_unconstrained_int_roundtrip() {
+        let semi_cases: &[(i128, i128)] = &[
+            (0, 0),
+            (0, u64::MAX as i128),
+            (0, i128::from(u64::MAX) + 1),
+            (0, i128::MAX),
+            (i128::from(i64::MAX) + 1000, i128::from(i64::MAX) + 1000),
+            (i128::from(i64::MAX) + 1000, i128::from(i64::MAX) + 999_999),
+            (i128::from(i64::MIN) - 1000, i128::from(i64::MAX) + 1000),
+            (i128::MIN, i128::MAX),
+        ];
+
+        let uncon_cases: &[i128] = &[
+            i128::MIN,
+            i128::from(i64::MIN) - 1000,
+            i128::from(i64::MIN) - 1,
+            i128::from(i64::MIN),
+            -32_769,
+            -129,
+            -128,
+            -1,
+            0,
+            1,
+            127,
+            128,
+            32_768,
+            i128::from(i64::MAX),
+            i128::from(i64::MAX) + 1,
+            i128::from(i64::MAX) + 1000,
+            u64::MAX as i128,
+            i128::MAX,
+        ];
+
+        let mut buf = [0u8; 1024];
+        let mut w = BitWriter::new(&mut buf);
+
+        // Start off-byte boundary (5 bits) to ensure 100% unaligned UPER encoding.
+        w.write_bits(0b11010, 5).unwrap();
+        for &(lb, val) in semi_cases {
+            encode_semi_constrained_int_i128(&mut w, lb, val).unwrap();
+        }
+        for &val in uncon_cases {
+            encode_unconstrained_int_i128(&mut w, val).unwrap();
+        }
+        let encoded = finish_uper_pdu(&mut w).unwrap();
+
+        let mut r = BitReader::new(encoded);
+        assert_eq!(r.read_bits(5).unwrap(), 0b11010);
+        for &(lb, val) in semi_cases {
+            assert_eq!(
+                decode_semi_constrained_int_i128(&mut r, lb).unwrap(),
+                val,
+                "semi_i128 mismatch for lb={lb}, val={val}"
+            );
+        }
+        for &val in uncon_cases {
+            assert_eq!(
+                decode_unconstrained_int_i128(&mut r).unwrap(),
+                val,
+                "uncon_i128 mismatch for val={val}"
+            );
+        }
+
+        // Verify value < lb is rejected on encode_semi_constrained_int_i128.
+        let mut err_buf = [0u8; 32];
+        let mut we = BitWriter::new(&mut err_buf);
+        assert_eq!(
+            encode_semi_constrained_int_i128(&mut we, 100, 99),
+            Err(CodecError::InvalidConstraint)
+        );
     }
 }

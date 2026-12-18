@@ -1,12 +1,23 @@
-//! `vasn-simd`: Zero-dependency `#![no_std]` compile-time SIMD dispatch and vector operators.
+//! `vasn-simd`: Zero-dependency `#![no_std]` compile-time SIMD dispatch, runtime primitives,
+//! 64-bit sliding bitstream kernel, and domain-specific ASN.1/telecom vector operators.
 //!
 //! Dispatches statically at compile time via `#[cfg(all(target_arch, target_feature))]`
 //! following `AGENTS.md §4.2`:
 //! - `aarch64`: `"sve"` -> `"neon"` -> `"swar"`
-//! - `x86_64`: `"avx512"` -> `"avx2"` -> `"sse42"` -> `"swar"`
+//! - `x86_64`: `"avx512"` (`avx512f + avx512bw + avx512vl`) -> `"avx2"` -> `"sse42"` -> `"swar"`
 //! - Other targets: `"swar"`
 
 #![no_std]
+
+#[cfg(test)]
+extern crate alloc;
+
+pub mod bitstream;
+pub mod ops;
+pub mod rt;
+
+pub use bitstream::{BitReader, BitWriter, MAX_NESTING_DEPTH, PaddedSlice};
+pub use rt::{AsnOpt, BitSlice, BumpArena, CodecError, FixedVec, OpenTypeLenPredictor};
 
 /// Compile-time selected SIMD/SWAR backend identifier.
 pub const ACTIVE_BACKEND: &str = {
@@ -22,13 +33,22 @@ pub const ACTIVE_BACKEND: &str = {
     {
         "neon"
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vl"
+    ))]
     {
         "avx512"
     }
     #[cfg(all(
         target_arch = "x86_64",
-        not(target_feature = "avx512f"),
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl"
+        )),
         target_feature = "avx2"
     ))]
     {
@@ -36,7 +56,11 @@ pub const ACTIVE_BACKEND: &str = {
     }
     #[cfg(all(
         target_arch = "x86_64",
-        not(target_feature = "avx512f"),
+        not(all(
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl"
+        )),
         not(target_feature = "avx2"),
         target_feature = "sse4.2"
     ))]
@@ -46,7 +70,12 @@ pub const ACTIVE_BACKEND: &str = {
     #[cfg(not(any(
         all(target_arch = "aarch64", target_feature = "sve"),
         all(target_arch = "aarch64", target_feature = "neon"),
-        all(target_arch = "x86_64", target_feature = "avx512f"),
+        all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl"
+        ),
         all(target_arch = "x86_64", target_feature = "avx2"),
         all(target_arch = "x86_64", target_feature = "sse4.2"),
     )))]
@@ -63,7 +92,41 @@ pub const fn active_backend() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{ACTIVE_BACKEND, active_backend};
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    /// Deterministic PRNG (xorshift64*) for zero-dependency property/fuzz tests.
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn next_u8(&mut self) -> u8 {
+            (self.next_u64() >> 56) as u8
+        }
+        fn next_u16(&mut self) -> u16 {
+            (self.next_u64() >> 48) as u16
+        }
+        fn fill_bytes(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                *b = self.next_u8();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Backend identification tests
+    // -----------------------------------------------------------------------
 
     #[test]
     fn active_backend_matches_compile_time_target_features() {
@@ -79,19 +142,32 @@ mod tests {
         ))]
         assert_eq!(ACTIVE_BACKEND, "neon");
 
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vl"
+        ))]
         assert_eq!(ACTIVE_BACKEND, "avx512");
 
         #[cfg(all(
             target_arch = "x86_64",
-            not(target_feature = "avx512f"),
+            not(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl"
+            )),
             target_feature = "avx2"
         ))]
         assert_eq!(ACTIVE_BACKEND, "avx2");
 
         #[cfg(all(
             target_arch = "x86_64",
-            not(target_feature = "avx512f"),
+            not(all(
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl"
+            )),
             not(target_feature = "avx2"),
             target_feature = "sse4.2"
         ))]
@@ -100,7 +176,12 @@ mod tests {
         #[cfg(not(any(
             all(target_arch = "aarch64", target_feature = "sve"),
             all(target_arch = "aarch64", target_feature = "neon"),
-            all(target_arch = "x86_64", target_feature = "avx512f"),
+            all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "avx512vl"
+            ),
             all(target_arch = "x86_64", target_feature = "avx2"),
             all(target_arch = "x86_64", target_feature = "sse4.2"),
         )))]
@@ -115,22 +196,633 @@ mod tests {
         ));
     }
 
-    #[cfg(all(
-        target_arch = "aarch64",
-        not(target_feature = "sve"),
-        target_feature = "neon"
-    ))]
+    // -----------------------------------------------------------------------
+    // Runtime primitives (`rt.rs`) tests
+    // -----------------------------------------------------------------------
+
     #[test]
-    fn aarch64_reports_neon_backend() {
-        assert_eq!(ACTIVE_BACKEND, "neon");
+    fn bump_arena_alloc_and_rollback() {
+        let mut backing = [0u8; 256];
+        let mut arena = BumpArena::new(&mut backing);
+        assert_eq!(arena.used(), 0);
+        assert_eq!(arena.remaining(), 256);
+
+        let b = arena.alloc_bytes(5, 1).unwrap();
+        assert_eq!(b, &[0, 0, 0, 0, 0]);
+        b.copy_from_slice(b"hello");
+
+        let one = arena.alloc_one(0x1234_5678u32).unwrap();
+        assert_eq!(*one, 0x1234_5678);
+        assert_eq!((one as *const u32 as usize) % 4, 0);
+
+        let copied = arena.alloc_slice_copy(&[10u16, 20, 30, 40]).unwrap();
+        assert_eq!(copied, &[10, 20, 30, 40]);
+
+        // Verify previous allocations remain intact after subsequent bumps.
+        assert_eq!(b, b"hello");
+        assert_eq!(*one, 0x1234_5678);
+
+        // Verify `alloc_slice_with` drops partially initialized items and rolls back on error.
+        let drops = Cell::new(0usize);
+        struct DropTrack<'d>(&'d Cell<usize>);
+        impl Drop for DropTrack<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let used_before = arena.used();
+        let err = arena.alloc_slice_with(5, |i| {
+            if i == 3 {
+                Err(CodecError::InvalidConstraint)
+            } else {
+                Ok(DropTrack(&drops))
+            }
+        });
+        assert!(matches!(err, Err(CodecError::InvalidConstraint)));
+        assert_eq!(drops.get(), 3);
+        assert_eq!(arena.used(), used_before);
+
+        // Verify raw alloc & OOM & invalid alignment.
+        assert_eq!(arena.alloc_raw(8, 3), Err(CodecError::InvalidLayout));
+        assert_eq!(arena.alloc_raw(1024, 8), Err(CodecError::ArenaOom));
+        let raw = arena.alloc_raw(16, 16).unwrap();
+        assert_eq!((raw as usize) % 16, 0);
+
+        // SAFETY: All references derived from `arena` (`b`, `one`, `copied`, `raw`) are no longer
+        // accessed after this point.
+        unsafe { arena.reset() };
+        assert_eq!(arena.used(), 0);
+        assert_eq!(arena.remaining(), 256);
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn x86_64_reports_valid_x86_or_swar_backend() {
-        assert!(matches!(
-            ACTIVE_BACKEND,
-            "avx512" | "avx2" | "sse42" | "swar"
-        ));
+    fn fixed_vec_lifecycle_and_drop() {
+        let drops = Cell::new(0usize);
+        #[derive(Debug)]
+        struct Guard<'d>(u32, &'d Cell<usize>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+            }
+        }
+
+        {
+            let mut fv: FixedVec<Guard<'_>, 3> = FixedVec::new();
+            assert!(fv.is_empty());
+            assert_eq!(fv.capacity(), 3);
+            fv.push(Guard(1, &drops)).unwrap();
+            fv.push(Guard(2, &drops)).unwrap();
+            fv.push(Guard(3, &drops)).unwrap();
+            assert_eq!(fv.len(), 3);
+            assert!(matches!(
+                fv.push(Guard(4, &drops)),
+                Err(CodecError::CapacityExceeded)
+            ));
+            // The rejected Guard(4) was dropped immediately.
+            assert_eq!(drops.get(), 1);
+            assert_eq!(fv.as_slice().iter().map(|g| g.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+            fv.clear();
+            assert_eq!(drops.get(), 4);
+            assert!(fv.is_empty());
+            fv.push(Guard(9, &drops)).unwrap();
+        }
+        assert_eq!(drops.get(), 5);
+
+        let mut a: FixedVec<u16, 4> = FixedVec::new();
+        a.push(7).unwrap();
+        a.push(8).unwrap();
+        let b = a.clone();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn asn_opt_repr_c_and_drop() {
+        let drops = Cell::new(0usize);
+        #[derive(Debug)]
+        struct D<'d>(u32, &'d Cell<usize>);
+        impl Drop for D<'_> {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+            }
+        }
+
+        assert_eq!(AsnOpt::<u32>::PRESENT_OFFSET, 0);
+        const { assert!(AsnOpt::<u32>::VALUE_OFFSET >= 4) };
+
+        let mut opt: AsnOpt<D<'_>> = AsnOpt::none();
+        assert!(opt.is_none());
+        opt.set(D(10, &drops));
+        assert!(opt.is_some());
+        assert_eq!(opt.as_ref().unwrap().0, 10);
+        opt.set(D(20, &drops));
+        assert_eq!(drops.get(), 1);
+        let moved = opt.into_option().unwrap();
+        assert_eq!(moved.0, 20);
+        assert_eq!(drops.get(), 1);
+        drop(moved);
+        assert_eq!(drops.get(), 2);
+
+        let c: AsnOpt<u32> = Some(42).into();
+        assert_eq!(c.get(), Some(42));
+        let c2 = c.clone();
+        assert_eq!(c, c2);
+    }
+
+    #[test]
+    fn bit_slice_and_predictor() {
+        let bs = BitSlice::from_bytes(&[0b1010_0100], 6);
+        assert_eq!(bs.byte_len(), 1);
+        assert!(bs.get_bit(0));
+        assert!(!bs.get_bit(1));
+        assert!(bs.get_bit(2));
+        assert!(!bs.get_bit(3));
+        assert!(!bs.get_bit(4));
+        assert!(bs.get_bit(5));
+        assert!(!bs.get_bit(6)); // out of logical bit_len
+
+        let mut pred = OpenTypeLenPredictor::new();
+        assert_eq!(core::mem::size_of::<OpenTypeLenPredictor>(), 128);
+        assert!(!pred.predict_two_byte(42));
+        pred.record(42, 128);
+        assert!(pred.predict_two_byte(42));
+        assert!(pred.predict_two_byte(42 + 1024)); // 10-bit wrap
+        assert!(!pred.predict_two_byte(43));
+        pred.record(42, 127);
+        assert!(!pred.predict_two_byte(42));
+        pred.record(999, 5000);
+        assert!(pred.predict_two_byte(999));
+        pred.reset();
+        assert!(!pred.predict_two_byte(999));
+    }
+
+    #[test]
+    fn forged_bit_slice_cannot_cause_oob_or_panic() {
+        let forged_empty = BitSlice {
+            bytes: &[],
+            bit_len: 64,
+        };
+        assert_eq!(forged_empty.byte_len(), 0);
+        assert!(!forged_empty.get_bit(0));
+        assert!(!forged_empty.get_bit(63));
+        let mut r_empty = BitReader::from_bit_slice(forged_empty);
+        assert_eq!(r_empty.remaining_bits(), 0);
+        assert_eq!(r_empty.read_bits(64), Err(CodecError::UnexpectedEof));
+        assert_eq!(r_empty.read_bit(), Err(CodecError::UnexpectedEof));
+
+        let forged_short = BitSlice {
+            bytes: &[0xAA],
+            bit_len: 64,
+        };
+        assert_eq!(forged_short.byte_len(), 1);
+        assert!(forged_short.get_bit(0));
+        assert!(!forged_short.get_bit(1));
+        assert!(!forged_short.get_bit(8));
+        assert!(!forged_short.get_bit(63));
+        let mut r_short = BitReader::from_bit_slice(forged_short);
+        assert_eq!(r_short.remaining_bits(), 8);
+        assert_eq!(r_short.read_bits(64), Err(CodecError::UnexpectedEof));
+        assert_eq!(r_short.read_bits(8), Ok(0xAA));
+        assert_eq!(r_short.read_bit(), Err(CodecError::UnexpectedEof));
+    }
+
+    #[test]
+    fn bit_reader_nesting_depth_guard() {
+        let mut r = BitReader::new(&[0u8; 4]);
+        assert_eq!(r.depth(), 0);
+        for expected in 1..=MAX_NESTING_DEPTH {
+            assert_eq!(r.enter_depth(), Ok(()));
+            assert_eq!(r.depth(), expected);
+        }
+        assert_eq!(r.enter_depth(), Err(CodecError::DepthExceeded));
+        assert_eq!(r.depth(), MAX_NESTING_DEPTH);
+
+        r.exit_depth();
+        assert_eq!(r.depth(), MAX_NESTING_DEPTH - 1);
+        assert_eq!(r.enter_depth(), Ok(()));
+        assert_eq!(r.depth(), MAX_NESTING_DEPTH);
+
+        for _ in 0..(MAX_NESTING_DEPTH + 4) {
+            r.exit_depth();
+        }
+        assert_eq!(r.depth(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // BitReader / BitWriter / PaddedSlice / OpenType tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bitstream_roundtrip_all_widths_padded_and_unpadded() {
+        let mut rng = Rng::new(0xCAFE_BABE_1234_5678);
+        let mut ops_log: Vec<(u32, u64)> = Vec::new();
+        let mut out = [0u8; 4096];
+        let mut w = BitWriter::new(&mut out);
+
+        for _ in 0..200 {
+            let width = (rng.next_u64() % 65) as u32;
+            let mask = if width == 64 {
+                u64::MAX
+            } else if width == 0 {
+                0
+            } else {
+                (1u64 << width) - 1
+            };
+            let val = rng.next_u64() & mask;
+            w.write_bits(val, width).unwrap();
+            ops_log.push((width, val));
+        }
+
+        let wide128: u128 = ((rng.next_u64() as u128) << 64) | (rng.next_u64() as u128);
+        w.write_bits_u128(wide128 & ((1u128 << 100) - 1), 100)
+            .unwrap();
+        w.write_unaligned_bytes(b"UnalignedPayload!").unwrap();
+        w.align_to_octet_zero().unwrap();
+        w.write_aligned_bytes(b"AlignedSlice").unwrap();
+
+        let (encoded, total_bits) = w.finish_bit_len().unwrap();
+
+        // Test unpadded BitReader.
+        let mut r_unpadded = BitReader::from_bit_slice(BitSlice::from_bytes(encoded, total_bits as u32));
+        // Test PaddedSlice BitReader.
+        let mut padded_vec = encoded.to_vec();
+        padded_vec.extend_from_slice(&[0xFF; 8]);
+        let padded = PaddedSlice::from_padded(&padded_vec, encoded.len()).unwrap();
+        let mut r_padded = BitReader::from_padded(padded);
+
+        for &(width, expected) in &ops_log {
+            if width > 0 {
+                assert_eq!(r_unpadded.peek_bits(width).unwrap(), expected);
+                assert_eq!(r_padded.peek_bits(width).unwrap(), expected);
+            }
+            assert_eq!(r_unpadded.read_bits(width).unwrap(), expected);
+            assert_eq!(r_padded.read_bits(width).unwrap(), expected);
+        }
+
+        let exp128 = wide128 & ((1u128 << 100) - 1);
+        assert_eq!(r_unpadded.read_bits_u128(100).unwrap(), exp128);
+        assert_eq!(r_padded.read_bits_u128(100).unwrap(), exp128);
+
+        let mut dst1 = [0u8; 17];
+        let mut dst2 = [0u8; 17];
+        r_unpadded.read_unaligned_bytes(&mut dst1).unwrap();
+        r_padded.read_unaligned_bytes(&mut dst2).unwrap();
+        assert_eq!(&dst1, b"UnalignedPayload!");
+        assert_eq!(&dst2, b"UnalignedPayload!");
+
+        r_unpadded.align_to_octet().unwrap();
+        r_padded.align_to_octet().unwrap();
+        assert_eq!(r_unpadded.read_aligned_bytes(12).unwrap(), b"AlignedSlice");
+        assert_eq!(r_padded.read_aligned_bytes(12).unwrap(), b"AlignedSlice");
+        assert_eq!(r_unpadded.remaining_bits(), 0);
+        assert_eq!(r_padded.remaining_bits(), 0);
+    }
+
+    #[test]
+    fn open_type_predicted_aper_and_uper_all_tiers() {
+        let mut pred = OpenTypeLenPredictor::new();
+        let mut buf = vec![0u8; 200_000];
+
+        // 1. APER: 0-bit (X.691 §11.1.4 -> 1B len=1 + 0x00), short (<128), medium (128..=16383),
+        //    mispredict recovery, and fragmented (>=16384 and >=65536).
+        for &(id, payload_len, is_aligned, lead_bits) in &[
+            (1u32, 0usize, true, 3u32),
+            (2, 5, true, 5),
+            (2, 5, true, 1),       // 1B hit
+            (3, 200, true, 2),     // 1B->2B mispredict
+            (3, 200, true, 7),     // 2B hit!
+            (3, 12, true, 4),      // 2B->1B mispredict
+            (4, 16384, true, 3),   // exact 16K + 0x00 terminator
+            (5, 16520, true, 0),   // 16K + 136 (2-byte tail len)
+            (6, 70000, true, 6),   // 64K + 4464
+            (10, 0, false, 3),     // UPER unaligned 0-bit
+            (11, 19, false, 5),    // UPER unaligned <128
+            (12, 300, false, 7),   // UPER unaligned 128..16383 (mispredict)
+            (12, 300, false, 1),   // UPER unaligned 128..16383 (hit)
+            (12, 9, false, 6),     // UPER unaligned 2B->1B mispredict
+            (13, 16384, false, 3), // UPER unaligned exact 16K
+            (14, 70000, false, 5), // UPER unaligned 64K + 4464
+        ] {
+            let mut w = BitWriter::new(&mut buf);
+            let lead_val = (1u64 << lead_bits) - 1;
+            w.write_bits(lead_val, lead_bits).unwrap();
+
+            w.encode_open_type_predicted(id, &mut pred, is_aligned, |sub| {
+                for i in 0..payload_len {
+                    sub.write_bits(((i * 37 + 11) & 0xFF) as u64, 8)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            // Trailing sentinel bits to verify writer state after open type.
+            w.write_bits(0b10101, 5).unwrap();
+
+            let (encoded, total_bits) = w.finish_bit_len().unwrap();
+            let mut r = BitReader::from_bit_slice(BitSlice::from_bytes(encoded, total_bits as u32));
+            assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+            if is_aligned {
+                r.align_to_octet().unwrap();
+            }
+
+            // Decode X.691 unconstrained length determinant & reassemble fragments.
+            let mut reassembled = Vec::new();
+            loop {
+                let first = r.read_bits(8).unwrap() as u8;
+                if (first & 0x80) == 0 {
+                    let n = first as usize;
+                    let mut tmp = vec![0u8; n];
+                    r.read_unaligned_bytes(&mut tmp).unwrap();
+                    reassembled.extend_from_slice(&tmp);
+                    break;
+                } else if (first & 0xC0) == 0x80 {
+                    let second = r.read_bits(8).unwrap() as u8;
+                    let n = (((first & 0x3F) as usize) << 8) | (second as usize);
+                    let mut tmp = vec![0u8; n];
+                    r.read_unaligned_bytes(&mut tmp).unwrap();
+                    reassembled.extend_from_slice(&tmp);
+                    break;
+                } else {
+                    let m = (first & 0x3F) as usize;
+                    assert!((1..=4).contains(&m));
+                    let chunk = m * 16384;
+                    let mut tmp = vec![0u8; chunk];
+                    r.read_unaligned_bytes(&mut tmp).unwrap();
+                    reassembled.extend_from_slice(&tmp);
+                }
+            }
+
+            if payload_len == 0 {
+                assert_eq!(reassembled, vec![0x00]);
+            } else {
+                assert_eq!(reassembled.len(), payload_len);
+                for (i, &byte) in reassembled.iter().enumerate() {
+                    assert_eq!(byte, ((i * 37 + 11) & 0xFF) as u8);
+                }
+            }
+            assert_eq!(r.read_bits(5).unwrap(), 0b10101);
+            assert_eq!(r.remaining_bits(), 0);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Property/Fuzz 100% Bit-Exact ISA Parity vs `swar::*` (lengths 0..=257,
+    // all bit offsets 0..=7)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parity_bit_window() {
+        let mut rng = Rng::new(0x1111_2222_3333_4444);
+        for _ in 0..256 {
+            let win = rng.next_u64();
+            let mask = rng.next_u64();
+            assert_eq!(
+                ops::bit_window::extract_mask_u64(win, mask),
+                ops::bit_window::swar::extract_mask_u64(win, mask)
+            );
+            assert_eq!(
+                ops::bit_window::deposit_mask_u64(win, mask),
+                ops::bit_window::swar::deposit_mask_u64(win, mask)
+            );
+            for off in 0..64 {
+                let w = (rng.next_u64() % (64 - off as u64) + 1) as u32;
+                let v = ops::bit_window::extract_field(win, off, w);
+                let packed = ops::bit_window::pack_field(0, v, off, w);
+                assert_eq!(ops::bit_window::extract_field(packed, off, w), v);
+            }
+        }
+    }
+
+    #[test]
+    fn parity_bit_copy_lengths_0_to_257_all_offsets() {
+        let mut rng = Rng::new(0xAAAA_BBBB_CCCC_DDDD);
+        let mut src = [0u8; 300];
+        rng.fill_bytes(&mut src);
+
+        for byte_len in 0..=257usize {
+            let extra_bits = byte_len & 7;
+            let bit_len = if byte_len == 0 { 0 } else { byte_len * 8 - extra_bits };
+            for src_off in 0..8usize {
+                for dst_off in 0..8usize {
+                    let mut dst_simd = [0xA5u8; 300];
+                    let mut dst_swar = [0xA5u8; 300];
+                    ops::bit_copy::copy_bits_unaligned(&src, src_off, &mut dst_simd, dst_off, bit_len);
+                    ops::bit_copy::swar::copy_bits_unaligned(
+                        &src,
+                        src_off,
+                        &mut dst_swar,
+                        dst_off,
+                        bit_len,
+                    );
+                    assert_eq!(
+                        dst_simd, dst_swar,
+                        "bit_copy mismatch: bit_len={bit_len}, src_off={src_off}, dst_off={dst_off}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parity_batch_int_lengths_0_to_257_all_widths_and_offsets() {
+        let mut rng = Rng::new(0x5555_6666_7777_8888);
+        let mut src = [0u8; 600];
+        rng.fill_bytes(&mut src);
+
+        // Full length sweep 0..=257 for hot vectorized widths (4, 8, 12, 16) at offset 0,
+        // plus representative sweep across all widths 1..=16 and offsets 0..=7.
+        for k in [4u32, 8, 12, 16] {
+            for len in 0..=257usize {
+                let mut out_simd = vec![0u16; len];
+                let mut out_swar = vec![0u16; len];
+                ops::batch_int::unpack_kbit_u16(&src, 0, k, &mut out_simd).unwrap();
+                ops::batch_int::swar::unpack_kbit_u16(&src, 0, k, &mut out_swar).unwrap();
+                assert_eq!(out_simd, out_swar, "unpack mismatch k={k} len={len}");
+
+                let mut dst_simd = [0x5Au8; 600];
+                let mut dst_swar = [0x5Au8; 600];
+                ops::batch_int::pack_kbit_u16(&out_simd, k, &mut dst_simd, 0).unwrap();
+                ops::batch_int::swar::pack_kbit_u16(&out_swar, k, &mut dst_swar, 0).unwrap();
+                assert_eq!(dst_simd, dst_swar, "pack mismatch k={k} len={len}");
+
+                // Round-trip unpack from packed buffer.
+                let mut rt = vec![0u16; len];
+                ops::batch_int::unpack_kbit_u16(&dst_simd, 0, k, &mut rt).unwrap();
+                assert_eq!(rt, out_simd, "roundtrip mismatch k={k} len={len}");
+            }
+        }
+
+        // All widths 1..=16 × all bit offsets 0..=7 × varied lengths including 0..=67 & 257.
+        for k in 1..=16u32 {
+            for start_bit in 0..8usize {
+                for &len in &[0usize, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 257] {
+                    let mut out_simd = vec![0u16; len];
+                    let mut out_swar = vec![0u16; len];
+                    ops::batch_int::unpack_kbit_u16(&src, start_bit, k, &mut out_simd).unwrap();
+                    ops::batch_int::swar::unpack_kbit_u16(&src, start_bit, k, &mut out_swar)
+                        .unwrap();
+                    assert_eq!(out_simd, out_swar);
+
+                    let mut dst_simd = [0xC3u8; 600];
+                    let mut dst_swar = [0xC3u8; 600];
+                    ops::batch_int::pack_kbit_u16(&out_simd, k, &mut dst_simd, start_bit).unwrap();
+                    ops::batch_int::swar::pack_kbit_u16(&out_swar, k, &mut dst_swar, start_bit)
+                        .unwrap();
+                    assert_eq!(dst_simd, dst_swar);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parity_preamble_lengths_0_to_257() {
+        let mut rng = Rng::new(0x9999_AAAA_BBBB_CCCC);
+        let mut data = [0u8; 257];
+        rng.fill_bytes(&mut data);
+
+        for byte_len in 0..=257usize {
+            let slice = &data[..byte_len];
+            for trim in 0..8usize {
+                let bit_len = (byte_len * 8).saturating_sub(trim);
+                let pop_simd = ops::preamble::popcount_bitmap(slice, bit_len);
+                let pop_swar = ops::preamble::swar::popcount_bitmap(slice, bit_len);
+                assert_eq!(pop_simd, pop_swar, "popcount mismatch byte_len={byte_len} bit_len={bit_len}");
+
+                let mut idx_simd = vec![0u16; pop_simd + 1];
+                let mut idx_swar = vec![0u16; pop_swar + 1];
+                let n_simd = ops::preamble::extract_set_indices(slice, bit_len, &mut idx_simd);
+                let n_swar =
+                    ops::preamble::swar::extract_set_indices(slice, bit_len, &mut idx_swar);
+                assert_eq!(n_simd, pop_simd);
+                assert_eq!(n_simd, n_swar);
+                assert_eq!(&idx_simd[..n_simd], &idx_swar[..n_swar]);
+            }
+        }
+    }
+
+    #[test]
+    fn parity_ioc_u16_lengths_0_to_257() {
+        let mut rng = Rng::new(0xDEAD_BEEF_F00D_CAFE);
+        for len in 0..=257usize {
+            let mut keys: Vec<u16> = (0..len).map(|i| (i as u16).wrapping_mul(17) + 3).collect();
+            keys.sort_unstable();
+
+            // Probe every existing key.
+            for (expected_idx, &k) in keys.iter().enumerate() {
+                assert_eq!(
+                    ops::ioc_u16::find_u16_sorted(&keys, k),
+                    ops::ioc_u16::swar::find_u16_sorted(&keys, k),
+                    "ioc hit mismatch len={len} key={k}"
+                );
+                assert_eq!(ops::ioc_u16::find_u16_sorted(&keys, k), Some(expected_idx));
+            }
+
+            // Probe missing keys (boundaries + random).
+            for &miss in &[0u16, 1, 2, 4, 19, 1000, u16::MAX, rng.next_u16()] {
+                assert_eq!(
+                    ops::ioc_u16::find_u16_sorted(&keys, miss),
+                    ops::ioc_u16::swar::find_u16_sorted(&keys, miss),
+                    "ioc miss mismatch len={len} miss={miss}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parity_char_str_lengths_0_to_257() {
+        let mut rng = Rng::new(0x0123_4567_89AB_CDEF);
+
+        // Exhaustively verify PrintableString table on every single byte 0..=255.
+        for b in 0..=255u8 {
+            let buf = [b; 65];
+            assert_eq!(
+                ops::char_str::validate_ia5(&buf),
+                ops::char_str::swar::validate_ia5(&buf)
+            );
+            assert_eq!(
+                ops::char_str::validate_visible(&buf),
+                ops::char_str::swar::validate_visible(&buf)
+            );
+            assert_eq!(
+                ops::char_str::validate_printable(&buf),
+                ops::char_str::swar::validate_printable(&buf),
+                "printable mismatch for byte 0x{b:02X}"
+            );
+            assert_eq!(
+                ops::char_str::validate_numeric(&buf),
+                ops::char_str::swar::validate_numeric(&buf)
+            );
+        }
+
+        const PRINTABLE_ALPHA: &[u8] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 '()+,-./:=?";
+        const NUMERIC_ALPHA: &[u8] = b" 0123456789";
+
+        for len in 0..=257usize {
+            // Valid strings of exact length `len` + single-byte corruption at various positions.
+            let mut ia5 = vec![0u8; len];
+            let mut vis = vec![0u8; len];
+            let mut prn = vec![0u8; len];
+            let mut num = vec![0u8; len];
+            for i in 0..len {
+                ia5[i] = (rng.next_u8()) & 0x7F;
+                vis[i] = 0x20 + (rng.next_u8() % 0x5F);
+                prn[i] = PRINTABLE_ALPHA[(rng.next_u8() as usize) % PRINTABLE_ALPHA.len()];
+                num[i] = NUMERIC_ALPHA[(rng.next_u8() as usize) % NUMERIC_ALPHA.len()];
+            }
+
+            assert!(ops::char_str::validate_ia5(&ia5));
+            assert!(ops::char_str::validate_visible(&vis));
+            assert!(ops::char_str::validate_printable(&prn));
+            assert!(ops::char_str::validate_numeric(&num));
+
+            // Pack / unpack round-trip + SWAR parity for numeric 4-bit and 7-bit.
+            let mut n4_simd = vec![0u8; len.div_ceil(2)];
+            let mut n4_swar = vec![0u8; len.div_ceil(2)];
+            let w_simd = ops::char_str::pack_numeric_4bit(&num, &mut n4_simd).unwrap();
+            let w_swar = ops::char_str::swar::pack_numeric_4bit(&num, &mut n4_swar).unwrap();
+            assert_eq!(w_simd, w_swar);
+            assert_eq!(n4_simd, n4_swar);
+            let mut num_rt = vec![0u8; len];
+            ops::char_str::unpack_numeric_4bit(&n4_simd, len, &mut num_rt).unwrap();
+            assert_eq!(num_rt, num);
+
+            let mut p7_simd = vec![0u8; (len * 7).div_ceil(8)];
+            let mut p7_swar = vec![0u8; (len * 7).div_ceil(8)];
+            let w7_simd = ops::char_str::pack_7bit(&ia5, &mut p7_simd).unwrap();
+            let w7_swar = ops::char_str::swar::pack_7bit(&ia5, &mut p7_swar).unwrap();
+            assert_eq!(w7_simd, w7_swar);
+            assert_eq!(p7_simd, p7_swar);
+            let mut ia5_rt = vec![0u8; len];
+            ops::char_str::unpack_7bit(&p7_simd, len, &mut ia5_rt).unwrap();
+            assert_eq!(ia5_rt, ia5);
+
+            // Single-byte corruption parity at the last byte (catches SIMD tail bugs!).
+            if len > 0 {
+                let pos = len - 1;
+                ia5[pos] = 0x80;
+                vis[pos] = 0x7F;
+                prn[pos] = b'@';
+                num[pos] = b'A';
+                assert_eq!(
+                    ops::char_str::validate_ia5(&ia5),
+                    ops::char_str::swar::validate_ia5(&ia5)
+                );
+                assert!(!ops::char_str::validate_ia5(&ia5));
+                assert_eq!(
+                    ops::char_str::validate_visible(&vis),
+                    ops::char_str::swar::validate_visible(&vis)
+                );
+                assert!(!ops::char_str::validate_visible(&vis));
+                assert_eq!(
+                    ops::char_str::validate_printable(&prn),
+                    ops::char_str::swar::validate_printable(&prn)
+                );
+                assert!(!ops::char_str::validate_printable(&prn));
+                assert_eq!(
+                    ops::char_str::validate_numeric(&num),
+                    ops::char_str::swar::validate_numeric(&num)
+                );
+                assert!(!ops::char_str::validate_numeric(&num));
+            }
+        }
     }
 }
