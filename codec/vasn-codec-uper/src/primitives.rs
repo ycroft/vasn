@@ -1861,7 +1861,7 @@ pub fn skip_open_type(reader: &mut BitReader<'_>) -> Result<(), CodecError> {
 }
 
 /// Encodes a UPER Open Type field in-place using [`OpenTypeLenPredictor`] (X.691 §11.2, §11.1.3.1),
-/// delegating directly to `BitWriter::encode_open_type_predicted(..., is_aligned_per = false, ...)`.
+/// delegating directly to `BitWriter::encode_open_type_uper_with_pred`.
 #[inline]
 pub fn encode_open_type_predicted<F>(
     writer: &mut BitWriter<'_>,
@@ -1872,7 +1872,50 @@ pub fn encode_open_type_predicted<F>(
 where
     F: FnOnce(&mut BitWriter<'_>) -> Result<(), CodecError>,
 {
-    writer.encode_open_type_predicted(id, predictor, false, body_fn)
+    writer.encode_open_type_uper_with_pred(id, predictor, |sub, _| body_fn(sub))
+}
+
+/// Encodes a Tier 2 hot UPER Open Type field (`X.691 §11.2`, `§11.1.3.1`) in-place, passing
+/// `predictor` directly to `body_fn` without cloning.
+#[inline]
+pub fn encode_open_type_predicted_in_place<F>(
+    writer: &mut BitWriter<'_>,
+    id: u32,
+    predictor: &mut OpenTypeLenPredictor,
+    body_fn: F,
+) -> Result<(), CodecError>
+where
+    F: FnOnce(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
+{
+    writer.encode_open_type_uper_with_pred(id, predictor, body_fn)
+}
+
+/// Non-monomorphized UPER Open Type encoder passing `predictor` directly to `body_fn` without
+/// cloning. Delegates directly to `#[inline(never)] BitWriter::encode_open_type_uper_dyn` to
+/// eliminate per-IE monomorphization `.text` bloat on Tier 0/1 & cold paths with a single call hop.
+#[inline]
+pub fn encode_open_type_predicted_dyn(
+    writer: &mut BitWriter<'_>,
+    id: u32,
+    predictor: &mut OpenTypeLenPredictor,
+    body_fn: &mut dyn FnMut(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
+) -> Result<(), CodecError> {
+    writer.encode_open_type_uper_dyn(id, predictor, body_fn)
+}
+
+/// Encodes an empty UPER Open Type value (`0` inner bits -> unaligned `[0x01, 0x00]`, `X.691 §11.1.3.1`).
+#[inline(never)]
+pub fn encode_open_type_empty(writer: &mut BitWriter<'_>) -> Result<(), CodecError> {
+    writer.write_bits(0x0100, 16)
+}
+
+/// Encodes a pre-encoded raw byte slice as a UPER Open Type (`X.691 §11.2`, `§11.1.3.1`).
+#[inline(never)]
+pub fn encode_open_type_raw(writer: &mut BitWriter<'_>, raw: &[u8]) -> Result<(), CodecError> {
+    if raw.is_empty() {
+        return encode_open_type_empty(writer);
+    }
+    encode_octet_string_slice(writer, raw, 0, None, false)
 }
 
 // ===========================================================================

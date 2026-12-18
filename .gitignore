@@ -12,6 +12,7 @@
 *.pcapng
 perf.data
 perf.data.old
+benches/snapshots/candidate_*.json
 
 # Desktop client (Phase 4 Tauri v2)
 vasn-desktop/node_modules/

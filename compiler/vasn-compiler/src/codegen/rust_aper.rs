@@ -49,7 +49,12 @@ pub fn generate_aper_rust(
     let _ = writeln!(out, "use vasn_ir::*;\n");
 
     // 1. Emit compacted static `.rodata` `IrTables` and arena slice helper.
-    emit_compact_ir_tables(&mut out, plan.rule, &plan.compact);
+    emit_compact_ir_tables(
+        &mut out,
+        plan.rule,
+        &plan.compact,
+        !plan.table_eligible.is_empty(),
+    );
     emit_arena_slice_helper(&mut out);
 
     // 2. Emit all Rust `struct`, `enum`, and `type` definitions.
@@ -1105,12 +1110,11 @@ fn emit_seq_extensions_encode_body(
     for (idx, item) in ext_items.iter().enumerate() {
         let pred_id = (tid.as_u32().wrapping_mul(31) ^ (idx as u32)) & 1023;
         let _ = writeln!(out, "{indent}if __ext_present[{idx}] {{");
-        let _ = writeln!(out, "{indent}    let mut __inner_pred = predictor.clone();");
         let _ = writeln!(
             out,
-            "{indent}    encode_open_type_predicted(writer, {pred_id}, predictor, |__sub| {{"
+            "{indent}    encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{"
         );
-        let _ = writeln!(out, "{indent}        let _ = &__inner_pred;");
+        let _ = writeln!(out, "{indent}        let _ = __pred;");
         match item {
             SeqExtItem::Standalone { member_offset } => {
                 let m = ctx.tables.members[start + *member_offset];
@@ -1126,7 +1130,7 @@ fn emit_seq_extensions_encode_body(
                     boxed,
                     "v",
                     "__sub",
-                    "&mut __inner_pred",
+                    "__pred",
                     false,
                 );
                 let _ = writeln!(out, "{indent}            {stmt}");
@@ -1162,7 +1166,7 @@ fn emit_seq_extensions_encode_body(
                         boxed,
                         "v",
                         "__sub",
-                        "&mut __inner_pred",
+                        "__pred",
                         false,
                     );
                     if m.has_preamble_bit() {
@@ -1369,10 +1373,7 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
                 "                encode_normally_small_nonneg_int(writer, {e})?;"
             );
             if payload_ty == "()" {
-                let _ = writeln!(
-                    out,
-                    "                encode_open_type_predicted(writer, {pred_id}, predictor, |_| Ok(()))"
-                );
+                let _ = writeln!(out, "                encode_open_type_empty(writer)");
             } else {
                 let stmt = emit_encode_value_stmt(
                     ctx,
@@ -1380,21 +1381,16 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
                     boxed,
                     "v",
                     "__sub",
-                    "&mut __inner_pred",
+                    "__pred",
                     false,
                 );
                 let _ = writeln!(
                     out,
-                    "                let mut __inner_pred = predictor.clone();"
-                );
-                let _ = writeln!(
-                    out,
-                    "                encode_open_type_predicted(writer, {pred_id}, predictor, |__sub| {{ let _ = &__inner_pred; {stmt} Ok(()) }})"
+                    "                encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
                 );
             }
             let _ = writeln!(out, "            }}");
         }
-        let pred_id = (tid.as_u32().wrapping_mul(41)) & 1023;
         let _ = writeln!(
             out,
             "            Self::UnknownExt {{ index, raw }} => {{"
@@ -1404,10 +1400,7 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
             out,
             "                encode_normally_small_nonneg_int(writer, *index)?;"
         );
-        let _ = writeln!(
-            out,
-            "                encode_open_type_predicted(writer, {pred_id}, predictor, |__sub| __sub.write_aligned_bytes(raw))"
-        );
+        let _ = writeln!(out, "                encode_open_type_raw(writer, raw)");
         let _ = writeln!(out, "            }}");
     }
     let _ = writeln!(out, "        }}");
@@ -1515,7 +1508,9 @@ fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: Ty
         out,
         "    pub fn encode_with_key(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, key: i64) -> Result<(), CodecError> {{"
     );
+    let _ = writeln!(out, "        let _ = (&writer, &predictor, key);");
     let _ = writeln!(out, "        let __pred_id = key as u32;");
+    let _ = writeln!(out, "        let _ = __pred_id;");
     let _ = writeln!(out, "        match self {{");
     for &(key, target_tid, ref vname) in variants {
         let boxed = ctx.plan.is_boxed(tid, BoxEdge::IocKey(key));
@@ -1528,10 +1523,7 @@ fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: Ty
         };
         let _ = writeln!(out, "            {pat} => {{");
         if payload_ty == "()" {
-            let _ = writeln!(
-                out,
-                "                encode_open_type_predicted(writer, __pred_id, predictor, |_| Ok(()))"
-            );
+            let _ = writeln!(out, "                encode_open_type_empty(writer)");
         } else {
             let stmt = emit_encode_value_stmt(
                 ctx,
@@ -1539,26 +1531,29 @@ fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: Ty
                 boxed,
                 "v",
                 "__sub",
-                "&mut __inner_pred",
+                "__pred",
                 false,
             );
-            let _ = writeln!(
-                out,
-                "                let mut __inner_pred = predictor.clone();"
-            );
-            let _ = writeln!(
-                out,
-                "                encode_open_type_predicted(writer, __pred_id, predictor, |__sub| {{ let _ = &__inner_pred; {stmt} Ok(()) }})"
-            );
+            let target_concrete = resolve_alias(ctx.tables, target_tid);
+            let arm_is_hot = tier == UnrollTier::Tier2HotFused
+                && ctx.plan.tier_of(target_concrete) == UnrollTier::Tier2HotFused;
+            if arm_is_hot {
+                let _ = writeln!(
+                    out,
+                    "                encode_open_type_predicted_in_place(writer, __pred_id, predictor, |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "                encode_open_type_predicted_dyn(writer, __pred_id, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
+                );
+            }
         }
         let _ = writeln!(out, "            }}");
     }
     if extensible {
         let _ = writeln!(out, "            Self::Unknown {{ raw, .. }} => {{");
-        let _ = writeln!(
-            out,
-            "                encode_open_type_predicted(writer, __pred_id, predictor, |__sub| __sub.write_aligned_bytes(raw))"
-        );
+        let _ = writeln!(out, "                encode_open_type_raw(writer, raw)");
         let _ = writeln!(out, "            }}");
     }
     let _ = writeln!(out, "        }}");
@@ -1992,12 +1987,7 @@ fn emit_encode_value_stmt(
         | TypeKind::External => {
             format!("encode_octet_string_slice({writer}, {inner_ref}, 0, None, false)?;")
         }
-        TypeKind::OpenType => {
-            format!(
-                "encode_open_type_predicted({writer}, {}, {predictor}, |__sub| __sub.write_aligned_bytes({inner_ref}))?;",
-                tid.as_u32() & 1023
-            )
-        }
+        TypeKind::OpenType => format!("encode_open_type_raw({writer}, {inner_ref})?;"),
         TypeKind::SequenceOf | TypeKind::SetOf => {
             emit_encode_aper_seq_of(ctx, tid, &inner_ref, writer, predictor)
         }

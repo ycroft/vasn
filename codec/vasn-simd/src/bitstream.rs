@@ -634,6 +634,7 @@ impl<'a> BitWriter<'a> {
     ///   final `< 16K` / `0x00` terminator) in-place with zero heap allocation.
     /// - Supports both APER (`is_aligned_per = true`, octet-aligned header & payload) and UPER
     ///   (`is_aligned_per = false`, unaligned bit-packed header & payload).
+    #[inline]
     pub fn encode_open_type_predicted<F>(
         &mut self,
         id: u32,
@@ -645,10 +646,54 @@ impl<'a> BitWriter<'a> {
         F: FnOnce(&mut BitWriter<'_>) -> Result<(), CodecError>,
     {
         if is_aligned_per {
-            self.align_to_octet_zero()?;
+            self.encode_open_type_aper_with_pred(id, predictor, |sub, _| body_fn(sub))
+        } else {
+            self.encode_open_type_uper_with_pred(id, predictor, |sub, _| body_fn(sub))
         }
-        self.flush_full_bytes()?;
+    }
 
+    /// Encodes an APER Open Type field in-place, passing `predictor` straight through to `body_fn`
+    /// without cloning. Intended for Tier 2 hot Open Types.
+    #[inline]
+    pub fn encode_open_type_aper_with_pred<F>(
+        &mut self,
+        id: u32,
+        predictor: &mut OpenTypeLenPredictor,
+        body_fn: F,
+    ) -> Result<(), CodecError>
+    where
+        F: FnOnce(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
+    {
+        self.align_to_octet_zero()?;
+        self.flush_full_bytes()?;
+        self.encode_open_type_aligned_in_place(id, predictor, body_fn)
+    }
+
+    /// Non-monomorphized APER Open Type encoder (`#[inline(never)]`) passing `predictor` straight
+    /// through to `body_fn` without cloning. Eliminates per-IE code duplication on Tier 0/1 & cold paths.
+    #[inline(never)]
+    pub fn encode_open_type_aper_dyn(
+        &mut self,
+        id: u32,
+        predictor: &mut OpenTypeLenPredictor,
+        body_fn: &mut dyn FnMut(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
+    ) -> Result<(), CodecError> {
+        self.encode_open_type_aper_with_pred(id, predictor, |sub, pred| body_fn(sub, pred))
+    }
+
+    /// Encodes a UPER Open Type field in-place, passing `predictor` straight through to `body_fn`
+    /// without cloning. Intended for Tier 2 hot Open Types.
+    #[inline]
+    pub fn encode_open_type_uper_with_pred<F>(
+        &mut self,
+        id: u32,
+        predictor: &mut OpenTypeLenPredictor,
+        body_fn: F,
+    ) -> Result<(), CodecError>
+    where
+        F: FnOnce(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
+    {
+        self.flush_full_bytes()?;
         if self.bits_used == 0 {
             self.encode_open_type_aligned_in_place(id, predictor, body_fn)
         } else {
@@ -656,7 +701,20 @@ impl<'a> BitWriter<'a> {
         }
     }
 
+    /// Non-monomorphized UPER Open Type encoder (`#[inline(never)]`) passing `predictor` straight
+    /// through to `body_fn` without cloning. Eliminates per-IE code duplication on Tier 0/1 & cold paths.
+    #[inline(never)]
+    pub fn encode_open_type_uper_dyn(
+        &mut self,
+        id: u32,
+        predictor: &mut OpenTypeLenPredictor,
+        body_fn: &mut dyn FnMut(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
+    ) -> Result<(), CodecError> {
+        self.encode_open_type_uper_with_pred(id, predictor, |sub, pred| body_fn(sub, pred))
+    }
+
     /// Octet-aligned in-place Open Type encoder (used for all APER and octet-aligned UPER calls).
+    #[inline]
     fn encode_open_type_aligned_in_place<F>(
         &mut self,
         id: u32,
@@ -664,7 +722,7 @@ impl<'a> BitWriter<'a> {
         body_fn: F,
     ) -> Result<(), CodecError>
     where
-        F: FnOnce(&mut BitWriter<'_>) -> Result<(), CodecError>,
+        F: FnOnce(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
     {
         debug_assert_eq!(self.bits_used, 0);
         let pred_two = predictor.predict_two_byte(id);
@@ -679,7 +737,7 @@ impl<'a> BitWriter<'a> {
 
         let (mut payload_len, bit_len) = {
             let mut sub = BitWriter::new(&mut self.buf[body_start..]);
-            body_fn(&mut sub)?;
+            body_fn(&mut sub, predictor)?;
             let (slice, bits) = sub.finish_bit_len()?;
             (slice.len(), bits)
         };
@@ -695,18 +753,33 @@ impl<'a> BitWriter<'a> {
 
         predictor.record(id, payload_len);
 
+        if payload_len < 128 && !pred_two {
+            // Fast path: 1B prediction hit, zero memmove!
+            self.buf[start] = payload_len as u8;
+            self.byte_pos = body_start + payload_len;
+            Ok(())
+        } else {
+            self.finish_open_type_aligned_slow(pred_two, start, body_start, payload_len)
+        }
+    }
+
+    /// Outlined slow path for aligned Open Type header patching (`>= 128B`, misprediction shifts,
+    /// and `>= 16384B` fragmentation) to keep Tier 2 hot call sites compact in L1i.
+    #[cold]
+    #[inline(never)]
+    fn finish_open_type_aligned_slow(
+        &mut self,
+        pred_two: bool,
+        start: usize,
+        body_start: usize,
+        payload_len: usize,
+    ) -> Result<(), CodecError> {
         if payload_len < 128 {
-            if !pred_two {
-                // Prediction hit (1B): zero memmove!
-                self.buf[start] = payload_len as u8;
-                self.byte_pos = body_start + payload_len;
-            } else {
-                // Predicted 2B, actual 1B: shift payload left by 1 byte.
-                self.buf
-                    .copy_within(body_start..body_start + payload_len, start + 1);
-                self.buf[start] = payload_len as u8;
-                self.byte_pos = start + 1 + payload_len;
-            }
+            // Predicted 2B, actual 1B: shift payload left by 1 byte.
+            self.buf
+                .copy_within(body_start..body_start + payload_len, start + 1);
+            self.buf[start] = payload_len as u8;
+            self.byte_pos = start + 1 + payload_len;
             Ok(())
         } else if payload_len <= 16383 {
             let hdr = (0x8000u16 | (payload_len as u16)).to_be_bytes();
@@ -804,7 +877,7 @@ impl<'a> BitWriter<'a> {
         body_fn: F,
     ) -> Result<(), CodecError>
     where
-        F: FnOnce(&mut BitWriter<'_>) -> Result<(), CodecError>,
+        F: FnOnce(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
     {
         let b = self.bits_used;
         debug_assert!((1..8).contains(&b));
@@ -821,7 +894,7 @@ impl<'a> BitWriter<'a> {
 
         let (mut payload_len, bit_len) = {
             let mut sub = BitWriter::new(&mut self.buf[body_start..]);
-            body_fn(&mut sub)?;
+            body_fn(&mut sub, predictor)?;
             let (slice, bits) = sub.finish_bit_len()?;
             (slice.len(), bits)
         };

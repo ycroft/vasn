@@ -28,7 +28,7 @@ use crate::primitives::{
     encode_bit_string_fixed_u64, encode_bit_string_fixed_u128, encode_bit_string_slice,
     encode_bool, encode_constrained_int, encode_custom_alphabet_string, encode_enumerated,
     encode_extensible_int, encode_known_multiplier_string, encode_normally_small_nonneg_int,
-    encode_octet_string_slice, encode_open_type_predicted, encode_semi_constrained_int_i128,
+    encode_octet_string_slice, encode_open_type_raw, encode_semi_constrained_int_i128,
     encode_unconstrained_int_i128, encode_utf8_string, encode_wide_constrained_int,
     skip_unknown_extensions,
 };
@@ -1041,9 +1041,7 @@ unsafe fn encode_field_raw(
             }
             // SAFETY: `src` is validated for `&[u8]`.
             let raw = unsafe { src.cast::<&[u8]>().read() };
-            encode_open_type_predicted(writer, field.type_id.as_u32(), predictor, |sub| {
-                sub.write_aligned_bytes(raw)
-            })
+            encode_open_type_raw(writer, raw)
         }
         TypeKind::NumericString
         | TypeKind::PrintableString

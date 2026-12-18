@@ -1,42 +1,69 @@
-# `vasn` Performance & Footprint Benchmark Harness (`benches/`)
+# `vasn` Performance Self-Evolution Engineering Harness (`benches/`)
 
-Zero-external-dependency release microbenchmark and binary-footprint harness for `vasn` (`AGENTS.md §8.3`).
+Zero-external-dependency performance benchmarking, dual-arch deep ASM profiling, and automated Tiered Pareto Judge harness for `vasn` (`AGENTS.md §8.3`).
+
+See [`EVOLVE_PROTOCOL.md`](./EVOLVE_PROTOCOL.md) for the authoritative 4-gate self-evolution runbook.
 
 ## Files
 
-- [`run_phase3_baseline.sh`](./run_phase3_baseline.sh): Self-contained, reproducible end-to-end runner that:
-  1. Compiles release runtime rlibs (`vasn-ir`, `vasn-simd`, `vasn-codec-aper`, `vasn-codec-uper`, `vasn-compiler-cli`) into isolated build directories under `/tmp/vasn_bench_build/` (never colliding with workspace `target/`):
-     - Default `x86_64` (`SWAR`) -> `/tmp/vasn_bench_build/target_swar`
-     - `RUSTFLAGS="-C target-feature=+avx2,+bmi2"` (`AVX2+BMI2`) -> `/tmp/vasn_bench_build/target_avx2`
-     - `aarch64-unknown-linux-gnu` (`NEON`, when target is installed) -> `/tmp/vasn_bench_build/target_aarch64`
-  2. Invokes `vasn-compiler-cli gen-rust` to generate real 3GPP and Mini-RRC `#![no_std]` Rust codec modules:
-     - **S1AP `S1AP-PDU`** (APER, `.specs/3gpp/s1ap/*.asn`): `--force-tier tier0`, `--force-tier tier1`, Hybrid hot profile (`--hot S1AP-PDU --hot S1SetupRequest --hot Global-ENB-ID --hot SupportedTAs-Item`), and `--force-tier tier2`.
-     - **LTE RRC `UL-CCCH-Message`** (UPER, `.specs/3gpp/lte-rrc/*.asn`): Tier 0 / Tier 1 / Tier 2.
-     - **NR RRC `UL-CCCH-Message`** (UPER, `.specs/3gpp/nr-rrc/*.asn`): Tier 0 / Tier 1 / Tier 2.
-     - **Mini-RRC `MiniMeasurementBatch` + `MiniFastControlBlock`** (UPER, `tests/fixtures/rrc_mini.asn`): Tier 0 / Tier 1 / Tier 2.
-  3. Compiles all 13 generated codec crates at `-C opt-level=3 -D warnings` for both `SWAR` and `AVX2+BMI2`, and reports exact `.text` and `.rodata` byte footprints via `objdump -h` (library `.rlib` objects) and `nm --print-size` (linked consumer binary symbols).
-  4. Links and runs [`bench_driver.rs`](./bench_driver.rs) (`-C opt-level=3`) under `SWAR` and `AVX2+BMI2`.
-  5. Audits emitted SIMD instruction families in release `libvasn_simd.rlib` via `objdump -d` (`x86_64 AVX2+BMI2`) and `aarch64-linux-gnu-objdump -d` (`aarch64 NEON`).
-- [`bench_driver.rs`](./bench_driver.rs): Zero-dependency release Rust microbenchmark driver using `std::hint::black_box` and `std::time::Instant`. Verifies bit-for-bit round-trip identity (`decode -> encode == wire`) on every codec tier before timing, runs warmup iterations (priming CPU caches and `OpenTypeLenPredictor`), and reports median latency (`ns/msg`), `[min..max]` spread across 7 rounds, packet rate (`Mpps`), and wire throughput (`Gbps`).
+| File | Purpose |
+| :--- | :--- |
+| [`evolve.py`](./evolve.py) | Pure Python 3 stdlib self-evolution orchestrator (`baseline`, `run`, `compare`, `append-ledger`) and **Tiered Pareto Judge** (Primary Gain + Noise-Aware Guardrails + Full Cross-Arch & `tshark` Conformance Gate). |
+| [`asm_profile.py`](./asm_profile.py) | Pure Python 3 stdlib dual-arch ASM profiler & diff tool: `.rlib` `.text`/`.rodata` (`objdump -h`), linked `nm --print-size` symbol footprints, deep x86_64 hot-function frame profiles (`stack_frame_bytes`, `callee_saved_pushes`, `call_count`, `branch_count`, `avx2_bmi2_insns`), and 4-ISA `libvasn_simd.rlib` audits (`x86_64` AVX2+BMI2, `aarch64` NEON, `aarch64` SVE, `x86_64` AVX-512). |
+| [`bench_driver.rs`](./bench_driver.rs) | Pure `std` Rust release microbenchmark driver (42 benchmarks across 3GPP S1AP APER 35B/55B/186B/Mix, LTE RRC UPER, NR RRC UPER, Mini-RRC, RRC Mix, and 11 `vasn-simd` microkernels). Verifies bit-exact round-trip before timing; collects **11 timed rounds** (`median_ns`, `min_ns`, `max_ns`, `p5_ns`, `p95_ns`, `iqr_pct`, `mpps`, `gbps`, `noisy`); supports `--json`, `--only`, and `--filter`. |
+| [`snapshots/baseline.json`](./snapshots/baseline.json) | Canonical structured baseline snapshot (timings, footprints, deep ASM profiles, and multi-ISA SIMD counts). |
+| [`EVOLVE_PROTOCOL.md`](./EVOLVE_PROTOCOL.md) | 4-gate self-evolution loop protocol, exact CLI recipes, and safe `/goal` agent execution rules. |
+| [`run_phase3_baseline.sh`](./run_phase3_baseline.sh) | Legacy Phase 3 shell runner (preserved for Entry #0 reproduction). |
 
-## Usage
+## Quick Start
 
 ```bash
-# Run full Phase 3 baseline suite and automatically remove /tmp/vasn_bench_build on exit
-./benches/run_phase3_baseline.sh
+# 1. Capture canonical baseline snapshot (isolated build in /tmp/vasn_evolve_build/)
+python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
 
-# Keep /tmp/vasn_bench_build for follow-up objdump / nm / perf inspection
-./benches/run_phase3_baseline.sh --keep-tmp
+# 2. Evaluate a candidate optimization against baseline (full 4-gate Tiered Pareto Judge)
+python3 benches/evolve.py run \
+  --target nr_ulccch_6b_t2 \
+  --goal latency \
+  --hypothesis "Outline cold CHOICE arms in Tier 2 UPER encode for zero-frame SROA" \
+  --baseline benches/snapshots/baseline.json \
+  --out benches/snapshots/candidate.json
 
-# Override temporary build directory
-VASN_BENCH_DIR=/tmp/my_vasn_bench ./benches/run_phase3_baseline.sh
+# 3. Compare any two snapshots (latency, throughput, footprint, deep ASM, 4-ISA audit)
+python3 benches/evolve.py compare benches/snapshots/baseline.json benches/snapshots/candidate.json --markdown
+
+# 4. Standalone deep ASM & footprint diff
+python3 benches/asm_profile.py diff benches/snapshots/baseline.json benches/snapshots/candidate.json --markdown
 ```
+
+## Benchmark Corpus (42 Tracked Benchmarks)
+
+- **3GPP S1AP APER (`S1AP-PDU`, 16 benchmarks)**:
+  - `s1ap_35b_{t0,t1,hybrid,t2}` — 35B 3-IE `S1SetupRequest` (`tshark 4.2.2` verified)
+  - `s1ap_55b_{t0,t1,hybrid,t2}` — 55B 4-IE `S1SetupRequest` (`eNBname` + 2 Broadcast PLMNs)
+  - `s1ap_186b_{t0,t1,hybrid,t2}` — 186B `>=128B` 2-byte OpenType length `S1SetupRequest` (78-char `eNBname` + 8 `SupportedTAs` x 2 PLMNs, `tshark 4.2.2` verified)
+  - `s1ap_mix_{t0,t1,hybrid,t2}` — Rotating multi-message S1AP L1i pressure mix (35B + 55B + 186B, avg 92B/msg)
+- **3GPP LTE / NR / Mini RRC UPER (15 benchmarks)**:
+  - `lte_ulccch_6b_{t0,t1,t2}` — 6B LTE RRC `UL-CCCH-Message` (`RRCConnectionRequest`)
+  - `nr_ulccch_6b_{t0,t1,t2}` — 6B NR RRC `UL-CCCH-Message` (`RRCSetupRequest`)
+  - `mini_batch_32x10b_{t0,t1,t2}` — 41B `MiniMeasurementBatch` (`32x10-bit` `SEQUENCE OF INTEGER`)
+  - `mini_fast_ctrl_2b_{t0,t1,t2}` — 2B `MiniFastControlBlock` (`FixedBitWindow` fusion target)
+  - `rrc_mix_{t0,t1,t2}` — Rotating multi-message RRC L1i pressure mix (LTE + NR + MiniBatch + MiniFCB, avg 13.75B/msg)
+- **Direct `vasn-simd` Microkernels (11 benchmarks)**:
+  - `simd_batch_int_32x8b_off0`, `simd_batch_int_32x8b_off5`
+  - `simd_batch_int_32x10b_off0`, `simd_batch_int_32x10b_off5`
+  - `simd_batch_int_32x12b_off0`, `simd_batch_int_32x12b_off5`
+  - `simd_batch_int_32x16b_off0`
+  - `simd_ioc_u16_32keys` (32-key sparse `SimdSoaU16` lookup)
+  - `simd_bit_copy_64b_unaligned` (`src_off=3 -> dst_off=5`, 512 bits)
+  - `simd_char_str_printable_64b` (64B `eNBname` `validate_printable`)
+  - `simd_preamble_64b` (512-bit `popcount_bitmap` + `extract_set_indices`)
 
 ## Methodology Notes
 
-- **Zero external dependencies**: Uses only `rustc`, `cargo`, `objdump`, `nm`, `awk`, and `std::time::Instant` + `std::hint::black_box`.
-- **Zero workspace pollution**: All temporary `.rs`, `.rlib`, `.o`, and benchmark binaries live strictly under `/tmp/vasn_bench_build/` (deleted automatically on exit unless `--keep-tmp` is passed).
+- **Zero workspace pollution**: All temporary `.rs`, `.rlib`, `.o`, and benchmark binaries live strictly under `/tmp/vasn_evolve_build/` (deleted automatically on exit unless `--keep-tmp` is passed).
+- **Noise control**: 11 timed rounds (`p50` median, `iqr_pct = (p75 - p25) / median * 100`), automatic 1× retry on any `iqr_pct > 5.0%` benchmark, and noise-aware guardrail floor `max(2.0%, 1.5 * iqr_pct)`.
 - **Throughput formulas**:
   - `Mpps = 1000.0 / median_ns`
-  - `Gbps = (wire_bytes * 8.0) / median_ns` (equivalent to `wire_bytes * 8 bits / (median_ns * 1e-9 s) / 1e9`)
-- **Recording results**: Log every optimization hypothesis, assembly diff, metric delta, conformance gate, and Keep/Revert decision in [`docs/perf-ledger.md`](../docs/perf-ledger.md).
+  - `Gbps = (wire_bytes * 8.0) / median_ns`
+- **Recording results**: Log every accepted or instructive reverted iteration in [`docs/perf-ledger.md`](../docs/perf-ledger.md) using `evolve.py append-ledger`.

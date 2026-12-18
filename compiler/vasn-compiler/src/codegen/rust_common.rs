@@ -1075,7 +1075,17 @@ fn emit_open_type_enum_def(
 
 /// Emits static `.rodata` slices and `pub static SCHEMA_IR: IrTables<'static>` containing ONLY
 /// the active rule's reachable types and referenced auxiliary tables.
-pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &CompactedIr) {
+///
+/// When `emit_interpreter_tables` is `false` (no Tier 0 table-driven structs exist), interpreter-only
+/// tables (`IR_APER_TYPES`, `IR_UPER_TYPES`, `IR_MEMBERS`, `IR_EXT_GROUPS`, `IR_ENUM_VALUES`,
+/// `IR_WIDE_RANGES`, `IR_ROOT_TYPES`) are omitted (`&[]` in `SCHEMA_IR`), keeping only referenced
+/// `IR_IOC_*` and custom alphabet tables.
+pub fn emit_compact_ir_tables(
+    out: &mut String,
+    rule: CodegenRule,
+    compact: &CompactedIr,
+    emit_interpreter_tables: bool,
+) {
     let _ = writeln!(
         out,
         "// ==========================================================================="
@@ -1093,7 +1103,7 @@ pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &Com
         "// ===========================================================================\n"
     );
 
-    let aper_ref = if !compact.aper_types.is_empty() {
+    let aper_ref = if emit_interpreter_tables && !compact.aper_types.is_empty() {
         let _ = writeln!(
             out,
             "static IR_APER_TYPES: [vasn_ir::AperTypeDesc; {}] = [",
@@ -1126,7 +1136,7 @@ pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &Com
         "&[]"
     };
 
-    let uper_ref = if !compact.uper_types.is_empty() {
+    let uper_ref = if emit_interpreter_tables && !compact.uper_types.is_empty() {
         let _ = writeln!(
             out,
             "static IR_UPER_TYPES: [vasn_ir::UperTypeDesc; {}] = [",
@@ -1159,7 +1169,7 @@ pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &Com
         "&[]"
     };
 
-    let members_ref = if !compact.members.is_empty() {
+    let members_ref = if emit_interpreter_tables && !compact.members.is_empty() {
         let _ = writeln!(
             out,
             "static IR_MEMBERS: [vasn_ir::MemberEntry; {}] = [",
@@ -1182,7 +1192,7 @@ pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &Com
         "&[]"
     };
 
-    let ext_groups_ref = if !compact.ext_groups.is_empty() {
+    let ext_groups_ref = if emit_interpreter_tables && !compact.ext_groups.is_empty() {
         let _ = writeln!(
             out,
             "static IR_EXT_GROUPS: [vasn_ir::ExtGroupEntry; {}] = [",
@@ -1201,7 +1211,7 @@ pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &Com
         "&[]"
     };
 
-    let enum_ref = if !compact.enum_values.is_empty() {
+    let enum_ref = if emit_interpreter_tables && !compact.enum_values.is_empty() {
         let _ = writeln!(
             out,
             "static IR_ENUM_VALUES: [vasn_ir::EnumValueEntry; {}] = [",
@@ -1220,7 +1230,7 @@ pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &Com
         "&[]"
     };
 
-    let wide_ref = if !compact.wide_ranges.is_empty() {
+    let wide_ref = if emit_interpreter_tables && !compact.wide_ranges.is_empty() {
         let _ = writeln!(
             out,
             "static IR_WIDE_RANGES: [vasn_ir::WideRangeEntry; {}] = [",
@@ -1370,7 +1380,7 @@ pub fn emit_compact_ir_tables(out: &mut String, rule: CodegenRule, compact: &Com
         "&[]"
     };
 
-    let roots_ref = if !compact.root_types.is_empty() {
+    let roots_ref = if emit_interpreter_tables && !compact.root_types.is_empty() {
         let _ = write!(
             out,
             "static IR_ROOT_TYPES: [vasn_ir::TypeId; {}] = [",
