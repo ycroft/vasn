@@ -7,6 +7,7 @@ import {
   ROLE_GROUP_TO_CODE,
   ROLE_LEGEND_ITEMS,
 } from "../engine/bitIndex";
+import { type TranslationKey, useI18n } from "../i18n";
 import { BitInspectorBar } from "./BitInspectorBar";
 
 const ROW_HEIGHT = 28;
@@ -39,6 +40,7 @@ export function HexBitGrid({
   onClearPin,
   onSelectBreadcrumbNode,
 }: HexBitGridProps) {
+  const { t } = useI18n();
   const [bytesPerRow, setBytesPerRow] = useState<4 | 8 | 16>(() =>
     typeof window !== "undefined" && window.innerWidth <= 1360 ? 4 : 8,
   );
@@ -136,10 +138,14 @@ export function HexBitGrid({
     hoverState.pinnedBit !== null || hoverState.pinnedNodeId !== null;
 
   return (
-    <section className="pane" aria-label="Hex and Binary Bit-Grid">
+    <section className="pane" aria-label={t("grid.aria")}>
       {/* Toolbar */}
       <div className="pane-toolbar">
-        <div className="segmented" role="group" aria-label="Bytes per row">
+        <div
+          className="segmented"
+          role="group"
+          aria-label={t("grid.bytesPerRowAria")}
+        >
           <button
             type="button"
             className={`mono ${bytesPerRow === 4 ? "active" : ""}`}
@@ -163,47 +169,59 @@ export function HexBitGrid({
           </button>
         </div>
 
-        <div className="segmented" role="group" aria-label="Grid display mode">
+        <div
+          className="segmented"
+          role="group"
+          aria-label={t("grid.displayModeAria")}
+        >
           <button
             type="button"
             className={displayMode === "both" ? "active" : ""}
             onClick={() => setDisplayMode("both")}
           >
-            Hex + Bits
+            {t("grid.modeBoth")}
           </button>
           <button
             type="button"
             className={displayMode === "hex" ? "active" : ""}
             onClick={() => setDisplayMode("hex")}
           >
-            Hex
+            {t("grid.modeHex")}
           </button>
           <button
             type="button"
             className={displayMode === "bits" ? "active" : ""}
             onClick={() => setDisplayMode("bits")}
           >
-            Bits
+            {t("grid.modeBits")}
           </button>
         </div>
 
         {/* Interactive Role Legend */}
-        <div className="role-legend" role="group" aria-label="Bit role legend">
+        <div
+          className="role-legend"
+          role="group"
+          aria-label={t("grid.roleLegendAria")}
+        >
           {ROLE_LEGEND_ITEMS.map((item) => {
             const count = bitIndex?.roleCounts[item.group] ?? 0;
             const isSelected = hoverState.activeRoleGroup === item.group;
+            const label = t(`roleGroup.${item.group}` as TranslationKey);
+            const description = t(
+              `roleGroupDesc.${item.group}` as TranslationKey,
+            );
             return (
               <button
                 key={item.group}
                 type="button"
                 className={`role-pill role-${item.group} ${isSelected ? "active" : ""}`}
-                title={`${item.label}: ${item.description} (${count} spans)`}
+                title={t("grid.rolePillTitle", { label, description, count })}
                 onMouseEnter={() => onHoverRoleGroup(item.group)}
                 onMouseLeave={() => onHoverRoleGroup(null)}
                 onClick={() => onToggleRoleGroup(item.group)}
               >
                 <span className="role-pill-swatch" />
-                <span>{item.label}</span>
+                <span>{label}</span>
                 {count > 0 && <span className="role-pill-count">{count}</span>}
               </button>
             );
@@ -213,13 +231,12 @@ export function HexBitGrid({
         {isPinned && (
           <span className="pinned-pill">
             <span>
-              Pinned{" "}
               {hoverState.pinnedBit !== null
-                ? `bit #${hoverState.pinnedBit}`
-                : `node #${hoverState.pinnedNodeId}`}
+                ? t("grid.pinnedBit", { bit: hoverState.pinnedBit })
+                : t("grid.pinnedNode", { node: hoverState.pinnedNodeId ?? 0 })}
             </span>
             <button type="button" onClick={onClearPin}>
-              Clear (Esc)
+              {t("grid.clearPin")}
             </button>
           </span>
         )}
@@ -267,8 +284,8 @@ export function HexBitGrid({
       {/* Virtualized Rows */}
       {!bitIndex || totalBytes === 0 ? (
         <div className="empty-state">
-          <div className="empty-state-title">Empty Bitstream</div>
-          <div>Decode a hex PDU to view synchronized hex bytes and bit cells.</div>
+          <div className="empty-state-title">{t("grid.emptyTitle")}</div>
+          <div>{t("grid.emptyHint")}</div>
         </div>
       ) : (
         <div
@@ -360,7 +377,13 @@ export function HexBitGrid({
                                 onPinBit(bStart);
                               }
                             }}
-                            title={`Byte ${byteIdx} (0x${byteVal.toString(16).toUpperCase().padStart(2, "0")})`}
+                            title={t("grid.byteTooltip", {
+                              index: byteIdx,
+                              hex: byteVal
+                                .toString(16)
+                                .toUpperCase()
+                                .padStart(2, "0"),
+                            })}
                           >
                             {byteVal.toString(16).toUpperCase().padStart(2, "0")}
                           </span>

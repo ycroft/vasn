@@ -1,6 +1,7 @@
 import { memo, useEffect, useState } from "react";
 import type { VasnApiError } from "../api/transport";
 import type { PayloadFormat, TraceResponse } from "../api/types";
+import { useI18n } from "../i18n";
 
 type PayloadTab = "json" | "jsonSpans" | "xml" | "asn1";
 
@@ -26,6 +27,7 @@ export const PayloadPanel = memo(function PayloadPanel({
   onReEncode,
   onDismissError,
 }: PayloadPanelProps) {
+  const { t } = useI18n();
   const [activeTab, setActiveTab] = useState<PayloadTab>("json");
   const [drafts, setDrafts] = useState<Record<PayloadFormat, string>>({
     json: "",
@@ -82,7 +84,7 @@ export const PayloadPanel = memo(function PayloadPanel({
   }
 
   return (
-    <section className="pane" aria-label="Payload Inspector and Editor">
+    <section className="pane" aria-label={t("payload.aria")}>
       {/* Format Tabs */}
       <div className="tab-strip" role="tablist">
         {TAB_DEFS.map((tab) => (
@@ -106,22 +108,22 @@ export const PayloadPanel = memo(function PayloadPanel({
       <div className="payload-actions">
         <span className={`payload-status ${isDirty ? "dirty" : ""}`}>
           {!trace
-            ? "No payload"
+            ? t("payload.statusEmpty")
             : isReadOnly
-              ? "Read-only provenance JSON"
+              ? t("payload.statusReadOnly")
               : isDirty
-                ? "Modified (unsynced)"
-                : "Synced with bitstream"}
+                ? t("payload.statusDirty")
+                : t("payload.statusSynced")}
         </span>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
           <button
             type="button"
             className="ui-btn xs"
             onClick={() => void handleCopy()}
             disabled={!currentValue}
           >
-            {copied ? "Copied ✓" : "Copy"}
+            {copied ? t("common.copied") : t("common.copy")}
           </button>
 
           {!isReadOnly && (
@@ -132,16 +134,16 @@ export const PayloadPanel = memo(function PayloadPanel({
                 onClick={handleReset}
                 disabled={!isDirty || encoding}
               >
-                Reset
+                {t("common.reset")}
               </button>
               <button
                 type="button"
                 className="ui-btn xs primary"
                 onClick={() => void handleReEncode()}
                 disabled={!trace || encoding}
-                title="Re-encode edited payload into hex and diff changed bytes (Ctrl/Cmd+Enter)"
+                title={t("payload.reEncodeTitle")}
               >
-                {encoding ? "Encoding…" : "Re-Encode → Hex"}
+                {encoding ? t("payload.encoding") : t("payload.reEncode")}
               </button>
             </>
           )}
@@ -159,6 +161,7 @@ export const PayloadPanel = memo(function PayloadPanel({
               type="button"
               className="ui-btn xs"
               onClick={onDismissError}
+              aria-label={t("common.dismissError")}
             >
               ×
             </button>
@@ -172,10 +175,8 @@ export const PayloadPanel = memo(function PayloadPanel({
       {/* Code Textarea */}
       {!trace ? (
         <div className="empty-state">
-          <div className="empty-state-title">No Decoded Payload</div>
-          <div>
-            Decoded VASN-JSON v1, XER XML, and ASN.1 Value views appear here.
-          </div>
+          <div className="empty-state-title">{t("payload.emptyTitle")}</div>
+          <div>{t("payload.emptyHint")}</div>
         </div>
       ) : (
         <div className="payload-editor-wrap">
@@ -199,7 +200,7 @@ export const PayloadPanel = memo(function PayloadPanel({
                 void handleReEncode();
               }
             }}
-            aria-label={`${activeTab} payload editor`}
+            aria-label={t("payload.editorAria", { format: activeTab })}
           />
         </div>
       )}

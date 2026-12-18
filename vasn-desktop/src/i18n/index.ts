@@ -1,0 +1,602 @@
+import {
+  createContext,
+  createElement,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
+import type { SpanRoleName } from "../api/types";
+
+export type Locale = "en" | "zh";
+export type TranslationParams = Record<string, string | number>;
+
+export const LOCALE_STORAGE_KEY = "vasn-locale";
+
+const EN_TRANSLATIONS = {
+  // App & Common
+  "app.documentTitle": "VASN Studio — Vectorized ASN.1 Protocol Analyzer & Compiler",
+  "workspace.defaultName": "Workspace",
+  "common.dismiss": "Dismiss",
+  "common.dismissError": "Dismiss error",
+  "common.cancel": "Cancel",
+  "common.add": "Add",
+  "common.copy": "Copy",
+  "common.copied": "Copied ✓",
+  "common.reset": "Reset",
+  "common.loading": "Loading",
+
+  // WorkspaceBar
+  "bar.brandTitle": "VASN Studio ({runtime} transport)",
+  "bar.preset": "Preset",
+  "bar.presetAria": "Workspace preset",
+  "bar.customWorkspace": "Custom: {name}",
+  "bar.loadPath": "Load Path",
+  "bar.loadPathTitle": "Load local .asn files or directory",
+  "bar.loadPopoverTitle": "Load Local ASN.1 Paths",
+  "bar.loadPopoverHintPrefix": "Enter one or more absolute file (",
+  "bar.loadPopoverHintSuffix": ") or directory paths (one per line).",
+  "bar.compileAndLoad": "Compile & Load",
+  "bar.rule": "Rule",
+  "bar.ruleAria": "Encoding rule",
+  "bar.root": "Root",
+  "bar.selectRootTitle": "Select root PDU type",
+  "bar.noRootTypes": "(no root types)",
+  "bar.filterRootTypes": "Filter {count} root types…",
+  "bar.noMatchingTypes": "No matching types",
+  "bar.showingFirstRoots": "Showing first {shown} of {total} — refine search",
+  "bar.modeAria": "Workspace mode",
+  "bar.modeTrace": "Trace Inspector",
+  "bar.modeCompiler": "Compiler Studio",
+  "bar.switchLanguage": "Switch language (EN / 中文)",
+  "bar.switchLanguageAria": "Toggle display language between English and Chinese",
+  "bar.switchToLight": "Switch to light theme",
+  "bar.switchToDark": "Switch to dark theme",
+  "bar.toggleThemeAria": "Toggle color theme",
+
+  // TraceWorkspace
+  "trace.pduHex": "PDU Hex",
+  "trace.hexPlaceholder": "Paste hex bytes (e.g. 00 11 00 20 00 00 ...)",
+  "trace.decode": "Decode",
+  "trace.decoding": "Decoding…",
+  "trace.formatHex": "Format Hex",
+  "trace.formatHexTitle": "Group hex into uppercase byte pairs",
+  "trace.sizeSummary": "{bytes} bytes · {bits} bits",
+  "trace.fullCoverage": "✓ 100% Bit Coverage",
+  "trace.fullCoverageTitle":
+    "Every bit in the PDU is accounted for by a typed provenance span",
+  "trace.partialCoverage": "Partial Coverage",
+  "trace.partialCoverageTitle": "Some bits are not covered by a span",
+  "trace.diffSingle": "Δ {count} byte changed",
+  "trace.diffPlural": "Δ {count} bytes changed",
+  "trace.diffTitle": "Bytes modified compared to the previous bitstream",
+
+  // ProtocolTree
+  "tree.aria": "Protocol Tree",
+  "tree.title": "Tree",
+  "tree.filterPlaceholder": "Filter fields…",
+  "tree.expand": "Expand",
+  "tree.expandTitle": "Expand all nodes",
+  "tree.collapse": "Collapse",
+  "tree.collapseTitle": "Collapse to root",
+  "tree.emptyTitle": "No Decoded PDU",
+  "tree.emptyHint":
+    "Enter hex above and click Decode to inspect the protocol tree.",
+  "tree.noMatchTitle": "No Matching Fields",
+  "tree.noMatchHint": "Clear the search filter to show all {count} nodes.",
+  "tree.ownsBitsTitle": "Owns {role} bits",
+
+  // Semantic Role Groups (Legend & Tooltips)
+  "roleGroup.value": "Value",
+  "roleGroup.preamble": "Preamble",
+  "roleGroup.extension": "Extension",
+  "roleGroup.choice": "CHOICE",
+  "roleGroup.length": "Length",
+  "roleGroup.padding": "Padding",
+
+  "roleGroupDesc.value": "Decoded ASN.1 payload value bits",
+  "roleGroupDesc.preamble": "OPTIONAL / DEFAULT presence bitmap bits",
+  "roleGroupDesc.extension": "Extension root marker & extension addition bitmap",
+  "roleGroupDesc.choice": "CHOICE alternative index selector bits",
+  "roleGroupDesc.length":
+    "Length determinant, OpenType length, or fragment length",
+  "roleGroupDesc.padding":
+    "APER byte-alignment padding or trailing PDU zero padding",
+
+  // HexBitGrid
+  "grid.aria": "Hex and Binary Bit-Grid",
+  "grid.bytesPerRowAria": "Bytes per row",
+  "grid.displayModeAria": "Grid display mode",
+  "grid.modeBoth": "Hex + Bits",
+  "grid.modeHex": "Hex",
+  "grid.modeBits": "Bits",
+  "grid.roleLegendAria": "Bit role legend",
+  "grid.rolePillTitle": "{label}: {description} ({count} spans)",
+  "grid.pinnedBit": "Pinned bit #{bit}",
+  "grid.pinnedNode": "Pinned node #{node}",
+  "grid.clearPin": "Clear (Esc)",
+  "grid.emptyTitle": "Empty Bitstream",
+  "grid.emptyHint":
+    "Decode a hex PDU to view synchronized hex bytes and bit cells.",
+  "grid.byteTooltip": "Byte {index} (0x{hex})",
+
+  // BitInspectorBar
+  "inspector.emptyHint":
+    "Hover or click any bit cell to inspect exact ASN.1 provenance.",
+  "inspector.zeroBits": "0 bits",
+  "inspector.idleHint":
+    "Hover any bit, hex byte, or tree node to inspect X.691 provenance · Click to pin · Esc to clear",
+  "inspector.idleSummary": "{bytes} B · {bits} bits · {spans} spans",
+  "inspector.bitPos": "Bit #{bit} (Byte {byte} · b{bitInByte})",
+  "inspector.spanRangeSingle": "Span [{start}..{end}) ({len} bit)",
+  "inspector.spanRangePlural": "Span [{start}..{end}) ({len} bits)",
+  "inspector.uncoveredBit": "Uncovered Bit",
+  "inspector.breadcrumbTitle": "ASN.1 node hierarchy",
+  "inspector.noOwningNode": "No owning node",
+
+  // PayloadPanel
+  "payload.aria": "Payload Inspector and Editor",
+  "payload.statusEmpty": "No payload",
+  "payload.statusReadOnly": "Read-only provenance JSON",
+  "payload.statusDirty": "Modified (unsynced)",
+  "payload.statusSynced": "Synced with bitstream",
+  "payload.encoding": "Encoding…",
+  "payload.reEncode": "Re-Encode → Hex",
+  "payload.reEncodeTitle":
+    "Re-encode edited payload into hex and diff changed bytes (Ctrl/Cmd+Enter)",
+  "payload.emptyTitle": "No Decoded Payload",
+  "payload.emptyHint":
+    "Decoded VASN-JSON v1, XER XML, and ASN.1 Value views appear here.",
+  "payload.editorAria": "{format} payload editor",
+
+  // CompilerStudio
+  "compiler.leftAria": "ASN.1 Sources and Compiler Config",
+  "compiler.rightAria": "IR and Rust Codegen Output",
+  "compiler.asnModules": "ASN.1 Modules",
+  "compiler.addModule": "+ Add Module",
+  "compiler.recompile": "Recompile Schema",
+  "compiler.compiling": "Compiling…",
+  "compiler.customWorkspaceName": "Custom Workspace",
+  "compiler.compiledBanner":
+    "Compiled {modules} modules · {types} types · {iocSets} IOC sets",
+  "compiler.removeModuleTitle": "Remove module",
+  "compiler.sourceEditorAria": "ASN.1 source editor for {filename}",
+  "compiler.noSources": "No ASN.1 source modules loaded.",
+  "compiler.storagePolicy": "Storage Policy",
+  "compiler.storagePool": "pool (BumpArena default)",
+  "compiler.storageStaticCap32": "static-cap=32 (FixedVec)",
+  "compiler.storageCustom": "Custom policy…",
+  "compiler.policyString": "Policy String",
+  "compiler.forceTier": "Force-Tier Override",
+  "compiler.tierAuto": "Auto Hybrid (3-Tier)",
+  "compiler.tier0Opt": "Tier 0 (Pure T/M Table)",
+  "compiler.tier1Opt": "Tier 1 (Partial Unroll)",
+  "compiler.tier2Opt": "Tier 2 (HotPath Fusion)",
+  "compiler.hotPathProfile": "Hot-Path Profile (.vasn-profile)",
+  "compiler.pathCaps": "Per-Path --cap Overrides (Type.field=N)",
+  "compiler.pathCapsPlaceholder":
+    "# One override per line\nProtocolIE-Container.items=16",
+  "compiler.targetSummary": "Target: {rule} · Root: {root}",
+  "compiler.generatingRust": "Generating Rust…",
+  "compiler.generateRust": "⚡ Generate Rust",
+  "compiler.generateRustPlain": "Generate Rust",
+  "compiler.generateRustForRule": "⚡ Generate Rust ({rule})",
+  "compiler.tabIr": "IR & SIMD Inspector",
+  "compiler.tabRust": "Generated Rust (.rs)",
+  "compiler.kpiTypes": "Total IR Types",
+  "compiler.kpiMods": "{count} mods",
+  "compiler.kpiRoots": "{count} roots",
+  "compiler.kpiFields": "{count} fields",
+  "compiler.kpiIocSets": "IOC Dispatch Sets",
+  "compiler.kpiSimdHints": "SIMD Hints ({rule})",
+  "compiler.irSearchPlaceholder":
+    "Search TypeId, Name, Kind, Regime, SIMD Hint…",
+  "compiler.simdOnly": "SIMD only",
+  "compiler.queryIr": "Query IR",
+  "compiler.loadingIr": "Loading IR tables…",
+  "compiler.emptyIr": "Compile or load a workspace to inspect IR.",
+  "compiler.colId": "ID",
+  "compiler.colName": "Name",
+  "compiler.colKind": "Kind",
+  "compiler.colRegime": "Regime",
+  "compiler.colBits": "Bits",
+  "compiler.colStorage": "Storage",
+  "compiler.colSimdHint": "SIMD Hint",
+  "compiler.noIrMatch": "No IR types match filter.",
+  "compiler.iocTablesTitle": "IOC Dispatch Tables ({count})",
+  "compiler.iocEntries": "{count} entries · {status}",
+  "compiler.iocExtensible": "extensible",
+  "compiler.iocSealed": "sealed",
+  "compiler.iocKeys": "Keys: {keys}",
+  "compiler.rustEmptyTitle": "No Generated Rust Yet",
+  "compiler.rustEmptyHintPrefix": "Configure storage policy / ",
+  "compiler.rustEmptyHintMid": " on the left and click ",
+  "compiler.rustEmptyHintSuffix": ".",
+  "compiler.tier0Pill": "Tier 0 Table: {count}",
+  "compiler.tier1Pill": "Tier 1 Partial: {count}",
+  "compiler.tier2Pill": "Tier 2 HotPath: {count}",
+  "compiler.rustStats":
+    "{kb} KB · {lines} lines · {structs} structs · {choices} choices",
+  "compiler.copyCode": "Copy Code",
+  "compiler.exportRs": "Export .rs",
+  "compiler.outputPath": "Output Path",
+  "compiler.writeFile": "Write File",
+  "compiler.exportSaved": "Saved {bytes} bytes to {path}",
+  "compiler.errPathCapsFormat":
+    "Line {line}: expected 'Type.field=N' format (got '{text}')",
+  "compiler.errPathCapsMissingKey":
+    "Line {line}: missing type/field path before '='",
+  "compiler.errPathCapsNotInt":
+    "Line {line} ('{key}'): capacity must be an integer in 1..=65535 (got '{val}')",
+  "compiler.errPathCapsBounds":
+    "Line {line} ('{key}'): capacity {val} is out of u16 bounds (must be 1..=65535)",
+} as const;
+
+export type TranslationKey = keyof typeof EN_TRANSLATIONS;
+
+const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
+  // App & Common
+  "app.documentTitle": "VASN Studio — 向量化 ASN.1 协议分析与编译工作台",
+  "workspace.defaultName": "工作区",
+  "common.dismiss": "关闭",
+  "common.dismissError": "关闭错误提示",
+  "common.cancel": "取消",
+  "common.add": "添加",
+  "common.copy": "复制",
+  "common.copied": "已复制 ✓",
+  "common.reset": "重置",
+  "common.loading": "加载中",
+
+  // WorkspaceBar
+  "bar.brandTitle": "VASN Studio（{runtime} 传输）",
+  "bar.preset": "预设",
+  "bar.presetAria": "工作区预设",
+  "bar.customWorkspace": "自定义：{name}",
+  "bar.loadPath": "加载路径",
+  "bar.loadPathTitle": "加载本地 .asn 文件或目录",
+  "bar.loadPopoverTitle": "加载本地 ASN.1 路径",
+  "bar.loadPopoverHintPrefix": "输入一个或多个绝对文件（",
+  "bar.loadPopoverHintSuffix": "）或目录路径（每行一条）。",
+  "bar.compileAndLoad": "编译并加载",
+  "bar.rule": "规则",
+  "bar.ruleAria": "编码规则",
+  "bar.root": "根类型",
+  "bar.selectRootTitle": "选择根 PDU 类型",
+  "bar.noRootTypes": "（无根类型）",
+  "bar.filterRootTypes": "筛选 {count} 个根类型…",
+  "bar.noMatchingTypes": "无匹配类型",
+  "bar.showingFirstRoots": "仅显示前 {shown}/{total} 项 — 请细化搜索",
+  "bar.modeAria": "工作区模式",
+  "bar.modeTrace": "追踪检视",
+  "bar.modeCompiler": "编译工作台",
+  "bar.switchLanguage": "切换语言（EN / 中文）",
+  "bar.switchLanguageAria": "在中英文界面之间切换",
+  "bar.switchToLight": "切换到浅色主题",
+  "bar.switchToDark": "切换到深色主题",
+  "bar.toggleThemeAria": "切换颜色主题",
+
+  // TraceWorkspace
+  "trace.pduHex": "PDU 十六进制",
+  "trace.hexPlaceholder": "粘贴十六进制字节（如 00 11 00 20 00 00 ...）",
+  "trace.decode": "解码",
+  "trace.decoding": "解码中…",
+  "trace.formatHex": "格式化",
+  "trace.formatHexTitle": "将十六进制整理为大写字节对",
+  "trace.sizeSummary": "{bytes} 字节 · {bits} 比特",
+  "trace.fullCoverage": "✓ 100% 比特覆盖",
+  "trace.fullCoverageTitle": "PDU 中每个比特均已归属到带类型的溯源跨度",
+  "trace.partialCoverage": "部分覆盖",
+  "trace.partialCoverageTitle": "部分比特未被跨度覆盖",
+  "trace.diffSingle": "Δ {count} 字节变化",
+  "trace.diffPlural": "Δ {count} 字节变化",
+  "trace.diffTitle": "相对上一次比特流发生变化的字节数",
+
+  // ProtocolTree
+  "tree.aria": "协议树",
+  "tree.title": "协议树",
+  "tree.filterPlaceholder": "筛选字段…",
+  "tree.expand": "展开",
+  "tree.expandTitle": "展开全部节点",
+  "tree.collapse": "折叠",
+  "tree.collapseTitle": "折叠至根节点",
+  "tree.emptyTitle": "尚无解码 PDU",
+  "tree.emptyHint": "在上方输入十六进制并点击解码，即可查看协议结构树。",
+  "tree.noMatchTitle": "无匹配字段",
+  "tree.noMatchHint": "清空筛选条件以显示全部 {count} 个节点。",
+  "tree.ownsBitsTitle": "包含{role}比特",
+
+  // Semantic Role Groups (Legend & Tooltips)
+  "roleGroup.value": "值",
+  "roleGroup.preamble": "前导",
+  "roleGroup.extension": "扩展",
+  "roleGroup.choice": "CHOICE",
+  "roleGroup.length": "长度",
+  "roleGroup.padding": "填充",
+
+  "roleGroupDesc.value": "已解码的 ASN.1 载荷值比特",
+  "roleGroupDesc.preamble": "OPTIONAL / DEFAULT 存在性前导位图",
+  "roleGroupDesc.extension": "扩展根标记与扩展附加项位图",
+  "roleGroupDesc.choice": "CHOICE 分支索引选择比特",
+  "roleGroupDesc.length": "长度指示符、OpenType 长度或分片长度",
+  "roleGroupDesc.padding": "APER 字节对齐填充或 PDU 尾部零填充",
+
+  // HexBitGrid
+  "grid.aria": "十六进制与二进制比特网格",
+  "grid.bytesPerRowAria": "每行字节数",
+  "grid.displayModeAria": "网格显示模式",
+  "grid.modeBoth": "十六进制+比特",
+  "grid.modeHex": "十六进制",
+  "grid.modeBits": "比特",
+  "grid.roleLegendAria": "比特角色图例",
+  "grid.rolePillTitle": "{label}：{description}（{count} 个跨度）",
+  "grid.pinnedBit": "已固定 比特 #{bit}",
+  "grid.pinnedNode": "已固定 节点 #{node}",
+  "grid.clearPin": "清除 (Esc)",
+  "grid.emptyTitle": "空比特流",
+  "grid.emptyHint": "解码十六进制 PDU 后，将在此同步展示字节与比特网格。",
+  "grid.byteTooltip": "字节 {index} (0x{hex})",
+
+  // BitInspectorBar
+  "inspector.emptyHint": "悬停或点击任意比特单元，查看精确的 ASN.1 溯源信息。",
+  "inspector.zeroBits": "0 比特",
+  "inspector.idleHint":
+    "悬停任意比特、字节或树节点查看 X.691 溯源 · 点击固定 · Esc 清除",
+  "inspector.idleSummary": "{bytes} B · {bits} 比特 · {spans} 跨度",
+  "inspector.bitPos": "比特 #{bit}（字节 {byte} · b{bitInByte}）",
+  "inspector.spanRangeSingle": "跨度 [{start}..{end})（{len} 比特）",
+  "inspector.spanRangePlural": "跨度 [{start}..{end})（{len} 比特）",
+  "inspector.uncoveredBit": "未覆盖比特",
+  "inspector.breadcrumbTitle": "ASN.1 节点层级",
+  "inspector.noOwningNode": "无归属节点",
+
+  // PayloadPanel
+  "payload.aria": "载荷检视与编辑器",
+  "payload.statusEmpty": "无载荷",
+  "payload.statusReadOnly": "只读溯源 JSON",
+  "payload.statusDirty": "已修改（未同步）",
+  "payload.statusSynced": "已与比特流同步",
+  "payload.encoding": "编码中…",
+  "payload.reEncode": "重编码 → Hex",
+  "payload.reEncodeTitle":
+    "将编辑后的载荷重新编码为十六进制并高亮差异字节（Ctrl/Cmd+Enter）",
+  "payload.emptyTitle": "尚无解码载荷",
+  "payload.emptyHint":
+    "解码后的 VASN-JSON v1、XER XML 与 ASN.1 Value 视图将显示于此。",
+  "payload.editorAria": "{format} 载荷编辑器",
+
+  // CompilerStudio
+  "compiler.leftAria": "ASN.1 源码与编译配置",
+  "compiler.rightAria": "IR 与 Rust 代码生成输出",
+  "compiler.asnModules": "ASN.1 模块",
+  "compiler.addModule": "+ 添加模块",
+  "compiler.recompile": "重新编译 Schema",
+  "compiler.compiling": "编译中…",
+  "compiler.customWorkspaceName": "自定义工作区",
+  "compiler.compiledBanner":
+    "已编译 {modules} 个模块 · {types} 个类型 · {iocSets} 个 IOC 集合",
+  "compiler.removeModuleTitle": "移除模块",
+  "compiler.sourceEditorAria": "{filename} 的 ASN.1 源码编辑器",
+  "compiler.noSources": "未加载 ASN.1 源码模块。",
+  "compiler.storagePolicy": "存储策略",
+  "compiler.storagePool": "pool（默认 BumpArena 内存池）",
+  "compiler.storageStaticCap32": "static-cap=32（固定容量 FixedVec）",
+  "compiler.storageCustom": "自定义策略…",
+  "compiler.policyString": "策略字符串",
+  "compiler.forceTier": "强制层级覆盖",
+  "compiler.tierAuto": "自动混合（3 级分层）",
+  "compiler.tier0Opt": "Tier 0（纯 T/M 查表）",
+  "compiler.tier1Opt": "Tier 1（局部展开）",
+  "compiler.tier2Opt": "Tier 2（热路径融合）",
+  "compiler.hotPathProfile": "热路径配置（.vasn-profile）",
+  "compiler.pathCaps": "按路径 --cap 覆盖（Type.field=N）",
+  "compiler.pathCapsPlaceholder":
+    "# 每行一条覆盖规则\nProtocolIE-Container.items=16",
+  "compiler.targetSummary": "目标：{rule} · 根类型：{root}",
+  "compiler.generatingRust": "正在生成 Rust…",
+  "compiler.generateRust": "⚡ 生成 Rust",
+  "compiler.generateRustPlain": "生成 Rust",
+  "compiler.generateRustForRule": "⚡ 生成 Rust（{rule}）",
+  "compiler.tabIr": "IR 与 SIMD 检视",
+  "compiler.tabRust": "生成的 Rust 代码 (.rs)",
+  "compiler.kpiTypes": "IR 类型总数",
+  "compiler.kpiMods": "{count} 模块",
+  "compiler.kpiRoots": "{count} 根类型",
+  "compiler.kpiFields": "{count} 字段",
+  "compiler.kpiIocSets": "IOC 派发集合",
+  "compiler.kpiSimdHints": "SIMD 提示（{rule}）",
+  "compiler.irSearchPlaceholder":
+    "搜索 TypeId、名称、类别、约束模式、SIMD 提示…",
+  "compiler.simdOnly": "仅显示 SIMD",
+  "compiler.queryIr": "查询 IR",
+  "compiler.loadingIr": "正在加载 IR 表…",
+  "compiler.emptyIr": "请先编译或加载工作区以检视 IR。",
+  "compiler.colId": "ID",
+  "compiler.colName": "名称",
+  "compiler.colKind": "类别",
+  "compiler.colRegime": "约束模式",
+  "compiler.colBits": "位宽",
+  "compiler.colStorage": "存储",
+  "compiler.colSimdHint": "SIMD 提示",
+  "compiler.noIrMatch": "没有匹配筛选条件的 IR 类型。",
+  "compiler.iocTablesTitle": "IOC 派发表（{count}）",
+  "compiler.iocEntries": "{count} 项 · {status}",
+  "compiler.iocExtensible": "可扩展",
+  "compiler.iocSealed": "封闭",
+  "compiler.iocKeys": "键值：{keys}",
+  "compiler.rustEmptyTitle": "尚未生成 Rust 代码",
+  "compiler.rustEmptyHintPrefix": "在左侧配置存储策略或 ",
+  "compiler.rustEmptyHintMid": "，然后点击",
+  "compiler.rustEmptyHintSuffix": "。",
+  "compiler.tier0Pill": "Tier 0 查表：{count}",
+  "compiler.tier1Pill": "Tier 1 局部：{count}",
+  "compiler.tier2Pill": "Tier 2 热路径：{count}",
+  "compiler.rustStats":
+    "{kb} KB · {lines} 行 · {structs} 结构体 · {choices} 选择",
+  "compiler.copyCode": "复制代码",
+  "compiler.exportRs": "导出 .rs",
+  "compiler.outputPath": "输出路径",
+  "compiler.writeFile": "写入文件",
+  "compiler.exportSaved": "已保存 {bytes} 字节至 {path}",
+  "compiler.errPathCapsFormat":
+    "第 {line} 行：期望 'Type.field=N' 格式（实际为 '{text}'）",
+  "compiler.errPathCapsMissingKey": "第 {line} 行：'=' 之前缺少类型/字段路径",
+  "compiler.errPathCapsNotInt":
+    "第 {line} 行（'{key}'）：容量须为 1..=65535 整数（实际为 '{val}'）",
+  "compiler.errPathCapsBounds":
+    "第 {line} 行（'{key}'）：容量 {val} 超出 u16 范围（须为 1..=65535）",
+};
+
+export const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {
+  en: EN_TRANSLATIONS,
+  zh: ZH_TRANSLATIONS,
+};
+
+export const SPAN_ROLE_LABELS: Record<Locale, Record<SpanRoleName, string>> = {
+  en: {
+    value: "Value Bits",
+    opt_bitmap: "Optional/Default Preamble",
+    ext_marker: "Extension Marker",
+    ext_bitmap_length: "Ext Bitmap Length",
+    ext_bitmap: "Extension Presence Bitmap",
+    choice_index: "CHOICE Index",
+    length: "Length Determinant",
+    align_pad: "APER Alignment Padding",
+    open_type_length: "Open Type Octet Length",
+    fragment_length: "Fragment Length Header",
+    pdu_pad: "Trailing PDU Padding",
+  },
+  zh: {
+    value: "值比特",
+    opt_bitmap: "可选/默认前导位图",
+    ext_marker: "扩展标记",
+    ext_bitmap_length: "扩展位图长度",
+    ext_bitmap: "扩展存在位图",
+    choice_index: "CHOICE 索引",
+    length: "长度指示符",
+    align_pad: "APER 字节对齐填充",
+    open_type_length: "OpenType 字节长度",
+    fragment_length: "分片长度头",
+    pdu_pad: "PDU 尾部填充",
+  },
+};
+
+function interpolate(template: string, params?: TranslationParams): string {
+  if (!params) return template;
+  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
+    Object.prototype.hasOwnProperty.call(params, name)
+      ? String(params[name])
+      : match,
+  );
+}
+
+/**
+ * Translate a UI message key with optional `{placeholder}` substitution.
+ * Defaults to `"en"` when called outside React context without an explicit locale.
+ */
+export function t(
+  key: TranslationKey,
+  params?: TranslationParams,
+  locale: Locale = "en",
+): string {
+  const dict = TRANSLATIONS[locale] ?? TRANSLATIONS.en;
+  const template = dict[key] ?? TRANSLATIONS.en[key] ?? key;
+  return interpolate(template, params);
+}
+
+/**
+ * Return the localized display label for any of the 11 X.691 `SpanRoleName` values.
+ */
+export function roleLabelForLocale(role: SpanRoleName, locale: Locale): string {
+  const map = SPAN_ROLE_LABELS[locale] ?? SPAN_ROLE_LABELS.en;
+  return map[role] ?? SPAN_ROLE_LABELS.en[role] ?? role;
+}
+
+export function loadInitialLocale(): Locale {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+      if (saved === "en" || saved === "zh") return saved;
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+  return "en";
+}
+
+export interface I18nContextValue {
+  locale: Locale;
+  setLocale: (locale: Locale) => void;
+  toggleLocale: () => void;
+  t: (key: TranslationKey, params?: TranslationParams) => string;
+  roleLabel: (role: SpanRoleName) => string;
+}
+
+const I18nContext = createContext<I18nContextValue>({
+  locale: "en",
+  setLocale: () => {},
+  toggleLocale: () => {},
+  t: (key, params) => t(key, params, "en"),
+  roleLabel: (role) => roleLabelForLocale(role, "en"),
+});
+
+export interface I18nProviderProps {
+  children: ReactNode;
+  initialLocale?: Locale;
+}
+
+export function I18nProvider({ children, initialLocale }: I18nProviderProps) {
+  const [locale, setLocaleState] = useState<Locale>(
+    () => initialLocale ?? loadInitialLocale(),
+  );
+
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = locale;
+      document.title = t("app.documentTitle", undefined, locale);
+    }
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        window.localStorage.setItem(LOCALE_STORAGE_KEY, locale);
+      }
+    } catch {
+      // ignore storage restrictions
+    }
+  }, [locale]);
+
+  const setLocale = useCallback((next: Locale) => {
+    setLocaleState(next);
+  }, []);
+
+  const toggleLocale = useCallback(() => {
+    setLocaleState((prev) => (prev === "en" ? "zh" : "en"));
+  }, []);
+
+  const boundT = useCallback(
+    (key: TranslationKey, params?: TranslationParams) => t(key, params, locale),
+    [locale],
+  );
+
+  const boundRoleLabel = useCallback(
+    (role: SpanRoleName) => roleLabelForLocale(role, locale),
+    [locale],
+  );
+
+  const value = useMemo<I18nContextValue>(
+    () => ({
+      locale,
+      setLocale,
+      toggleLocale,
+      t: boundT,
+      roleLabel: boundRoleLabel,
+    }),
+    [locale, setLocale, toggleLocale, boundT, boundRoleLabel],
+  );
+
+  return createElement(I18nContext.Provider, { value }, children);
+}
+
+export function useI18n(): I18nContextValue {
+  return useContext(I18nContext);
+}

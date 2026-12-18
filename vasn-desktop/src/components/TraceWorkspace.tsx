@@ -11,6 +11,7 @@ import {
   EMPTY_HOVER_STATE,
   type HoverState,
 } from "../engine/bitIndex";
+import { useI18n } from "../i18n";
 import { HexBitGrid } from "./HexBitGrid";
 import { PayloadPanel } from "./PayloadPanel";
 import { ProtocolTree } from "./ProtocolTree";
@@ -48,6 +49,7 @@ export function TraceWorkspace({
   onReEncode,
   onDismissEncodeError,
 }: TraceWorkspaceProps) {
+  const { t } = useI18n();
   const [hoverState, setHoverState] = useState<HoverState>(EMPTY_HOVER_STATE);
   const [scrollToBitRequest, setScrollToBitRequest] = useState<{
     bitOffset: number;
@@ -197,12 +199,12 @@ export function TraceWorkspace({
     <div className="trace-workspace">
       {/* Hex Command Strip */}
       <div className="hex-strip">
-        <span className="hex-strip-label">PDU Hex</span>
+        <span className="hex-strip-label">{t("trace.pduHex")}</span>
         <textarea
           className="hex-input-box"
           rows={1}
           spellCheck={false}
-          placeholder="Paste hex bytes (e.g. 00 11 00 20 00 00 ...)"
+          placeholder={t("trace.hexPlaceholder")}
           value={hexInput}
           onChange={(e) => onChangeHexInput(e.target.value)}
           onKeyDown={(e) => {
@@ -218,45 +220,50 @@ export function TraceWorkspace({
           onClick={() => void onDecodeHex()}
           disabled={decoding || hexInput.trim().length === 0}
         >
-          {decoding ? "Decoding…" : "Decode"}
+          {decoding ? t("trace.decoding") : t("trace.decode")}
         </button>
         <button
           type="button"
           className="ui-btn"
           onClick={handleFormatHex}
           disabled={hexInput.trim().length === 0}
-          title="Group hex into uppercase byte pairs"
+          title={t("trace.formatHexTitle")}
         >
-          Format Hex
+          {t("trace.formatHex")}
         </button>
 
         {/* Live Telemetry Badges */}
         {trace && (
           <div className="telemetry-badges">
             <span className="telemetry-badge">
-              {trace.bytes.length} bytes · {trace.totalBits} bits
+              {t("trace.sizeSummary", {
+                bytes: trace.bytes.length,
+                bits: trace.totalBits,
+              })}
             </span>
             {trace.hasCompleteCoverage ? (
               <span
                 className="telemetry-badge ok"
-                title="Every bit in the PDU is accounted for by a typed provenance span"
+                title={t("trace.fullCoverageTitle")}
               >
-                ✓ 100% Bit Coverage
+                {t("trace.fullCoverage")}
               </span>
             ) : (
               <span
                 className="telemetry-badge warn"
-                title="Some bits are not covered by a span"
+                title={t("trace.partialCoverageTitle")}
               >
-                Partial Coverage
+                {t("trace.partialCoverage")}
               </span>
             )}
             {diffCount > 0 && (
               <span
                 className="telemetry-badge warn"
-                title="Bytes modified compared to the previous bitstream"
+                title={t("trace.diffTitle")}
               >
-                Δ {diffCount} {diffCount === 1 ? "byte" : "bytes"} changed
+                {diffCount === 1
+                  ? t("trace.diffSingle", { count: diffCount })
+                  : t("trace.diffPlural", { count: diffCount })}
               </span>
             )}
           </div>

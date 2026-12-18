@@ -1,0 +1,167 @@
+# VASN — Vectorized ASN.1 Compiler, SIMD Codec & Bit-Level Workbench
+
+**VASN** (*Vectorized ASN.1*) is a performance-first **ASN.1 APER & UPER** (ITU-T X.691) compiler, SIMD-accelerated codec runtime, in-memory tracer, and desktop bit-level inspector written in Rust.
+
+Designed for 3GPP wireless control-plane protocols (**S1AP**, **LTE RRC**, **NR RRC**), VASN covers **ITU-T X.680–X.683** (including `CLASS` / `WITH SYNTAX`, table & component-relation constraints, and parameterization) and targets extreme throughput across **ARM (`NEON` / `SVE`)** and **x86 (`SSE4.2` / `AVX2+BMI2` / `AVX-512`)** with portable 64-bit `SWAR` fallbacks.
+
+---
+
+## Architecture
+
+VASN is organized into a zero-dependency shared core and four subsystems:
+
+| Subsystem | Crates / Directory | Role | Runtime Dependencies |
+| :--- | :--- | :--- | :--- |
+| **Core** | `core/vasn-ir`, `core/vasn-value` | Cache-compact `#![no_std]` IR tables (`AperTypeDesc`/`UperTypeDesc` 32B, `MemberEntry` 16B, SoA `IocDispatchTable`) & flat-arena `ValueTree` with monotonic 16B `BitSpanEntry` provenance | **0 external deps** |
+| **Compiler** | `compiler/vasn-peg`, `compiler/vasn-compiler`, `compiler/vasn-compiler-cli` | Custom LL(1)+cut PEG engine + dynamic `SyntaxProgram` VM for X.681 `WITH SYNTAX`, full X.680–X.683 semantic lowering, and **3-Tier Hybrid** APER/UPER Rust backend (`gen-rust`) | **0 external deps** |
+| **Codec** | `codec/vasn-simd`, `codec/vasn-codec-aper`, `codec/vasn-codec-uper` | `#![no_std]` zero-alloc runtime (`BumpArena`, `FixedVec<T, CAP>`, `AsnOpt<T>`, 128B `OpenTypeLenPredictor`, 64-bit sliding `BitReader`/`BitWriter`), 6 domain SIMD ops × 6 ISAs, and physically isolated APER / UPER engines | **0 external deps** |
+| **Tracer** | `tracer/vasn-tracer`, `tracer/vasn-tracer-cli` | In-memory APER/UPER tracing decoder & encoder (no AOT compilation required) with lossless bidirectional **VASN-JSON v1** (`--format json-spans`), **X.693 XER XML**, and **X.680 ASN.1 Value Notation** | `serde`, `serde_json`, `clap` |
+| **Desktop** | `vasn-desktop/` *(excluded from root workspace)* | **VASN Studio** (Tauri v2 + Vite/React 19/TypeScript): synchronized virtualized Protocol Tree ↔ Hex ↔ Binary Bit-Grid with O(1) hover highlighting across 11 `SpanRole` types, bidirectional payload re-encoding, Compiler Studio, Light/Dark themes & EN/中文 UI | Isolated inside `vasn-desktop/` |
+
+### Key Performance & Codegen Highlights
+
+- **3-Tier Hybrid Unrolling (`.vasn-profile`)**: Balances throughput and L1 instruction-cache footprint within a single compiled module:
+  - **Tier 0 (`Tier0Table`)**: Cold `SEQUENCE` types compile to `#[repr(C)]` + `AsnOpt<T>` + `offset_of!` metadata driven by a single shared table engine (`#[inline(never)]`).
+  - **Tier 1 (`PartialUnroll`)**: Budget-bounded direct per-field unrolling.
+  - **Tier 2 (`HotPath`)**: `FixedBitWindow` multi-field bit fusion (merging consecutive mandatory fixed-width fields into a single 64-bit load/store), `#[cold]` extension outlining into `.text.unlikely`, `SimdSoaU16` IOC dispatch, and `OpenTypeLenPredictor` zero-`memmove` OpenType encoding.
+- **Zero Heap Allocation in Production Codecs**: Fixed small `BIT STRING (<=128b)` maps to LSB-aligned `u8..u128`; small `OCTET STRING (<=16B)` maps to `[u8; N]`; variable collections use `BumpArena` slices (`&'a [T]`) by default or user-capped stack `FixedVec<T, CAP>` via `--cap`.
+- **6 Domain SIMD Operators × 6 ISAs (`SVE`, `NEON`, `AVX-512`, `AVX2`, `SSE4.2`, `SWAR`)**: `bit_window`, `batch_int`, `ioc_u16`, `bit_copy`, `char_str`, and `preamble` — selected statically at compile time with zero runtime dispatch overhead.
+- **Physically Isolated APER & UPER**: Separate IR descriptors, separate codec crates, and separate codegen backends — no BER/CER/DER compromises on the hot path.
+
+---
+
+## Prerequisites
+
+- **Rust**: `rustc >= 1.85` (Rust 2024 edition)
+- **Desktop Client (`vasn-desktop`, optional)**:
+  - Node.js `>= 20` and `npm`
+  - **Linux** (native Tauri v2 window): `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`, `libssl-dev`
+  - **macOS / Windows**: Uses native system WebView (Xcode Command Line Tools / WebView2)
+- **Cross-Arch & Conformance Testing (optional)**:
+  - `rustup target add aarch64-unknown-linux-gnu`, `gcc-aarch64-linux-gnu`, `qemu-user` (`qemu-aarch64`)
+  - `tshark` (Wireshark CLI dissector) + Python 3 for adversarial conformance verification
+
+---
+
+## Quick Start
+
+### 1. Clone, Build & Test Core Workspace
+
+```bash
+git clone https://github.com/ycroft/vasn.git
+cd vasn
+
+# Build all core crates & CLIs
+cargo build --release
+
+# Run full workspace test suite & strict Clippy lints
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+### 2. Compiler CLI (`vasn-compiler-cli`)
+
+Validate ASN.1 modules, inspect compiled IR tables, or generate `#![no_std]` 3-Tier Hybrid Rust codecs:
+
+```bash
+# Check syntax, X.681 CLASS/WITH SYNTAX, X.682 constraints, and X.683 parameterization
+cargo run --release -p vasn-compiler-cli -- check tests/fixtures/rrc_mini.asn
+cargo run --release -p vasn-compiler-cli -- stats tests/fixtures/x681_x682_x683_s1ap_mini/*.asn
+
+# Inspect lowered APER or UPER IR tables and IOC dispatch strategies
+cargo run --release -p vasn-compiler-cli -- dump-ir tests/fixtures/rrc_mini.asn --rule uper
+
+# Generate a 3-Tier Hybrid Rust codec
+cargo run --release -p vasn-compiler-cli -- gen-rust \
+  tests/fixtures/rrc_mini.asn \
+  --rule uper \
+  --root Mini-DL-DCCH-Message \
+  --hot Mini-DL-DCCH-Message,MiniRRCReconfiguration \
+  --out /tmp/rrc_uper.rs
+```
+
+Supported `gen-rust` options include `--rule aper|uper`, `--root <Type>`, `--profile <file.vasn-profile>`, `--hot <Type>`, `--force-tier tier0|tier1|tier2`, `--storage pool|static-cap=<N>`, and `--cap <Path>=<N>`.
+
+### 3. In-Memory Tracer CLI (`vasn-tracer-cli`)
+
+Decode and encode APER/UPER bitstreams directly from `.asn` files in memory without generating or compiling Rust code:
+
+```bash
+# Decode a UPER hex bitstream into VASN-JSON v1 with atomic bit spans
+cargo run --release -p vasn-tracer-cli -- decode \
+  --rule uper \
+  --schema tests/fixtures/rrc_mini.asn \
+  --type Mini-DL-DCCH-Message \
+  --format json-spans \
+  --hex 0000
+
+# Supported formats: json | json-spans | xml | asn1
+# Encode back from VASN-JSON, XER XML, or ASN.1 Value Notation:
+cargo run --release -p vasn-tracer-cli -- encode --help
+```
+
+### 4. VASN Studio Desktop Workbench (`vasn-desktop`)
+
+VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust and ships with built-in S1AP (APER), NR RRC (UPER), and LTE RRC (UPER) demo presets, bidirectional Trace ↔ Hex ↔ Binary Bit-Grid hover highlighting, Compiler Studio, Light/Dark themes (Light by default), and EN/中文 UI switching.
+
+First build the frontend bundle:
+
+```bash
+cd vasn-desktop
+npm install
+npm test        # Vitest suite (including 64 KiB / 524,288-bit O(1) Bit-LUT benchmark)
+npm run build   # TypeScript check + production bundle -> vasn-desktop/dist/
+```
+
+Then launch using either mode:
+
+- **Option A — Native Tauri v2 Desktop App**
+  ```bash
+  cd src-tauri
+  cargo run --release --bin vasn-desktop
+  ```
+- **Option B — Local Loopback Web Bridge (Browser Mode)**
+  ```bash
+  cd src-tauri
+  cargo run --release --bin vasn_web_bridge -- --port 1421 --dist ../dist
+  # Pass --allow-local-fs if you also want to load local .asn paths or export .rs files over HTTP
+  ```
+  Open `http://127.0.0.1:1421/` in your browser.
+
+---
+
+## Optional: Local 3GPP Schemas, ITU-T Specs & Benchmarks
+
+To respect copyright, no ITU-T PDFs or 3GPP `.asn` files are committed to this repository. Helper scripts fetch them locally into the gitignored `.specs/` directory:
+
+```bash
+# Fetch real 3GPP S1AP, LTE RRC, and NR RRC ASN.1 schemas (21 files) into .specs/3gpp/
+# (VASN Studio automatically detects .specs/3gpp/ as optional local presets)
+./scripts/fetch_3gpp_asn.sh
+
+# Fetch official ITU-T X.680–X.683 and X.691–X.693 specifications into .specs/
+./scripts/fetch_specs.sh
+
+# Run cross-architecture ARM64 (NEON & SVE) tests under QEMU
+cargo test --workspace --target aarch64-unknown-linux-gnu
+RUSTFLAGS="-C target-feature=+sve" QEMU_CPU=max \
+  cargo test -p vasn-simd -p vasn-codec-aper -p vasn-codec-uper --target aarch64-unknown-linux-gnu
+
+# Reproduce the release performance & binary-size baseline (see docs/perf-ledger.md)
+./benches/run_phase3_baseline.sh
+```
+
+---
+
+## Documentation Index
+
+- [`AGENTS.md`](AGENTS.md) — Engineering architecture, zero-dep policy, and multi-agent governance
+- [`docs/STATE.md`](docs/STATE.md) — Live phase/wave progress board and verification matrix
+- [`docs/spec-wiki/README.md`](docs/spec-wiki/README.md) — Clause-indexed ITU-T X.680–X.683 & X.691–X.693 reference wiki
+- [`docs/vasn-json-spec.md`](docs/vasn-json-spec.md) — Frozen `VASN-JSON v1.0` lossless JSON mapping standard
+- [`docs/desktop-ipc-contract.md`](docs/desktop-ipc-contract.md) — Frozen VASN Studio v1 IPC & HTTP Bridge contract
+- [`docs/perf-ledger.md`](docs/perf-ledger.md) — Performance & `.text`/`.rodata` optimization ledger
+
+## License
+
+Dual-licensed under **MIT** or **Apache-2.0** (`MIT OR Apache-2.0`).

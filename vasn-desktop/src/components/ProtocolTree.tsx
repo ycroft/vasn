@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopTreeNode, SpanRoleGroup, TraceResponse } from "../api/types";
 import type { BitIndex, HoverState } from "../engine/bitIndex";
+import { type TranslationKey, useI18n } from "../i18n";
 
 const ROW_HEIGHT = 28;
 const OVERSCAN = 15;
@@ -30,6 +31,7 @@ export function ProtocolTree({
   onHoverNode,
   onSelectNode,
 }: ProtocolTreeProps) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const [search, setSearch] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -206,13 +208,13 @@ export function ProtocolTree({
   const visibleSlice = flatNodes.slice(startIdx, endIdx);
 
   return (
-    <section className="pane" aria-label="Protocol Tree">
+    <section className="pane" aria-label={t("tree.aria")}>
       <div className="pane-toolbar tree-toolbar">
-        <span className="pane-title">Tree</span>
+        <span className="pane-title">{t("tree.title")}</span>
         <input
           type="text"
           className="ui-input tree-search"
-          placeholder="Filter fields…"
+          placeholder={t("tree.filterPlaceholder")}
           value={search}
           onChange={(e) => setSearch(e.target.value)}
         />
@@ -221,30 +223,30 @@ export function ProtocolTree({
           className="ui-btn xs tree-toolbar-btn"
           onClick={expandAll}
           disabled={!trace}
-          title="Expand all nodes"
+          title={t("tree.expandTitle")}
         >
-          Expand
+          {t("tree.expand")}
         </button>
         <button
           type="button"
           className="ui-btn xs tree-toolbar-btn"
           onClick={collapseAll}
           disabled={!trace}
-          title="Collapse to root"
+          title={t("tree.collapseTitle")}
         >
-          Collapse
+          {t("tree.collapse")}
         </button>
       </div>
 
       {!trace || !bitIndex ? (
         <div className="empty-state">
-          <div className="empty-state-title">No Decoded PDU</div>
-          <div>Enter hex above and click Decode to inspect the protocol tree.</div>
+          <div className="empty-state-title">{t("tree.emptyTitle")}</div>
+          <div>{t("tree.emptyHint")}</div>
         </div>
       ) : flatNodes.length === 0 ? (
         <div className="empty-state">
-          <div className="empty-state-title">No Matching Fields</div>
-          <div>Clear the search filter to show all {trace.nodes.length} nodes.</div>
+          <div className="empty-state-title">{t("tree.noMatchTitle")}</div>
+          <div>{t("tree.noMatchHint", { count: trace.nodes.length })}</div>
         </div>
       ) : (
         <div
@@ -284,7 +286,9 @@ export function ProtocolTree({
                       if (hasChildren) toggleNode(node.id);
                     }}
                     tabIndex={-1}
-                    aria-label={isExpanded ? "Collapse" : "Expand"}
+                    aria-label={
+                      isExpanded ? t("tree.collapse") : t("tree.expand")
+                    }
                   >
                     {hasChildren ? (isExpanded ? "▾" : "▸") : "•"}
                   </button>
@@ -310,7 +314,9 @@ export function ProtocolTree({
                           <span
                             key={g}
                             className={`overhead-dot role-${g}`}
-                            title={`Owns ${g} bits`}
+                            title={t("tree.ownsBitsTitle", {
+                              role: t(`roleGroup.${g}` as TranslationKey),
+                            })}
                           >
                             {OVERHEAD_TAG_MAP[g] ?? g.slice(0, 3).toUpperCase()}
                           </span>

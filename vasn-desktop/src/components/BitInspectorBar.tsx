@@ -1,4 +1,5 @@
 import type { BitIndex, HoverState } from "../engine/bitIndex";
+import { roleLabelForLocale, useI18n } from "../i18n";
 
 interface BitInspectorBarProps {
   bitIndex: BitIndex | null;
@@ -11,12 +12,16 @@ export function BitInspectorBar({
   hoverState,
   onSelectBreadcrumbNode,
 }: BitInspectorBarProps) {
+  const { locale, t } = useI18n();
+
   if (!bitIndex || bitIndex.totalBits === 0) {
     return (
       <div className="bit-inspector-bar">
         <div className="inspector-idle">
-          <span>Hover or click any bit cell to inspect exact ASN.1 provenance.</span>
-          <span style={{ fontFamily: "var(--font-mono)" }}>0 bits</span>
+          <span>{t("inspector.emptyHint")}</span>
+          <span style={{ fontFamily: "var(--font-mono)" }}>
+            {t("inspector.zeroBits")}
+          </span>
         </div>
       </div>
     );
@@ -54,13 +59,13 @@ export function BitInspectorBar({
     return (
       <div className="bit-inspector-bar">
         <div className="inspector-idle">
-          <span className="inspector-idle-hint">
-            Hover any bit, hex byte, or tree node to inspect X.691 provenance ·
-            Click to pin · Esc to clear
-          </span>
+          <span className="inspector-idle-hint">{t("inspector.idleHint")}</span>
           <span className="inspector-idle-summary">
-            {bitIndex.totalBytes} B · {bitIndex.totalBits} bits ·{" "}
-            {bitIndex.spans.length} spans
+            {t("inspector.idleSummary", {
+              bytes: bitIndex.totalBytes,
+              bits: bitIndex.totalBits,
+              spans: bitIndex.spans.length,
+            })}
           </span>
         </div>
       </div>
@@ -79,36 +84,55 @@ export function BitInspectorBar({
     <div className="bit-inspector-bar" aria-live="polite">
       <div className="inspector-top-row">
         <span className="inspector-pos">
-          Bit #{info.bitOffset} (Byte {info.byteIdx} · b{info.bitInByte})
+          {t("inspector.bitPos", {
+            bit: info.bitOffset,
+            byte: info.byteIdx,
+            bitInByte: info.bitInByte,
+          })}
         </span>
 
         {span ? (
           <>
             <span className={`inspector-role-badge role-${span.roleGroup}`}>
-              <span>{span.roleLabel}</span>
+              <span>{roleLabelForLocale(span.role, locale)}</span>
               {span.x691Clause && (
                 <span className="inspector-clause">{span.x691Clause}</span>
               )}
             </span>
             <span className="inspector-span-range">
-              Span [{span.startBit}..{spanEnd}) ({span.bitLen}{" "}
-              {span.bitLen === 1 ? "bit" : "bits"})
+              {span.bitLen === 1
+                ? t("inspector.spanRangeSingle", {
+                    start: span.startBit,
+                    end: spanEnd,
+                    len: span.bitLen,
+                  })
+                : t("inspector.spanRangePlural", {
+                    start: span.startBit,
+                    end: spanEnd,
+                    len: span.bitLen,
+                  })}
             </span>
           </>
         ) : (
           <span className="inspector-role-badge role-padding">
-            Uncovered Bit
+            {t("inspector.uncoveredBit")}
           </span>
         )}
       </div>
 
       <div className="inspector-bottom-row">
-        <div className="inspector-breadcrumb" title="ASN.1 node hierarchy">
+        <div
+          className="inspector-breadcrumb"
+          title={t("inspector.breadcrumbTitle")}
+        >
           {info.breadcrumbPath.length > 0 ? (
             info.breadcrumbPath.map((node, i) => {
               const isLast = i === info.breadcrumbPath.length - 1;
               return (
-                <span key={node.id} style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <span
+                  key={node.id}
+                  style={{ display: "inline-flex", alignItems: "center", gap: 3 }}
+                >
                   {i > 0 && <span className="breadcrumb-sep">›</span>}
                   <button
                     type="button"
@@ -121,7 +145,9 @@ export function BitInspectorBar({
               );
             })
           ) : (
-            <span style={{ color: "var(--text-muted)" }}>No owning node</span>
+            <span style={{ color: "var(--text-muted)" }}>
+              {t("inspector.noOwningNode")}
+            </span>
           )}
         </div>
 

@@ -15,7 +15,9 @@ import {
   WorkspaceBar,
 } from "./components/WorkspaceBar";
 
-const THEME_STORAGE_KEY = "vasn-studio-theme";
+import { I18nProvider, useI18n } from "./i18n";
+
+const THEME_STORAGE_KEY = "vasn-theme";
 
 function loadInitialTheme(): ThemeMode {
   try {
@@ -24,10 +26,11 @@ function loadInitialTheme(): ThemeMode {
   } catch {
     // ignore storage restrictions
   }
-  return "dark";
+  return "light";
 }
 
-export function App() {
+function AppContent() {
+  const { t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [mode, setMode] = useState<AppMode>("trace");
 
@@ -279,7 +282,7 @@ export function App() {
       <WorkspaceBar
         presets={presets}
         selectedPresetId={selectedPresetId}
-        workspaceName={workspace?.name || "Workspace"}
+        workspaceName={workspace?.name || t("workspace.defaultName")}
         rule={rule}
         rootTypes={workspace?.rootTypes || []}
         selectedRoot={selectedRoot}
@@ -311,9 +314,9 @@ export function App() {
             type="button"
             className="ui-btn xs"
             onClick={() => setGlobalError(null)}
-            aria-label="Dismiss error"
+            aria-label={t("common.dismissError")}
           >
-            Dismiss
+            {t("common.dismiss")}
           </button>
         </div>
       )}
@@ -341,6 +344,14 @@ export function App() {
         )}
       </main>
     </div>
+  );
+}
+
+export function App() {
+  return (
+    <I18nProvider>
+      <AppContent />
+    </I18nProvider>
   );
 }
 

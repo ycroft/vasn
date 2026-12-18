@@ -9,6 +9,12 @@ import type {
   WorkspaceLoadedResponse,
 } from "../api/types";
 
+import {
+  type TranslationKey,
+  type TranslationParams,
+  useI18n,
+} from "../i18n";
+
 interface CompilerStudioProps {
   workspace: WorkspaceLoadedResponse | null;
   rule: EncodingRule;
@@ -24,7 +30,21 @@ interface PathCapsParseResult {
   error?: string;
 }
 
-function parsePathCaps(text: string): PathCapsParseResult {
+interface CompileBannerStats {
+  moduleCount: number;
+  typeCount: number;
+  iocSetCount: number;
+}
+
+interface ExportBannerStatus {
+  bytesWritten: number;
+  savedPath: string;
+}
+
+function parsePathCaps(
+  text: string,
+  t: (key: TranslationKey, params?: TranslationParams) => string,
+): PathCapsParseResult {
   const result: Record<string, number> = {};
   let count = 0;
   const lines = text.split(/\r?\n/);
@@ -34,23 +54,27 @@ function parsePathCaps(text: string): PathCapsParseResult {
     const eqIdx = line.indexOf("=");
     if (eqIdx <= 0) {
       return {
-        error: `Line ${i + 1}: expected 'Type.field=N' format (got '${line}')`,
+        error: t("compiler.errPathCapsFormat", { line: i + 1, text: line }),
       };
     }
     const key = line.slice(0, eqIdx).trim();
     const rawVal = line.slice(eqIdx + 1).trim();
     if (!key) {
-      return { error: `Line ${i + 1}: missing type/field path before '='` };
+      return { error: t("compiler.errPathCapsMissingKey", { line: i + 1 }) };
     }
     if (!/^\d+$/.test(rawVal)) {
       return {
-        error: `Line ${i + 1} ('${key}'): capacity must be an integer in 1..=65535 (got '${rawVal}')`,
+        error: t("compiler.errPathCapsNotInt", {
+          line: i + 1,
+          key,
+          val: rawVal,
+        }),
       };
     }
     const val = Number.parseInt(rawVal, 10);
     if (!Number.isSafeInteger(val) || val < 1 || val > 65535) {
       return {
-        error: `Line ${i + 1} ('${key}'): capacity ${val} is out of u16 bounds (must be 1..=65535)`,
+        error: t("compiler.errPathCapsBounds", { line: i + 1, key, val }),
       };
     }
     result[key] = val;
@@ -65,6 +89,7 @@ export function CompilerStudio({
   selectedRoot,
   onWorkspaceCompiled,
 }: CompilerStudioProps) {
+  const { t } = useI18n();
   // Left column state: editable ASN.1 modules
   const [sources, setSources] = useState<SourceFileDto[]>([]);
   const [activeFileIdx, setActiveFileIdx] = useState(0);
@@ -81,7 +106,8 @@ export function CompilerStudio({
   // Compilation / codegen states
   const [compiling, setCompiling] = useState(false);
   const [compileError, setCompileError] = useState<VasnApiError | null>(null);
-  const [compileBannerOk, setCompileBannerOk] = useState<string | null>(null);
+  const [compileBannerOk, setCompileBannerOk] =
+    useState<CompileBannerStats | null>(null);
 
   // Right column state
   const [rightTab, setRightTab] = useState<RightTab>("ir");
@@ -97,7 +123,9 @@ export function CompilerStudio({
 
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPath, setExportPath] = useState("/tmp/vasn_generated.rs");
-  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportStatus, setExportStatus] = useState<ExportBannerStatus | null>(
+    null,
+  );
 
   // Track internal recompile so we don't clobber profileText or compileBannerOk
   const internalRecompileWsIdRef = useRef<string | null>(null);
@@ -157,7 +185,7 @@ export function CompilerStudio({
 
   async function handleRecompileSchema() {
     if (sources.length === 0) return;
-    const parsedCaps = parsePathCaps(pathCapsText);
+    const parsedCaps = parsePathCaps(pathCapsText, t);
     if (parsedCaps.error) {
       setCompileError(new VasnApiError("INVALID_PATH_CAPS", parsedCaps.error));
       return;
@@ -167,16 +195,18 @@ export function CompilerStudio({
     setCompileBannerOk(null);
     try {
       const ws = await vasnApi.compileSources({
-        name: workspace?.name || "Custom Workspace",
+        name: workspace?.name || t("compiler.customWorkspaceName"),
         sources,
         storagePolicy: effectiveStoragePolicy,
         pathCaps: parsedCaps.caps,
       });
       internalRecompileWsIdRef.current = ws.workspaceId;
       onWorkspaceCompiled(ws);
-      setCompileBannerOk(
-        `Compiled ${ws.stats.moduleCount} modules · ${ws.stats.typeCount} types · ${ws.stats.iocSetCount} IOC sets`,
-      );
+      setCompileBannerOk({
+        moduleCount: ws.stats.moduleCount,
+        typeCount: ws.stats.typeCount,
+        iocSetCount: ws.stats.iocSetCount,
+      });
     } catch (err) {
       setCompileError(parseApiError(err, "COMPILE_ERROR"));
     } finally {
@@ -186,7 +216,7 @@ export function CompilerStudio({
 
   async function handleGenerateRust() {
     if (!workspace) return;
-    const parsedCaps = parsePathCaps(pathCapsText);
+    const parsedCaps = parsePathCaps(pathCapsText, t);
     if (parsedCaps.error) {
       setCompileError(new VasnApiError("INVALID_PATH_CAPS", parsedCaps.error));
       return;
@@ -257,7 +287,10 @@ export function CompilerStudio({
         path: exportPath.trim(),
         content: rustResult.code,
       });
-      setExportStatus(`Saved ${res.bytesWritten.toLocaleString()} bytes to ${res.savedPath}`);
+      setExportStatus({
+        bytesWritten: res.bytesWritten,
+        savedPath: res.savedPath,
+      });
       setExportOpen(false);
     } catch (err) {
       setCompileError(parseApiError(err, "EXPORT_ERROR"));
@@ -335,15 +368,15 @@ export function CompilerStudio({
   return (
     <div className="compiler-studio">
       {/* Left Column: ASN.1 Source Buffers + Compiler Policy + Profile */}
-      <section className="compiler-col" aria-label="ASN.1 Sources and Compiler Config">
+      <section className="compiler-col" aria-label={t("compiler.leftAria")}>
         <div className="pane-toolbar">
-          <span className="pane-title">ASN.1 Modules</span>
+          <span className="pane-title">{t("compiler.asnModules")}</span>
           <button
             type="button"
             className="ui-btn xs"
             onClick={() => setAddingModule((v) => !v)}
           >
-            + Add Module
+            {t("compiler.addModule")}
           </button>
           <div style={{ flex: 1 }} />
           <button
@@ -352,7 +385,7 @@ export function CompilerStudio({
             onClick={() => void handleRecompileSchema()}
             disabled={compiling || sources.length === 0}
           >
-            {compiling ? "Compiling…" : "Recompile Schema"}
+            {compiling ? t("compiler.compiling") : t("compiler.recompile")}
           </button>
         </div>
 
@@ -380,14 +413,14 @@ export function CompilerStudio({
               className="ui-btn xs primary"
               onClick={handleAddModuleConfirm}
             >
-              Add
+              {t("common.add")}
             </button>
             <button
               type="button"
               className="ui-btn xs"
               onClick={() => setAddingModule(false)}
             >
-              Cancel
+              {t("common.cancel")}
             </button>
           </div>
         )}
@@ -403,6 +436,7 @@ export function CompilerStudio({
                 type="button"
                 className="ui-btn xs"
                 onClick={() => setCompileError(null)}
+                aria-label={t("common.dismissError")}
               >
                 ×
               </button>
@@ -423,7 +457,12 @@ export function CompilerStudio({
               fontSize: 11,
             }}
           >
-            ✓ {compileBannerOk}
+            ✓{" "}
+            {t("compiler.compiledBanner", {
+              modules: compileBannerOk.moduleCount,
+              types: compileBannerOk.typeCount,
+              iocSets: compileBannerOk.iocSetCount,
+            })}
           </div>
         )}
 
@@ -446,7 +485,7 @@ export function CompilerStudio({
                     e.stopPropagation();
                     handleRemoveModule(idx);
                   }}
-                  title="Remove module"
+                  title={t("compiler.removeModuleTitle")}
                 >
                   ×
                 </button>
@@ -470,10 +509,12 @@ export function CompilerStudio({
                   ),
                 );
               }}
-              aria-label={`ASN.1 source editor for ${activeSource.filename}`}
+              aria-label={t("compiler.sourceEditorAria", {
+                filename: activeSource.filename,
+              })}
             />
           ) : (
-            <div className="empty-state">No ASN.1 source modules loaded.</div>
+            <div className="empty-state">{t("compiler.noSources")}</div>
           )}
         </div>
 
@@ -482,7 +523,7 @@ export function CompilerStudio({
           <div className="config-row">
             <div className="config-field">
               <label className="config-label" htmlFor="vasn-storage-select">
-                Storage Policy
+                {t("compiler.storagePolicy")}
               </label>
               <select
                 id="vasn-storage-select"
@@ -490,16 +531,18 @@ export function CompilerStudio({
                 value={storageChoice}
                 onChange={(e) => setStorageChoice(e.target.value as StorageChoice)}
               >
-                <option value="pool">pool (BumpArena default)</option>
-                <option value="static-cap=32">static-cap=32 (FixedVec)</option>
-                <option value="custom">Custom policy…</option>
+                <option value="pool">{t("compiler.storagePool")}</option>
+                <option value="static-cap=32">
+                  {t("compiler.storageStaticCap32")}
+                </option>
+                <option value="custom">{t("compiler.storageCustom")}</option>
               </select>
             </div>
 
             {storageChoice === "custom" && (
               <div className="config-field">
                 <label className="config-label" htmlFor="vasn-custom-storage">
-                  Policy String
+                  {t("compiler.policyString")}
                 </label>
                 <input
                   id="vasn-custom-storage"
@@ -514,7 +557,7 @@ export function CompilerStudio({
 
             <div className="config-field">
               <label className="config-label" htmlFor="vasn-force-tier">
-                Force-Tier Override
+                {t("compiler.forceTier")}
               </label>
               <select
                 id="vasn-force-tier"
@@ -522,10 +565,10 @@ export function CompilerStudio({
                 value={forceTier}
                 onChange={(e) => setForceTier(e.target.value as UnrollTierName | "")}
               >
-                <option value="">Auto Hybrid (3-Tier)</option>
-                <option value="tier0">Tier 0 (Pure T/M Table)</option>
-                <option value="tier1">Tier 1 (Partial Unroll)</option>
-                <option value="tier2">Tier 2 (HotPath Fusion)</option>
+                <option value="">{t("compiler.tierAuto")}</option>
+                <option value="tier0">{t("compiler.tier0Opt")}</option>
+                <option value="tier1">{t("compiler.tier1Opt")}</option>
+                <option value="tier2">{t("compiler.tier2Opt")}</option>
               </select>
             </div>
           </div>
@@ -533,7 +576,7 @@ export function CompilerStudio({
           <div className="config-row">
             <div className="config-field">
               <label className="config-label" htmlFor="vasn-profile-editor">
-                Hot-Path Profile (.vasn-profile)
+                {t("compiler.hotPathProfile")}
               </label>
               <textarea
                 id="vasn-profile-editor"
@@ -547,13 +590,13 @@ export function CompilerStudio({
 
             <div className="config-field">
               <label className="config-label" htmlFor="vasn-caps-editor">
-                Per-Path --cap Overrides (Type.field=N)
+                {t("compiler.pathCaps")}
               </label>
               <textarea
                 id="vasn-caps-editor"
                 className="profile-textarea"
                 spellCheck={false}
-                placeholder="# One override per line&#10;ProtocolIE-Container.items=16"
+                placeholder={t("compiler.pathCapsPlaceholder")}
                 value={pathCapsText}
                 onChange={(e) => setPathCapsText(e.target.value)}
               />
@@ -562,7 +605,10 @@ export function CompilerStudio({
 
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
             <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-              Target: {rule.toUpperCase()} · Root: {selectedRoot || "—"}
+              {t("compiler.targetSummary", {
+                rule: rule.toUpperCase(),
+                root: selectedRoot || "—",
+              })}
             </span>
             <button
               type="button"
@@ -570,14 +616,16 @@ export function CompilerStudio({
               onClick={() => void handleGenerateRust()}
               disabled={!workspace || generatingRust}
             >
-              {generatingRust ? "Generating Rust…" : "⚡ Generate Rust"}
+              {generatingRust
+                ? t("compiler.generatingRust")
+                : t("compiler.generateRust")}
             </button>
           </div>
         </div>
       </section>
 
       {/* Right Column: IR & SIMD Inspector | Generated Rust (.rs) */}
-      <section className="compiler-col" aria-label="IR and Rust Codegen Output">
+      <section className="compiler-col" aria-label={t("compiler.rightAria")}>
         <div className="tab-strip" role="tablist">
           <button
             type="button"
@@ -586,7 +634,7 @@ export function CompilerStudio({
             className={`tab-btn ${rightTab === "ir" ? "active" : ""}`}
             onClick={() => setRightTab("ir")}
           >
-            IR &amp; SIMD Inspector
+            {t("compiler.tabIr")}
           </button>
           <button
             type="button"
@@ -595,7 +643,7 @@ export function CompilerStudio({
             className={`tab-btn ${rightTab === "rust" ? "active" : ""}`}
             onClick={() => setRightTab("rust")}
           >
-            Generated Rust (.rs)
+            {t("compiler.tabRust")}
             {rustResult ? ` · ${rustResult.lineCount}L` : ""}
           </button>
         </div>
@@ -606,17 +654,23 @@ export function CompilerStudio({
             {stats && (
               <div className="kpi-grid">
                 <div className="kpi-card">
-                  <span className="kpi-title">Total IR Types</span>
+                  <span className="kpi-title">{t("compiler.kpiTypes")}</span>
                   <span className="kpi-value">{stats.typeCount}</span>
                   <div className="kpi-breakdown">
-                    <span className="kpi-chip">{stats.moduleCount} mods</span>
-                    <span className="kpi-chip">{stats.rootTypeCount} roots</span>
-                    <span className="kpi-chip">{stats.memberCount} fields</span>
+                    <span className="kpi-chip">
+                      {t("compiler.kpiMods", { count: stats.moduleCount })}
+                    </span>
+                    <span className="kpi-chip">
+                      {t("compiler.kpiRoots", { count: stats.rootTypeCount })}
+                    </span>
+                    <span className="kpi-chip">
+                      {t("compiler.kpiFields", { count: stats.memberCount })}
+                    </span>
                   </div>
                 </div>
 
                 <div className="kpi-card">
-                  <span className="kpi-title">IOC Dispatch Sets</span>
+                  <span className="kpi-title">{t("compiler.kpiIocSets")}</span>
                   <span className="kpi-value">{stats.iocSetCount}</span>
                   <div className="kpi-breakdown">
                     <span className="kpi-chip">
@@ -634,7 +688,9 @@ export function CompilerStudio({
                 </div>
 
                 <div className="kpi-card">
-                  <span className="kpi-title">SIMD Hints ({rule.toUpperCase()})</span>
+                  <span className="kpi-title">
+                    {t("compiler.kpiSimdHints", { rule: rule.toUpperCase() })}
+                  </span>
                   <span className="kpi-value">{simdTotal}</span>
                   {liveSimdCounts && (
                     <div className="kpi-breakdown">
@@ -670,7 +726,7 @@ export function CompilerStudio({
                 type="text"
                 className="ui-input mono"
                 style={{ flex: 1 }}
-                placeholder="Search TypeId, Name, Kind, Regime, SIMD Hint…"
+                placeholder={t("compiler.irSearchPlaceholder")}
                 value={irSearch}
                 onChange={(e) => setIrSearch(e.target.value)}
                 onKeyDown={(e) => {
@@ -695,7 +751,7 @@ export function CompilerStudio({
                   checked={irSimdOnly}
                   onChange={(e) => setIrSimdOnly(e.target.checked)}
                 />
-                SIMD only
+                {t("compiler.simdOnly")}
               </label>
               <button
                 type="button"
@@ -703,7 +759,7 @@ export function CompilerStudio({
                 onClick={() => void fetchIr(irSearch)}
                 disabled={irLoading || !workspace}
               >
-                {irLoading ? "…" : "Query IR"}
+                {irLoading ? "…" : t("compiler.queryIr")}
               </button>
             </div>
 
@@ -711,65 +767,70 @@ export function CompilerStudio({
             <div className="ir-scroll-body">
               {!irData ? (
                 <div className="empty-state">
-                  {irLoading ? "Loading IR tables…" : "Compile or load a workspace to inspect IR."}
+                  {irLoading ? t("compiler.loadingIr") : t("compiler.emptyIr")}
                 </div>
               ) : (
                 <>
                   <table className="data-table">
                     <thead>
                       <tr>
-                        <th>ID</th>
-                        <th>Name</th>
-                        <th>Kind</th>
-                        <th>Regime</th>
-                        <th>Bits</th>
-                        <th>Storage</th>
-                        <th>SIMD Hint</th>
+                        <th>{t("compiler.colId")}</th>
+                        <th>{t("compiler.colName")}</th>
+                        <th>{t("compiler.colKind")}</th>
+                        <th>{t("compiler.colRegime")}</th>
+                        <th>{t("compiler.colBits")}</th>
+                        <th>{t("compiler.colStorage")}</th>
+                        <th>{t("compiler.colSimdHint")}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredIrTypes.map((t) => {
+                      {filteredIrTypes.map((tEntry) => {
                         const hasSimd =
-                          t.simdHint && t.simdHint.toLowerCase() !== "none";
+                          tEntry.simdHint &&
+                          tEntry.simdHint.toLowerCase() !== "none";
                         return (
-                          <tr key={t.typeId}>
+                          <tr key={tEntry.typeId}>
                             <td style={{ color: "var(--text-muted)" }}>
-                              #{t.typeId}
+                              #{tEntry.typeId}
                             </td>
                             <td>
-                              <div style={{ fontWeight: 600 }}>{t.name}</div>
+                              <div style={{ fontWeight: 600 }}>
+                                {tEntry.name}
+                              </div>
                               <div
                                 style={{
                                   fontSize: 9.5,
                                   color: "var(--text-muted)",
                                 }}
                               >
-                                {t.module}
-                                {t.memberCount > 0 ? ` · ${t.memberCount}f` : ""}
-                                {t.isExtensible ? " · ext" : ""}
+                                {tEntry.module}
+                                {tEntry.memberCount > 0
+                                  ? ` · ${tEntry.memberCount}f`
+                                  : ""}
+                                {tEntry.isExtensible ? " · ext" : ""}
                               </div>
                             </td>
-                            <td>{t.kind}</td>
+                            <td>{tEntry.kind}</td>
                             <td style={{ color: "var(--text-secondary)" }}>
-                              {t.regime}
+                              {tEntry.regime}
                             </td>
                             <td>
-                              {t.fixedBitWidth > 0
-                                ? `${t.fixedBitWidth}b`
-                                : t.bitWidth > 0
-                                  ? `${t.bitWidth}b`
+                              {tEntry.fixedBitWidth > 0
+                                ? `${tEntry.fixedBitWidth}b`
+                                : tEntry.bitWidth > 0
+                                  ? `${tEntry.bitWidth}b`
                                   : "var"}
                             </td>
                             <td>
-                              {t.staticCap > 0
-                                ? `${t.storage}(${t.staticCap})`
-                                : t.storage}
+                              {tEntry.staticCap > 0
+                                ? `${tEntry.storage}(${tEntry.staticCap})`
+                                : tEntry.storage}
                             </td>
                             <td>
                               <span
                                 className={`simd-pill ${hasSimd ? "" : "none"}`}
                               >
-                                {t.simdHint || "None"}
+                                {tEntry.simdHint || "None"}
                               </span>
                             </td>
                           </tr>
@@ -785,7 +846,7 @@ export function CompilerStudio({
                               color: "var(--text-muted)",
                             }}
                           >
-                            No IR types match filter.
+                            {t("compiler.noIrMatch")}
                           </td>
                         </tr>
                       )}
@@ -796,7 +857,9 @@ export function CompilerStudio({
                   {irData.iocSets.length > 0 && (
                     <div className="ioc-section">
                       <div className="pane-title">
-                        IOC Dispatch Tables ({irData.iocSets.length})
+                        {t("compiler.iocTablesTitle", {
+                          count: irData.iocSets.length,
+                        })}
                       </div>
                       <div className="ioc-grid">
                         {irData.iocSets.map((ioc) => (
@@ -816,15 +879,21 @@ export function CompilerStudio({
                                 fontFamily: "var(--font-mono)",
                               }}
                             >
-                              {ioc.count} entries
-                              {ioc.extensible ? " · extensible" : " · sealed"}
+                              {t("compiler.iocEntries", {
+                                count: ioc.count,
+                                status: ioc.extensible
+                                  ? t("compiler.iocExtensible")
+                                  : t("compiler.iocSealed"),
+                              })}
                             </div>
                             {ioc.sampleKeys.length > 0 && (
                               <div
                                 className="ioc-keys"
                                 title={ioc.sampleKeys.join(", ")}
                               >
-                                Keys: {ioc.sampleKeys.join(", ")}
+                                {t("compiler.iocKeys", {
+                                  keys: ioc.sampleKeys.join(", "),
+                                })}
                               </div>
                             )}
                           </div>
@@ -838,10 +907,15 @@ export function CompilerStudio({
           </>
         ) : !rustResult ? (
           <div className="empty-state">
-            <div className="empty-state-title">No Generated Rust Yet</div>
+            <div className="empty-state-title">
+              {t("compiler.rustEmptyTitle")}
+            </div>
             <div>
-              Configure storage policy / <code>.vasn-profile</code> on the left
-              and click <strong>Generate Rust</strong>.
+              {t("compiler.rustEmptyHintPrefix")}
+              <code>.vasn-profile</code>
+              {t("compiler.rustEmptyHintMid")}
+              <strong>{t("compiler.generateRustPlain")}</strong>
+              {t("compiler.rustEmptyHintSuffix")}
             </div>
             <button
               type="button"
@@ -849,7 +923,7 @@ export function CompilerStudio({
               onClick={() => void handleGenerateRust()}
               disabled={!workspace || generatingRust}
             >
-              ⚡ Generate Rust ({rule.toUpperCase()})
+              {t("compiler.generateRustForRule", { rule: rule.toUpperCase() })}
             </button>
           </div>
         ) : (
@@ -863,7 +937,7 @@ export function CompilerStudio({
                   setTierFilter((f) => (f === "tier0" ? null : "tier0"))
                 }
               >
-                Tier 0 Table: {rustResult.tier0Count}
+                {t("compiler.tier0Pill", { count: rustResult.tier0Count })}
               </button>
               <button
                 type="button"
@@ -872,7 +946,7 @@ export function CompilerStudio({
                   setTierFilter((f) => (f === "tier1" ? null : "tier1"))
                 }
               >
-                Tier 1 Partial: {rustResult.tier1Count}
+                {t("compiler.tier1Pill", { count: rustResult.tier1Count })}
               </button>
               <button
                 type="button"
@@ -881,7 +955,7 @@ export function CompilerStudio({
                   setTierFilter((f) => (f === "tier2" ? null : "tier2"))
                 }
               >
-                Tier 2 HotPath: {rustResult.tier2Count}
+                {t("compiler.tier2Pill", { count: rustResult.tier2Count })}
               </button>
 
               <span
@@ -892,9 +966,12 @@ export function CompilerStudio({
                   marginLeft: 4,
                 }}
               >
-                {(rustResult.byteLen / 1024).toFixed(1)} KB ·{" "}
-                {rustResult.lineCount.toLocaleString()} lines ·{" "}
-                {rustResult.structCount} structs · {rustResult.choiceCount} choices
+                {t("compiler.rustStats", {
+                  kb: (rustResult.byteLen / 1024).toFixed(1),
+                  lines: rustResult.lineCount.toLocaleString(),
+                  structs: rustResult.structCount,
+                  choices: rustResult.choiceCount,
+                })}
               </span>
 
               <div style={{ flex: 1 }} />
@@ -904,14 +981,14 @@ export function CompilerStudio({
                 className="ui-btn xs"
                 onClick={() => void handleCopyRust()}
               >
-                {copiedRust ? "Copied ✓" : "Copy Code"}
+                {copiedRust ? t("common.copied") : t("compiler.copyCode")}
               </button>
               <button
                 type="button"
                 className="ui-btn xs primary"
                 onClick={() => setExportOpen((v) => !v)}
               >
-                Export .rs
+                {t("compiler.exportRs")}
               </button>
             </div>
 
@@ -921,7 +998,7 @@ export function CompilerStudio({
                 className="pane-toolbar"
                 style={{ background: "var(--bg-elevated)" }}
               >
-                <span className="ws-label">Output Path</span>
+                <span className="ws-label">{t("compiler.outputPath")}</span>
                 <input
                   type="text"
                   className="ui-input mono"
@@ -935,14 +1012,14 @@ export function CompilerStudio({
                   className="ui-btn xs primary"
                   onClick={() => void handleExportRust()}
                 >
-                  Write File
+                  {t("compiler.writeFile")}
                 </button>
                 <button
                   type="button"
                   className="ui-btn xs"
                   onClick={() => setExportOpen(false)}
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
               </div>
             )}
@@ -958,7 +1035,11 @@ export function CompilerStudio({
                   fontSize: 11,
                 }}
               >
-                ✓ {exportStatus}
+                ✓{" "}
+                {t("compiler.exportSaved", {
+                  bytes: exportStatus.bytesWritten.toLocaleString(),
+                  path: exportStatus.savedPath,
+                })}
               </div>
             )}
 

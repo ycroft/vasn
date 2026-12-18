@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getRuntimeMode } from "../api/transport";
 import type { EncodingRule, PresetSummary } from "../api/types";
+import { useI18n } from "../i18n";
 
 export type AppMode = "trace" | "compiler";
 export type ThemeMode = "dark" | "light";
@@ -40,6 +41,7 @@ export function WorkspaceBar({
   onChangeMode,
   onToggleTheme,
 }: WorkspaceBarProps) {
+  const { locale, toggleLocale, t } = useI18n();
   const runtimeMode = getRuntimeMode();
 
   // Local path popover state
@@ -94,7 +96,10 @@ export function WorkspaceBar({
   return (
     <header className="workspace-bar">
       {/* Brand */}
-      <div className="brand-badge" title={`VASN Studio (${runtimeMode} transport)`}>
+      <div
+        className="brand-badge"
+        title={t("bar.brandTitle", { runtime: runtimeMode })}
+      >
         <div className="brand-icon" aria-hidden="true">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
             <path
@@ -112,14 +117,14 @@ export function WorkspaceBar({
 
       {/* Preset Selector */}
       <div className="ws-control-group">
-        <span className="ws-label">Preset</span>
+        <span className="ws-label">{t("bar.preset")}</span>
         <select
           className="ui-select"
           value={selectedPresetId}
           onChange={(e) => onSelectPreset(e.target.value)}
           disabled={loading}
-          aria-label="Workspace preset"
-          style={{ maxWidth: 190 }}
+          aria-label={t("bar.presetAria")}
+          style={{ maxWidth: 168 }}
         >
           {presets.map((p) => (
             <option key={p.id} value={p.id}>
@@ -128,7 +133,9 @@ export function WorkspaceBar({
             </option>
           ))}
           {selectedPresetId === "__custom__" && (
-            <option value="__custom__">Custom: {workspaceName}</option>
+            <option value="__custom__">
+              {t("bar.customWorkspace", { name: workspaceName })}
+            </option>
           )}
         </select>
 
@@ -139,16 +146,17 @@ export function WorkspaceBar({
             className="ui-btn"
             onClick={() => setLocalOpen((v) => !v)}
             disabled={loading}
-            title="Load local .asn files or directory"
+            title={t("bar.loadPathTitle")}
           >
-            Load Path
+            {t("bar.loadPath")}
           </button>
           {localOpen && (
             <div className="popover-card">
-              <div className="popover-title">Load Local ASN.1 Paths</div>
+              <div className="popover-title">{t("bar.loadPopoverTitle")}</div>
               <div className="popover-hint">
-                Enter one or more absolute file (<code>.asn</code>) or directory
-                paths (one per line).
+                {t("bar.loadPopoverHintPrefix")}
+                <code>.asn</code>
+                {t("bar.loadPopoverHintSuffix")}
               </div>
               <textarea
                 className="popover-textarea"
@@ -169,7 +177,7 @@ export function WorkspaceBar({
                   className="ui-btn xs"
                   onClick={() => setLocalOpen(false)}
                 >
-                  Cancel
+                  {t("common.cancel")}
                 </button>
                 <button
                   type="button"
@@ -177,7 +185,7 @@ export function WorkspaceBar({
                   onClick={() => void handleSubmitLocalPaths()}
                   disabled={localPathsText.trim().length === 0}
                 >
-                  Compile &amp; Load
+                  {t("bar.compileAndLoad")}
                 </button>
               </div>
             </div>
@@ -187,8 +195,8 @@ export function WorkspaceBar({
 
       {/* Encoding Rule Toggle */}
       <div className="ws-control-group">
-        <span className="ws-label">Rule</span>
-        <div className="segmented" role="group" aria-label="Encoding rule">
+        <span className="ws-label">{t("bar.rule")}</span>
+        <div className="segmented" role="group" aria-label={t("bar.ruleAria")}>
           <button
             type="button"
             className={`mono ${rule === "aper" ? "active" : ""}`}
@@ -210,17 +218,17 @@ export function WorkspaceBar({
 
       {/* Searchable Root Type Selector */}
       <div className="ws-control-group">
-        <span className="ws-label">Root</span>
+        <span className="ws-label">{t("bar.root")}</span>
         <div className="combobox" ref={rootComboRef}>
           <button
             type="button"
             className="combobox-trigger"
             onClick={() => setRootOpen((v) => !v)}
             disabled={loading || rootTypes.length === 0}
-            title={selectedRoot || "Select root PDU type"}
+            title={selectedRoot || t("bar.selectRootTitle")}
           >
             <span className="combobox-value">
-              {selectedRoot || "(no root types)"}
+              {selectedRoot || t("bar.noRootTypes")}
             </span>
             <span style={{ opacity: 0.6, fontSize: 9 }}>▾</span>
           </button>
@@ -232,7 +240,9 @@ export function WorkspaceBar({
                   ref={rootSearchInputRef}
                   type="text"
                   className="ui-input mono"
-                  placeholder={`Filter ${rootTypes.length} root types…`}
+                  placeholder={t("bar.filterRootTypes", {
+                    count: rootTypes.length,
+                  })}
                   value={rootSearch}
                   onChange={(e) => setRootSearch(e.target.value)}
                   onKeyDown={(e) => {
@@ -247,7 +257,9 @@ export function WorkspaceBar({
               </div>
               <div className="combobox-list">
                 {filteredRoots.length === 0 ? (
-                  <div className="combobox-empty">No matching types</div>
+                  <div className="combobox-empty">
+                    {t("bar.noMatchingTypes")}
+                  </div>
                 ) : (
                   filteredRoots.slice(0, 200).map((rt) => (
                     <button
@@ -266,7 +278,10 @@ export function WorkspaceBar({
                 )}
                 {filteredRoots.length > 200 && (
                   <div className="combobox-empty">
-                    Showing first 200 of {filteredRoots.length} — refine search
+                    {t("bar.showingFirstRoots", {
+                      shown: 200,
+                      total: filteredRoots.length,
+                    })}
                   </div>
                 )}
               </div>
@@ -277,10 +292,10 @@ export function WorkspaceBar({
 
       <div className="ws-spacer" />
 
-      {loading && <span className="spinner" aria-label="Loading" />}
+      {loading && <span className="spinner" aria-label={t("common.loading")} />}
 
       {/* Mode Tabs */}
-      <div className="segmented" role="tablist" aria-label="Workspace mode">
+      <div className="segmented" role="tablist" aria-label={t("bar.modeAria")}>
         <button
           type="button"
           role="tab"
@@ -288,7 +303,7 @@ export function WorkspaceBar({
           className={mode === "trace" ? "active" : ""}
           onClick={() => onChangeMode("trace")}
         >
-          Trace Inspector
+          {t("bar.modeTrace")}
         </button>
         <button
           type="button"
@@ -297,17 +312,36 @@ export function WorkspaceBar({
           className={mode === "compiler" ? "active" : ""}
           onClick={() => onChangeMode("compiler")}
         >
-          Compiler Studio
+          {t("bar.modeCompiler")}
         </button>
       </div>
+
+      {/* Language Switcher */}
+      <button
+        type="button"
+        className="ui-btn lang-toggle-btn"
+        onClick={toggleLocale}
+        title={t("bar.switchLanguage")}
+        aria-label={t("bar.switchLanguageAria")}
+      >
+        <span className={locale === "en" ? "lang-active" : "lang-inactive"}>
+          EN
+        </span>
+        <span className="lang-sep">/</span>
+        <span className={locale === "zh" ? "lang-active" : "lang-inactive"}>
+          中
+        </span>
+      </button>
 
       {/* Theme Toggle */}
       <button
         type="button"
         className="ui-btn icon-only"
         onClick={onToggleTheme}
-        title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
-        aria-label="Toggle color theme"
+        title={
+          theme === "dark" ? t("bar.switchToLight") : t("bar.switchToDark")
+        }
+        aria-label={t("bar.toggleThemeAria")}
       >
         {theme === "dark" ? "☀" : "☾"}
       </button>
