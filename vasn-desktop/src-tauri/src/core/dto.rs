@@ -1,0 +1,518 @@
+//! Frozen v1 IPC & HTTP Bridge DTOs matching `docs/desktop-ipc-contract.md` 1:1.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use vasn_compiler::CodegenRule;
+use vasn_ir::UnrollTier;
+use vasn_tracer::{EncodingRule, OutputFormat};
+use vasn_value::SpanRole;
+
+/// Structured error payload returned by both Tauri v2 commands and `vasn_web_bridge`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApiError {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ApiError {
+    /// Creates an [`ApiError`] without extra detail.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    /// Creates an [`ApiError`] with structured diagnostic detail.
+    pub fn with_detail(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            detail: Some(detail.into()),
+        }
+    }
+
+    /// Maps logical error codes onto HTTP status codes for `vasn_web_bridge`.
+    pub fn http_status(&self) -> u16 {
+        match self.code.as_str() {
+            "BAD_REQUEST" | "INVALID_HEX" | "INVALID_PATH" | "INVALID_STORAGE_POLICY"
+            | "INVALID_JSON" => 400,
+            "FORBIDDEN_ORIGIN" | "FORBIDDEN_HOST" | "PATH_TRAVERSAL" | "LOCAL_FS_DISABLED" => 403,
+            "NOT_FOUND" | "WORKSPACE_NOT_FOUND" | "PRESET_NOT_FOUND" | "TYPE_NOT_FOUND" => 404,
+            "PAYLOAD_TOO_LARGE" => 413,
+            "COMPILE_ERROR" | "DECODE_ERROR" | "ENCODE_ERROR" | "FORMAT_ERROR"
+            | "CODEGEN_ERROR" | "PROFILE_ERROR" => 422,
+            "HEADERS_TOO_LARGE" => 431,
+            "NOT_IMPLEMENTED" => 501,
+            "SERVICE_UNAVAILABLE" => 503,
+            _ => 500,
+        }
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.detail {
+            Some(d) => write!(f, "[{}] {}: {}", self.code, self.message, d),
+            None => write!(f, "[{}] {}", self.code, self.message),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+/// Convenience result alias for desktop backend operations.
+pub type ApiResult<T> = Result<T, ApiError>;
+
+/// Target ITU-T X.691 encoding rule (`"aper"` or `"uper"`).
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum EncodingRuleDto {
+    Aper,
+    Uper,
+}
+
+impl From<EncodingRuleDto> for EncodingRule {
+    fn from(value: EncodingRuleDto) -> Self {
+        match value {
+            EncodingRuleDto::Aper => Self::Aper,
+            EncodingRuleDto::Uper => Self::Uper,
+        }
+    }
+}
+
+impl From<EncodingRule> for EncodingRuleDto {
+    fn from(value: EncodingRule) -> Self {
+        match value {
+            EncodingRule::Aper => Self::Aper,
+            EncodingRule::Uper => Self::Uper,
+        }
+    }
+}
+
+impl From<EncodingRuleDto> for CodegenRule {
+    fn from(value: EncodingRuleDto) -> Self {
+        match value {
+            EncodingRuleDto::Aper => Self::Aper,
+            EncodingRuleDto::Uper => Self::Uper,
+        }
+    }
+}
+
+/// Editable human-readable payload format (`"json"`, `"xml"`, or `"asn1"`).
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum PayloadFormatDto {
+    Json,
+    Xml,
+    Asn1,
+}
+
+impl From<PayloadFormatDto> for OutputFormat {
+    fn from(value: PayloadFormatDto) -> Self {
+        match value {
+            PayloadFormatDto::Json => Self::Json,
+            PayloadFormatDto::Xml => Self::Xml,
+            PayloadFormatDto::Asn1 => Self::Asn1,
+        }
+    }
+}
+
+/// 3-tier hybrid unrolling tier name (`"tier0"`, `"tier1"`, `"tier2"`).
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum UnrollTierDto {
+    Tier0,
+    Tier1,
+    Tier2,
+}
+
+impl From<UnrollTier> for UnrollTierDto {
+    fn from(value: UnrollTier) -> Self {
+        match value {
+            UnrollTier::Tier0Table => Self::Tier0,
+            UnrollTier::Tier1Partial => Self::Tier1,
+            UnrollTier::Tier2HotFused => Self::Tier2,
+        }
+    }
+}
+
+impl From<UnrollTierDto> for UnrollTier {
+    fn from(value: UnrollTierDto) -> Self {
+        match value {
+            UnrollTierDto::Tier0 => Self::Tier0Table,
+            UnrollTierDto::Tier1 => Self::Tier1Partial,
+            UnrollTierDto::Tier2 => Self::Tier2HotFused,
+        }
+    }
+}
+
+/// Canonical snake_case atomic bit-span role (`SpanRole::as_str()`).
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum SpanRoleDto {
+    #[serde(rename = "value")]
+    Value,
+    #[serde(rename = "opt_bitmap")]
+    OptBitmap,
+    #[serde(rename = "ext_marker")]
+    ExtMarker,
+    #[serde(rename = "ext_bitmap_length")]
+    ExtBitmapLength,
+    #[serde(rename = "ext_bitmap")]
+    ExtBitmap,
+    #[serde(rename = "choice_index")]
+    ChoiceIndex,
+    #[serde(rename = "length")]
+    Length,
+    #[serde(rename = "align_pad")]
+    AlignPad,
+    #[serde(rename = "open_type_length")]
+    OpenTypeLength,
+    #[serde(rename = "fragment_length")]
+    FragmentLength,
+    #[serde(rename = "pdu_pad")]
+    PduPad,
+}
+
+impl From<SpanRole> for SpanRoleDto {
+    fn from(value: SpanRole) -> Self {
+        match value {
+            SpanRole::Value => Self::Value,
+            SpanRole::PreambleBitmap => Self::OptBitmap,
+            SpanRole::ExtensionMarker => Self::ExtMarker,
+            SpanRole::ExtBitmapLength => Self::ExtBitmapLength,
+            SpanRole::ExtBitmap => Self::ExtBitmap,
+            SpanRole::ChoiceIndex => Self::ChoiceIndex,
+            SpanRole::LengthDeterminant => Self::Length,
+            SpanRole::AlignmentPadding => Self::AlignPad,
+            SpanRole::OpenTypeLength => Self::OpenTypeLength,
+            SpanRole::FragmentLength => Self::FragmentLength,
+            SpanRole::TrailingPduPadding => Self::PduPad,
+        }
+    }
+}
+
+/// High-level semantic color group for bit-grid visualization.
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SpanRoleGroupDto {
+    Value,
+    Preamble,
+    Extension,
+    Choice,
+    Length,
+    Padding,
+}
+
+/// Single ASN.1 source module file in a workspace.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceFileDto {
+    pub filename: String,
+    pub content: String,
+}
+
+/// Summary descriptor for a built-in or local 3GPP schema preset.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetSummary {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub default_rule: EncodingRuleDto,
+    pub default_root: String,
+    pub sample_hex: String,
+    pub sample_name: String,
+    pub default_profile: String,
+    #[serde(rename = "isLocal3gpp")]
+    pub is_local_3gpp: bool,
+}
+
+/// Breakdown of Information Object Set dispatch strategies in compiled IR.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IocKindCountsDto {
+    pub dense_lut: usize,
+    #[serde(rename = "simdSoaU16")]
+    pub simd_soa_u16: usize,
+    #[serde(rename = "sortedI64")]
+    pub sorted_i64: usize,
+    pub empty: usize,
+}
+
+/// Breakdown of pre-baked SIMD operator hints across compiled types.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SimdHintCountsDto {
+    pub none: usize,
+    pub fixed_bit_window: usize,
+    pub batch_constrained_int: usize,
+    pub unaligned_bit_copy: usize,
+    pub preamble_scan: usize,
+    #[serde(rename = "simdIocU16")]
+    pub simd_ioc_u16: usize,
+    pub restricted_string_pack: usize,
+}
+
+/// Summary compilation statistics for a loaded workspace.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SchemaStatsDto {
+    pub module_count: usize,
+    pub type_count: usize,
+    pub root_type_count: usize,
+    pub member_count: usize,
+    pub ioc_set_count: usize,
+    pub ioc_kind_counts: IocKindCountsDto,
+    pub simd_hint_counts: SimdHintCountsDto,
+}
+
+/// Response returned after loading a preset, compiling sources, or loading local paths.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceLoadedResponse {
+    pub workspace_id: String,
+    pub name: String,
+    pub sources: Vec<SourceFileDto>,
+    pub default_rule: EncodingRuleDto,
+    pub default_root: String,
+    pub sample_hex: String,
+    pub default_profile: String,
+    pub modules: Vec<String>,
+    pub root_types: Vec<String>,
+    pub stats: SchemaStatsDto,
+}
+
+/// Flattened protocol tree node indexed 1:1 by `NodeId` (`id == array index`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopTreeNode {
+    pub id: u32,
+    pub parent: Option<u32>,
+    pub depth: u32,
+    pub field_name: String,
+    pub type_name: String,
+    pub kind: String,
+    pub summary: String,
+    pub start_bit: u32,
+    pub bit_len: u32,
+    pub children: Vec<u32>,
+    pub own_span_indices: Vec<usize>,
+    pub is_extension: bool,
+    pub is_open_type: bool,
+}
+
+/// Atomic bit-span provenance record aligned with `ValueTree::spans()`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopBitSpan {
+    pub index: usize,
+    pub start_bit: u32,
+    pub bit_len: u32,
+    pub node_id: u32,
+    pub role: SpanRoleDto,
+    pub role_group: SpanRoleGroupDto,
+    pub role_label: String,
+    #[serde(rename = "x691Clause")]
+    pub x691_clause: String,
+}
+
+/// All four canonical serialized representations of a traced PDU.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceFormatsDto {
+    pub json: String,
+    pub json_spans: String,
+    pub xml: String,
+    pub asn1: String,
+}
+
+/// Full bit-level decode / encode-and-trace response.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceResponse {
+    pub workspace_id: String,
+    pub rule: EncodingRuleDto,
+    pub root_type: String,
+    pub hex: String,
+    pub bytes: Vec<u8>,
+    pub total_bits: u32,
+    pub has_complete_coverage: bool,
+    pub root_node_id: u32,
+    pub nodes: Vec<DesktopTreeNode>,
+    pub spans: Vec<DesktopBitSpan>,
+    pub formats: TraceFormatsDto,
+    pub diff_byte_indices: Vec<usize>,
+}
+
+/// Single `vasn-ir` type descriptor entry for the IR Inspector tab.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IrTypeEntryDto {
+    pub type_id: u32,
+    pub module: String,
+    pub name: String,
+    pub kind: String,
+    pub regime: String,
+    pub bit_width: u8,
+    pub fixed_bit_width: u16,
+    pub lb: String,
+    pub ub: String,
+    pub storage: String,
+    pub static_cap: u16,
+    pub simd_hint: String,
+    pub preamble_bits: u8,
+    pub is_extensible: bool,
+    pub member_count: u32,
+    pub ioc_set_id: Option<u32>,
+}
+
+/// Single Information Object Set dispatch entry for the IR Inspector tab.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IrIocSetDto {
+    pub id: u32,
+    pub name: String,
+    pub dispatch_kind: String,
+    pub count: u32,
+    pub extensible: bool,
+    pub sample_keys: Vec<String>,
+}
+
+/// Response for `inspect_ir`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IrInspectResponse {
+    pub rule: EncodingRuleDto,
+    pub total_types: usize,
+    pub types: Vec<IrTypeEntryDto>,
+    pub ioc_sets: Vec<IrIocSetDto>,
+}
+
+/// Per-type 3-tier hybrid unrolling assignment summary.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeTierDto {
+    pub name: String,
+    pub kind: String,
+    pub tier: UnrollTierDto,
+    pub simd_hint: String,
+}
+
+/// Response for `generate_rust`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateRustResponse {
+    pub code: String,
+    pub byte_len: usize,
+    pub line_count: usize,
+    pub rule: EncodingRuleDto,
+    pub total_types: usize,
+    pub struct_count: usize,
+    pub choice_count: usize,
+    pub tier0_count: usize,
+    pub tier1_count: usize,
+    pub tier2_count: usize,
+    pub type_tiers: Vec<TypeTierDto>,
+}
+
+/// Response for `export_rust_file`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRustResponse {
+    pub saved_path: String,
+    pub bytes_written: usize,
+}
+
+// =========================================================================
+// Request Shapes
+// =========================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadPresetRequest {
+    pub preset_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompileSourcesRequest {
+    pub name: String,
+    pub sources: Vec<SourceFileDto>,
+    #[serde(default)]
+    pub storage_policy: Option<String>,
+    #[serde(default)]
+    pub path_caps: BTreeMap<String, u16>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadLocalPathsRequest {
+    pub paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DecodePduRequest {
+    pub workspace_id: String,
+    pub rule: EncodingRuleDto,
+    pub root_type: String,
+    pub hex: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EncodeAndTraceRequest {
+    pub workspace_id: String,
+    pub rule: EncodingRuleDto,
+    pub root_type: String,
+    pub input_format: PayloadFormatDto,
+    pub payload: String,
+    #[serde(default)]
+    pub prev_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectIrRequest {
+    pub workspace_id: String,
+    pub rule: EncodingRuleDto,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateRustRequest {
+    pub workspace_id: String,
+    pub rule: EncodingRuleDto,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub profile_text: String,
+    #[serde(default)]
+    pub storage_policy: Option<String>,
+    #[serde(default)]
+    pub path_caps: BTreeMap<String, u16>,
+    #[serde(default)]
+    pub force_tier: Option<UnrollTierDto>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRustRequest {
+    pub path: String,
+    pub content: String,
+}

@@ -17,6 +17,7 @@ perf.data.old
 vasn-desktop/node_modules/
 vasn-desktop/dist/
 vasn-desktop/src-tauri/target/
+vasn-desktop/src-tauri/gen/
 
 # OS & editor clutter
 .DS_Store

@@ -12,6 +12,7 @@ members = [
     "tracer/vasn-tracer",
     "tracer/vasn-tracer-cli",
 ]
+exclude = ["vasn-desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

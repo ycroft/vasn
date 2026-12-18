@@ -1,0 +1,30 @@
+[package]
+name = "vasn-desktop"
+version = "0.1.0"
+edition = "2024"
+default-run = "vasn-desktop"
+description = "VASN Studio — Tauri v2 ASN.1 Bit-Level Inspector & Hybrid Compiler Workbench"
+
+[lib]
+name = "vasn_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vasn-desktop"
+path = "src/main.rs"
+
+[[bin]]
+name = "vasn_web_bridge"
+path = "src/bin/vasn_web_bridge.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+vasn-ir = { path = "../../core/vasn-ir", features = ["alloc"] }
+vasn-value = { path = "../../core/vasn-value" }
+vasn-compiler = { path = "../../compiler/vasn-compiler" }
+vasn-tracer = { path = "../../tracer/vasn-tracer" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
