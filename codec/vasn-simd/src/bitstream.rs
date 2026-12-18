@@ -190,37 +190,21 @@ impl<'a> BitReader<'a> {
             return;
         }
         let avail = self.data_len - self.byte_pos;
-        if self.has_tail_pad || avail >= 8 {
-            // SAFETY: Either `has_tail_pad` guarantees `buf.len() >= data_len + 8` and we checked
-            // `byte_pos < data_len` (so `byte_pos + 8 < buf.len()`), or `avail = data_len -
-            // byte_pos >= 8` (and `data_len <= buf.len()`). Thus reading 8 unaligned bytes is
-            // strictly in bounds.
-            let word = u64::from_be(unsafe {
-                core::ptr::read_unaligned(self.buf.as_ptr().add(self.byte_pos).cast::<u64>())
-            });
-            let free_bits = 64 - self.bits_left;
-            let take_bytes = ((free_bits >> 3) as usize).min(avail);
-            let take_bits = (take_bytes as u32) * 8;
-            let right_shift = 64 - take_bits;
-            let left_shift = free_bits - take_bits;
-            self.bit_buf |= (word >> right_shift) << left_shift;
-            self.bits_left += take_bits;
-            self.byte_pos += take_bytes;
-        } else {
-            self.refill_tail();
-        }
-    }
-
-    /// Cold byte-by-byte refill for the final `< 8` bytes of an unpadded buffer.
-    #[cold]
-    #[inline(never)]
-    fn refill_tail(&mut self) {
-        while self.bits_left <= 56 && self.byte_pos < self.data_len {
-            let b = self.buf[self.byte_pos] as u64;
-            self.byte_pos += 1;
-            self.bit_buf |= b << (56 - self.bits_left);
-            self.bits_left += 8;
-        }
+        let free_bytes = ((64 - self.bits_left) >> 3) as usize;
+        // SAFETY: `self.byte_pos < self.data_len <= self.buf.len()`, `avail = data_len - byte_pos >= 1`,
+        // `free_bytes = (64 - bits_left) / 8 >= 1`, and `has_tail_pad` guarantees
+        // `self.buf.len() >= self.data_len + 8`.
+        let (word, take_bytes) = unsafe {
+            load_refill_word(
+                self.buf.as_ptr().add(self.byte_pos),
+                avail,
+                self.has_tail_pad,
+                free_bytes,
+            )
+        };
+        self.bit_buf |= word >> self.bits_left;
+        self.bits_left += (take_bytes as u32) * 8;
+        self.byte_pos += take_bytes;
     }
 
     /// Reads a single bit (`true` for `1`, `false` for `0`).
@@ -328,11 +312,67 @@ impl<'a> BitReader<'a> {
         if pad > self.remaining_bits() {
             return Err(CodecError::UnexpectedEof);
         }
-        let _ = self.read_bits_le56_checked(pad as u32);
+        // Invariant: `(bits_read + bits_left) == byte_pos * 8`, so whenever `bits_read & 7 != 0`,
+        // `bits_left >= 8 - (bits_read & 7) == pad` already holds in `bit_buf` with zero refill.
+        let pad32 = pad as u32;
+        debug_assert!(self.bits_left >= pad32);
+        self.bit_buf <<= pad32;
+        self.bits_left -= pad32;
+        self.bits_read += pad;
         Ok(())
     }
 
-    /// Zero-copy borrows `len` octet-aligned bytes directly from the input buffer.
+    /// Aligns to the next octet boundary and reads a single octet, refilling `bit_buf` if empty
+    /// to prime subsequent bitfield reads (e.g. `ProcedureCode` followed by `Criticality`).
+    #[inline]
+    pub fn read_aligned_u8(&mut self) -> Result<u8, CodecError> {
+        self.align_to_octet()?;
+        if self.remaining_bits() < 8 {
+            return Err(CodecError::UnexpectedEof);
+        }
+        Ok(self.read_bits_le56_checked(8) as u8)
+    }
+
+    /// Aligns to the next octet boundary and reads a single octet without triggering an 8-byte
+    /// refill when `bit_buf` is empty (ideal for APER Open Type length headers immediately
+    /// followed by zero-copy payload slicing).
+    #[inline]
+    pub fn read_aligned_u8_no_refill(&mut self) -> Result<u8, CodecError> {
+        self.align_to_octet()?;
+        if self.remaining_bits() < 8 {
+            return Err(CodecError::UnexpectedEof);
+        }
+        if self.bits_left >= 8 {
+            let b = (self.bit_buf >> 56) as u8;
+            self.bit_buf <<= 8;
+            self.bits_left -= 8;
+            self.bits_read += 8;
+            return Ok(b);
+        }
+        // Because `bits_read` is octet-aligned and `(bits_read + bits_left) % 8 == 0`,
+        // `bits_left < 8` implies `bits_left == 0` and `byte_pos == bits_read >> 3`.
+        debug_assert_eq!(self.bits_left, 0);
+        let idx = self.bits_read >> 3;
+        // SAFETY: `remaining_bits() >= 8` and `bits_read` is octet-aligned, so
+        // `idx = bits_read / 8 < total_bits / 8 <= data_len <= buf.len()`.
+        let b = unsafe { *self.buf.get_unchecked(idx) };
+        self.bits_read += 8;
+        self.byte_pos = idx + 1;
+        Ok(b)
+    }
+
+    /// Aligns to the next octet boundary and reads a big-endian `u16` (16 bits).
+    #[inline]
+    pub fn read_aligned_u16_be(&mut self) -> Result<u16, CodecError> {
+        self.align_to_octet()?;
+        if self.remaining_bits() < 16 {
+            return Err(CodecError::UnexpectedEof);
+        }
+        Ok(self.read_bits_le56_checked(16) as u16)
+    }
+
+    /// Zero-copy borrows `len` octet-aligned bytes directly from the input buffer, preserving
+    /// any remaining prefetched bits in `bit_buf` when `len * 8 < bits_left`.
     ///
     /// Returns [`CodecError::InvalidLayout`] if the reader is not currently octet-aligned.
     #[inline]
@@ -348,10 +388,64 @@ impl<'a> BitReader<'a> {
         let end = start + len;
         let slice = &self.buf[start..end];
         self.bits_read += bit_len;
-        self.byte_pos = end;
-        self.bit_buf = 0;
-        self.bits_left = 0;
+        if bit_len < self.bits_left as usize {
+            let shift = bit_len as u32;
+            self.bit_buf <<= shift;
+            self.bits_left -= shift;
+        } else {
+            self.byte_pos = end;
+            self.bit_buf = 0;
+            self.bits_left = 0;
+        }
         Ok(slice)
+    }
+
+    /// Zero-copy borrows `len` octet-aligned bytes as both a sub-[`BitReader`] (inheriting
+    /// tail-padding availability and nesting depth from `self`) and the raw `&'a [u8]` slice.
+    ///
+    /// Returns [`CodecError::InvalidLayout`] if the reader is not currently octet-aligned.
+    #[inline]
+    pub fn read_aligned_sub_reader(
+        &mut self,
+        len: usize,
+    ) -> Result<(BitReader<'a>, &'a [u8]), CodecError> {
+        if !self.is_octet_aligned() {
+            return Err(CodecError::InvalidLayout);
+        }
+        let bit_len = len.checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
+        if bit_len > self.remaining_bits() {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let start = self.bits_read >> 3;
+        let end = start + len;
+        let raw = &self.buf[start..end];
+        let sub_buf = &self.buf[start..];
+        let has_tail_pad = match len.checked_add(PaddedSlice::PAD_BYTES) {
+            Some(min_len) => sub_buf.len() >= min_len,
+            None => false,
+        };
+        self.bits_read += bit_len;
+        if bit_len < self.bits_left as usize {
+            let shift = bit_len as u32;
+            self.bit_buf <<= shift;
+            self.bits_left -= shift;
+        } else {
+            self.byte_pos = end;
+            self.bit_buf = 0;
+            self.bits_left = 0;
+        }
+        let sub = BitReader {
+            buf: sub_buf,
+            data_len: len,
+            byte_pos: 0,
+            bit_buf: 0,
+            bits_left: 0,
+            total_bits: bit_len,
+            bits_read: 0,
+            has_tail_pad,
+            depth: self.depth,
+        };
+        Ok((sub, raw))
     }
 
     /// Resynchronizes the internal accumulator state to an exact bit position `new_pos <= total_bits`.
@@ -478,6 +572,68 @@ impl<'a> BitWriter<'a> {
         Ok(())
     }
 
+    /// Flushes all 64 bits of `self.bit_buf` to `self.buf` and resets `bit_buf` / `bits_used`.
+    #[cold]
+    #[inline(never)]
+    fn flush_word_64(&mut self) -> Result<(), CodecError> {
+        let end = self
+            .byte_pos
+            .checked_add(8)
+            .ok_or(CodecError::BufferTooSmall)?;
+        if end > self.buf.len() {
+            return Err(CodecError::BufferTooSmall);
+        }
+        self.buf[self.byte_pos..end].copy_from_slice(&self.bit_buf.to_be_bytes());
+        self.byte_pos = end;
+        self.bit_buf = 0;
+        self.bits_used = 0;
+        Ok(())
+    }
+
+    /// Cold exact-tail byte flush for the final `< 8` bytes of an output buffer.
+    #[cold]
+    #[inline(never)]
+    fn flush_tail_bytes_cold(&mut self, bytes: usize) -> Result<(), CodecError> {
+        let end = self
+            .byte_pos
+            .checked_add(bytes)
+            .ok_or(CodecError::BufferTooSmall)?;
+        if end > self.buf.len() {
+            return Err(CodecError::BufferTooSmall);
+        }
+        let be = self.bit_buf.to_be_bytes();
+        self.buf[self.byte_pos..end].copy_from_slice(&be[..bytes]);
+        self.byte_pos = end;
+        Ok(())
+    }
+
+    /// Fast APER-oriented flush of all whole bytes in `bit_buf` using a single 64-bit big-endian
+    /// unaligned store whenever `>= 8` bytes remain in `self.buf`.
+    #[inline]
+    fn flush_full_bytes_fast(&mut self) -> Result<(), CodecError> {
+        let full_bytes = (self.bits_used >> 3) as usize;
+        if full_bytes > 0 {
+            if self.buf.len().saturating_sub(self.byte_pos) >= 8 {
+                // SAFETY: `self.buf.len() - self.byte_pos >= 8` guarantees 8 writable bytes
+                // within our exclusively owned `&mut [u8]`. Any trailing bytes beyond
+                // `byte_pos + full_bytes` are overwritten by subsequent writes or excluded on finish.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        self.buf.as_mut_ptr().add(self.byte_pos).cast::<u64>(),
+                        self.bit_buf.to_be(),
+                    );
+                }
+                self.byte_pos += full_bytes;
+            } else {
+                self.flush_tail_bytes_cold(full_bytes)?;
+            }
+            let shift = (full_bytes as u32) * 8;
+            self.bit_buf <<= shift;
+            self.bits_used -= shift;
+        }
+        Ok(())
+    }
+
     /// Writes a single bit (`true` -> `1`, `false` -> `0`).
     #[inline]
     pub fn write_bit(&mut self, bit: bool) -> Result<(), CodecError> {
@@ -543,9 +699,29 @@ impl<'a> BitWriter<'a> {
     pub fn align_to_octet_zero(&mut self) -> Result<(), CodecError> {
         let rem = self.bits_used & 7;
         if rem != 0 {
-            self.write_bits(0, 8 - rem)?;
+            let new_used = self.bits_used + (8 - rem);
+            if new_used < 64 {
+                // Lower `64 - self.bits_used` bits of `self.bit_buf` are strictly zero.
+                self.bits_used = new_used;
+            } else {
+                self.flush_word_64()?;
+            }
         }
         Ok(())
+    }
+
+    /// Aligns to the next octet boundary with zero padding and writes a single octet.
+    #[inline]
+    pub fn write_aligned_u8(&mut self, val: u8) -> Result<(), CodecError> {
+        self.align_to_octet_zero()?;
+        self.write_bits(val as u64, 8)
+    }
+
+    /// Aligns to the next octet boundary with zero padding and writes a big-endian `u16`.
+    #[inline]
+    pub fn write_aligned_u16_be(&mut self, val: u16) -> Result<(), CodecError> {
+        self.align_to_octet_zero()?;
+        self.write_bits(val as u64, 16)
     }
 
     /// Copies `src` directly into the output buffer when octet-aligned.
@@ -626,6 +802,43 @@ impl<'a> BitWriter<'a> {
         self.finish_bit_len().map(|(slice, _)| slice)
     }
 
+    /// Fast APER-oriented finish flushing all pending bits in a single 64-bit big-endian store
+    /// whenever `>= 8` bytes remain in `self.buf`, with an outlined cold fallback for tight tails.
+    #[inline]
+    pub fn finish_bit_len_fast(&mut self) -> Result<(&'a [u8], usize), CodecError> {
+        let total_bits = self.bit_pos();
+        if self.bits_used > 0 {
+            let bytes = (self.bits_used as usize).div_ceil(8);
+            if self.buf.len().saturating_sub(self.byte_pos) >= 8 {
+                // SAFETY: `self.buf.len() - self.byte_pos >= 8` guarantees 8 writable bytes
+                // within our exclusively owned `&mut [u8]`. Lower bits of `self.bit_buf` are
+                // already zero-padded, and bytes beyond `byte_pos + bytes` are excluded from the
+                // returned slice.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        self.buf.as_mut_ptr().add(self.byte_pos).cast::<u64>(),
+                        self.bit_buf.to_be(),
+                    );
+                }
+                self.byte_pos += bytes;
+            } else {
+                self.flush_tail_bytes_cold(bytes)?;
+            }
+            self.bit_buf = 0;
+            self.bits_used = 0;
+        }
+        let written = self.byte_pos;
+        let full = core::mem::take(&mut self.buf);
+        self.byte_pos = 0;
+        Ok((&full[..written], total_bits))
+    }
+
+    /// Fast APER-oriented finish returning only the written byte slice.
+    #[inline]
+    pub fn finish_bytes_fast(&mut self) -> Result<&'a [u8], CodecError> {
+        self.finish_bit_len_fast().map(|(slice, _)| slice)
+    }
+
     /// Encodes an ITU-T X.691 Open Type field in-place using [`OpenTypeLenPredictor`] to achieve
     /// zero-`memmove` steady-state encoding for both `< 128` byte and `128..=16383` byte payloads.
     ///
@@ -665,7 +878,7 @@ impl<'a> BitWriter<'a> {
         F: FnOnce(&mut BitWriter<'_>, &mut OpenTypeLenPredictor) -> Result<(), CodecError>,
     {
         self.align_to_octet_zero()?;
-        self.flush_full_bytes()?;
+        self.flush_full_bytes_fast()?;
         self.encode_open_type_aligned_in_place(id, predictor, body_fn)
     }
 
@@ -738,7 +951,7 @@ impl<'a> BitWriter<'a> {
         let (mut payload_len, bit_len) = {
             let mut sub = BitWriter::new(&mut self.buf[body_start..]);
             body_fn(&mut sub, predictor)?;
-            let (slice, bits) = sub.finish_bit_len()?;
+            let (slice, bits) = sub.finish_bit_len_fast()?;
             (slice.len(), bits)
         };
 
@@ -751,15 +964,13 @@ impl<'a> BitWriter<'a> {
             payload_len = 1;
         }
 
-        predictor.record(id, payload_len);
-
         if payload_len < 128 && !pred_two {
-            // Fast path: 1B prediction hit, zero memmove!
+            // Fast path: 1B prediction hit — zero memmove, zero predictor cache-line write!
             self.buf[start] = payload_len as u8;
             self.byte_pos = body_start + payload_len;
             Ok(())
         } else {
-            self.finish_open_type_aligned_slow(pred_two, start, body_start, payload_len)
+            self.finish_open_type_aligned_slow(id, predictor, pred_two, start, body_start, payload_len)
         }
     }
 
@@ -769,13 +980,16 @@ impl<'a> BitWriter<'a> {
     #[inline(never)]
     fn finish_open_type_aligned_slow(
         &mut self,
+        id: u32,
+        predictor: &mut OpenTypeLenPredictor,
         pred_two: bool,
         start: usize,
         body_start: usize,
         payload_len: usize,
     ) -> Result<(), CodecError> {
         if payload_len < 128 {
-            // Predicted 2B, actual 1B: shift payload left by 1 byte.
+            // Predicted 2B, actual 1B: record misprediction and shift payload left by 1 byte.
+            predictor.record(id, payload_len);
             self.buf
                 .copy_within(body_start..body_start + payload_len, start + 1);
             self.buf[start] = payload_len as u8;
@@ -784,12 +998,13 @@ impl<'a> BitWriter<'a> {
         } else if payload_len <= 16383 {
             let hdr = (0x8000u16 | (payload_len as u16)).to_be_bytes();
             if pred_two {
-                // Prediction hit (2B): zero memmove!
+                // Prediction hit (2B): zero memmove, zero predictor write!
                 self.buf[start] = hdr[0];
                 self.buf[start + 1] = hdr[1];
                 self.byte_pos = body_start + payload_len;
             } else {
-                // Predicted 1B, actual 2B: shift payload right by 1 byte.
+                // Predicted 1B, actual 2B: record misprediction and shift payload right by 1 byte.
+                predictor.record(id, payload_len);
                 let end = start
                     .checked_add(2)
                     .and_then(|v| v.checked_add(payload_len))
@@ -805,6 +1020,7 @@ impl<'a> BitWriter<'a> {
             }
             Ok(())
         } else {
+            predictor.record(id, payload_len);
             self.fragment_open_type_aligned_cold(start, body_start, payload_len)
         }
     }
@@ -1046,3 +1262,48 @@ fn shift_left_copy_in_place(
         buf[dst_byte + i + 1] = x << inv;
     }
 }
+
+/// Loads `n = free_bytes.min(avail)` (`1..=8`) big-endian bytes from `ptr` into an MSB-aligned
+/// `u64` (with the lower `64 - n * 8` bits strictly zero) and returns `(word, n)` in registers.
+///
+/// Outlined (`#[inline(never)]`) so `BitReader::refill` call sites stay tiny without ever letting
+/// `&mut BitReader` escape to the stack (preserving full SROA in hot codecs).
+///
+/// # Safety
+/// - `avail >= 1` and `free_bytes` in `1..=8`.
+/// - `ptr` must be valid for reads of `avail` bytes, and if `has_tail_pad` is `true`, `ptr` must
+///   be valid for an unaligned 8-byte read.
+#[inline(never)]
+unsafe fn load_refill_word(
+    ptr: *const u8,
+    avail: usize,
+    has_tail_pad: bool,
+    free_bytes: usize,
+) -> (u64, usize) {
+    let n = free_bytes.min(avail);
+    debug_assert!((1..=8).contains(&n));
+    if has_tail_pad || avail >= 8 {
+        // SAFETY: Caller guarantees 8 readable bytes at `ptr` when `has_tail_pad || avail >= 8`.
+        let raw = u64::from_be(unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) });
+        let shift = 64 - (n as u32) * 8;
+        ((raw >> shift) << shift, n)
+    } else {
+        // SAFETY: `1 <= n < 8` and `n <= avail`, so all overlapping loads stay within `[0..n)`.
+        let word: u64 = unsafe {
+            if n >= 4 {
+                let hi = u32::from_be(core::ptr::read_unaligned(ptr.cast::<u32>())) as u64;
+                let lo =
+                    u32::from_be(core::ptr::read_unaligned(ptr.add(n - 4).cast::<u32>())) as u64;
+                (hi << 32) | (lo << (64 - (n as u32) * 8))
+            } else if n >= 2 {
+                let hi = u16::from_be(core::ptr::read_unaligned(ptr.cast::<u16>())) as u64;
+                let lo = (*ptr.add(n - 1)) as u64;
+                (hi << 48) | (lo << (64 - (n as u32) * 8))
+            } else {
+                (*ptr as u64) << 56
+            }
+        };
+        (word, n)
+    }
+}
+

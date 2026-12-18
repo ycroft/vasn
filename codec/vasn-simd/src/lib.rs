@@ -825,4 +825,85 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn bitstream_aligned_helpers_short_slices_sub_reader_and_tight_writer() {
+        // 1. Short-slice refill (1..=16B) across all initial bit alignments (0..=7).
+        for len in 1..=16usize {
+            let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37) ^ 0xA5).collect();
+            for pre_bits in 0..=7u32 {
+                if (pre_bits as usize) >= len * 8 {
+                    continue;
+                }
+                let mut r = BitReader::new(&data);
+                if pre_bits > 0 {
+                    let _ = r.read_bits(pre_bits).unwrap();
+                }
+                // Consume remaining bits in odd chunks to exercise both `avail >= 8` and `< 8`.
+                let mut rem = len * 8 - (pre_bits as usize);
+                while rem > 0 {
+                    let take = rem.min(5) as u32;
+                    let _ = r.read_bits(take).unwrap();
+                    rem -= take as usize;
+                }
+                assert_eq!(r.remaining_bits(), 0);
+                assert_eq!(r.read_bit(), Err(CodecError::UnexpectedEof));
+            }
+        }
+
+        // 2. `read_aligned_u8`, `read_aligned_u8_no_refill`, `read_aligned_u16_be`,
+        //    `read_aligned_bytes` bit_buf preservation, and `read_aligned_sub_reader`.
+        let wire = [
+            0x80u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+        ];
+        let mut r = BitReader::new(&wire);
+        assert!(r.read_bit().unwrap()); // bit 0 = 1, refills 8B into bit_buf
+        assert_eq!(r.read_aligned_u8().unwrap(), 0x11);
+        assert_eq!(r.read_aligned_u16_be().unwrap(), 0x2233);
+        assert_eq!(r.read_aligned_u8_no_refill().unwrap(), 0x44);
+        // `read_aligned_bytes(2)` while `bits_left == 24` must preserve trailing byte `0x77`.
+        assert_eq!(r.read_aligned_bytes(2).unwrap(), &[0x55, 0x66]);
+        assert_eq!(r.read_aligned_u8_no_refill().unwrap(), 0x77);
+        // Now `bits_left == 0`: `read_aligned_u8_no_refill` reads `0x88` directly without refill.
+        assert_eq!(r.read_aligned_u8_no_refill().unwrap(), 0x88);
+        r.enter_depth().unwrap();
+        let (mut sub, raw) = r.read_aligned_sub_reader(3).unwrap();
+        assert_eq!(raw, &[0x99, 0xAA, 0xBB]);
+        assert_eq!(sub.depth(), 1);
+        assert_eq!(sub.read_bits(24).unwrap(), 0x99AABB);
+        assert_eq!(sub.read_bit(), Err(CodecError::UnexpectedEof));
+        assert_eq!(r.read_aligned_u8_no_refill().unwrap(), 0xCC);
+        assert_eq!(r.read_aligned_u8_no_refill(), Err(CodecError::UnexpectedEof));
+
+        // 3. `BitWriter` tight-buffer `< 8B` `finish_bit_len_fast` + `align_to_octet_zero`
+        //    including crossing the 64-bit word boundary (`bits_used = 57..=63 -> 64`).
+        for cap in 1..=10usize {
+            let mut buf = vec![0xFFu8; cap];
+            let mut w = BitWriter::new(&mut buf);
+            w.write_bits(0b101, 3).unwrap();
+            if cap >= 2 {
+                w.write_aligned_u8(0x5A).unwrap();
+            }
+            if cap >= 4 {
+                w.write_aligned_u16_be(0xBEEF).unwrap();
+            }
+            let (out, bits) = w.finish_bit_len_fast().unwrap();
+            assert_eq!(out[0], 0b1010_0000);
+            if cap >= 4 {
+                assert_eq!(&out[1..4], &[0x5A, 0xBE, 0xEF]);
+                assert_eq!(bits, 32);
+            }
+        }
+
+        // Test `align_to_octet_zero` hitting exact 64-bit flush (`bits_used == 59 -> 64`).
+        let mut buf = [0u8; 16];
+        let mut w = BitWriter::new(&mut buf);
+        w.write_bits(0x00DE_ADBE_EFCA_FE00, 56).unwrap();
+        w.write_bits(0b101, 3).unwrap();
+        w.align_to_octet_zero().unwrap();
+        w.write_aligned_u8(0x42).unwrap();
+        let out = w.finish_bytes_fast().unwrap();
+        assert_eq!(out, &[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0x00, 0xA0, 0x42]);
+    }
 }
+

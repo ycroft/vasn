@@ -1613,4 +1613,85 @@ mod tests {
             assert_eq!(enc_res, Err(CodecError::InvalidLayout));
         }
     }
+
+    #[test]
+    fn aper_open_type_reader_and_fixed_octet_string_all_sizes() {
+        let mut arena_mem = [0u8; 40960];
+
+        // 1. `decode_open_type_reader`: 1B length (<128B), 2B length (>=128B), and 0B rejection.
+        let mut wire = Vec::new();
+        wire.push(0x00); // 1 bit padding prefix later
+        wire.push(0x03);
+        wire.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+        wire.push(0x80);
+        wire.push(0x82); // 130 bytes
+        wire.extend((0u8..130).map(|i| i.wrapping_mul(3)));
+        wire.push(0x00); // illegal 0-byte OpenType
+
+        let mut arena = BumpArena::new(&mut arena_mem);
+        let mut r = BitReader::new(&wire);
+        assert!(!r.read_bit().unwrap()); // unaligned before first OpenType
+        let (mut sub1, raw1) = decode_open_type_reader(&mut r, &mut arena).unwrap();
+        assert_eq!(raw1, &[0xDE, 0xAD, 0xBE]);
+        assert_eq!(sub1.read_bits(24).unwrap(), 0xDEADBE);
+
+        let (mut sub2, raw2) = decode_open_type_reader(&mut r, &mut arena).unwrap();
+        assert_eq!(raw2.len(), 130);
+        assert_eq!(sub2.read_aligned_u8().unwrap(), 0);
+        assert_eq!(sub2.read_aligned_u8().unwrap(), 3);
+
+        assert_eq!(
+            decode_open_type_reader(&mut r, &mut arena).unwrap_err(),
+            CodecError::InvalidConstraint
+        );
+
+        // 2. Fragmented 16384B + 3B OpenType via `decode_open_type_reader_outlined`.
+        let mut frag = Vec::with_capacity(16384 + 8);
+        frag.push(0xC1); // 1 * 16384B
+        frag.resize(1 + 16384, 0x5A);
+        frag.push(0x03);
+        frag.extend_from_slice(&[0x01, 0x02, 0x03]);
+        let mut arena2 = BumpArena::new(&mut arena_mem);
+        let mut rf = BitReader::new(&frag);
+        let (mut subf, rawf) = decode_open_type_reader_outlined(&mut rf, &mut arena2).unwrap();
+        assert_eq!(rawf.len(), 16387);
+        assert_eq!(rawf[0], 0x5A);
+        assert_eq!(&rawf[16384..], &[0x01, 0x02, 0x03]);
+        assert_eq!(subf.read_aligned_u8().unwrap(), 0x5A);
+
+        // 3. `decode_octet_string_fixed` / `encode_octet_string_fixed` for N = 1, 2, 3, 4, 8, 12
+        //    at every unaligned bit prefix (0..=7).
+        for pre in 0..=7u32 {
+            let mut buf = [0u8; 64];
+            let mut w = BitWriter::new(&mut buf);
+            if pre > 0 {
+                w.write_bits(0x55, pre).unwrap();
+            }
+            let o1 = [0xABu8];
+            let o2 = [0x12u8, 0x34];
+            let o3 = [0x02u8, 0xF8, 0x39];
+            let o4 = [0xCAu8, 0xFE, 0xBA, 0xBE];
+            let o8 = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+            let o12 = [0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+            encode_octet_string_fixed(&mut w, &o1).unwrap();
+            encode_octet_string_fixed(&mut w, &o2).unwrap();
+            encode_octet_string_fixed(&mut w, &o3).unwrap();
+            encode_octet_string_fixed(&mut w, &o4).unwrap();
+            encode_octet_string_fixed(&mut w, &o8).unwrap();
+            encode_octet_string_fixed(&mut w, &o12).unwrap();
+            let enc = finish_aper_pdu(&mut w).unwrap();
+
+            let mut rr = BitReader::new(enc);
+            if pre > 0 {
+                let _ = rr.read_bits(pre).unwrap();
+            }
+            assert_eq!(decode_octet_string_fixed::<1>(&mut rr).unwrap(), o1);
+            assert_eq!(decode_octet_string_fixed::<2>(&mut rr).unwrap(), o2);
+            assert_eq!(decode_octet_string_fixed::<3>(&mut rr).unwrap(), o3);
+            assert_eq!(decode_octet_string_fixed::<4>(&mut rr).unwrap(), o4);
+            assert_eq!(decode_octet_string_fixed::<8>(&mut rr).unwrap(), o8);
+            assert_eq!(decode_octet_string_fixed::<12>(&mut rr).unwrap(), o12);
+        }
+    }
 }
+

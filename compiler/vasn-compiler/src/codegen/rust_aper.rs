@@ -650,33 +650,46 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
     }
     let _ = writeln!(out, "        let _ = (&reader, &arena);");
 
-    if extensible {
-        let _ = writeln!(out, "        let has_extensions = decode_bool(reader)?;");
-    }
-
-    // Root OPTIONAL/DEFAULT preamble bitmap.
-    if opt_count > 0 && opt_count <= 64 {
+    // Root extension bit + OPTIONAL/DEFAULT preamble bitmap (fused when 1..=63 opt fields).
+    if extensible && opt_count > 0 && opt_count <= 63 {
+        let total_hdr_bits = opt_count + 1;
         let _ = writeln!(
             out,
-            "        let preamble: u64 = reader.read_bits({opt_count})?;"
+            "        let __hdr: u64 = reader.read_bits({total_hdr_bits})?;"
         );
-    } else if opt_count > 64 {
-        let byte_len = opt_count.div_ceil(8);
-        let full = opt_count >> 3;
-        let rem = opt_count & 7;
-        let _ = writeln!(out, "        let mut preamble = [0u8; {byte_len}];");
-        if full > 0 {
-            let _ = writeln!(
-                out,
-                "        reader.read_unaligned_bytes(&mut preamble[..{full}])?;"
-            );
+        let _ = writeln!(
+            out,
+            "        let has_extensions = (__hdr >> {opt_count}) != 0;"
+        );
+        let _ = writeln!(out, "        let preamble: u64 = __hdr;");
+    } else {
+        if extensible {
+            let _ = writeln!(out, "        let has_extensions = decode_bool(reader)?;");
         }
-        if rem > 0 {
+
+        if opt_count > 0 && opt_count <= 64 {
             let _ = writeln!(
                 out,
-                "        preamble[{full}] = (reader.read_bits({rem})? as u8) << {};",
-                8 - rem
+                "        let preamble: u64 = reader.read_bits({opt_count})?;"
             );
+        } else if opt_count > 64 {
+            let byte_len = opt_count.div_ceil(8);
+            let full = opt_count >> 3;
+            let rem = opt_count & 7;
+            let _ = writeln!(out, "        let mut preamble = [0u8; {byte_len}];");
+            if full > 0 {
+                let _ = writeln!(
+                    out,
+                    "        reader.read_unaligned_bytes(&mut preamble[..{full}])?;"
+                );
+            }
+            if rem > 0 {
+                let _ = writeln!(
+                    out,
+                    "        preamble[{full}] = (reader.read_bits({rem})? as u8) << {};",
+                    8 - rem
+                );
+            }
         }
     }
 
@@ -813,9 +826,10 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
 
-    if extensible {
+    // Root extension bit + OPTIONAL/DEFAULT preamble bitmap (fused when 1..=63 opt fields).
+    if extensible && opt_count > 0 && opt_count <= 63 {
         if ext_items.is_empty() {
-            let _ = writeln!(out, "        encode_bool(writer, false)?;");
+            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
         } else {
             let mut any_parts = Vec::new();
             for fname in &field_names[root_cnt..total] {
@@ -826,13 +840,8 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
                 "        let has_extensions = {};",
                 any_parts.join(" || ")
             );
-            let _ = writeln!(out, "        encode_bool(writer, has_extensions)?;");
+            let _ = writeln!(out, "        let mut preamble: u64 = has_extensions as u64;");
         }
-    }
-
-    // Root OPTIONAL/DEFAULT preamble bitmap.
-    if opt_count > 0 && opt_count <= 64 {
-        let _ = writeln!(out, "        let mut preamble: u64 = 0;");
         for &m_idx in &opt_root_indices {
             let fname = &field_names[m_idx];
             let _ = writeln!(
@@ -840,11 +849,44 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
                 "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
             );
         }
-        let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
-    } else if opt_count > 64 {
-        for &m_idx in &opt_root_indices {
-            let fname = &field_names[m_idx];
-            let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
+        let _ = writeln!(
+            out,
+            "        writer.write_bits(preamble, {})?;",
+            opt_count + 1
+        );
+    } else {
+        if extensible {
+            if ext_items.is_empty() {
+                let _ = writeln!(out, "        encode_bool(writer, false)?;");
+            } else {
+                let mut any_parts = Vec::new();
+                for fname in &field_names[root_cnt..total] {
+                    any_parts.push(format!("self.{fname}.is_some()"));
+                }
+                let _ = writeln!(
+                    out,
+                    "        let has_extensions = {};",
+                    any_parts.join(" || ")
+                );
+                let _ = writeln!(out, "        encode_bool(writer, has_extensions)?;");
+            }
+        }
+
+        if opt_count > 0 && opt_count <= 64 {
+            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
+            for &m_idx in &opt_root_indices {
+                let fname = &field_names[m_idx];
+                let _ = writeln!(
+                    out,
+                    "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
+                );
+            }
+            let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
+        } else if opt_count > 64 {
+            for &m_idx in &opt_root_indices {
+                let fname = &field_names[m_idx];
+                let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
+            }
         }
     }
 
@@ -1322,14 +1364,23 @@ fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeI
                 format!("Self::{vname}(v)")
             };
             let _ = writeln!(out, "            {pat} => {{");
-            if extensible {
-                let _ = writeln!(out, "                encode_bool(writer, false)?;");
-            }
-            if root_cnt > 1 {
+            if extensible && (2..=255).contains(&root_cnt) {
+                let idx_bits = 64 - ((root_cnt as u64) - 1).leading_zeros();
                 let _ = writeln!(
                     out,
-                    "                encode_constrained_int(writer, {offset}, 0, {root_cnt})?;"
+                    "                writer.write_bits({offset}, {})?;",
+                    idx_bits + 1
                 );
+            } else {
+                if extensible {
+                    let _ = writeln!(out, "                encode_bool(writer, false)?;");
+                }
+                if root_cnt > 1 {
+                    let _ = writeln!(
+                        out,
+                        "                encode_constrained_int(writer, {offset}, 0, {root_cnt})?;"
+                    );
+                }
             }
             if payload_ty != "()" {
                 let stmt = emit_encode_value_stmt(
@@ -1504,14 +1555,13 @@ fn emit_choice_ext_encode_arms(
 }
 
 // ---------------------------------------------------------------------------
-// OpenType IOC Enum Codec Emission (lookup_ioc_aper + encode_open_type_predicted)
+// OpenType IOC Enum Codec Emission (Direct Key Dispatch + encode_open_type_predicted)
 // ---------------------------------------------------------------------------
 
 fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) {
     let Some(old_sid) = open_type_ioc_set(ctx.tables, tid) else {
         return;
     };
-    let new_sid = ctx.plan.compact.old_to_new_ioc[&old_sid];
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
     let tier = ctx.plan.tier_of(tid);
@@ -1537,63 +1587,42 @@ fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: Ty
         .set(old_sid)
         .is_some_and(vasn_ir::IocSetEntry::is_extensible);
 
+    let ot_reader_fn = if tier == UnrollTier::Tier2HotFused {
+        "decode_open_type_reader"
+    } else {
+        "decode_open_type_reader_outlined"
+    };
     let _ = writeln!(out, "{impl_hdr} {{");
     let _ = writeln!(out, "    {inline_attr}");
     let _ = writeln!(out, "    {dec_sig} {{");
     let _ = writeln!(
         out,
-        "        let __raw = decode_open_type_slice(reader, arena)?;"
+        "        let (mut __sub, __raw) = {ot_reader_fn}(reader, arena)?;"
     );
-    let _ = writeln!(
-        out,
-        "        match lookup_ioc_aper(&SCHEMA_IR.ioc, IocSetId::new({}), key) {{",
-        new_sid.as_u32()
-    );
-    let _ = writeln!(out, "            IocLookupResult::Matched(_) => {{");
-    let _ = writeln!(out, "                let mut __sub = BitReader::new(__raw);");
-    let _ = writeln!(out, "                match key {{");
+    let _ = writeln!(out, "        let _ = (&mut __sub, __raw, &arena);");
+    let _ = writeln!(out, "        match key {{");
     for &(key, target_tid, ref vname) in variants {
         let boxed = ctx.plan.is_boxed(tid, BoxEdge::IocKey(key));
         let payload_ty =
             rust_type_expr(ctx.tables, ctx.plan, ctx.names, target_tid, boxed, "'a");
         if payload_ty == "()" {
-            let _ = writeln!(out, "                    {key} => Ok(Self::{vname}),");
+            let _ = writeln!(out, "            {key} => Ok(Self::{vname}),");
         } else {
             let expr = emit_decode_value_expr(ctx, target_tid, boxed, "&mut __sub", "arena");
-            let _ = writeln!(
-                out,
-                "                    {key} => Ok(Self::{vname}({expr})),"
-            );
+            let _ = writeln!(out, "            {key} => Ok(Self::{vname}({expr})),");
         }
     }
     if extensible {
         let _ = writeln!(
             out,
-            "                    _ => Ok(Self::Unknown {{ key, raw: __raw }}),"
+            "            _ => Ok(Self::Unknown {{ key, raw: __raw }}),"
         );
     } else {
         let _ = writeln!(
             out,
-            "                    _ => Err(CodecError::UnknownNonExtensibleKey),"
+            "            _ => Err(CodecError::UnknownNonExtensibleKey),"
         );
     }
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "            }}");
-    if extensible {
-        let _ = writeln!(
-            out,
-            "            IocLookupResult::UnknownExtensible => Ok(Self::Unknown {{ key, raw: __raw }}),"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "            IocLookupResult::UnknownExtensible => Err(CodecError::UnknownNonExtensibleKey),"
-        );
-    }
-    let _ = writeln!(
-        out,
-        "            IocLookupResult::UnknownReject => Err(CodecError::UnknownNonExtensibleKey),"
-    );
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
 

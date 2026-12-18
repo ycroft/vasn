@@ -128,12 +128,10 @@ pub fn decode_constrained_int(
         }
         v
     } else if range == 256 {
-        reader.align_to_octet()?;
-        reader.read_bits(8)?
+        reader.read_aligned_u8()? as u64
     } else if range <= 65536 {
-        reader.align_to_octet()?;
-        let v = reader.read_bits(16)?;
-        if v >= range {
+        let v = reader.read_aligned_u16_be()? as u64;
+        if range < 65536 && v >= range {
             return Err(CodecError::InvalidConstraint);
         }
         v
@@ -182,11 +180,9 @@ pub fn encode_constrained_int(
     } else if range <= 255 {
         writer.write_bits(offset, bit_width_u64(range))
     } else if range == 256 {
-        writer.align_to_octet_zero()?;
-        writer.write_bits(offset, 8)
+        writer.write_aligned_u8(offset as u8)
     } else if range <= 65536 {
-        writer.align_to_octet_zero()?;
-        writer.write_bits(offset, 16)
+        writer.write_aligned_u16_be(offset as u16)
     } else {
         let span = range - 1;
         let max_octets = (64 - span.leading_zeros()).div_ceil(8);
@@ -555,12 +551,11 @@ pub fn encode_length_constrained(
 pub fn decode_length_unconstrained(
     reader: &mut BitReader<'_>,
 ) -> Result<UnconstrainedLen, CodecError> {
-    reader.align_to_octet()?;
-    let first = reader.read_bits(8)? as u8;
+    let first = reader.read_aligned_u8_no_refill()?;
     if (first & 0x80) == 0 {
         Ok(UnconstrainedLen::Complete(first as usize))
     } else if (first & 0xC0) == 0x80 {
-        let second = reader.read_bits(8)? as u8;
+        let second = reader.read_aligned_u8_no_refill()?;
         let len = (((first & 0x3F) as usize) << 8) | (second as usize);
         Ok(UnconstrainedLen::Complete(len))
     } else {
@@ -1047,8 +1042,18 @@ pub fn decode_octet_string_fixed<const N: usize>(
     if N == 0 {
         return Ok(out);
     }
-    if N <= 2 {
-        reader.read_unaligned_bytes(&mut out)?;
+    if N == 1 {
+        out[0] = reader.read_bits(8)? as u8;
+    } else if N == 2 {
+        let v = reader.read_bits(16)? as u16;
+        let be = v.to_be_bytes();
+        out[0] = be[0];
+        out[1] = be[1];
+    } else if N <= 8 {
+        reader.align_to_octet()?;
+        let v = reader.read_bits((N * 8) as u32)?;
+        let be = v.to_be_bytes();
+        out.copy_from_slice(&be[8 - N..]);
     } else {
         reader.align_to_octet()?;
         let slice = reader.read_aligned_bytes(N)?;
@@ -1066,8 +1071,16 @@ pub fn encode_octet_string_fixed<const N: usize>(
     if N == 0 {
         return Ok(());
     }
-    if N <= 2 {
-        writer.write_unaligned_bytes(val)
+    if N == 1 {
+        writer.write_bits(val[0] as u64, 8)
+    } else if N == 2 {
+        let v = u16::from_be_bytes([val[0], val[1]]) as u64;
+        writer.write_bits(v, 16)
+    } else if N <= 8 {
+        writer.align_to_octet_zero()?;
+        let mut be = [0u8; 8];
+        be[8 - N..].copy_from_slice(val);
+        writer.write_bits(u64::from_be_bytes(be), (N * 8) as u32)
     } else {
         writer.align_to_octet_zero()?;
         writer.write_aligned_bytes(val)
@@ -1128,52 +1141,63 @@ pub fn decode_octet_string_slice<'a>(
         UnconstrainedLen::Complete(0) => Ok(&[]),
         UnconstrainedLen::Complete(n) => reader.read_aligned_bytes(n),
         UnconstrainedLen::Fragment(first_chunk) => {
-            // Pass 1: compute exact total length with O(1) skips on a cloned reader.
-            let mut probe = reader.clone();
-            let mut total = first_chunk;
-            probe.skip_bits(first_chunk.checked_mul(8).ok_or(CodecError::UnexpectedEof)?)?;
-            loop {
-                match decode_length_unconstrained(&mut probe)? {
-                    UnconstrainedLen::Fragment(chunk) => {
-                        total = total
-                            .checked_add(chunk)
-                            .ok_or(CodecError::CapacityExceeded)?;
-                        probe.skip_bits(chunk.checked_mul(8).ok_or(CodecError::UnexpectedEof)?)?;
-                    }
-                    UnconstrainedLen::Complete(last) => {
-                        total = total
-                            .checked_add(last)
-                            .ok_or(CodecError::CapacityExceeded)?;
-                        probe.skip_bits(last.checked_mul(8).ok_or(CodecError::UnexpectedEof)?)?;
-                        break;
-                    }
-                }
-            }
-            let dst = arena.alloc_bytes(total, 1)?;
-
-            // Pass 2: assemble all chunks directly into `dst`.
-            let s = reader.read_aligned_bytes(first_chunk)?;
-            dst[..first_chunk].copy_from_slice(s);
-            let mut off = first_chunk;
-            loop {
-                match decode_length_unconstrained(reader)? {
-                    UnconstrainedLen::Fragment(chunk) => {
-                        let s = reader.read_aligned_bytes(chunk)?;
-                        dst[off..off + chunk].copy_from_slice(s);
-                        off += chunk;
-                    }
-                    UnconstrainedLen::Complete(last) => {
-                        if last > 0 {
-                            let s = reader.read_aligned_bytes(last)?;
-                            dst[off..off + last].copy_from_slice(s);
-                        }
-                        break;
-                    }
-                }
-            }
-            Ok(dst)
+            decode_fragmented_octets(reader, arena, first_chunk)
         }
     }
+}
+
+/// Cold reassembly path for fragmented (`>= 16384B`) APER octet strings and Open Types (`X.691 §11.9.3.8`).
+#[cold]
+#[inline(never)]
+fn decode_fragmented_octets<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    first_chunk: usize,
+) -> Result<&'a [u8], CodecError> {
+    // Pass 1: compute exact total length with O(1) skips on a cloned reader.
+    let mut probe = reader.clone();
+    let mut total = first_chunk;
+    probe.skip_bits(first_chunk.checked_mul(8).ok_or(CodecError::UnexpectedEof)?)?;
+    loop {
+        match decode_length_unconstrained(&mut probe)? {
+            UnconstrainedLen::Fragment(chunk) => {
+                total = total
+                    .checked_add(chunk)
+                    .ok_or(CodecError::CapacityExceeded)?;
+                probe.skip_bits(chunk.checked_mul(8).ok_or(CodecError::UnexpectedEof)?)?;
+            }
+            UnconstrainedLen::Complete(last) => {
+                total = total
+                    .checked_add(last)
+                    .ok_or(CodecError::CapacityExceeded)?;
+                probe.skip_bits(last.checked_mul(8).ok_or(CodecError::UnexpectedEof)?)?;
+                break;
+            }
+        }
+    }
+    let dst = arena.alloc_bytes(total, 1)?;
+
+    // Pass 2: assemble all chunks directly into `dst`.
+    let s = reader.read_aligned_bytes(first_chunk)?;
+    dst[..first_chunk].copy_from_slice(s);
+    let mut off = first_chunk;
+    loop {
+        match decode_length_unconstrained(reader)? {
+            UnconstrainedLen::Fragment(chunk) => {
+                let s = reader.read_aligned_bytes(chunk)?;
+                dst[off..off + chunk].copy_from_slice(s);
+                off += chunk;
+            }
+            UnconstrainedLen::Complete(last) => {
+                if last > 0 {
+                    let s = reader.read_aligned_bytes(last)?;
+                    dst[off..off + last].copy_from_slice(s);
+                }
+                break;
+            }
+        }
+    }
+    Ok(dst)
 }
 
 /// Encodes a general APER `OCTET STRING` (`X.691 §17.3–§17.8`, constrained, unconstrained,
@@ -1541,13 +1565,16 @@ pub fn decode_known_multiplier_string<'a>(
                 if !validate_builtin_ascii(kind, bytes) {
                     return Err(CodecError::InvalidCharacter);
                 }
-                return core::str::from_utf8(bytes).map_err(|_| CodecError::InvalidCharacter);
+                // SAFETY: `validate_builtin_ascii` verified every byte is 7-bit ASCII (`<= 0x7F`),
+                // which is always valid UTF-8.
+                return Ok(unsafe { core::str::from_utf8_unchecked(bytes) });
             }
 
             if is_builtin_numeric {
                 let dst = arena.alloc_bytes(char_count, 1)?;
                 decode_numeric_chars_into(reader, char_count, must_align, dst)?;
-                return core::str::from_utf8(dst).map_err(|_| CodecError::InvalidCharacter);
+                // SAFETY: `decode_numeric_chars_into` writes only ASCII `' '` and `'0'..='9'`.
+                return Ok(unsafe { core::str::from_utf8_unchecked(dst) });
             }
 
             return decode_general_chars(reader, arena, char_count, b_a, alphabet);
@@ -1563,11 +1590,14 @@ pub fn decode_known_multiplier_string<'a>(
                 if !validate_builtin_ascii(kind, bytes) {
                     return Err(CodecError::InvalidCharacter);
                 }
-                core::str::from_utf8(bytes).map_err(|_| CodecError::InvalidCharacter)
+                // SAFETY: `validate_builtin_ascii` verified every byte is 7-bit ASCII (`<= 0x7F`),
+                // which is always valid UTF-8.
+                Ok(unsafe { core::str::from_utf8_unchecked(bytes) })
             } else if is_builtin_numeric {
                 let dst = arena.alloc_bytes(n, 1)?;
                 decode_numeric_chars_into(reader, n, true, dst)?;
-                core::str::from_utf8(dst).map_err(|_| CodecError::InvalidCharacter)
+                // SAFETY: `decode_numeric_chars_into` writes only ASCII `' '` and `'0'..='9'`.
+                Ok(unsafe { core::str::from_utf8_unchecked(dst) })
             } else {
                 decode_general_chars(reader, arena, n, b_a, alphabet)
             }
@@ -1909,17 +1939,101 @@ pub fn encode_utf8_string(writer: &mut BitWriter<'_>, s: &str) -> Result<(), Cod
 /// Decodes an APER Open Type field (`X.691 §11.2`) into a byte slice (zero-copy `&'a [u8]` when
 /// unfragmented, or reassembled in `arena` when fragmented).
 ///
-/// Enforces `X.691 §11.2.1` (`n >= 1` octets).
-#[inline]
+/// Enforces `X.691 §11.2.1` (`n >= 1` octets). On the common `< 128`-byte unfragmented fast path,
+/// aligns, reads the 1-byte length header without refilling `bit_buf`, and slices directly with
+/// zero `arena` allocation.
+#[inline(never)]
 pub fn decode_open_type_slice<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
 ) -> Result<&'a [u8], CodecError> {
-    let bytes = decode_octet_string_slice(reader, arena, 0, None, false)?;
+    let first = reader.read_aligned_u8_no_refill()?;
+    if first < 128 {
+        if first == 0 {
+            return Err(CodecError::InvalidConstraint);
+        }
+        return reader.read_aligned_bytes(first as usize);
+    }
+    decode_open_type_slice_slow(reader, arena, first)
+}
+
+#[inline(never)]
+fn decode_open_type_slice_slow<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    first: u8,
+) -> Result<&'a [u8], CodecError> {
+    if (first & 0xC0) == 0x80 {
+        let second = reader.read_aligned_u8_no_refill()?;
+        let len = (((first & 0x3F) as usize) << 8) | (second as usize);
+        if len == 0 {
+            return Err(CodecError::InvalidConstraint);
+        }
+        return reader.read_aligned_bytes(len);
+    }
+    let m = (first & 0x3F) as usize;
+    if !(1..=4).contains(&m) {
+        return Err(CodecError::InvalidFragmentation);
+    }
+    let bytes = decode_fragmented_octets(reader, arena, m * 16384)?;
     if bytes.is_empty() {
         return Err(CodecError::InvalidConstraint);
     }
     Ok(bytes)
+}
+
+/// Decodes an APER Open Type field (`X.691 §11.2`) into `(sub_reader, raw_slice)`.
+///
+/// On the `< 128`-byte fast path, slices zero-copy and constructs `sub_reader` inheriting outer
+/// tail-padding availability and recursion depth from `reader`. Intended for Tier 2 hot Open Types.
+#[inline]
+pub fn decode_open_type_reader<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+) -> Result<(BitReader<'a>, &'a [u8]), CodecError> {
+    let first = reader.read_aligned_u8_no_refill()?;
+    if first < 128 {
+        if first == 0 {
+            return Err(CodecError::InvalidConstraint);
+        }
+        return reader.read_aligned_sub_reader(first as usize);
+    }
+    decode_open_type_reader_slow(reader, arena, first)
+}
+
+/// Outlined (`#[inline(never)]`) APER Open Type reader decoder for Tier 0/1 cold Open Types,
+/// preventing per-IE `.text` duplication across large 3GPP schemas while keeping the same fast path.
+#[inline(never)]
+pub fn decode_open_type_reader_outlined<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+) -> Result<(BitReader<'a>, &'a [u8]), CodecError> {
+    decode_open_type_reader(reader, arena)
+}
+
+#[inline(never)]
+fn decode_open_type_reader_slow<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    first: u8,
+) -> Result<(BitReader<'a>, &'a [u8]), CodecError> {
+    if (first & 0xC0) == 0x80 {
+        let second = reader.read_aligned_u8_no_refill()?;
+        let len = (((first & 0x3F) as usize) << 8) | (second as usize);
+        if len == 0 {
+            return Err(CodecError::InvalidConstraint);
+        }
+        return reader.read_aligned_sub_reader(len);
+    }
+    let m = (first & 0x3F) as usize;
+    if !(1..=4).contains(&m) {
+        return Err(CodecError::InvalidFragmentation);
+    }
+    let raw = decode_fragmented_octets(reader, arena, m * 16384)?;
+    if raw.is_empty() {
+        return Err(CodecError::InvalidConstraint);
+    }
+    Ok((BitReader::new(raw), raw))
 }
 
 /// Skips an APER Open Type field (`X.691 §11.2`) in O(1) time per fragment with zero allocation.
@@ -2169,8 +2283,6 @@ pub fn skip_unknown_extensions(reader: &mut BitReader<'_>) -> Result<(), CodecEr
 pub fn finish_aper_pdu<'a>(writer: &mut BitWriter<'a>) -> Result<&'a [u8], CodecError> {
     if writer.bit_pos() == 0 {
         writer.write_bits(0, 8)?;
-    } else {
-        writer.align_to_octet_zero()?;
     }
-    writer.finish_bytes()
+    writer.finish_bytes_fast()
 }

@@ -380,8 +380,10 @@ fn e2e_s1ap_35b_and_55b_across_tier0_tier1_tier2() {
             "APER codegen must never reference vasn_codec_uper"
         );
         assert!(
-            generated.source.contains("lookup_ioc_aper"),
-            "S1AP codegen must dispatch via lookup_ioc_aper"
+            generated.source.contains("decode_open_type_reader")
+                && generated.source.contains("IR_IOC_SETS")
+                && !generated.source.contains("lookup_ioc_aper"),
+            "S1AP codegen must dispatch directly via decode_with_key without redundant lookup_ioc_aper while preserving IR_IOC_SETS"
         );
         assert!(
             generated.source.contains("encode_open_type_predicted"),

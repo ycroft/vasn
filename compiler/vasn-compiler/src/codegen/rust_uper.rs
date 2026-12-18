@@ -1786,7 +1786,6 @@ fn emit_open_type_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: Ty
     let Some(old_sid) = open_type_ioc_set(ctx.tables, tid) else {
         return;
     };
-    let new_sid = ctx.plan.compact.old_to_new_ioc[&old_sid];
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
     let tier = ctx.plan.tier_of(tid);
@@ -1823,56 +1822,31 @@ fn emit_open_type_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: Ty
         out,
         "        let __raw = decode_open_type_slice(reader, arena)?;"
     );
-    let _ = writeln!(
-        out,
-        "        match lookup_ioc_uper(&SCHEMA_IR.ioc, IocSetId::new({}), key) {{",
-        new_sid.as_u32()
-    );
-    let _ = writeln!(out, "            IocLookupResult::Matched(_) => {{");
-    let _ = writeln!(out, "                let mut __sub = BitReader::new(__raw);");
-    let _ = writeln!(out, "                match key {{");
+    let _ = writeln!(out, "        let mut __sub = BitReader::new(__raw);");
+    let _ = writeln!(out, "        let _ = (&mut __sub, __raw, &arena);");
+    let _ = writeln!(out, "        match key {{");
     for &(key, target_tid, ref vname) in variants {
         let boxed = ctx.plan.is_boxed(tid, BoxEdge::IocKey(key));
         let payload_ty =
             rust_type_expr(ctx.tables, ctx.plan, ctx.names, target_tid, boxed, "'a");
         if payload_ty == "()" {
-            let _ = writeln!(out, "                    {key} => Ok(Self::{vname}),");
+            let _ = writeln!(out, "            {key} => Ok(Self::{vname}),");
         } else {
             let expr = emit_decode_value_expr(ctx, target_tid, boxed, "&mut __sub", "arena");
-            let _ = writeln!(
-                out,
-                "                    {key} => Ok(Self::{vname}({expr})),"
-            );
+            let _ = writeln!(out, "            {key} => Ok(Self::{vname}({expr})),");
         }
     }
     if extensible {
         let _ = writeln!(
             out,
-            "                    _ => Ok(Self::Unknown {{ key, raw: __raw }}),"
+            "            _ => Ok(Self::Unknown {{ key, raw: __raw }}),"
         );
     } else {
         let _ = writeln!(
             out,
-            "                    _ => Err(CodecError::UnknownNonExtensibleKey),"
+            "            _ => Err(CodecError::UnknownNonExtensibleKey),"
         );
     }
-    let _ = writeln!(out, "                }}");
-    let _ = writeln!(out, "            }}");
-    if extensible {
-        let _ = writeln!(
-            out,
-            "            IocLookupResult::UnknownExtensible => Ok(Self::Unknown {{ key, raw: __raw }}),"
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "            IocLookupResult::UnknownExtensible => Err(CodecError::UnknownNonExtensibleKey),"
-        );
-    }
-    let _ = writeln!(
-        out,
-        "            IocLookupResult::UnknownReject => Err(CodecError::UnknownNonExtensibleKey),"
-    );
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
 
