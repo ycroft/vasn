@@ -1653,7 +1653,12 @@ mod tests {
         frag.extend_from_slice(&[0x01, 0x02, 0x03]);
         let mut arena2 = BumpArena::new(&mut arena_mem);
         let mut rf = BitReader::new(&frag);
+        rf.enter_depth().unwrap();
+        rf.enter_depth().unwrap();
+        rf.enter_depth().unwrap();
         let (mut subf, rawf) = decode_open_type_reader_outlined(&mut rf, &mut arena2).unwrap();
+        assert_eq!(subf.depth(), 3);
+        assert_eq!(subf.depth(), rf.depth());
         assert_eq!(rawf.len(), 16387);
         assert_eq!(rawf[0], 0x5A);
         assert_eq!(&rawf[16384..], &[0x01, 0x02, 0x03]);

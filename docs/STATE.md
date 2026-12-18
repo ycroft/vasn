@@ -9,11 +9,11 @@
 
 | Field | Value |
 | :--- | :--- |
-| **Current Phase** | **Phase 4 COMPLETE** -> Ready for **Phase 5 Design Gate** (Performance Self-Evolution Loop & Future C Backend) |
-| **Active Wave** | **Phase 4 Wave 3** (`DONE — PASS`: 2-round independent red-team audit cleared all 3 HIGH + 6 MEDIUM + 5 LOW findings + live browser QA PASS) |
+| **Current Phase** | **Phase 5 (Performance Self-Evolution Engineering & Tracks A–D) COMPLETE** (`PASS`) |
+| **Active Wave** | **Phase 5 Wave 4** (`DONE — PASS`: 2-round independent red-team & 6-ISA ASM audit cleared 0 CRITICAL, 1 HIGH + 2 MEDIUM + 1 LOW remediated) |
 | **Last Updated** | 2026-12-18 |
 | **Repository** | `github.com/ycroft/vasn` (`main`) |
-| **Blocking Owner Decisions** | Phase 5 Design Gate (`docs/perf-ledger.md` 4 prioritized optimization tracks and/or C backend specification) |
+| **Deferred / Next Gates** | C backend intentionally paused per owner directive; continuous performance evolution available anytime via `benches/evolve.py` + reusable `vasn-perf-evolve` skill |
 
 ---
 
@@ -25,53 +25,37 @@
 | **Phase 1** | ITU-T X.680~X.683 / X.691~X.693 LLM Wiki + Workspace Skeleton + `tshark` Harness | `DONE` | Verified (`2fbf249`, Wave 2 audit PASS) |
 | **Phase 2** | Frozen `vasn-ir` / `vasn-value` contracts + custom `vasn-peg` + `vasn-compiler` frontend (X.680~X.683 + S1AP/LTE-RRC/NR-RRC) | `DONE` | Verified (`4ba794f`, Wave 3 3-round audit PASS) |
 | **Phase 3** | `vasn-simd` + `vasn-codec-aper` / `vasn-codec-uper` + Hybrid Rust Backend + `vasn-tracer` + `tshark 4.2.2` dual-engine gate + Entry #0 baseline | `DONE` | Verified (`be3e106`, Wave 4 2-round audit PASS) |
-| **Phase 4** | `vasn-desktop` (Tauri v2 + Vite/React 19 bit-level trace & compiler workbench + hardened `vasn_web_bridge`) | `DONE` | Waves 0–3 `DONE` + Live Browser QA + 2-Round Independent Red-Team Audit `PASS` |
-| **Phase 5** | Performance self-evolution loop (`docs/perf-ledger.md`) + future C backend | `NEXT (GATED)` | Requires owner priority & design sign-off |
+| **Phase 4** | `vasn-desktop` (Tauri v2 + Vite/React 19 bit-level trace & compiler workbench + EN/中文 + Light default + hardened `vasn_web_bridge`) + English `README.md` | `DONE` | Verified (`6b4dbd5`, `e7063a5`, Live QA + 2-round audit PASS) |
+| **Phase 5** | Performance self-evolution engineering (`benches/evolve.py` + `asm_profile.py` + `vasn-perf-evolve` skill) + Tracks A–D (`docs/perf-ledger.md` Entries #1–#5) | `DONE` | Verified (Waves 1–4 `DONE`, 2-round independent red-team & 6-ISA ASM audit `PASS`) |
+| **Phase 5b (Deferred)** | Future C language codegen backend (`gen-c`) | `PAUSED` | On hold per owner instruction |
 
 ---
 
-## 3. Completed Phase 4 Wave Schedule & Audit Log
+## 3. Completed Phase 5 Wave Schedule & Cumulative Gains
 
-### Wave 0 — Environment, Isolation & Contract Freeze (`DONE`)
-- Cleaned 20 historical idle subagent slots; installed native Linux Tauri v2 dev headers (`webkit2gtk-4.1 2.52.6`, `gtk+-3.0 3.24.41`); added `exclude = ["vasn-desktop/src-tauri"]` to root `Cargo.toml` and `vasn-desktop/src-tauri/gen/` to `.gitignore`; froze `docs/desktop-ipc-contract.md`.
+### Wave 1 — Self-Evolution Harness & Entry #1 Extended Baseline (`DONE`)
+- Upgraded `benches/bench_driver.rs` to **42 bit-exact verified benchmarks** (11-round median/p5/p95/IQR anti-jitter, 186B `>=128B` OpenType S1AP, S1AP/RRC multi-message L1i mixes, 11 SIMD microkernels).
+- Built zero-dep `benches/asm_profile.py` (deep x86_64 stack-frame / callee-push / size profiler + 4-ISA `libvasn_simd.rlib` instruction audit) and `benches/evolve.py` (`baseline` / `run` tiered Pareto Judge / `compare` / `append-ledger`), plus `benches/EVOLVE_PROTOCOL.md` and reusable skill `vasn-perf-evolve`.
 
-### Wave 1 — Concurrent Desktop Backend & Frontend (`ALL DONE`)
+### Waves 2–3 — Four Isolated Hypothesis-Driven Optimization Tracks (`ALL KEEP`)
 
-| Task ID | Subagent Role | Status | Exclusive File / Directory Locks | Deliverable |
+| Track | Ledger | Commit | Core Change | Verified Quantitative Impact (AVX2+BMI2) |
 | :--- | :--- | :--- | :--- | :--- |
-| `P4-W1-A` | `Desktop Rust Backend Engineer` (`rust-builder`) | `DONE` | `vasn-desktop/src-tauri/**` | Physically isolated Tauri v2 crate (`vasn-desktop` + `vasn_web_bridge`) directly embedding `vasn-compiler`/`vasn-tracer`; 3 zero-copyright S1AP/NR-RRC/LTE-RRC presets + local `.specs/3gpp` runtime detection; full 11-role `SpanRole` + X.691 clauses; hardened loopback HTTP/1.1 bridge (`14/14` Rust tests, Clippy `-D warnings` 0 warnings) |
-| `P4-W1-B` | `Desktop Frontend Engineer` (`rust-builder`) | `DONE` | `vasn-desktop/{package.json,tsconfig.json,vite.config.ts,index.html,src/**}` | Minimal-dep Vite + React 19 + TS + pure CSS workbench (`react` + `react-dom` only); O(1) `Int32Array` Bit-LUT (`64 KiB` `< 50ms`); row-virtualized `ProtocolTree` + `HexBitGrid` (`4B`/`8B`/`16B`) + `BitInspectorBar` + bidirectional `PayloadPanel` + `CompilerStudio` + dark/light theme (`11/11` Vitest, `tsc` + Vite build 0 errors) |
+| **Track A** | Entry #2 | `366cb9c` | `#[inline(never)] encode_open_type_dyn` + zero 128B `predictor.clone()` + omit dead IR tables when `tier0==0` | `s1ap_t0` `.T` **-78.3%** (`3.49 MB -> 756.6 KB`), `s1ap_hybrid` `.T` **-77.7%**, `s1ap_t1/t2` `.rodata` **-88.7%**, `s1ap_35b_hybrid.enc` **-15.9%** |
+| **Track B** | Entry #3 | `1e57b06` | Targeted Tier 2 UPER encode inlining + cold `CHOICE` extension/escaping outlining -> zero-frame `BitWriter` SROA | `nr_t2::encode_pdu` `878 -> 448 B`, stack `56 -> 0 B`, **-48.0%** (`12.83 -> 6.67 ns`); `lte_t2.enc` stack `64 -> 0 B`, **-75.9%** (`17.60 -> 4.24 ns`, `>235 Mpps`) |
+| **Track C** | Entry #4 | `4f145bd` | 6-ISA `k=10` + unaligned pre-shift/post-splice + zero-overhang `k=12` + `MaybeUninit` decode + `u8` `batch_int` | `mini_batch_32x10b_t2` Dec **-53.7%** (`129.9 -> 60.2 ns`) / Enc **-50.8%..-55.7%**; `rrc_mix_t2` Dec **-35.1%** / Enc **-48.0%..-52.6%**; `32x10b_off0` **-80%**; 4-ISA SIMD insns `+66%..+96%`, `+0.0%` footprint |
+| **Track D** | Entry #5 | `4428a18` | Eliminate redundant double IOC lookup + O(1) register-returning `load_refill_word` + byte-aligned APER fast paths & inline `<128B` OpenType / `N<=8` fixed octets | `s1ap_35b_hybrid` Dec **-36.1%** (`227.0 ns`, `4.41 Mpps`) / Enc **-51.2%** (`82.8 ns`, `12.08 Mpps`); `s1ap_186b_hybrid` Dec **-42.7%** / Enc **-59.1%** (`5.37 Gbps`); `nr_ulccch_6b_t2` Dec **-55.2%** (`14.2 ns`, `70.2 Mpps`); `mini_fast_ctrl_2b_t2` Dec **-46.1%** (`5.89 ns`) |
 
-### Wave 2 & Wave 3 — Live Browser QA & Independent Red-Team Audit (`ALL DONE — PASS`)
-
-| Task ID | Subagent Role | Status | Scope | Deliverable |
-| :--- | :--- | :--- | :--- | :--- |
-| `P4-W2-QA` | `Desktop UI Browser QA` (`browser`) | `DONE (PASS)` | Live 2-round interactive verification at `http://127.0.0.1:1421` (`1280x712`) | Verified `s1ap-demo` APER (100% coverage, APER `align_pad` hover & pin/`Esc`), `nr-rrc-demo` UPER reverse JSON edit → Hex byte diff (`Δ 2 bytes changed`), XML/ASN.1 tabs, Compiler Studio `.vasn-profile` recompile preservation & live APER/UPER SIMD KPI + Rust codegen, Dark/Light theme, and `4B` zero-overflow narrow layout |
-| `P4-W3-A` | `Phase 4 Red-Team Auditor` (`spec-auditor`) | `DONE (PASS)` | 2-round independent read-only audit across `vasn-desktop/` and root workspace isolation | Round 1 caught 3 HIGH security defects (unbounded `read_line` DoS, `Origin` reflection/header injection & missing `Host` DNS-rebinding check, cross-port FS read/overwrite & symlink following) + 6 MEDIUM + 5 LOW items; Round 2 independently verified 14/14 fixes in source and regression tests -> **PASS** |
+### Wave 4 — Independent Red-Team & 6-ISA ASM Audit (`DONE — PASS`)
+- `P5-W4-A` (`spec-auditor`, 2 rounds): Audited every new `unsafe` block across `bitstream.rs`, all 6 ISAs of `batch_int.rs`, and `vasn-codec-{aper,uper}` (`0 CRITICAL` defects); ran 14/14 cross-arch suites including SVE VL sweep `128b..2048b`; caught & verified remediation of `H1` (`BitReader::new_with_depth` across fragmented Open Types & UPER/extension sub-readers), `M1`/`M2` (`evolve.py` & `perf-ledger.md` GFM/summary fixes), and `L1` (`.gitignore`).
 
 ---
 
-## 4. Frozen Cross-Module Contracts Registry
-
-| Contract | Location | Status | Notes |
-| :--- | :--- | :--- | :--- |
-| Core 8-crate zero-dep boundary | `AGENTS.md §2, §7` | `FROZEN` | Verified untouched after Phase 4 (`vasn-desktop/src-tauri` excluded from root workspace) |
-| Encoding rule separation | `AGENTS.md §1, §3.2, §4` | `FROZEN` | APER and UPER have completely separate compilation spaces & codec crates |
-| Generated struct storage & Tier 0 bridge | `AGENTS.md §4.1` | `FROZEN` | LSB-aligned scalar `BIT STRING (<=128b)`, `[u8; N]` `OCTET STRING (<=16B)`, zero `Vec`, `Pool` vs `FixedVec<T, CAP>`, Tier 0 `#[repr(C)]` + `AsnOpt<T>` + `offset_of!` `unsafe` table bridge |
-| `OpenTypeLenPredictor` & `vasn-simd` RT | `codec/vasn-simd` | `FROZEN (v1)` | 128B 1024-entry 1-bit adaptive predictor + `BitReader` depth guard + 6 ops × 6 ISAs |
-| `VASN-JSON v1` schema | `docs/vasn-json-spec.md` | `FROZEN (v1.0)` | Verified bidirectionally in `vasn-tracer` and `vasn-desktop` |
-| `vasn-ir` T/M & IOC layout | `core/vasn-ir` | `FROZEN (v1)` | `AperTypeDesc` 32B, `UperTypeDesc` 32B, `MemberEntry` 16B, SoA `IocDispatchTable` |
-| `vasn-value` BitSpan arena | `core/vasn-value` | `FROZEN (v1)` | Flat arena + monotonic 16B `BitSpanEntry` + 11 `SpanRole` variants |
-| `vasn-desktop` IPC & Bridge API | `docs/desktop-ipc-contract.md` | `FROZEN (v1)` | 9 commands, 1:1 `camelCase` DTOs shared across Tauri v2 IPC & loopback HTTP bridge |
-
----
-
-## 5. Verification & Gate Matrix (Phases 0–4 — ALL PASS)
+## 4. Verification & Gate Matrix (Phases 0–5 — ALL PASS)
 
 | Gate | Command / Method | Status |
 | :--- | :--- | :--- |
-| Root Workspace & Core 8-Crate Zero-Dep Isolation | `cargo test --workspace` + `cargo clippy --workspace --all-targets -- -D warnings` + `cargo tree` | `PASS` (128/128 tests, 0 warnings, 0 external deps on 8 core crates) |
-| `vasn-desktop` Native Tauri v2 + `vasn_web_bridge` | `cargo test` + `cargo clippy --all-targets -- -D warnings` + `cargo build --bins` (`vasn-desktop/src-tauri/`) | `PASS` (14/14 tests, 0 warnings, both binaries built cleanly) |
-| `vasn-desktop` Frontend Unit & Production Bundle | `npm test` (Vitest) + `npm run build` (`tsc --noEmit && vite build`) | `PASS` (11/11 tests incl. 64 KiB LUT `< 50ms`, 0 TS errors, `react` + `react-dom` only) |
-| Live Interactive Browser QA (`1280x712`) | `browser` subagent against `vasn_web_bridge` (`http://127.0.0.1:1421`) | `PASS` (2 rounds: APER/UPER trace, hover/pin, JSON re-encode diff, Compiler Studio, themes) |
-| Independent Phase 4 Red-Team Security & Provenance Audit | Wave 3 `P4-W3-A` (`spec-auditor`, 2 rounds) | `PASS` (3/3 HIGH + 6/6 MEDIUM + 5/5 LOW verified remediated) |
+| Core 8-Crate Zero-Dep & `#![no_std]` Isolation | `cargo metadata` / `cargo tree` | `PASS` (0 external runtime/build deps on all 8 core crates; 0 `alloc` leak in `codec/*`) |
+| 6-ISA Cross-Arch Conformance (`SWAR`/`SSE4.2`/`AVX2+BMI2`/`AVX-512`/`NEON`/`SVE 128b..2048b`) | `cargo test` + `clippy -D warnings` + `qemu-aarch64` NEON & SVE multi-VL + `AVX-512` clippy | `PASS` (134/134 x86_64 + 50/50 ARM64 NEON + SVE 5-VL sweep + 0 warnings) |
+| `tshark 4.2.2` Adversarial Differential & `vasn-desktop` | `verify_tshark.py` + `vasn-desktop` Rust (`14/14`) & Vitest (`17/17`) | `PASS` |
+| Self-Evolution Ledger & Independent Audit | `docs/perf-ledger.md` Entries #0–#5 + `P5-W4-A` Round 2 | `PASS` |

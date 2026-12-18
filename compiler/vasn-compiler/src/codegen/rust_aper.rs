@@ -1060,7 +1060,7 @@ fn emit_seq_extensions_decode_inner(
             out,
             "{indent}    let __raw = decode_open_type_slice(reader, arena)?;"
         );
-        let _ = writeln!(out, "{indent}    let mut __sub = BitReader::new(__raw);");
+        let _ = writeln!(out, "{indent}    let mut __sub = BitReader::new_with_depth(__raw, reader.depth());");
         match item {
             SeqExtItem::Standalone { member_offset } => {
                 let m = ctx.tables.members[start + *member_offset];
@@ -1486,7 +1486,7 @@ fn emit_choice_ext_decode_body(
                 let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
                 let _ = writeln!(
                     out,
-                    "{indent}    {e} => {{ let mut __sub = BitReader::new(__raw); Ok(Self::{vname}({expr})) }}"
+                    "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); Ok(Self::{vname}({expr})) }}"
                 );
             }
         }

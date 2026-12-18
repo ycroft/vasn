@@ -142,6 +142,16 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Creates a `BitReader` over `buf` inheriting the parent container's nesting `depth`
+    /// so `MAX_NESTING_DEPTH` recursion DoS protection cannot be bypassed across Open Type
+    /// or fragmented sub-readers.
+    #[inline]
+    pub const fn new_with_depth(buf: &'a [u8], depth: u16) -> Self {
+        let mut r = Self::new(buf);
+        r.depth = depth;
+        r
+    }
+
     /// Returns the current bit offset from the start of the stream.
     #[inline]
     pub const fn bit_pos(&self) -> usize {

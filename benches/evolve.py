@@ -952,8 +952,11 @@ def append_to_ledger(
     lat_summary = "See detailed section"
     tp_summary = "See detailed section"
     if isinstance(verdict, dict) and verdict.get("primary_gain", {}).get("details"):
-        d0 = verdict["primary_gain"]["details"][0]
-        if "base_ns" in d0:
+        details = [d for d in verdict["primary_gain"]["details"] if "base_ns" in d]
+        if details:
+            met = [d for d in details if d.get("met_threshold")]
+            pool = met if met else details
+            d0 = max(pool, key=lambda d: float(d.get("improvement_pct", 0.0)))
             lat_summary = (
                 f"`{d0['key']}.{d0['op']}`: `{d0['base_ns']:.2f}` -> `{d0['cand_ns']:.2f}` "
                 f"(`{-d0['improvement_pct']:+.1f}%`)"
@@ -992,11 +995,14 @@ def append_to_ledger(
         f"{lat_summary} | {tp_summary} | {fp_summary} | {asm_note} | {conf_note} | **{decision}** |"
     )
 
-    # Insert table row immediately before the `---` separating Optimization Ledger and Detailed Notes.
+    # Insert table row immediately after the last table line (no stray blank lines breaking GFM).
     marker = "\n---\n\n## Detailed Iteration Notes"
-    if marker not in content:
+    marker_idx = content.find(marker)
+    if marker_idx < 0:
         raise RuntimeError(f"Could not find ledger table separator in {ledger_path}")
-    content = content.replace(marker, f"\n{table_row}{marker}", 1)
+    prefix = content[:marker_idx].rstrip("\n")
+    suffix = content[marker_idx:]
+    content = f"{prefix}\n{table_row}\n{suffix}"
 
     diff_md = format_comparison(baseline, candidate, markdown=True)
     detail_block = (

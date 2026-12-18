@@ -2033,7 +2033,7 @@ fn decode_open_type_reader_slow<'a>(
     if raw.is_empty() {
         return Err(CodecError::InvalidConstraint);
     }
-    Ok((BitReader::new(raw), raw))
+    Ok((BitReader::new_with_depth(raw, reader.depth()), raw))
 }
 
 /// Skips an APER Open Type field (`X.691 §11.2`) in O(1) time per fragment with zero allocation.
