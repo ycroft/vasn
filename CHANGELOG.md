@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Replaced `APER` / `UPER` segmented toggles in both Trace and Compiler tabs with a unified extensible encoding-rule dropdown.
   - Removed redundant toolbar `Expand` / `Collapse` buttons from the Trace tab (kept `⊞` / `⊟` controls in the Protocol Tree pane header).
   - Renamed symmetric cross-tab actions to **Create Compile Project** (`创建编译工程`) in Trace tabs and **Open Trace** (`打开跟踪`) in Compiler tabs.
+  - Unified Compiler tab **Recompile Schema** and **Generate Rust** toolbar buttons with the flat low-saturation theme button style across all 3 palettes (`Nordic`, `Warm`, `Swiss`) and removed duplicate action buttons from the ASN.1 Modules and Build Config headers.
 
 ## [0.2.0] - 2026-12-19
 

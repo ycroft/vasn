@@ -44,6 +44,10 @@ export function CompilerTab({
   const [recompileSeq, setRecompileSeq] = useState(0);
   const [generateRustSeq, setGenerateRustSeq] = useState(0);
   const [addModuleSeq, setAddModuleSeq] = useState(0);
+  const [busyState, setBusyState] = useState({
+    compiling: false,
+    generatingRust: false,
+  });
   const resetSeqRef = useRef(resetLayoutSeq);
 
   useEffect(() => {
@@ -147,24 +151,31 @@ export function CompilerTab({
             type="button"
             className="ui-btn"
             onClick={() => setAddModuleSeq((s) => s + 1)}
+            disabled={busyState.compiling}
           >
             {t("compiler.addModule")}
           </button>
           <button
             type="button"
-            className="ui-btn primary"
+            className="ui-btn"
             onClick={() => setRecompileSeq((s) => s + 1)}
+            disabled={busyState.compiling}
             title={`${t("menu.toolsRecompile")} (Ctrl+Shift+B)`}
           >
-            {t("compiler.recompile")}
+            {busyState.compiling
+              ? t("compiler.compiling")
+              : t("compiler.recompile")}
           </button>
           <button
             type="button"
-            className="ui-btn success"
+            className="ui-btn"
             onClick={() => setGenerateRustSeq((s) => s + 1)}
+            disabled={busyState.generatingRust || busyState.compiling}
             title={`${t("menu.toolsGenerateRust")} (Ctrl+G)`}
           >
-            {t("compiler.generateRust")}
+            {busyState.generatingRust
+              ? t("compiler.generatingRust")
+              : t("compiler.generateRust")}
           </button>
         </div>
 
@@ -192,6 +203,7 @@ export function CompilerTab({
         resetLayoutSeq={resetLayoutSeq}
         onToggleBuildConfig={() => setShowBuildConfig((v) => !v)}
         onRememberDir={onRememberDir}
+        onBusyChange={setBusyState}
         onWorkspaceCompiled={handleWorkspaceCompiled}
       />
     </div>

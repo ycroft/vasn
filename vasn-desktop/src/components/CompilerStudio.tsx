@@ -61,6 +61,7 @@ interface CompilerStudioProps {
   tabRequest?: { tab: "ir" | "rust"; seq: number } | null;
   onToggleBuildConfig?: () => void;
   onRememberDir?: (dir: string | null | undefined) => void;
+  onBusyChange?: (state: { compiling: boolean; generatingRust: boolean }) => void;
   onWorkspaceCompiled: (ws: WorkspaceLoadedResponse) => void;
 }
 
@@ -138,6 +139,7 @@ export function CompilerStudio({
   tabRequest = null,
   onToggleBuildConfig,
   onRememberDir,
+  onBusyChange,
   onWorkspaceCompiled,
 }: CompilerStudioProps) {
   const { t } = useI18n();
@@ -558,26 +560,15 @@ export function CompilerStudio({
     }
   }, [addModuleSeq]);
 
+  useEffect(() => {
+    onBusyChange?.({ compiling, generatingRust });
+  }, [compiling, generatingRust, onBusyChange]);
+
   const leftTopSourcePane = (
     <div className="compiler-subpane">
       <div className="pane-header">
         <span className="pane-title">{t("compiler.asnModules")}</span>
-        <button
-          type="button"
-          className="ui-btn xs"
-          onClick={() => setAddingModule((v) => !v)}
-        >
-          {t("compiler.addModule")}
-        </button>
-        <div style={{ flex: 1 }} />
-        <button
-          type="button"
-          className="ui-btn xs primary"
-          onClick={() => void handleRecompileSchema()}
-          disabled={compiling || sources.length === 0}
-        >
-          {compiling ? t("compiler.compiling") : t("compiler.recompile")}
-        </button>
+        <span className="pane-badge mono">{sources.length}</span>
       </div>
 
         {/* Add Module Inline Bar */}
@@ -857,17 +848,6 @@ export function CompilerStudio({
           <span className="compiler-drawer-meta mono">
             {rule.toUpperCase()} · {selectedRoot || "—"}
           </span>
-          <button
-            type="button"
-            className="ui-btn xs success"
-            onClick={() => void handleGenerateRust()}
-            disabled={!workspace || generatingRust}
-            title={`${t("menu.toolsGenerateRust")} (Ctrl+G)`}
-          >
-            {generatingRust
-              ? t("compiler.generatingRust")
-              : t("compiler.generateRust")}
-          </button>
         </div>
 
         {showBuildConfig && leftBottomConfigPane}
@@ -1170,7 +1150,7 @@ export function CompilerStudio({
             </div>
             <button
               type="button"
-              className="ui-btn success"
+              className="ui-btn tonal"
               onClick={() => void handleGenerateRust()}
               disabled={!workspace || generatingRust}
             >
@@ -1236,7 +1216,7 @@ export function CompilerStudio({
               </button>
               <button
                 type="button"
-                className="ui-btn xs primary"
+                className="ui-btn xs tonal"
                 onClick={() => void handleExportButtonClick()}
               >
                 {t("compiler.exportRs")}

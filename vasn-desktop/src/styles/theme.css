@@ -4863,6 +4863,18 @@ body.resizing-row * {
   color: var(--on-ok);
 }
 
+.ui-btn.tonal {
+  background: var(--bg-surface);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+
+.ui-btn.tonal:hover:not(:disabled) {
+  background: var(--bg-elevated);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+
 .ui-btn.danger {
   background: transparent;
   border-color: transparent;
