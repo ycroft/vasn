@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { TargetTabKind } from "./ManualPathModal";
+import { VasnLogo } from "./VasnLogo";
 
 export type ThemeMode = "dark" | "light";
 
@@ -102,15 +103,7 @@ export function MenuBar({
       {/* Brand Mark */}
       <div className="menubar-brand">
         <span className="menubar-brand-icon" aria-hidden="true">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none">
-            <path
-              d="M2 15h4l3-9 4 12 3-7 2 4h4"
-              stroke="currentColor"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
+          <VasnLogo size={18} />
         </span>
         <span className="menubar-brand-name">VASN Studio</span>
       </div>

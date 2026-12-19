@@ -2,6 +2,7 @@ import type { ProtocolEntryDto, RecentWorkspaceEntry } from "../api/types";
 import { useI18n } from "../i18n";
 import type { TargetTabKind } from "./ManualPathModal";
 import type { SettingsSectionId } from "./SettingsModal";
+import { VasnLogo } from "./VasnLogo";
 
 interface WelcomeScreenProps {
   userDir: string | null;
@@ -35,15 +36,7 @@ export function WelcomeScreen({
       <div className="welcome-card">
         <div className="welcome-hero">
           <div className="welcome-logo" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
-              <path
-                d="M2 15h4l3-9 4 12 3-7 2 4h4"
-                stroke="currentColor"
-                strokeWidth="2.3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
+            <VasnLogo size={40} />
           </div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <h1 className="welcome-title">VASN Studio</h1>

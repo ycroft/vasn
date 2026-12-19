@@ -2111,8 +2111,7 @@ body.resizing-row * {
   width: 18px;
   height: 18px;
   border-radius: 4px;
-  background: var(--accent);
-  color: var(--on-accent);
+  background: transparent;
   flex-shrink: 0;
 }
 
@@ -3036,9 +3035,8 @@ body.resizing-row * {
 .welcome-logo {
   width: 40px;
   height: 40px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: var(--on-accent);
+  border-radius: 9px;
+  background: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;

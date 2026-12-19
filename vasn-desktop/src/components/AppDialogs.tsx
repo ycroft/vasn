@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { getRuntimeMode } from "../api/transport";
 import { useI18n } from "../i18n";
+import { VasnLogo } from "./VasnLogo";
 
 export type DialogKind = "shortcuts" | "about" | null;
 
@@ -104,7 +105,10 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
             </table>
           ) : (
             <div className="about-body">
-              <div className="about-headline">VASN Studio v0.1.0</div>
+              <div className="about-headline" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <VasnLogo size={28} />
+                <span>VASN Studio v0.1.0</span>
+              </div>
               <p className="about-desc">{t("dialog.aboutDesc")}</p>
               <div className="about-meta">
                 <span>Runtime: <code>{getRuntimeMode()}</code></span>
