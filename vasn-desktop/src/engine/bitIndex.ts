@@ -105,6 +105,10 @@ export const EMPTY_HOVER_STATE: HoverState = {
   hoveredRoleGroup: null,
 };
 
+export function hasPinnedSelection(hoverState: HoverState): boolean {
+  return hoverState.pinnedBit !== null || hoverState.pinnedNodeId !== null;
+}
+
 export interface BitSliceInfo {
   bitOffset: number;
   byteIdx: number;
@@ -413,12 +417,21 @@ export function buildBitIndex(trace: TraceResponse): BitIndex {
     return result;
   }
 
+  function hasSelection(hoverState: HoverState): boolean {
+    return (
+      hoverState.pinnedBit !== null || hoverState.pinnedNodeId !== null
+    );
+  }
+
   function getActiveBit(hoverState: HoverState): number | null {
+    // Strict selection-lock: once a bit or node is selected, mouse hover never steals focus
+    if (hasSelection(hoverState)) {
+      return hoverState.pinnedBit;
+    }
     if (hoverState.hoveredBit !== null) return hoverState.hoveredBit;
     if (hoverState.hoveredByteIdx !== null || hoverState.hoveredNodeId !== null) {
       return null;
     }
-    if (hoverState.pinnedBit !== null) return hoverState.pinnedBit;
     return null;
   }
 
@@ -432,6 +445,20 @@ export function buildBitIndex(trace: TraceResponse): BitIndex {
   }
 
   function getActiveNodeId(hoverState: HoverState): number | null {
+    // Strict selection-lock: pinned node/bit stays locked until cleared or another item is clicked
+    if (hasSelection(hoverState)) {
+      if (hoverState.pinnedNodeId !== null) {
+        return hoverState.pinnedNodeId;
+      }
+      if (hoverState.pinnedBit !== null) {
+        const b = hoverState.pinnedBit;
+        if (b >= 0 && b < totalBits && nodeOfBit[b] >= 0) {
+          return nodeOfBit[b];
+        }
+      }
+      return null;
+    }
+
     if (hoverState.hoveredBit !== null) {
       const b = hoverState.hoveredBit;
       if (b >= 0 && b < totalBits && nodeOfBit[b] >= 0) {
@@ -444,15 +471,6 @@ export function buildBitIndex(trace: TraceResponse): BitIndex {
     if (hoverState.hoveredByteIdx !== null) {
       const byteNodes = nodesInByte(hoverState.hoveredByteIdx);
       if (byteNodes.length > 0) return byteNodes[0];
-    }
-    if (hoverState.pinnedBit !== null) {
-      const b = hoverState.pinnedBit;
-      if (b >= 0 && b < totalBits && nodeOfBit[b] >= 0) {
-        return nodeOfBit[b];
-      }
-    }
-    if (hoverState.pinnedNodeId !== null) {
-      return hoverState.pinnedNodeId;
     }
     return null;
   }

@@ -232,6 +232,63 @@ const EN_TRANSLATIONS = {
     "Line {line} ('{key}'): capacity must be an integer in 1..=65535 (got '{val}')",
   "compiler.errPathCapsBounds":
     "Line {line} ('{key}'): capacity {val} is out of u16 bounds (must be 1..=65535)",
+
+  // MenuBar
+  "menu.aria": "Application menu bar",
+  "menu.file": "File",
+  "menu.filePresets": "Built-in & 3GPP Presets",
+  "menu.fileOpenLocal": "Open Local ASN.1 Paths…",
+  "menu.edit": "Edit",
+  "menu.editFormatHex": "Format Hex Bytes",
+  "menu.editCopyHex": "Copy PDU Hex",
+  "menu.editCopyPayload": "Copy Serialized Payload",
+  "menu.editClearSelection": "Clear Selection",
+  "menu.view": "View",
+  "menu.viewTreePane": "Protocol Tree Pane",
+  "menu.viewPayloadPane": "Payload Inspector Pane",
+  "menu.viewInspectorDock": "Bit Provenance Dock",
+  "menu.viewExpandAll": "Expand All Tree Nodes",
+  "menu.viewCollapseAll": "Collapse Tree to Root",
+  "menu.viewResetLayout": "Reset Panel Layout",
+  "menu.tools": "Tools",
+  "menu.toolsDecode": "Decode PDU",
+  "menu.toolsRuleAper": "Encoding Rule: APER (Aligned)",
+  "menu.toolsRuleUper": "Encoding Rule: UPER (Unaligned)",
+  "menu.toolsRecompile": "Recompile ASN.1 Schema",
+  "menu.toolsGenerateRust": "Generate Hybrid Rust Code",
+  "menu.help": "Help",
+  "menu.helpShortcuts": "Keyboard Shortcuts…",
+  "menu.helpAbout": "About VASN Studio…",
+
+  // Toolbar & Panes
+  "toolbar.aria": "Main workbench toolbar",
+  "toolbar.panelTogglesAria": "Toggle workspace panels",
+  "grid.title": "Bitstream",
+  "grid.pinnedField": "Selected: {field}",
+  "inspector.dockTitle": "X.691 Bit Provenance Inspector",
+  "inspector.modeLocked": "Selected",
+  "inspector.modePreview": "Hover Preview",
+  "inspector.modeIdle": "Idle",
+  "inspector.collapseDock": "Hide Bit Inspector Dock",
+
+  // StatusBar
+  "status.schemaStats": "{types} types · {ioc} IOC",
+  "status.selected": "SELECTED",
+  "status.preview": "PREVIEW",
+  "status.ready": "Ready · Click any field or bit to lock selection",
+  "status.toggleDockTitle": "Toggle X.691 Bit Provenance Dock (Ctrl+J)",
+  "status.inspectorLabel": "Inspector",
+  "status.light": "Light",
+  "status.dark": "Dark",
+
+  // Dialogs
+  "dialog.shortcutsTitle": "Keyboard Shortcuts",
+  "dialog.aboutTitle": "About VASN Studio",
+  "dialog.shortcutSwitchMode": "Switch Trace Inspector / Compiler Studio",
+  "dialog.shortcutTreeNav": "Navigate, expand, or collapse protocol tree",
+  "dialog.shortcutReEncode": "Re-encode edited payload into hex",
+  "dialog.aboutDesc":
+    "Vectorized ASN.1 (ITU-T X.680–X.683 / X.691) bit-level protocol analyzer, bidirectional tracer, and 3-tier hybrid SIMD Rust compiler workbench.",
 } as const;
 
 export type TranslationKey = keyof typeof EN_TRANSLATIONS;
@@ -446,6 +503,63 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
     "第 {line} 行（'{key}'）：容量须为 1..=65535 整数（实际为 '{val}'）",
   "compiler.errPathCapsBounds":
     "第 {line} 行（'{key}'）：容量 {val} 超出 u16 范围（须为 1..=65535）",
+
+  // MenuBar
+  "menu.aria": "应用程序菜单栏",
+  "menu.file": "文件",
+  "menu.filePresets": "内置与本地 3GPP 预置",
+  "menu.fileOpenLocal": "打开本地 ASN.1 路径…",
+  "menu.edit": "编辑",
+  "menu.editFormatHex": "格式化十六进制码流",
+  "menu.editCopyHex": "复制 PDU 十六进制",
+  "menu.editCopyPayload": "复制当前序列化载荷",
+  "menu.editClearSelection": "取消选中",
+  "menu.view": "视图",
+  "menu.viewTreePane": "协议树面板",
+  "menu.viewPayloadPane": "序列化载荷面板",
+  "menu.viewInspectorDock": "底部比特溯源栏",
+  "menu.viewExpandAll": "展开全部协议树节点",
+  "menu.viewCollapseAll": "折叠协议树至根节点",
+  "menu.viewResetLayout": "重置分屏布局",
+  "menu.tools": "工具",
+  "menu.toolsDecode": "解码 PDU 码流",
+  "menu.toolsRuleAper": "编码规则：APER（对齐）",
+  "menu.toolsRuleUper": "编码规则：UPER（非对齐）",
+  "menu.toolsRecompile": "重新编译 ASN.1 协议",
+  "menu.toolsGenerateRust": "生成混合 Rust 编解码器",
+  "menu.help": "帮助",
+  "menu.helpShortcuts": "快捷键速查…",
+  "menu.helpAbout": "关于 VASN Studio…",
+
+  // Toolbar & Panes
+  "toolbar.aria": "主工具栏",
+  "toolbar.panelTogglesAria": "切换工作区面板显隐",
+  "grid.title": "码流网格",
+  "grid.pinnedField": "已选中：{field}",
+  "inspector.dockTitle": "X.691 比特溯源检视器",
+  "inspector.modeLocked": "已选中锁定",
+  "inspector.modePreview": "悬停预览",
+  "inspector.modeIdle": "空闲",
+  "inspector.collapseDock": "折叠比特溯源栏",
+
+  // StatusBar
+  "status.schemaStats": "{types} 类型 · {ioc} IOC",
+  "status.selected": "已选中",
+  "status.preview": "预览",
+  "status.ready": "就绪 · 点击任意字段或比特即可锁定选中",
+  "status.toggleDockTitle": "显示/隐藏底部 X.691 比特溯源栏 (Ctrl+J)",
+  "status.inspectorLabel": "溯源栏",
+  "status.light": "浅色",
+  "status.dark": "深色",
+
+  // Dialogs
+  "dialog.shortcutsTitle": "快捷键速查",
+  "dialog.aboutTitle": "关于 VASN Studio",
+  "dialog.shortcutSwitchMode": "切换 跟踪解析 / 编译工坊 视图",
+  "dialog.shortcutTreeNav": "协议树上下选择、展开或折叠节点",
+  "dialog.shortcutReEncode": "将编辑后的载荷重编码为十六进制码流",
+  "dialog.aboutDesc":
+    "向量化 ASN.1（ITU-T X.680–X.683 / X.691）比特级协议分析、双向跟踪与三层混合 SIMD Rust 编译工作台。",
 };
 
 export const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {

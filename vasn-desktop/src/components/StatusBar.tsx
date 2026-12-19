@@ -1,0 +1,181 @@
+import { getRuntimeMode } from "../api/transport";
+import type {
+  EncodingRule,
+  TraceResponse,
+  WorkspaceLoadedResponse,
+} from "../api/types";
+import { useI18n } from "../i18n";
+import type { AppMode, ThemeMode } from "./WorkspaceBar";
+
+export interface SelectionSummary {
+  locked: boolean;
+  label: string;
+  rangeText: string;
+}
+
+interface StatusBarProps {
+  workspace: WorkspaceLoadedResponse | null;
+  rule: EncodingRule;
+  selectedRoot: string;
+  mode: AppMode;
+  theme: ThemeMode;
+  trace: TraceResponse | null;
+  loading: boolean;
+  selectionSummary: SelectionSummary | null;
+  showInspectorDock: boolean;
+  onClearSelection: () => void;
+  onToggleInspectorDock: () => void;
+  onToggleTheme: () => void;
+}
+
+export function StatusBar({
+  workspace,
+  rule,
+  selectedRoot,
+  mode,
+  theme,
+  trace,
+  loading,
+  selectionSummary,
+  showInspectorDock,
+  onClearSelection,
+  onToggleInspectorDock,
+  onToggleTheme,
+}: StatusBarProps) {
+  const { locale, toggleLocale, t } = useI18n();
+  const runtimeMode = getRuntimeMode();
+  const diffCount = trace?.diffByteIndices.length ?? 0;
+
+  return (
+    <footer className="status-bar" role="status" aria-live="polite">
+      {/* Left: Transport + Schema Telemetry */}
+      <div className="status-group status-left">
+        <span
+          className="status-chip status-transport"
+          title={t("bar.brandTitle", { runtime: runtimeMode })}
+        >
+          {runtimeMode.toUpperCase()}
+        </span>
+        <span className="status-divider" />
+        <span className="status-item mono">
+          {rule.toUpperCase()} · {selectedRoot || "—"}
+        </span>
+        {workspace && (
+          <>
+            <span className="status-divider" />
+            <span className="status-item muted">
+              {t("status.schemaStats", {
+                types: workspace.stats.typeCount,
+                ioc: workspace.stats.iocSetCount,
+              })}
+            </span>
+          </>
+        )}
+      </div>
+
+      {/* Center: Selection / Activity Telemetry */}
+      <div className="status-group status-center">
+        {loading ? (
+          <span className="status-item accent">{t("common.loading")}…</span>
+        ) : selectionSummary ? (
+          <span
+            className={`status-item status-selection ${
+              selectionSummary.locked ? "locked" : "preview"
+            }`}
+          >
+            <span className="status-sel-badge">
+              {selectionSummary.locked
+                ? t("status.selected")
+                : t("status.preview")}
+            </span>
+            <span className="mono status-sel-label">
+              {selectionSummary.label}
+            </span>
+            <span className="mono muted">{selectionSummary.rangeText}</span>
+            {selectionSummary.locked && (
+              <button
+                type="button"
+                className="status-clear-btn"
+                onClick={onClearSelection}
+                title={t("grid.clearPin")}
+              >
+                ×
+              </button>
+            )}
+          </span>
+        ) : (
+          <span className="status-item muted">{t("status.ready")}</span>
+        )}
+      </div>
+
+      {/* Right: PDU Telemetry + Dock/Locale/Theme Quick Controls */}
+      <div className="status-group status-right">
+        {trace && (
+          <>
+            <span className="status-item mono">
+              {t("trace.sizeSummary", {
+                bytes: trace.bytes.length,
+                bits: trace.totalBits,
+              })}
+            </span>
+            <span
+              className={`status-item ${
+                trace.hasCompleteCoverage ? "status-ok" : "status-warn"
+              }`}
+              title={
+                trace.hasCompleteCoverage
+                  ? t("trace.fullCoverageTitle")
+                  : t("trace.partialCoverageTitle")
+              }
+            >
+              {trace.hasCompleteCoverage
+                ? t("trace.fullCoverage")
+                : t("trace.partialCoverage")}
+            </span>
+            {diffCount > 0 && (
+              <span className="status-item status-warn">
+                {diffCount === 1
+                  ? t("trace.diffSingle", { count: diffCount })
+                  : t("trace.diffPlural", { count: diffCount })}
+              </span>
+            )}
+            <span className="status-divider" />
+          </>
+        )}
+
+        {mode === "trace" && (
+          <button
+            type="button"
+            className={`status-btn ${showInspectorDock ? "active" : ""}`}
+            onClick={onToggleInspectorDock}
+            title={t("status.toggleDockTitle")}
+          >
+            {t("status.inspectorLabel")} {showInspectorDock ? "▾" : "▴"}
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="status-btn"
+          onClick={toggleLocale}
+          title={t("bar.switchLanguage")}
+          aria-label={t("bar.switchLanguageAria")}
+        >
+          {locale === "en" ? "EN / 中" : "中 / EN"}
+        </button>
+
+        <button
+          type="button"
+          className="status-btn"
+          onClick={onToggleTheme}
+          title={
+            theme === "dark" ? t("bar.switchToLight") : t("bar.switchToDark")
+          }
+          aria-label={t("bar.toggleThemeAria")}
+        >
+          {theme === "dark" ? `☾ ${t("status.dark")}` : `☀ ${t("status.light")}`}
+        </button>
+      </div>
+    </footer>
+  );
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { VasnApiError } from "../api/transport";
 import type {
   DesktopTreeNode,
@@ -9,12 +9,18 @@ import type {
 import {
   buildBitIndex,
   EMPTY_HOVER_STATE,
+  hasPinnedSelection,
   type HoverState,
 } from "../engine/bitIndex";
 import { useI18n } from "../i18n";
+import { BitInspectorBar } from "./BitInspectorBar";
 import { HexBitGrid } from "./HexBitGrid";
 import { PayloadPanel } from "./PayloadPanel";
 import { ProtocolTree } from "./ProtocolTree";
+import { SplitPane, type SplitPaneItem } from "./SplitPane";
+import type { SelectionSummary } from "./StatusBar";
+
+const TRACE_DEFAULT_RATIOS = [0.25, 0.52, 0.23] as const;
 
 interface TraceWorkspaceProps {
   hexInput: string;
@@ -22,10 +28,20 @@ interface TraceWorkspaceProps {
   decoding: boolean;
   encoding: boolean;
   encodeError: VasnApiError | null;
+  showTreePane: boolean;
+  showPayloadPane: boolean;
+  showInspectorDock: boolean;
+  expandAllSeq: number;
+  collapseAllSeq: number;
+  clearSelectionSeq: number;
+  copyPayloadSeq: number;
+  resetLayoutSeq: number;
   onChangeHexInput: (hex: string) => void;
   onDecodeHex: (hex?: string) => Promise<void>;
   onReEncode: (format: PayloadFormat, payload: string) => Promise<void>;
   onDismissEncodeError: () => void;
+  onCollapseInspectorDock: () => void;
+  onSelectionSummaryChange: (summary: SelectionSummary | null) => void;
 }
 
 export function formatHexPairs(raw: string): string {
@@ -44,10 +60,20 @@ export function TraceWorkspace({
   decoding,
   encoding,
   encodeError,
+  showTreePane,
+  showPayloadPane,
+  showInspectorDock,
+  expandAllSeq,
+  collapseAllSeq,
+  clearSelectionSeq,
+  copyPayloadSeq,
+  resetLayoutSeq,
   onChangeHexInput,
   onDecodeHex,
   onReEncode,
   onDismissEncodeError,
+  onCollapseInspectorDock,
+  onSelectionSummaryChange,
 }: TraceWorkspaceProps) {
   const { t } = useI18n();
   const [hoverState, setHoverState] = useState<HoverState>(EMPTY_HOVER_STATE);
@@ -59,6 +85,7 @@ export function TraceWorkspace({
     nodeId: number;
     seq: number;
   } | null>(null);
+  const clearSeqRef = useRef(clearSelectionSeq);
 
   const bitIndex = useMemo(() => (trace ? buildBitIndex(trace) : null), [trace]);
 
@@ -66,6 +93,55 @@ export function TraceWorkspace({
   useEffect(() => {
     setHoverState(EMPTY_HOVER_STATE);
   }, [trace]);
+
+  // External clear selection trigger (MenuBar / StatusBar)
+  useEffect(() => {
+    if (clearSelectionSeq !== clearSeqRef.current) {
+      clearSeqRef.current = clearSelectionSeq;
+      setHoverState((prev) => ({
+        ...prev,
+        pinnedBit: null,
+        pinnedNodeId: null,
+        activeRoleGroup: null,
+      }));
+    }
+  }, [clearSelectionSeq]);
+
+  // Publish live selection/preview summary to StatusBar
+  useEffect(() => {
+    if (!bitIndex || bitIndex.totalBits === 0) {
+      onSelectionSummaryChange(null);
+      return;
+    }
+    const locked = hasPinnedSelection(hoverState);
+    const activeNodeId = bitIndex.getActiveNodeId(hoverState);
+    const activeBit = bitIndex.getActiveBit(hoverState);
+
+    if (activeBit !== null) {
+      const info = bitIndex.bitSliceInfo(activeBit);
+      const span = info.span;
+      const label = info.node ? info.node.fieldName : `Bit #${info.bitOffset}`;
+      const rangeText = span
+        ? `[${span.startBit}..${span.startBit + span.bitLen}) (${span.bitLen}b) · Byte ${info.byteIdx}:b${info.bitInByte}`
+        : `Bit #${info.bitOffset} (Byte ${info.byteIdx}:b${info.bitInByte})`;
+      onSelectionSummaryChange({ locked, label, rangeText });
+      return;
+    }
+
+    if (activeNodeId !== null) {
+      const node = bitIndex.nodeById[activeNodeId];
+      if (node) {
+        onSelectionSummaryChange({
+          locked,
+          label: node.fieldName,
+          rangeText: `[${node.startBit}..${node.startBit + node.bitLen}) (${node.bitLen}b)`,
+        });
+        return;
+      }
+    }
+
+    onSelectionSummaryChange(null);
+  }, [bitIndex, hoverState, onSelectionSummaryChange]);
 
   // Escape key clears pinned bit/node selection
   useEffect(() => {
@@ -193,11 +269,63 @@ export function TraceWorkspace({
     onChangeHexInput(formatHexPairs(hexInput));
   };
 
-  const diffCount = trace?.diffByteIndices.length ?? 0;
+  const panes: SplitPaneItem[] = [
+    {
+      id: "protocol-tree",
+      minSize: 200,
+      visible: showTreePane,
+      content: (
+        <ProtocolTree
+          trace={trace}
+          bitIndex={bitIndex}
+          hoverState={hoverState}
+          revealNodeRequest={revealNodeRequest}
+          expandAllSeq={expandAllSeq}
+          collapseAllSeq={collapseAllSeq}
+          onHoverNode={handleHoverNode}
+          onSelectNode={handleSelectNode}
+          onClearSelection={handleClearPin}
+        />
+      ),
+    },
+    {
+      id: "hex-bit-grid",
+      minSize: 320,
+      visible: true,
+      content: (
+        <HexBitGrid
+          bitIndex={bitIndex}
+          hoverState={hoverState}
+          scrollToBitRequest={scrollToBitRequest}
+          onHoverBit={handleHoverBit}
+          onPinBit={handlePinBit}
+          onHoverByte={handleHoverByte}
+          onToggleRoleGroup={handleToggleRoleGroup}
+          onHoverRoleGroup={handleHoverRoleGroup}
+          onClearPin={handleClearPin}
+        />
+      ),
+    },
+    {
+      id: "payload-panel",
+      minSize: 220,
+      visible: showPayloadPane,
+      content: (
+        <PayloadPanel
+          trace={trace}
+          encoding={encoding}
+          encodeError={encodeError}
+          copyPayloadSeq={copyPayloadSeq}
+          onReEncode={onReEncode}
+          onDismissError={onDismissEncodeError}
+        />
+      ),
+    },
+  ];
 
   return (
     <div className="trace-workspace">
-      {/* Hex Command Strip */}
+      {/* Compact Wireshark-style PDU Hex Input Strip */}
       <div className="hex-strip">
         <span className="hex-strip-label">{t("trace.pduHex")}</span>
         <textarea
@@ -231,77 +359,28 @@ export function TraceWorkspace({
         >
           {t("trace.formatHex")}
         </button>
-
-        {/* Live Telemetry Badges */}
-        {trace && (
-          <div className="telemetry-badges">
-            <span className="telemetry-badge">
-              {t("trace.sizeSummary", {
-                bytes: trace.bytes.length,
-                bits: trace.totalBits,
-              })}
-            </span>
-            {trace.hasCompleteCoverage ? (
-              <span
-                className="telemetry-badge ok"
-                title={t("trace.fullCoverageTitle")}
-              >
-                {t("trace.fullCoverage")}
-              </span>
-            ) : (
-              <span
-                className="telemetry-badge warn"
-                title={t("trace.partialCoverageTitle")}
-              >
-                {t("trace.partialCoverage")}
-              </span>
-            )}
-            {diffCount > 0 && (
-              <span
-                className="telemetry-badge warn"
-                title={t("trace.diffTitle")}
-              >
-                {diffCount === 1
-                  ? t("trace.diffSingle", { count: diffCount })
-                  : t("trace.diffPlural", { count: diffCount })}
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
-      {/* Synchronized 3-Pane Layout */}
-      <div className="trace-panes">
-        <ProtocolTree
-          trace={trace}
-          bitIndex={bitIndex}
-          hoverState={hoverState}
-          revealNodeRequest={revealNodeRequest}
-          onHoverNode={handleHoverNode}
-          onSelectNode={handleSelectNode}
-        />
+      {/* Synchronized Resizable 3-Pane Split Layout */}
+      <SplitPane
+        direction="horizontal"
+        storageKey="vasn-split-trace-v2"
+        defaultRatios={TRACE_DEFAULT_RATIOS}
+        panes={panes}
+        resetSeq={resetLayoutSeq}
+        className="trace-panes-split"
+      />
 
-        <HexBitGrid
+      {/* Full-Width Collapsible X.691 Bit Provenance Inspector Dock */}
+      {showInspectorDock && (
+        <BitInspectorBar
           bitIndex={bitIndex}
           hoverState={hoverState}
-          scrollToBitRequest={scrollToBitRequest}
-          onHoverBit={handleHoverBit}
-          onPinBit={handlePinBit}
-          onHoverByte={handleHoverByte}
-          onToggleRoleGroup={handleToggleRoleGroup}
-          onHoverRoleGroup={handleHoverRoleGroup}
-          onClearPin={handleClearPin}
           onSelectBreadcrumbNode={handleSelectBreadcrumbNode}
+          onClearPin={handleClearPin}
+          onCollapseDock={onCollapseInspectorDock}
         />
-
-        <PayloadPanel
-          trace={trace}
-          encoding={encoding}
-          encodeError={encodeError}
-          onReEncode={onReEncode}
-          onDismissError={onDismissEncodeError}
-        />
-      </div>
+      )}
     </div>
   );
 }

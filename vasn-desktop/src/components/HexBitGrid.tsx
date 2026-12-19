@@ -3,12 +3,12 @@ import type { SpanRoleGroup } from "../api/types";
 import {
   type BitIndex,
   CODE_TO_ROLE_GROUP,
+  hasPinnedSelection,
   type HoverState,
   ROLE_GROUP_TO_CODE,
   ROLE_LEGEND_ITEMS,
 } from "../engine/bitIndex";
 import { type TranslationKey, useI18n } from "../i18n";
-import { BitInspectorBar } from "./BitInspectorBar";
 
 const ROW_HEIGHT = 28;
 const OVERSCAN = 15;
@@ -25,7 +25,6 @@ interface HexBitGridProps {
   onToggleRoleGroup: (group: SpanRoleGroup) => void;
   onHoverRoleGroup: (group: SpanRoleGroup | null) => void;
   onClearPin: () => void;
-  onSelectBreadcrumbNode: (nodeId: number) => void;
 }
 
 export function HexBitGrid({
@@ -38,11 +37,10 @@ export function HexBitGrid({
   onToggleRoleGroup,
   onHoverRoleGroup,
   onClearPin,
-  onSelectBreadcrumbNode,
 }: HexBitGridProps) {
   const { t } = useI18n();
   const [bytesPerRow, setBytesPerRow] = useState<4 | 8 | 16>(() =>
-    typeof window !== "undefined" && window.innerWidth <= 1360 ? 4 : 8,
+    typeof window !== "undefined" && window.innerWidth <= 1440 ? 4 : 8,
   );
   const [displayMode, setDisplayMode] = useState<GridDisplayMode>("both");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -93,17 +91,18 @@ export function HexBitGrid({
   );
   const safeStartRow = Math.min(startRow, endRow);
 
-  // Active highlight targets
+  const isPinned = hasPinnedSelection(hoverState);
+
+  // Active highlight targets (strict selection-lock handled in bitIndex)
   const activeBit = bitIndex?.getActiveBit(hoverState) ?? null;
   const activeSpan = bitIndex?.getActiveSpan(hoverState) ?? null;
   const activeSpanIndex = activeSpan ? activeSpan.index : -1;
   const activeNodeId = bitIndex?.getActiveNodeId(hoverState) ?? null;
 
-  // Build set of highlighted nodes (activeNodeId + its descendants when hovering a container node)
+  // Build set of highlighted nodes (activeNodeId + its descendants when a container is active)
   const highlightedNodeSet = useMemo(() => {
     if (!bitIndex || activeNodeId === null) return null;
     const set = new Set<number>([activeNodeId]);
-    // Collect descendants via stack so hovering a container highlights all its bits
     const stack = [activeNodeId];
     while (stack.length > 0) {
       const nid = stack.pop()!;
@@ -119,13 +118,13 @@ export function HexBitGrid({
     return set;
   }, [bitIndex, activeNodeId]);
 
-  // Spans touched by hovered hex byte
+  // Spans touched by hovered hex byte — suppressed when a selection is locked
   const hoveredByteSpanSet = useMemo(() => {
-    if (!bitIndex || hoverState.hoveredByteIdx === null) return null;
+    if (isPinned || !bitIndex || hoverState.hoveredByteIdx === null) return null;
     const spans = bitIndex.spansInByte(hoverState.hoveredByteIdx);
     if (spans.length === 0) return null;
     return new Set(spans.map((s) => s.index));
-  }, [bitIndex, hoverState.hoveredByteIdx]);
+  }, [isPinned, bitIndex, hoverState.hoveredByteIdx]);
 
   // Emphasized role group (hovered pill takes temporary precedence over sticky clicked pill)
   const emphasizedRoleGroup =
@@ -134,15 +133,19 @@ export function HexBitGrid({
     ? ROLE_GROUP_TO_CODE[emphasizedRoleGroup]
     : 0;
 
-  const isPinned =
-    hoverState.pinnedBit !== null || hoverState.pinnedNodeId !== null;
+  const pinnedNodeLabel =
+    hoverState.pinnedNodeId !== null && bitIndex
+      ? bitIndex.nodeById[hoverState.pinnedNodeId]?.fieldName
+      : null;
 
   return (
     <section className="pane" aria-label={t("grid.aria")}>
-      {/* Toolbar */}
-      <div className="pane-toolbar">
+      {/* Unified 30px Pane Header */}
+      <div className="pane-header">
+        <span className="pane-title">{t("grid.title")}</span>
+
         <div
-          className="segmented"
+          className="segmented compact"
           role="group"
           aria-label={t("grid.bytesPerRowAria")}
         >
@@ -170,7 +173,7 @@ export function HexBitGrid({
         </div>
 
         <div
-          className="segmented"
+          className="segmented compact"
           role="group"
           aria-label={t("grid.displayModeAria")}
         >
@@ -197,49 +200,53 @@ export function HexBitGrid({
           </button>
         </div>
 
-        {/* Interactive Role Legend */}
-        <div
-          className="role-legend"
-          role="group"
-          aria-label={t("grid.roleLegendAria")}
-        >
-          {ROLE_LEGEND_ITEMS.map((item) => {
-            const count = bitIndex?.roleCounts[item.group] ?? 0;
-            const isSelected = hoverState.activeRoleGroup === item.group;
-            const label = t(`roleGroup.${item.group}` as TranslationKey);
-            const description = t(
-              `roleGroupDesc.${item.group}` as TranslationKey,
-            );
-            return (
-              <button
-                key={item.group}
-                type="button"
-                className={`role-pill role-${item.group} ${isSelected ? "active" : ""}`}
-                title={t("grid.rolePillTitle", { label, description, count })}
-                onMouseEnter={() => onHoverRoleGroup(item.group)}
-                onMouseLeave={() => onHoverRoleGroup(null)}
-                onClick={() => onToggleRoleGroup(item.group)}
-              >
-                <span className="role-pill-swatch" />
-                <span>{label}</span>
-                {count > 0 && <span className="role-pill-count">{count}</span>}
-              </button>
-            );
-          })}
-        </div>
+        <div style={{ flex: 1 }} />
 
         {isPinned && (
           <span className="pinned-pill">
             <span>
               {hoverState.pinnedBit !== null
                 ? t("grid.pinnedBit", { bit: hoverState.pinnedBit })
-                : t("grid.pinnedNode", { node: hoverState.pinnedNodeId ?? 0 })}
+                : pinnedNodeLabel
+                  ? t("grid.pinnedField", { field: pinnedNodeLabel })
+                  : t("grid.pinnedNode", { node: hoverState.pinnedNodeId ?? 0 })}
             </span>
             <button type="button" onClick={onClearPin}>
-              {t("grid.clearPin")}
+              ×
             </button>
           </span>
         )}
+      </div>
+
+      {/* Compact Single-Line Semantic Role Legend Strip */}
+      <div
+        className="pane-subbar role-legend"
+        role="group"
+        aria-label={t("grid.roleLegendAria")}
+      >
+        {ROLE_LEGEND_ITEMS.map((item) => {
+          const count = bitIndex?.roleCounts[item.group] ?? 0;
+          const isSelected = hoverState.activeRoleGroup === item.group;
+          const label = t(`roleGroup.${item.group}` as TranslationKey);
+          const description = t(
+            `roleGroupDesc.${item.group}` as TranslationKey,
+          );
+          return (
+            <button
+              key={item.group}
+              type="button"
+              className={`role-pill role-${item.group} ${isSelected ? "active" : ""}`}
+              title={t("grid.rolePillTitle", { label, description, count })}
+              onMouseEnter={() => onHoverRoleGroup(item.group)}
+              onMouseLeave={() => onHoverRoleGroup(null)}
+              onClick={() => onToggleRoleGroup(item.group)}
+            >
+              <span className="role-pill-swatch" />
+              <span>{label}</span>
+              {count > 0 && <span className="role-pill-count">{count}</span>}
+            </button>
+          );
+        })}
       </div>
 
       {/* Column Header */}
@@ -332,7 +339,6 @@ export function HexBitGrid({
                         const byteVal = bitIndex.bytes[byteIdx] ?? 0;
                         const isDiff = bitIndex.diffByteFlags[byteIdx] === 1;
 
-                        // Check if byte overlaps active span or highlighted node
                         let byteMatchesActiveSpan = false;
                         let byteMatchesNode = false;
                         const bStart = byteIdx * 8;
@@ -351,7 +357,8 @@ export function HexBitGrid({
                           }
                         }
 
-                        const isHoveredByte = hoverState.hoveredByteIdx === byteIdx;
+                        const isHoveredByte =
+                          !isPinned && hoverState.hoveredByteIdx === byteIdx;
                         const hexCls = [
                           "hex-cell",
                           isDiff ? "is-diff" : "",
@@ -482,13 +489,6 @@ export function HexBitGrid({
           </div>
         </div>
       )}
-
-      {/* Docked Bottom Bit Inspector Bar */}
-      <BitInspectorBar
-        bitIndex={bitIndex}
-        hoverState={hoverState}
-        onSelectBreadcrumbNode={onSelectBreadcrumbNode}
-      />
     </section>
   );
 }

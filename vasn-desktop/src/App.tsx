@@ -7,14 +7,16 @@ import type {
   TraceResponse,
   WorkspaceLoadedResponse,
 } from "./api/types";
+import { AppDialogs, type DialogKind } from "./components/AppDialogs";
 import { CompilerStudio } from "./components/CompilerStudio";
+import { MenuBar } from "./components/MenuBar";
+import { type SelectionSummary, StatusBar } from "./components/StatusBar";
 import { formatHexPairs, TraceWorkspace } from "./components/TraceWorkspace";
 import {
   type AppMode,
   type ThemeMode,
   WorkspaceBar,
 } from "./components/WorkspaceBar";
-
 import { I18nProvider, useI18n } from "./i18n";
 
 const THEME_STORAGE_KEY = "vasn-theme";
@@ -27,6 +29,17 @@ function loadInitialTheme(): ThemeMode {
     // ignore storage restrictions
   }
   return "light";
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    target.isContentEditable
+  );
 }
 
 function AppContent() {
@@ -51,6 +64,25 @@ function AppContent() {
 
   const [globalError, setGlobalError] = useState<VasnApiError | null>(null);
   const [encodeError, setEncodeError] = useState<VasnApiError | null>(null);
+
+  // Workbench panel visibility & dialogs
+  const [showTreePane, setShowTreePane] = useState(true);
+  const [showPayloadPane, setShowPayloadPane] = useState(true);
+  const [showInspectorDock, setShowInspectorDock] = useState(true);
+  const [selectionSummary, setSelectionSummary] =
+    useState<SelectionSummary | null>(null);
+  const [activeDialog, setActiveDialog] = useState<DialogKind>(null);
+
+  // Action sequence counters for MenuBar / Toolbar -> child imperative triggers
+  const [openLocalPathsSeq, setOpenLocalPathsSeq] = useState(0);
+  const [expandAllSeq, setExpandAllSeq] = useState(0);
+  const [collapseAllSeq, setCollapseAllSeq] = useState(0);
+  const [clearSelectionSeq, setClearSelectionSeq] = useState(0);
+  const [copyPayloadSeq, setCopyPayloadSeq] = useState(0);
+  const [resetLayoutSeq, setResetLayoutSeq] = useState(0);
+  const [recompileSeq, setRecompileSeq] = useState(0);
+  const [generateRustSeq, setGenerateRustSeq] = useState(0);
+  const [addModuleSeq, setAddModuleSeq] = useState(0);
 
   // Monotonic sequence counters to discard stale out-of-order async responses
   const decodeSeqRef = useRef(0);
@@ -123,7 +155,6 @@ function AppContent() {
     async (presetId: string) => {
       if (!presetId || presetId === "__custom__") return;
       const wsSeq = ++workspaceSeqRef.current;
-      // Invalidate any in-flight decode for previous workspace
       decodeSeqRef.current++;
       setLoadingWorkspace(true);
       setGlobalError(null);
@@ -155,8 +186,7 @@ function AppContent() {
         if (cancelled || wsSeq !== workspaceSeqRef.current) return;
         setPresets(list);
         if (list.length > 0) {
-          const initial =
-            list.find((p) => p.id === "s1ap-demo") ?? list[0];
+          const initial = list.find((p) => p.id === "s1ap-demo") ?? list[0];
           const ws = await vasnApi.loadPreset({ presetId: initial.id });
           if (cancelled || wsSeq !== workspaceSeqRef.current) return;
           await applyLoadedWorkspace(ws, initial.id);
@@ -277,26 +307,181 @@ function AppContent() {
     setEncodeError(null);
   }, []);
 
+  const handleFormatHex = useCallback(() => {
+    setHexInput((prev) => formatHexPairs(prev));
+  }, []);
+
+  const handleCopyHex = useCallback(() => {
+    if (!hexInput.trim()) return;
+    void navigator.clipboard?.writeText(hexInput).catch(() => undefined);
+  }, [hexInput]);
+
+  const handleTriggerRecompile = useCallback(() => {
+    setMode("compiler");
+    setRecompileSeq((s) => s + 1);
+  }, []);
+
+  const handleTriggerGenerateRust = useCallback(() => {
+    setMode("compiler");
+    setGenerateRustSeq((s) => s + 1);
+  }, []);
+
+  const handleTriggerAddModule = useCallback(() => {
+    setMode("compiler");
+    setAddModuleSeq((s) => s + 1);
+  }, []);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  }, []);
+
+  // Classic desktop workbench keyboard shortcuts
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const mod = e.ctrlKey || e.metaKey;
+      const inInput = isEditableElement(e.target);
+
+      if (e.key === "F5") {
+        e.preventDefault();
+        void handleDecodeHex();
+        return;
+      }
+      if (e.key === "F1") {
+        e.preventDefault();
+        setActiveDialog("shortcuts");
+        return;
+      }
+      if (mod && e.key === "1") {
+        e.preventDefault();
+        setMode("trace");
+        return;
+      }
+      if (mod && e.key === "2") {
+        e.preventDefault();
+        setMode("compiler");
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        setOpenLocalPathsSeq((s) => s + 1);
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "b" && !inInput) {
+        e.preventDefault();
+        setShowTreePane((v) => !v);
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "j") {
+        e.preventDefault();
+        setShowInspectorDock((v) => !v);
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setShowPayloadPane((v) => !v);
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        handleFormatHex();
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        handleTriggerRecompile();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        handleTriggerGenerateRust();
+      }
+    }
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    handleDecodeHex,
+    handleFormatHex,
+    handleTriggerRecompile,
+    handleTriggerGenerateRust,
+  ]);
+
+  const busy = loadingWorkspace || decoding || encoding;
+  const workspaceName = workspace?.name || t("workspace.defaultName");
+
   return (
     <div className="app-shell">
+      {/* Row 1: Classic 28px Desktop Menu Bar */}
+      <MenuBar
+        presets={presets}
+        selectedPresetId={selectedPresetId}
+        workspaceName={workspaceName}
+        rule={rule}
+        mode={mode}
+        theme={theme}
+        showTreePane={showTreePane}
+        showPayloadPane={showPayloadPane}
+        showInspectorDock={showInspectorDock}
+        hasTrace={trace !== null}
+        hasSelection={Boolean(selectionSummary?.locked)}
+        loading={busy}
+        onSelectPreset={(id) => void handleSelectPreset(id)}
+        onOpenLocalPaths={() => setOpenLocalPathsSeq((s) => s + 1)}
+        onChangeMode={setMode}
+        onChangeRule={handleChangeRule}
+        onDecodePdu={() => void handleDecodeHex()}
+        onFormatHex={handleFormatHex}
+        onCopyHex={handleCopyHex}
+        onCopyPayload={() => setCopyPayloadSeq((s) => s + 1)}
+        onClearSelection={() => setClearSelectionSeq((s) => s + 1)}
+        onExpandAllTree={() => setExpandAllSeq((s) => s + 1)}
+        onCollapseAllTree={() => setCollapseAllSeq((s) => s + 1)}
+        onToggleTreePane={() => setShowTreePane((v) => !v)}
+        onTogglePayloadPane={() => setShowPayloadPane((v) => !v)}
+        onToggleInspectorDock={() => setShowInspectorDock((v) => !v)}
+        onResetLayout={() => {
+          setShowTreePane(true);
+          setShowPayloadPane(true);
+          setShowInspectorDock(true);
+          setResetLayoutSeq((s) => s + 1);
+        }}
+        onToggleTheme={handleToggleTheme}
+        onTriggerRecompile={handleTriggerRecompile}
+        onTriggerGenerateRust={handleTriggerGenerateRust}
+        onOpenShortcuts={() => setActiveDialog("shortcuts")}
+        onOpenAbout={() => setActiveDialog("about")}
+      />
+
+      {/* Row 2: Grouped Classic Main Toolbar */}
       <WorkspaceBar
         presets={presets}
         selectedPresetId={selectedPresetId}
-        workspaceName={workspace?.name || t("workspace.defaultName")}
+        workspaceName={workspaceName}
         rule={rule}
         rootTypes={workspace?.rootTypes || []}
         selectedRoot={selectedRoot}
         mode={mode}
-        theme={theme}
-        loading={loadingWorkspace || decoding || encoding}
+        loading={busy}
+        hasTrace={trace !== null}
+        canDecode={Boolean(workspace && selectedRoot && hexInput.trim())}
+        showTreePane={showTreePane}
+        showPayloadPane={showPayloadPane}
+        showInspectorDock={showInspectorDock}
+        openLocalPathsSeq={openLocalPathsSeq}
         onSelectPreset={(id) => void handleSelectPreset(id)}
         onLoadLocalPaths={handleLoadLocalPaths}
         onChangeRule={handleChangeRule}
         onChangeRoot={handleChangeRoot}
         onChangeMode={setMode}
-        onToggleTheme={() =>
-          setTheme((prev) => (prev === "dark" ? "light" : "dark"))
-        }
+        onDecodePdu={() => void handleDecodeHex()}
+        onExpandAllTree={() => setExpandAllSeq((s) => s + 1)}
+        onCollapseAllTree={() => setCollapseAllSeq((s) => s + 1)}
+        onToggleTreePane={() => setShowTreePane((v) => !v)}
+        onTogglePayloadPane={() => setShowPayloadPane((v) => !v)}
+        onToggleInspectorDock={() => setShowInspectorDock((v) => !v)}
+        onTriggerRecompile={handleTriggerRecompile}
+        onTriggerGenerateRust={handleTriggerGenerateRust}
+        onTriggerAddModule={handleTriggerAddModule}
       />
 
       {globalError && (
@@ -321,6 +506,7 @@ function AppContent() {
         </div>
       )}
 
+      {/* Row 3: Full-Width Resizable Workspace */}
       <main className="app-main">
         {mode === "trace" ? (
           <TraceWorkspace
@@ -329,20 +515,55 @@ function AppContent() {
             decoding={decoding}
             encoding={encoding}
             encodeError={encodeError}
+            showTreePane={showTreePane}
+            showPayloadPane={showPayloadPane}
+            showInspectorDock={showInspectorDock}
+            expandAllSeq={expandAllSeq}
+            collapseAllSeq={collapseAllSeq}
+            clearSelectionSeq={clearSelectionSeq}
+            copyPayloadSeq={copyPayloadSeq}
+            resetLayoutSeq={resetLayoutSeq}
             onChangeHexInput={setHexInput}
             onDecodeHex={handleDecodeHex}
             onReEncode={handleReEncode}
             onDismissEncodeError={handleDismissEncodeError}
+            onCollapseInspectorDock={() => setShowInspectorDock(false)}
+            onSelectionSummaryChange={setSelectionSummary}
           />
         ) : (
           <CompilerStudio
             workspace={workspace}
             rule={rule}
             selectedRoot={selectedRoot}
+            recompileSeq={recompileSeq}
+            generateRustSeq={generateRustSeq}
+            addModuleSeq={addModuleSeq}
+            resetLayoutSeq={resetLayoutSeq}
             onWorkspaceCompiled={handleWorkspaceCompiled}
           />
         )}
       </main>
+
+      {/* Row 4: Full-Width Classic Status Bar */}
+      <StatusBar
+        workspace={workspace}
+        rule={rule}
+        selectedRoot={selectedRoot}
+        mode={mode}
+        theme={theme}
+        trace={trace}
+        loading={busy}
+        selectionSummary={mode === "trace" ? selectionSummary : null}
+        showInspectorDock={showInspectorDock}
+        onClearSelection={() => setClearSelectionSeq((s) => s + 1)}
+        onToggleInspectorDock={() => setShowInspectorDock((v) => !v)}
+        onToggleTheme={handleToggleTheme}
+      />
+
+      <AppDialogs
+        activeDialog={activeDialog}
+        onClose={() => setActiveDialog(null)}
+      />
     </div>
   );
 }

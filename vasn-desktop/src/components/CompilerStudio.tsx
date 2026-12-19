@@ -14,11 +14,19 @@ import {
   type TranslationParams,
   useI18n,
 } from "../i18n";
+import { SplitPane, type SplitPaneItem } from "./SplitPane";
+
+const COMPILER_H_RATIOS = [0.45, 0.55] as const;
+const COMPILER_V_RATIOS = [0.54, 0.46] as const;
 
 interface CompilerStudioProps {
   workspace: WorkspaceLoadedResponse | null;
   rule: EncodingRule;
   selectedRoot: string;
+  recompileSeq?: number;
+  generateRustSeq?: number;
+  addModuleSeq?: number;
+  resetLayoutSeq?: number;
   onWorkspaceCompiled: (ws: WorkspaceLoadedResponse) => void;
 }
 
@@ -87,6 +95,10 @@ export function CompilerStudio({
   workspace,
   rule,
   selectedRoot,
+  recompileSeq = 0,
+  generateRustSeq = 0,
+  addModuleSeq = 0,
+  resetLayoutSeq = 0,
   onWorkspaceCompiled,
 }: CompilerStudioProps) {
   const { t } = useI18n();
@@ -365,29 +377,52 @@ export function CompilerStudio({
       liveSimdCounts.restrictedStringPack
     : 0;
 
-  return (
-    <div className="compiler-studio">
-      {/* Left Column: ASN.1 Source Buffers + Compiler Policy + Profile */}
-      <section className="compiler-col" aria-label={t("compiler.leftAria")}>
-        <div className="pane-toolbar">
-          <span className="pane-title">{t("compiler.asnModules")}</span>
-          <button
-            type="button"
-            className="ui-btn xs"
-            onClick={() => setAddingModule((v) => !v)}
-          >
-            {t("compiler.addModule")}
-          </button>
-          <div style={{ flex: 1 }} />
-          <button
-            type="button"
-            className="ui-btn xs primary"
-            onClick={() => void handleRecompileSchema()}
-            disabled={compiling || sources.length === 0}
-          >
-            {compiling ? t("compiler.compiling") : t("compiler.recompile")}
-          </button>
-        </div>
+  const recompileSeqRef = useRef(recompileSeq);
+  const generateRustSeqRef = useRef(generateRustSeq);
+  const addModuleSeqRef = useRef(addModuleSeq);
+
+  useEffect(() => {
+    if (recompileSeq !== recompileSeqRef.current) {
+      recompileSeqRef.current = recompileSeq;
+      void handleRecompileSchema();
+    }
+  });
+
+  useEffect(() => {
+    if (generateRustSeq !== generateRustSeqRef.current) {
+      generateRustSeqRef.current = generateRustSeq;
+      void handleGenerateRust();
+    }
+  });
+
+  useEffect(() => {
+    if (addModuleSeq !== addModuleSeqRef.current) {
+      addModuleSeqRef.current = addModuleSeq;
+      setAddingModule(true);
+    }
+  }, [addModuleSeq]);
+
+  const leftTopSourcePane = (
+    <div className="compiler-subpane">
+      <div className="pane-header">
+        <span className="pane-title">{t("compiler.asnModules")}</span>
+        <button
+          type="button"
+          className="ui-btn xs"
+          onClick={() => setAddingModule((v) => !v)}
+        >
+          {t("compiler.addModule")}
+        </button>
+        <div style={{ flex: 1 }} />
+        <button
+          type="button"
+          className="ui-btn xs primary"
+          onClick={() => void handleRecompileSchema()}
+          disabled={compiling || sources.length === 0}
+        >
+          {compiling ? t("compiler.compiling") : t("compiler.recompile")}
+        </button>
+      </div>
 
         {/* Add Module Inline Bar */}
         {addingModule && (
@@ -517,9 +552,11 @@ export function CompilerStudio({
             <div className="empty-state">{t("compiler.noSources")}</div>
           )}
         </div>
+      </div>
+  );
 
-        {/* Profile & Codegen Configuration */}
-        <div className="compiler-config-panel">
+  const leftBottomConfigPane = (
+    <div className="compiler-config-panel">
           <div className="config-row">
             <div className="config-field">
               <label className="config-label" htmlFor="vasn-storage-select">
@@ -573,7 +610,7 @@ export function CompilerStudio({
             </div>
           </div>
 
-          <div className="config-row">
+          <div className="config-row config-row-grow">
             <div className="config-field">
               <label className="config-label" htmlFor="vasn-profile-editor">
                 {t("compiler.hotPathProfile")}
@@ -603,7 +640,7 @@ export function CompilerStudio({
             </div>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 }}>
             <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
               {t("compiler.targetSummary", {
                 rule: rule.toUpperCase(),
@@ -622,11 +659,28 @@ export function CompilerStudio({
             </button>
           </div>
         </div>
-      </section>
+  );
 
-      {/* Right Column: IR & SIMD Inspector | Generated Rust (.rs) */}
-      <section className="compiler-col" aria-label={t("compiler.rightAria")}>
-        <div className="tab-strip" role="tablist">
+  const leftVerticalPanes: SplitPaneItem[] = [
+    { id: "asn-sources", minSize: 160, content: leftTopSourcePane },
+    { id: "compiler-config", minSize: 155, content: leftBottomConfigPane },
+  ];
+
+  const leftCol = (
+    <section className="compiler-col" aria-label={t("compiler.leftAria")}>
+      <SplitPane
+        direction="vertical"
+        storageKey="vasn-split-compiler-v-v2"
+        defaultRatios={COMPILER_V_RATIOS}
+        panes={leftVerticalPanes}
+        resetSeq={resetLayoutSeq}
+      />
+    </section>
+  );
+
+  const rightCol = (
+    <section className="compiler-col" aria-label={t("compiler.rightAria")}>
+      <div className="pane-header pane-header-tabs" role="tablist">
           <button
             type="button"
             role="tab"
@@ -1067,7 +1121,23 @@ export function CompilerStudio({
             </div>
           </>
         )}
-      </section>
+    </section>
+  );
+
+  const horizontalPanes: SplitPaneItem[] = [
+    { id: "compiler-left", minSize: 320, content: leftCol },
+    { id: "compiler-right", minSize: 360, content: rightCol },
+  ];
+
+  return (
+    <div className="compiler-studio">
+      <SplitPane
+        direction="horizontal"
+        storageKey="vasn-split-compiler-h-v1"
+        defaultRatios={COMPILER_H_RATIOS}
+        panes={horizontalPanes}
+        resetSeq={resetLayoutSeq}
+      />
     </div>
   );
 }

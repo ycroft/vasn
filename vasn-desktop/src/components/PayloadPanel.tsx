@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { VasnApiError } from "../api/transport";
 import type { PayloadFormat, TraceResponse } from "../api/types";
 import { useI18n } from "../i18n";
@@ -9,6 +9,7 @@ interface PayloadPanelProps {
   trace: TraceResponse | null;
   encoding: boolean;
   encodeError: VasnApiError | null;
+  copyPayloadSeq?: number;
   onReEncode: (format: PayloadFormat, payload: string) => Promise<void>;
   onDismissError: () => void;
 }
@@ -24,6 +25,7 @@ export const PayloadPanel = memo(function PayloadPanel({
   trace,
   encoding,
   encodeError,
+  copyPayloadSeq = 0,
   onReEncode,
   onDismissError,
 }: PayloadPanelProps) {
@@ -35,6 +37,7 @@ export const PayloadPanel = memo(function PayloadPanel({
     asn1: "",
   });
   const [copied, setCopied] = useState(false);
+  const copySeqRef = useRef(copyPayloadSeq);
 
   // Sync drafts whenever a fresh trace comes back from decode or encode_and_trace
   useEffect(() => {
@@ -69,6 +72,13 @@ export const PayloadPanel = memo(function PayloadPanel({
     }
   }
 
+  useEffect(() => {
+    if (copyPayloadSeq !== copySeqRef.current) {
+      copySeqRef.current = copyPayloadSeq;
+      void handleCopy();
+    }
+  });
+
   function handleReset() {
     if (!trace || isReadOnly) return;
     setDrafts((prev) => ({
@@ -85,8 +95,8 @@ export const PayloadPanel = memo(function PayloadPanel({
 
   return (
     <section className="pane" aria-label={t("payload.aria")}>
-      {/* Format Tabs */}
-      <div className="tab-strip" role="tablist">
+      {/* Unified 30px Pane Header with Integrated Format Tabs */}
+      <div className="pane-header pane-header-tabs" role="tablist">
         {TAB_DEFS.map((tab) => (
           <button
             key={tab.id}
@@ -104,9 +114,20 @@ export const PayloadPanel = memo(function PayloadPanel({
         ))}
       </div>
 
-      {/* Action Bar */}
-      <div className="payload-actions">
-        <span className={`payload-status ${isDirty ? "dirty" : ""}`}>
+      {/* Compact 26px Action Subbar (aligned with HexBitGrid role legend strip) */}
+      <div className="pane-subbar payload-actions">
+        <span
+          className={`payload-status ${isDirty ? "dirty" : ""}`}
+          title={
+            !trace
+              ? t("payload.statusEmpty")
+              : isReadOnly
+                ? t("payload.statusReadOnly")
+                : isDirty
+                  ? t("payload.statusDirty")
+                  : t("payload.statusSynced")
+          }
+        >
           {!trace
             ? t("payload.statusEmpty")
             : isReadOnly
@@ -116,7 +137,7 @@ export const PayloadPanel = memo(function PayloadPanel({
                 : t("payload.statusSynced")}
         </span>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
           <button
             type="button"
             className="ui-btn xs"

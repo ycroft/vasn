@@ -462,6 +462,32 @@ describe("buildBitIndex", () => {
     expect(idx.isNodeHighlighted(0, hoverContainer)).toBe("ancestor");
     expect(idx.isNodeHighlighted(2, hoverContainer)).toBe("descendant");
     expect(idx.isNodeHighlighted(3, hoverContainer)).toBe("descendant");
+
+    // Strict selection-lock: once node 2 is selected (pinned), hovering node 3 or bit 20 must NOT hijack focus
+    const lockedNode = {
+      ...EMPTY_HOVER_STATE,
+      pinnedNodeId: 2,
+      hoveredNodeId: 3,
+      hoveredBit: 20,
+      hoveredByteIdx: 2,
+    };
+    expect(idx.getActiveNodeId(lockedNode)).toBe(2);
+    expect(idx.getActiveBit(lockedNode)).toBeNull();
+    expect(idx.isNodeHighlighted(2, lockedNode)).toBe("active");
+    expect(idx.isNodeHighlighted(3, lockedNode)).toBe("descendant");
+    expect(idx.isNodeHighlighted(1, lockedNode)).toBe("ancestor");
+
+    // Strict selection-lock: once bit 10 (in node 2) is pinned, hovering bit 20 (in node 3) must NOT hijack focus
+    const lockedBit = {
+      ...EMPTY_HOVER_STATE,
+      pinnedBit: 10,
+      pinnedNodeId: 2,
+      hoveredBit: 20,
+      hoveredNodeId: 3,
+    };
+    expect(idx.getActiveBit(lockedBit)).toBe(10);
+    expect(idx.getActiveSpan(lockedBit)?.index).toBe(0);
+    expect(idx.getActiveNodeId(lockedBit)).toBe(2);
   });
 
   it("indexes a 64 KiB (524,288-bit) PDU in < 50ms with exact O(1) bit queries", () => {

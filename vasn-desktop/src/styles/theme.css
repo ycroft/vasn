@@ -2062,3 +2062,881 @@ body,
     transform: rotate(360deg);
   }
 }
+
+/* ==========================================================================
+   Classic Desktop Workbench Chrome (MenuBar, Grouped Toolbar, SplitPane,
+   Selection-Lock Tree, Full-Width Inspector Dock, StatusBar, Modals)
+   ========================================================================== */
+
+body.resizing-col,
+body.resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+body.resizing-row,
+body.resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
+}
+
+/* 1. Classic 28px Desktop Menu Bar */
+.menubar {
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 8px;
+  gap: 2px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 50;
+  user-select: none;
+}
+
+.menubar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 2px;
+  margin-right: 4px;
+  border-right: 1px solid var(--border);
+  height: 16px;
+}
+
+.menubar-brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: var(--on-accent);
+  flex-shrink: 0;
+}
+
+.menubar-brand-name {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.menubar-item {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.menubar-trigger {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.menubar-trigger:hover,
+.menubar-trigger.open {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+}
+
+.menubar-trigger.open {
+  color: var(--accent-strong);
+}
+
+.menu-dropdown {
+  position: absolute;
+  top: calc(100% + 2px);
+  left: 0;
+  min-width: 236px;
+  padding: 4px;
+  background: var(--bg-topbar);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  box-shadow: var(--shadow-popover);
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.menu-section-label {
+  padding: 4px 8px 3px 24px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.menu-entry {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.menu-entry:hover:not(:disabled) {
+  background: var(--accent-bg);
+  color: var(--text-primary);
+}
+
+.menu-entry:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.menu-check {
+  width: 14px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.menu-shortcut {
+  margin-left: 16px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-subtle);
+}
+
+.menubar-spacer {
+  flex: 1;
+}
+
+.menubar-context {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 0 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 300px;
+}
+
+/* 2. Grouped Main Toolbar (38px) */
+.workbench-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 10px;
+  background: var(--bg-topbar);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 40;
+}
+
+.tb-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tb-sep {
+  width: 1px;
+  height: 20px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.tb-panel-toggles {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.tb-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 22px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.tb-toggle-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.tb-toggle-btn.active {
+  background: var(--accent-bg);
+  color: var(--accent-strong);
+}
+
+/* Compact Segmented Control (Inside 30px Pane Headers) */
+.segmented.compact {
+  padding: 1px;
+}
+
+.segmented.compact button {
+  padding: 2px 6px;
+  font-size: 10.5px;
+}
+
+.ui-btn.xs.icon-compact {
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+
+/* 3. Resizable SplitPane & Sashes */
+.split-pane {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.split-horizontal {
+  flex-direction: row;
+}
+
+.split-vertical {
+  flex-direction: column;
+}
+
+.split-slot-wrap {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.split-horizontal > .split-slot-wrap {
+  flex-direction: row;
+}
+
+.split-vertical > .split-slot-wrap {
+  flex-direction: column;
+}
+
+.split-slot-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.split-sash {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 20;
+  background: var(--bg-surface);
+  outline: none;
+  touch-action: none;
+  user-select: none;
+}
+
+.split-sash-horizontal {
+  width: 5px;
+  cursor: col-resize;
+}
+
+.split-sash-vertical {
+  height: 5px;
+  cursor: row-resize;
+}
+
+.split-sash::after {
+  content: "";
+  position: absolute;
+  background: var(--border);
+  transition: background 100ms ease, width 100ms ease, height 100ms ease;
+}
+
+.split-sash-horizontal::after {
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+}
+
+.split-sash-vertical::after {
+  left: 0;
+  right: 0;
+  top: 2px;
+  height: 1px;
+}
+
+.split-sash:hover::after,
+.split-sash:focus-visible::after,
+.split-sash.is-dragging::after {
+  background: var(--accent);
+}
+
+.split-sash-horizontal:hover::after,
+.split-sash-horizontal:focus-visible::after,
+.split-sash-horizontal.is-dragging::after {
+  left: 1px;
+  width: 3px;
+}
+
+.split-sash-vertical:hover::after,
+.split-sash-vertical:focus-visible::after,
+.split-sash-vertical.is-dragging::after {
+  top: 1px;
+  height: 3px;
+}
+
+/* Override legacy fixed borders when panes live inside SplitPane */
+.split-slot-content > .pane,
+.split-slot-content > .compiler-col {
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  border-right: none;
+}
+
+.trace-panes-split {
+  flex: 1;
+  min-height: 0;
+}
+
+/* 4. Uniform 30px Pane Header & 26px Subbar Rhythm */
+.pane-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.pane-header-tabs {
+  padding: 0 4px;
+  gap: 2px;
+}
+
+.pane-header-tabs .tab-btn {
+  height: 29px;
+  padding: 0 10px;
+  font-size: 11px;
+  border-bottom: 2px solid transparent;
+}
+
+.pane-header-tabs .tab-btn.active {
+  border-bottom-color: var(--accent);
+  color: var(--accent-strong);
+  background: var(--bg-panel);
+}
+
+.pane-badge {
+  font-size: 10px;
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.pane-subbar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.pane-subbar::-webkit-scrollbar {
+  display: none;
+}
+
+.pane-subbar.role-legend {
+  flex-wrap: nowrap;
+}
+
+.pane-subbar.payload-actions {
+  justify-content: space-between;
+}
+
+/* Compact Hex Strip */
+.hex-strip {
+  height: 36px;
+  padding: 0 10px;
+  gap: 8px;
+}
+
+.hex-input-box {
+  height: 26px;
+  padding: 4px 8px;
+}
+
+/* 5. Protocol Tree Selection-Lock Styling */
+.tree-scroll:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.tree-row.is-selected {
+  background: var(--accent-bg);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.tree-row.is-selected:hover {
+  background: var(--accent-bg);
+}
+
+.tree-row.is-selected .tree-field {
+  color: var(--accent-strong);
+}
+
+[data-theme="dark"] .tree-row.is-selected .tree-field {
+  color: var(--accent);
+}
+
+.tree-row.is-selected .tree-range {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+/* 6. Full-Width Collapsible X.691 Bit Provenance Inspector Dock */
+.bit-inspector-dock {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-topbar);
+  border-top: 1px solid var(--border-strong);
+  flex-shrink: 0;
+}
+
+.inspector-dock-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.inspector-mode-pill {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+}
+
+.inspector-mode-pill.mode-locked {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent-strong);
+}
+
+[data-theme="dark"] .inspector-mode-pill.mode-locked {
+  color: var(--accent);
+}
+
+.inspector-mode-pill.mode-preview {
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+  color: var(--ok);
+}
+
+.bit-inspector-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 12px 7px;
+  min-height: 50px;
+  justify-content: center;
+}
+
+.inspector-node-summary {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent);
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 7. Full-Width Classic Desktop Status Bar (24px) */
+.status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  height: 24px;
+  padding: 0 8px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 11px;
+  flex-shrink: 0;
+  user-select: none;
+  overflow: hidden;
+}
+
+.status-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.status-left {
+  flex-shrink: 0;
+}
+
+.status-center {
+  flex: 1;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.status-right {
+  flex-shrink: 0;
+}
+
+.status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-item.muted {
+  color: var(--text-muted);
+}
+
+.status-item.accent {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.status-item.status-ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.status-item.status-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.status-chip {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 3px;
+  background: var(--accent-bg);
+  color: var(--accent-strong);
+  border: 1px solid var(--accent-border);
+}
+
+[data-theme="dark"] .status-chip {
+  color: var(--accent);
+}
+
+.status-divider {
+  width: 1px;
+  height: 12px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.status-selection {
+  max-width: 100%;
+}
+
+.status-sel-badge {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 2px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.status-selection.locked .status-sel-badge {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+.status-sel-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.status-clear-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 2px;
+}
+
+.status-clear-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.status-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.status-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.status-btn.active {
+  color: var(--accent-strong);
+}
+
+[data-theme="dark"] .status-btn.active {
+  color: var(--accent);
+}
+
+/* 8. Compiler Studio Split Overrides */
+.compiler-studio {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.compiler-subpane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.compiler-config-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border-top: none;
+}
+
+.config-row-grow {
+  flex: 1;
+  min-height: 64px;
+}
+
+.config-row-grow .config-field {
+  min-height: 0;
+}
+
+.config-row-grow .profile-textarea {
+  flex: 1;
+  min-height: 54px;
+}
+
+/* 9. Help / Shortcuts Modals */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 120;
+  padding: 16px;
+}
+
+.modal-card {
+  width: 100%;
+  max-width: 460px;
+  background: var(--bg-topbar);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  box-shadow: var(--shadow-popover);
+  overflow: hidden;
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.modal-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.modal-body {
+  padding: 12px 14px;
+}
+
+.shortcuts-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+
+.shortcuts-table td {
+  padding: 5px 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.shortcuts-table td:first-child {
+  width: 150px;
+  white-space: nowrap;
+}
+
+.shortcuts-table tr:last-child td {
+  border-bottom: none;
+}
+
+.shortcuts-table kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+}
+
+.about-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.about-headline {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.about-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.about-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.about-meta code {
+  font-family: var(--font-mono);
+  color: var(--accent-strong);
+}
+
+[data-theme="dark"] .about-meta code {
+  color: var(--accent);
+}

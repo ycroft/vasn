@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { getRuntimeMode } from "../api/transport";
 import type { EncodingRule, PresetSummary } from "../api/types";
 import { useI18n } from "../i18n";
 
@@ -14,14 +13,27 @@ interface WorkspaceBarProps {
   rootTypes: string[];
   selectedRoot: string;
   mode: AppMode;
-  theme: ThemeMode;
   loading: boolean;
+  hasTrace: boolean;
+  canDecode: boolean;
+  showTreePane: boolean;
+  showPayloadPane: boolean;
+  showInspectorDock: boolean;
+  openLocalPathsSeq: number;
   onSelectPreset: (presetId: string) => void;
   onLoadLocalPaths: (paths: string[]) => Promise<void>;
   onChangeRule: (rule: EncodingRule) => void;
   onChangeRoot: (rootType: string) => void;
   onChangeMode: (mode: AppMode) => void;
-  onToggleTheme: () => void;
+  onDecodePdu: () => void;
+  onExpandAllTree: () => void;
+  onCollapseAllTree: () => void;
+  onToggleTreePane: () => void;
+  onTogglePayloadPane: () => void;
+  onToggleInspectorDock: () => void;
+  onTriggerRecompile: () => void;
+  onTriggerGenerateRust: () => void;
+  onTriggerAddModule: () => void;
 }
 
 export function WorkspaceBar({
@@ -32,28 +44,48 @@ export function WorkspaceBar({
   rootTypes,
   selectedRoot,
   mode,
-  theme,
   loading,
+  hasTrace,
+  canDecode,
+  showTreePane,
+  showPayloadPane,
+  showInspectorDock,
+  openLocalPathsSeq,
   onSelectPreset,
   onLoadLocalPaths,
   onChangeRule,
   onChangeRoot,
   onChangeMode,
-  onToggleTheme,
+  onDecodePdu,
+  onExpandAllTree,
+  onCollapseAllTree,
+  onToggleTreePane,
+  onTogglePayloadPane,
+  onToggleInspectorDock,
+  onTriggerRecompile,
+  onTriggerGenerateRust,
+  onTriggerAddModule,
 }: WorkspaceBarProps) {
-  const { locale, toggleLocale, t } = useI18n();
-  const runtimeMode = getRuntimeMode();
+  const { t } = useI18n();
 
   // Local path popover state
   const [localOpen, setLocalOpen] = useState(false);
   const [localPathsText, setLocalPathsText] = useState("");
   const localPopoverRef = useRef<HTMLDivElement>(null);
+  const localSeqRef = useRef(openLocalPathsSeq);
 
   // Searchable Root Type combobox state
   const [rootOpen, setRootOpen] = useState(false);
   const [rootSearch, setRootSearch] = useState("");
   const rootComboRef = useRef<HTMLDivElement>(null);
   const rootSearchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (openLocalPathsSeq !== localSeqRef.current) {
+      localSeqRef.current = openLocalPathsSeq;
+      setLocalOpen(true);
+    }
+  }, [openLocalPathsSeq]);
 
   useEffect(() => {
     function handleOutsideClick(e: MouseEvent) {
@@ -94,29 +126,37 @@ export function WorkspaceBar({
   }
 
   return (
-    <header className="workspace-bar">
-      {/* Brand */}
-      <div
-        className="brand-badge"
-        title={t("bar.brandTitle", { runtime: runtimeMode })}
-      >
-        <div className="brand-icon" aria-hidden="true">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
-            <path
-              d="M2 15h4l3-9 4 12 3-7 2 4h4"
-              stroke="currentColor"
-              strokeWidth="2.3"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
+    <header className="workbench-toolbar" role="toolbar" aria-label={t("toolbar.aria")}>
+      {/* Group 1: Perspective Switch */}
+      <div className="tb-group">
+        <div className="segmented" role="tablist" aria-label={t("bar.modeAria")}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "trace"}
+            className={mode === "trace" ? "active" : ""}
+            onClick={() => onChangeMode("trace")}
+            title={`${t("bar.modeTrace")} (Ctrl+1)`}
+          >
+            {t("bar.modeTrace")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "compiler"}
+            className={mode === "compiler" ? "active" : ""}
+            onClick={() => onChangeMode("compiler")}
+            title={`${t("bar.modeCompiler")} (Ctrl+2)`}
+          >
+            {t("bar.modeCompiler")}
+          </button>
         </div>
-        <span className="brand-title">VASN Studio</span>
-        <span className="brand-runtime">{runtimeMode}</span>
       </div>
 
-      {/* Preset Selector */}
-      <div className="ws-control-group">
+      <span className="tb-sep" aria-hidden="true" />
+
+      {/* Group 2: Schema / Preset & Open Local Path */}
+      <div className="tb-group">
         <span className="ws-label">{t("bar.preset")}</span>
         <select
           className="ui-select"
@@ -124,7 +164,7 @@ export function WorkspaceBar({
           onChange={(e) => onSelectPreset(e.target.value)}
           disabled={loading}
           aria-label={t("bar.presetAria")}
-          style={{ maxWidth: 168 }}
+          style={{ maxWidth: 164 }}
         >
           {presets.map((p) => (
             <option key={p.id} value={p.id}>
@@ -139,14 +179,13 @@ export function WorkspaceBar({
           )}
         </select>
 
-        {/* Load Local Path Popover */}
         <div className="popover-anchor" ref={localPopoverRef}>
           <button
             type="button"
             className="ui-btn"
             onClick={() => setLocalOpen((v) => !v)}
             disabled={loading}
-            title={t("bar.loadPathTitle")}
+            title={`${t("bar.loadPathTitle")} (Ctrl+O)`}
           >
             {t("bar.loadPath")}
           </button>
@@ -167,6 +206,8 @@ export function WorkspaceBar({
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                     e.preventDefault();
                     void handleSubmitLocalPaths();
+                  } else if (e.key === "Escape") {
+                    setLocalOpen(false);
                   }
                 }}
                 autoFocus
@@ -193,8 +234,10 @@ export function WorkspaceBar({
         </div>
       </div>
 
-      {/* Encoding Rule Toggle */}
-      <div className="ws-control-group">
+      <span className="tb-sep" aria-hidden="true" />
+
+      {/* Group 3: Codec Rule & Searchable Root Type */}
+      <div className="tb-group">
         <span className="ws-label">{t("bar.rule")}</span>
         <div className="segmented" role="group" aria-label={t("bar.ruleAria")}>
           <button
@@ -214,10 +257,7 @@ export function WorkspaceBar({
             UPER
           </button>
         </div>
-      </div>
 
-      {/* Searchable Root Type Selector */}
-      <div className="ws-control-group">
         <span className="ws-label">{t("bar.root")}</span>
         <div className="combobox" ref={rootComboRef}>
           <button
@@ -290,61 +330,124 @@ export function WorkspaceBar({
         </div>
       </div>
 
+      <span className="tb-sep" aria-hidden="true" />
+
+      {/* Group 4: Mode-Specific Primary Actions */}
+      <div className="tb-group">
+        {mode === "trace" ? (
+          <>
+            <button
+              type="button"
+              className="ui-btn primary"
+              onClick={onDecodePdu}
+              disabled={loading || !canDecode}
+              title={`${t("menu.toolsDecode")} (F5)`}
+            >
+              {t("trace.decode")}
+            </button>
+            <button
+              type="button"
+              className="ui-btn"
+              onClick={onExpandAllTree}
+              disabled={!hasTrace}
+              title={t("tree.expandTitle")}
+            >
+              {t("tree.expand")}
+            </button>
+            <button
+              type="button"
+              className="ui-btn"
+              onClick={onCollapseAllTree}
+              disabled={!hasTrace}
+              title={t("tree.collapseTitle")}
+            >
+              {t("tree.collapse")}
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="ui-btn primary"
+              onClick={onTriggerRecompile}
+              disabled={loading}
+              title={`${t("menu.toolsRecompile")} (Ctrl+Shift+B)`}
+            >
+              {t("compiler.recompile")}
+            </button>
+            <button
+              type="button"
+              className="ui-btn success"
+              onClick={onTriggerGenerateRust}
+              disabled={loading}
+              title={`${t("menu.toolsGenerateRust")} (Ctrl+G)`}
+            >
+              {t("compiler.generateRustPlain")}
+            </button>
+            <button
+              type="button"
+              className="ui-btn"
+              onClick={onTriggerAddModule}
+              disabled={loading}
+            >
+              {t("compiler.addModule")}
+            </button>
+          </>
+        )}
+      </div>
+
       <div className="ws-spacer" />
 
       {loading && <span className="spinner" aria-label={t("common.loading")} />}
 
-      {/* Mode Tabs */}
-      <div className="segmented" role="tablist" aria-label={t("bar.modeAria")}>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "trace"}
-          className={mode === "trace" ? "active" : ""}
-          onClick={() => onChangeMode("trace")}
+      {/* Right Group: Panel Visibility Toggles (Trace Mode) */}
+      {mode === "trace" && (
+        <div
+          className="tb-panel-toggles"
+          role="group"
+          aria-label={t("toolbar.panelTogglesAria")}
         >
-          {t("bar.modeTrace")}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "compiler"}
-          className={mode === "compiler" ? "active" : ""}
-          onClick={() => onChangeMode("compiler")}
-        >
-          {t("bar.modeCompiler")}
-        </button>
-      </div>
-
-      {/* Language Switcher */}
-      <button
-        type="button"
-        className="ui-btn lang-toggle-btn"
-        onClick={toggleLocale}
-        title={t("bar.switchLanguage")}
-        aria-label={t("bar.switchLanguageAria")}
-      >
-        <span className={locale === "en" ? "lang-active" : "lang-inactive"}>
-          EN
-        </span>
-        <span className="lang-sep">/</span>
-        <span className={locale === "zh" ? "lang-active" : "lang-inactive"}>
-          中
-        </span>
-      </button>
-
-      {/* Theme Toggle */}
-      <button
-        type="button"
-        className="ui-btn icon-only"
-        onClick={onToggleTheme}
-        title={
-          theme === "dark" ? t("bar.switchToLight") : t("bar.switchToDark")
-        }
-        aria-label={t("bar.toggleThemeAria")}
-      >
-        {theme === "dark" ? "☀" : "☾"}
-      </button>
+          <button
+            type="button"
+            className={`tb-toggle-btn ${showTreePane ? "active" : ""}`}
+            onClick={onToggleTreePane}
+            title={`${t("menu.viewTreePane")} (Ctrl+B)`}
+            aria-pressed={showTreePane}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
+              <rect x="2" y="2.5" width="4.5" height="11" fill="currentColor" fillOpacity={showTreePane ? "0.3" : "0.08"} />
+              <line x1="6.5" y1="2" x2="6.5" y2="14" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`tb-toggle-btn ${showInspectorDock ? "active" : ""}`}
+            onClick={onToggleInspectorDock}
+            title={`${t("menu.viewInspectorDock")} (Ctrl+J)`}
+            aria-pressed={showInspectorDock}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
+              <rect x="2" y="9.5" width="12" height="4" fill="currentColor" fillOpacity={showInspectorDock ? "0.3" : "0.08"} />
+              <line x1="1.5" y1="9.5" x2="14.5" y2="9.5" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`tb-toggle-btn ${showPayloadPane ? "active" : ""}`}
+            onClick={onTogglePayloadPane}
+            title={`${t("menu.viewPayloadPane")} (Ctrl+Shift+P)`}
+            aria-pressed={showPayloadPane}
+          >
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
+              <rect x="9.5" y="2.5" width="4.5" height="11" fill="currentColor" fillOpacity={showPayloadPane ? "0.3" : "0.08"} />
+              <line x1="9.5" y1="2" x2="9.5" y2="14" stroke="currentColor" strokeWidth="1.3" />
+            </svg>
+          </button>
+        </div>
+      )}
     </header>
   );
 }
