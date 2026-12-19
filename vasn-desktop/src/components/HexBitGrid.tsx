@@ -140,6 +140,21 @@ export function HexBitGrid({
       ? bitIndex.nodeById[hoverState.pinnedNodeId]?.fieldName
       : null;
 
+  const isBitSelected = (absBit: number): boolean => {
+    if (!bitIndex || absBit < 0 || absBit >= bitIndex.totalBits) return false;
+    const sIdx = bitIndex.spanOfBit[absBit];
+    if (activeSpanIndex >= 0) {
+      return sIdx === activeSpanIndex;
+    }
+    if (hoveredByteSpanSet !== null) {
+      return hoveredByteSpanSet.has(sIdx);
+    }
+    if (highlightedNodeSet !== null) {
+      return highlightedNodeSet.has(bitIndex.nodeOfBit[absBit]);
+    }
+    return false;
+  };
+
   return (
     <section className="pane" aria-label={t("grid.aria")}>
       {/* Unified 30px Pane Header */}
@@ -370,26 +385,15 @@ export function HexBitGrid({
                         const byteVal = bitIndex.bytes[byteIdx] ?? 0;
                         const isDiff = bitIndex.diffByteFlags[byteIdx] === 1;
 
-                        let byteMatchesActiveSpan = false;
-                        let byteMatchesNode = false;
+                        let byteSelected = false;
                         let byteHasSpan = false;
                         let byteDiagSev = 0;
                         let byteDiagIdx = -1;
                         const bStart = byteIdx * 8;
                         const bEnd = Math.min(bStart + 8, bitIndex.totalBits);
                         for (let b = bStart; b < bEnd; b++) {
-                          const sIdx = bitIndex.spanOfBit[b];
-                          if (sIdx >= 0) byteHasSpan = true;
-                          if (
-                            (activeSpanIndex >= 0 && sIdx === activeSpanIndex) ||
-                            (hoveredByteSpanSet && hoveredByteSpanSet.has(sIdx))
-                          ) {
-                            byteMatchesActiveSpan = true;
-                          }
-                          const nId = bitIndex.nodeOfBit[b];
-                          if (highlightedNodeSet && highlightedNodeSet.has(nId)) {
-                            byteMatchesNode = true;
-                          }
+                          if (bitIndex.spanOfBit[b] >= 0) byteHasSpan = true;
+                          if (isBitSelected(b)) byteSelected = true;
                           const dSev = bitIndex.diagSeverityOfBit[b];
                           if (dSev > byteDiagSev) {
                             byteDiagSev = dSev;
@@ -414,11 +418,9 @@ export function HexBitGrid({
                               : isUnconsumedByte
                                 ? "is-unconsumed"
                                 : "",
-                          byteMatchesActiveSpan || isHoveredByte
-                            ? "is-active"
-                            : byteMatchesNode
-                              ? "is-node-match"
-                              : "",
+                          byteSelected || isHoveredByte
+                            ? "is-selected-byte"
+                            : "",
                         ]
                           .filter(Boolean)
                           .join(" ");
@@ -492,7 +494,6 @@ export function HexBitGrid({
 
                               const bitVal = (byteVal >>> (7 - bitCol)) & 1;
                               const spanIdx = bitIndex.spanOfBit[absBit];
-                              const nodeId = bitIndex.nodeOfBit[absBit];
                               const roleCode = bitIndex.roleGroupOfBit[absBit];
                               const roleName = CODE_TO_ROLE_GROUP[roleCode] ?? "none";
                               const diagSev = bitIndex.diagSeverityOfBit[absBit];
@@ -519,16 +520,17 @@ export function HexBitGrid({
                               const isSpanEnd =
                                 spanIdx >= 0 && nextSpanIdx !== spanIdx;
 
-                              const isActiveSpanBit =
-                                (activeSpanIndex >= 0 &&
-                                  spanIdx === activeSpanIndex) ||
-                                (hoveredByteSpanSet !== null &&
-                                  hoveredByteSpanSet.has(spanIdx));
-
-                              const isNodeMatchBit =
-                                !isActiveSpanBit &&
-                                highlightedNodeSet !== null &&
-                                highlightedNodeSet.has(nodeId);
+                              const isSelectedBit = isBitSelected(absBit);
+                              const isRowStartBit = col === 0 && bitCol === 0;
+                              const isRowEndBit =
+                                (col === bytesPerRow - 1 && bitCol === 7) ||
+                                absBit === bitIndex.totalBits - 1;
+                              const isSelStart =
+                                isSelectedBit &&
+                                (isRowStartBit || !isBitSelected(absBit - 1));
+                              const isSelEnd =
+                                isSelectedBit &&
+                                (isRowEndBit || !isBitSelected(absBit + 1));
 
                               const isDimmed =
                                 emphasizedRoleCode !== 0 &&
@@ -550,8 +552,9 @@ export function HexBitGrid({
                                       : "",
                                 isStopBoundary ? "is-stop-boundary" : "",
                                 isDimmed ? "is-dimmed" : "",
-                                isNodeMatchBit ? "is-node-match" : "",
-                                isActiveSpanBit ? "is-active-span" : "",
+                                isSelectedBit ? "is-selected-bit" : "",
+                                isSelStart ? "sel-start" : "",
+                                isSelEnd ? "sel-end" : "",
                                 isExactBit ? "is-exact-bit" : "",
                               ]
                                 .filter(Boolean)

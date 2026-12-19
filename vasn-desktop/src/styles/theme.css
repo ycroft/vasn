@@ -74,13 +74,9 @@
   --role-padding-stripe: rgba(102, 113, 128, 0.16);
   --role-padding-border: rgba(122, 134, 150, 0.24);
 
-  --active-ring: #4a6b8a;
-  --active-glow: rgba(74, 107, 138, 0.26);
   --node-match-bg: rgba(62, 93, 122, 0.13);
   --ancestor-bg: rgba(62, 93, 122, 0.055);
   --descendant-bg: rgba(62, 93, 122, 0.035);
-  --node-match-filter: contrast(1.03);
-  --active-span-filter: contrast(1.06);
   --dimmed-opacity: 0.34;
   --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.09);
 }
@@ -152,13 +148,9 @@
   --role-padding-stripe: rgba(140, 151, 166, 0.16);
   --role-padding-border: rgba(140, 151, 166, 0.24);
 
-  --active-ring: #8baac6;
-  --active-glow: rgba(139, 170, 198, 0.28);
   --node-match-bg: rgba(122, 155, 184, 0.16);
   --ancestor-bg: rgba(122, 155, 184, 0.065);
   --descendant-bg: rgba(122, 155, 184, 0.04);
-  --node-match-filter: brightness(1.06);
-  --active-span-filter: brightness(1.12);
   --dimmed-opacity: 0.30;
   --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.42);
 }
@@ -227,8 +219,6 @@
   --role-padding-stripe: rgba(110, 106, 99, 0.16);
   --role-padding-border: rgba(134, 129, 121, 0.24);
 
-  --active-ring: #4a6678;
-  --active-glow: rgba(74, 102, 120, 0.25);
   --node-match-bg: rgba(74, 102, 120, 0.12);
   --ancestor-bg: rgba(74, 102, 120, 0.055);
   --descendant-bg: rgba(74, 102, 120, 0.035);
@@ -298,8 +288,6 @@
   --role-padding-stripe: rgba(153, 148, 140, 0.16);
   --role-padding-border: rgba(153, 148, 140, 0.24);
 
-  --active-ring: #92aec0;
-  --active-glow: rgba(146, 174, 192, 0.28);
   --node-match-bg: rgba(121, 150, 170, 0.16);
   --ancestor-bg: rgba(121, 150, 170, 0.065);
   --descendant-bg: rgba(121, 150, 170, 0.04);
@@ -370,8 +358,6 @@
   --role-padding-stripe: rgba(106, 106, 114, 0.15);
   --role-padding-border: rgba(128, 128, 136, 0.22);
 
-  --active-ring: #3f5368;
-  --active-glow: rgba(63, 83, 104, 0.22);
   --node-match-bg: rgba(24, 24, 27, 0.08);
   --ancestor-bg: rgba(24, 24, 27, 0.04);
   --descendant-bg: rgba(24, 24, 27, 0.025);
@@ -441,8 +427,6 @@
   --role-padding-stripe: rgba(142, 142, 150, 0.15);
   --role-padding-border: rgba(142, 142, 150, 0.22);
 
-  --active-ring: #9bb0c4;
-  --active-glow: rgba(155, 176, 196, 0.26);
   --node-match-bg: rgba(255, 255, 255, 0.10);
   --ancestor-bg: rgba(255, 255, 255, 0.05);
   --descendant-bg: rgba(255, 255, 255, 0.03);
@@ -1472,6 +1456,7 @@ body,
 }
 
 .hex-cell {
+  position: relative;
   width: 21px;
   height: 20px;
   display: inline-flex;
@@ -1484,25 +1469,25 @@ body,
   border: 1px solid transparent;
   cursor: pointer;
   user-select: none;
-  transition: background 60ms ease, border-color 60ms ease;
+  transition: background 60ms ease;
 }
 
 .hex-cell:hover {
   background: var(--bg-elevated);
-  border-color: var(--border-strong);
 }
 
-.hex-cell.is-node-match {
-  background: var(--node-match-bg);
-  border-color: var(--accent-border);
-}
-
-.hex-cell.is-active {
-  background: var(--accent-bg);
-  border-color: var(--active-ring);
-  color: var(--accent);
+.hex-cell.is-selected-byte {
   font-weight: 700;
-  box-shadow: 0 0 0 1px var(--active-glow);
+  z-index: 2;
+}
+
+.hex-cell.is-selected-byte::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border: 1.5px dashed var(--text-primary);
+  border-radius: 3px;
+  pointer-events: none;
 }
 
 .hex-cell.is-diff {
@@ -1619,32 +1604,40 @@ body,
   opacity: var(--dimmed-opacity);
 }
 
-.bit-cell.is-node-match {
-  box-shadow: inset 0 0 0 1px var(--accent-border);
-  filter: var(--node-match-filter);
-}
-
-.bit-cell.is-active-span {
-  border-top-color: var(--active-ring);
-  border-bottom-color: var(--active-ring);
-  box-shadow: inset 0 0 0 1px var(--active-glow);
-  filter: var(--active-span-filter);
+/* Pure Geometric Continuous Dashed Frame for Selected IE / Bit Range (zero extra fill color) */
+.bit-cell.is-selected-bit {
+  font-weight: 700;
   z-index: 2;
 }
 
-.bit-cell.is-active-span.span-start {
-  border-left-color: var(--active-ring);
+.bit-cell.is-selected-bit::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-top: 1.5px dashed var(--text-primary);
+  border-bottom: 1.5px dashed var(--text-primary);
+  pointer-events: none;
+  z-index: 3;
 }
 
-.bit-cell.is-active-span.span-end {
-  border-right-color: var(--active-ring);
+.bit-cell.is-selected-bit.sel-start::after {
+  border-left: 1.5px dashed var(--text-primary);
+  border-top-left-radius: 2px;
+  border-bottom-left-radius: 2px;
 }
 
+.bit-cell.is-selected-bit.sel-end::after {
+  border-right: 1.5px dashed var(--text-primary);
+  border-top-right-radius: 2px;
+  border-bottom-right-radius: 2px;
+}
+
+/* Exact clicked / hovered single bit cursor (solid box inside dashed range) */
 .bit-cell.is-exact-bit {
   outline: 1.5px solid var(--text-primary);
   outline-offset: -1px;
   font-weight: 800;
-  z-index: 3;
+  z-index: 4;
 }
 
 /* Docked Bit Inspector Bar */
@@ -5009,15 +5002,6 @@ body.resizing-row * {
   border-color: transparent;
 }
 
-.hex-cell.is-node-match {
-  border-color: transparent;
-}
-
-.hex-cell.is-active {
-  border-color: var(--active-ring);
-  box-shadow: none;
-}
-
 .hex-cell.is-diff {
   box-shadow: inset 0 0 0 1.5px var(--warn-ring);
 }
@@ -5032,29 +5016,6 @@ body.resizing-row * {
 
 .bit-cell.span-end {
   border-right-color: transparent;
-}
-
-.bit-cell.is-node-match {
-  box-shadow: none;
-}
-
-.bit-cell.is-active-span {
-  box-shadow: none;
-  border-top-color: var(--active-ring);
-  border-bottom-color: var(--active-ring);
-}
-
-.bit-cell.is-active-span.span-start {
-  border-left-color: var(--active-ring);
-}
-
-.bit-cell.is-active-span.span-end {
-  border-right-color: var(--active-ring);
-}
-
-.bit-cell.is-exact-bit {
-  outline: 1.5px solid var(--active-ring);
-  outline-offset: -1px;
 }
 
 /* Soften badges & pills across toolbars & IR tables */
