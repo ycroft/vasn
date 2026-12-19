@@ -104,7 +104,40 @@ cargo run --release -p vasn-tracer-cli -- encode --help
 
 VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust and ships with built-in S1AP (APER), NR RRC (UPER), and LTE RRC (UPER) demo presets, bidirectional Trace ↔ Hex ↔ Binary Bit-Grid hover highlighting, Compiler Studio, Light/Dark themes (Light by default), and EN/中文 UI switching.
 
-First build the frontend bundle:
+**One-click local launch scripts** (automatically install frontend dependencies if needed, build `dist/`, and start the app):
+
+```bash
+# Linux / macOS
+./scripts/start-desktop.sh          # Standalone Tauri v2 desktop app
+./scripts/start-desktop.sh fast     # Launch cached release binary immediately
+./scripts/start-desktop.sh web      # Loopback HTTP bridge at http://127.0.0.1:1421/
+./scripts/start-desktop.sh dev      # Vite hot-reload dev server + Tauri dev window
+```
+
+```bat
+:: Windows CMD (or double-click scripts\start-desktop.bat)
+scripts\start-desktop.bat           &:: Standalone Tauri v2 desktop app
+scripts\start-desktop.bat fast      &:: Launch cached release .exe immediately
+scripts\start-desktop.bat web       &:: Loopback HTTP bridge at http://127.0.0.1:1421/
+scripts\start-desktop.bat dev       &:: Vite hot-reload dev server + Tauri dev window
+```
+
+**Package native installers (`.msi` on Windows, `.deb` / `.AppImage` on Linux, `.dmg` on macOS):**
+
+```bat
+:: Windows -> vasn-desktop\src-tauri\target\release\bundle\msi\*.msi
+scripts\package-desktop.bat
+scripts\package-desktop.bat msi,nsis
+```
+
+```bash
+# Linux / macOS -> vasn-desktop/src-tauri/target/release/bundle/
+./scripts/package-desktop.sh              # deb on Linux, dmg on macOS
+./scripts/package-desktop.sh deb,appimage # custom Tauri v2 bundle targets
+```
+
+<details>
+<summary>Manual step-by-step build &amp; launch commands</summary>
 
 ```bash
 cd vasn-desktop
@@ -112,8 +145,6 @@ npm install
 npm test        # Vitest suite (including 64 KiB / 524,288-bit O(1) Bit-LUT benchmark)
 npm run build   # TypeScript check + production bundle -> vasn-desktop/dist/
 ```
-
-Then launch using either mode:
 
 - **Option A — Native Tauri v2 Desktop App (Standalone Embedded Frontend)**
   ```bash
@@ -128,6 +159,8 @@ Then launch using either mode:
   # Pass --allow-local-fs if you also want to load local .asn paths or export .rs files over HTTP
   ```
   Open `http://127.0.0.1:1421/` in your browser.
+
+</details>
 
 ---
 

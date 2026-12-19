@@ -24,7 +24,10 @@
     }
   },
   "bundle": {
-    "active": false,
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "ASN.1 Bit-Level Inspector & Hybrid SIMD Compiler Workbench",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
