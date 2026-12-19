@@ -2,8 +2,8 @@
   "schema_version": 1,
   "metadata": {
     "schema_version": 1,
-    "timestamp_utc": "2026-12-18T19:01:10Z",
-    "git_commit": "4f145bd",
+    "timestamp_utc": "2026-12-19T20:36:50Z",
+    "git_commit": "2de9fbd",
     "git_dirty": true,
     "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "cargo_version": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
@@ -22,7 +22,7 @@
       "aarch64_sve": "ok",
       "x86_64_avx512": "ok"
     },
-    "wall_seconds": 275.99
+    "wall_seconds": 261.42
   },
   "benchmarks": {
     "swar": {
@@ -30,67 +30,63 @@
       "rounds": 11,
       "noisy_iqr_threshold_pct": 5.0,
       "benchmarks": {
-        "s1ap_35b_t0": {
-          "label": "S1AP 35B (Tier 0)",
+        "s1ap_35b_table": {
+          "label": "S1AP 35B (Table)",
           "category": "s1ap",
           "wire_bytes": 35.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 512.2343,
-            "min_ns": 502.7121,
-            "max_ns": 820.0427,
-            "p5_ns": 503.477,
-            "p95_ns": 693.2237,
-            "iqr_pct": 5.728,
-            "mpps": 1.9522,
-            "gbps": 0.5466,
-            "noisy": true
-          },
-          "enc": {
-            "median_ns": 345.8661,
-            "min_ns": 344.4974,
-            "max_ns": 368.1074,
-            "p5_ns": 344.5013,
-            "p95_ns": 361.3506,
-            "iqr_pct": 1.2283,
-            "mpps": 2.8913,
-            "gbps": 0.8096,
+            "median_ns": 521.4152,
+            "min_ns": 503.6819,
+            "max_ns": 618.6989,
+            "p5_ns": 507.0271,
+            "p95_ns": 583.1172,
+            "iqr_pct": 2.9552,
+            "mpps": 1.9179,
+            "gbps": 0.537,
             "noisy": false
           },
-          "retried": true,
-          "retry_improved": true
+          "enc": {
+            "median_ns": 350.4487,
+            "min_ns": 342.0325,
+            "max_ns": 364.5426,
+            "p5_ns": 343.704,
+            "p95_ns": 362.2148,
+            "iqr_pct": 2.4733,
+            "mpps": 2.8535,
+            "gbps": 0.799,
+            "noisy": false
+          }
         },
-        "s1ap_35b_t1": {
-          "label": "S1AP 35B (Tier 1)",
+        "s1ap_35b_simd": {
+          "label": "S1AP 35B (SIMD-First)",
           "category": "s1ap",
           "wire_bytes": 35.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 244.9332,
-            "min_ns": 237.769,
-            "max_ns": 269.7383,
-            "p5_ns": 239.3129,
-            "p95_ns": 266.4914,
-            "iqr_pct": 5.4223,
-            "mpps": 4.0827,
-            "gbps": 1.1432,
-            "noisy": true
-          },
-          "enc": {
-            "median_ns": 124.9786,
-            "min_ns": 122.0892,
-            "max_ns": 137.9554,
-            "p5_ns": 122.3932,
-            "p95_ns": 134.2327,
-            "iqr_pct": 3.3405,
-            "mpps": 8.0014,
-            "gbps": 2.2404,
+            "median_ns": 512.4924,
+            "min_ns": 504.2111,
+            "max_ns": 535.4497,
+            "p5_ns": 504.5164,
+            "p95_ns": 528.9722,
+            "iqr_pct": 0.6533,
+            "mpps": 1.9512,
+            "gbps": 0.5463,
             "noisy": false
           },
-          "retried": true,
-          "retry_improved": false
+          "enc": {
+            "median_ns": 351.7294,
+            "min_ns": 343.7885,
+            "max_ns": 369.0621,
+            "p5_ns": 343.9413,
+            "p95_ns": 366.1961,
+            "iqr_pct": 3.6684,
+            "mpps": 2.8431,
+            "gbps": 0.7961,
+            "noisy": false
+          }
         },
         "s1ap_35b_hybrid": {
           "label": "S1AP 35B (Hybrid hot)",
@@ -99,112 +95,112 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 229.1024,
-            "min_ns": 221.7394,
-            "max_ns": 233.5513,
-            "p5_ns": 222.7481,
-            "p95_ns": 232.6607,
-            "iqr_pct": 2.4778,
-            "mpps": 4.3649,
-            "gbps": 1.2222,
+            "median_ns": 228.3959,
+            "min_ns": 223.8276,
+            "max_ns": 245.0983,
+            "p5_ns": 224.6537,
+            "p95_ns": 240.3349,
+            "iqr_pct": 2.7733,
+            "mpps": 4.3784,
+            "gbps": 1.2259,
             "noisy": false
           },
           "enc": {
-            "median_ns": 93.3961,
-            "min_ns": 89.9101,
-            "max_ns": 101.8595,
-            "p5_ns": 90.3873,
-            "p95_ns": 100.7654,
-            "iqr_pct": 4.1355,
-            "mpps": 10.7071,
-            "gbps": 2.998,
+            "median_ns": 104.189,
+            "min_ns": 101.2231,
+            "max_ns": 115.8942,
+            "p5_ns": 101.491,
+            "p95_ns": 113.0572,
+            "iqr_pct": 3.1183,
+            "mpps": 9.5979,
+            "gbps": 2.6874,
             "noisy": false
           }
         },
-        "s1ap_35b_t2": {
-          "label": "S1AP 35B (Tier 2)",
+        "s1ap_35b_unrolled": {
+          "label": "S1AP 35B (Unrolled)",
           "category": "s1ap",
           "wire_bytes": 35.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 236.3391,
-            "min_ns": 229.4254,
-            "max_ns": 337.957,
-            "p5_ns": 229.8512,
-            "p95_ns": 302.8737,
-            "iqr_pct": 4.7945,
-            "mpps": 4.2312,
-            "gbps": 1.1847,
+            "median_ns": 231.5498,
+            "min_ns": 225.8855,
+            "max_ns": 234.4068,
+            "p5_ns": 226.0554,
+            "p95_ns": 234.3753,
+            "iqr_pct": 2.1405,
+            "mpps": 4.3187,
+            "gbps": 1.2092,
             "noisy": false
           },
           "enc": {
-            "median_ns": 84.4211,
-            "min_ns": 82.0816,
-            "max_ns": 184.3026,
-            "p5_ns": 82.4103,
-            "p95_ns": 141.6061,
-            "iqr_pct": 1.9657,
-            "mpps": 11.8454,
-            "gbps": 3.3167,
+            "median_ns": 103.4214,
+            "min_ns": 101.8819,
+            "max_ns": 109.154,
+            "p5_ns": 101.999,
+            "p95_ns": 107.4702,
+            "iqr_pct": 1.4972,
+            "mpps": 9.6692,
+            "gbps": 2.7074,
             "noisy": false
           }
         },
-        "s1ap_55b_t0": {
-          "label": "S1AP 55B (Tier 0)",
+        "s1ap_55b_table": {
+          "label": "S1AP 55B (Table)",
           "category": "s1ap",
           "wire_bytes": 55.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 605.5125,
-            "min_ns": 595.5829,
-            "max_ns": 867.7862,
-            "p5_ns": 596.0779,
-            "p95_ns": 758.726,
-            "iqr_pct": 4.2031,
-            "mpps": 1.6515,
-            "gbps": 0.7267,
+            "median_ns": 624.104,
+            "min_ns": 612.6134,
+            "max_ns": 632.0366,
+            "p5_ns": 613.1852,
+            "p95_ns": 631.8317,
+            "iqr_pct": 2.085,
+            "mpps": 1.6023,
+            "gbps": 0.705,
             "noisy": false
           },
           "enc": {
-            "median_ns": 429.1531,
-            "min_ns": 427.5007,
-            "max_ns": 438.3029,
-            "p5_ns": 427.8301,
-            "p95_ns": 435.5447,
-            "iqr_pct": 0.37,
-            "mpps": 2.3302,
-            "gbps": 1.0253,
+            "median_ns": 432.4055,
+            "min_ns": 426.4142,
+            "max_ns": 450.0707,
+            "p5_ns": 426.454,
+            "p95_ns": 448.4203,
+            "iqr_pct": 1.9676,
+            "mpps": 2.3126,
+            "gbps": 1.0176,
             "noisy": false
           }
         },
-        "s1ap_55b_t1": {
-          "label": "S1AP 55B (Tier 1)",
+        "s1ap_55b_simd": {
+          "label": "S1AP 55B (SIMD-First)",
           "category": "s1ap",
           "wire_bytes": 55.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 322.1082,
-            "min_ns": 320.942,
-            "max_ns": 323.279,
-            "p5_ns": 321.137,
-            "p95_ns": 322.9443,
-            "iqr_pct": 0.2513,
-            "mpps": 3.1045,
-            "gbps": 1.366,
+            "median_ns": 611.5802,
+            "min_ns": 605.3249,
+            "max_ns": 630.7636,
+            "p5_ns": 605.5782,
+            "p95_ns": 626.2512,
+            "iqr_pct": 0.6689,
+            "mpps": 1.6351,
+            "gbps": 0.7194,
             "noisy": false
           },
           "enc": {
-            "median_ns": 204.7593,
-            "min_ns": 203.6189,
-            "max_ns": 210.9307,
-            "p5_ns": 203.6815,
-            "p95_ns": 208.4019,
-            "iqr_pct": 0.7758,
-            "mpps": 4.8838,
-            "gbps": 2.1489,
+            "median_ns": 431.021,
+            "min_ns": 423.127,
+            "max_ns": 442.3466,
+            "p5_ns": 423.519,
+            "p95_ns": 442.2132,
+            "iqr_pct": 2.9405,
+            "mpps": 2.3201,
+            "gbps": 1.0208,
             "noisy": false
           }
         },
@@ -215,112 +211,112 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 315.1187,
-            "min_ns": 312.3746,
-            "max_ns": 316.3782,
-            "p5_ns": 313.0614,
-            "p95_ns": 316.3562,
-            "iqr_pct": 0.5297,
-            "mpps": 3.1734,
-            "gbps": 1.3963,
+            "median_ns": 320.6122,
+            "min_ns": 317.1425,
+            "max_ns": 338.9333,
+            "p5_ns": 317.6717,
+            "p95_ns": 334.0937,
+            "iqr_pct": 1.9473,
+            "mpps": 3.119,
+            "gbps": 1.3724,
             "noisy": false
           },
           "enc": {
-            "median_ns": 170.1541,
-            "min_ns": 168.6436,
-            "max_ns": 171.7287,
-            "p5_ns": 168.724,
-            "p95_ns": 171.3869,
-            "iqr_pct": 0.5307,
-            "mpps": 5.877,
-            "gbps": 2.5859,
+            "median_ns": 176.3457,
+            "min_ns": 174.5424,
+            "max_ns": 184.5437,
+            "p5_ns": 174.6827,
+            "p95_ns": 181.5643,
+            "iqr_pct": 1.4038,
+            "mpps": 5.6707,
+            "gbps": 2.4951,
             "noisy": false
           }
         },
-        "s1ap_55b_t2": {
-          "label": "S1AP 55B (Tier 2)",
+        "s1ap_55b_unrolled": {
+          "label": "S1AP 55B (Unrolled)",
           "category": "s1ap",
           "wire_bytes": 55.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 319.2943,
-            "min_ns": 316.1674,
-            "max_ns": 345.0871,
-            "p5_ns": 317.1984,
-            "p95_ns": 337.3892,
-            "iqr_pct": 0.8922,
-            "mpps": 3.1319,
-            "gbps": 1.378,
+            "median_ns": 325.3727,
+            "min_ns": 315.6589,
+            "max_ns": 331.2945,
+            "p5_ns": 316.7907,
+            "p95_ns": 330.3815,
+            "iqr_pct": 1.1484,
+            "mpps": 3.0734,
+            "gbps": 1.3523,
             "noisy": false
           },
           "enc": {
-            "median_ns": 164.0056,
-            "min_ns": 162.2035,
-            "max_ns": 166.1974,
-            "p5_ns": 162.4423,
-            "p95_ns": 165.9118,
-            "iqr_pct": 0.5138,
-            "mpps": 6.0974,
-            "gbps": 2.6828,
+            "median_ns": 181.3246,
+            "min_ns": 177.5737,
+            "max_ns": 212.7948,
+            "p5_ns": 178.7093,
+            "p95_ns": 200.0713,
+            "iqr_pct": 2.7294,
+            "mpps": 5.515,
+            "gbps": 2.4266,
             "noisy": false
           }
         },
-        "s1ap_186b_t0": {
-          "label": "S1AP 186B (Tier 0)",
+        "s1ap_186b_table": {
+          "label": "S1AP 186B (Table)",
           "category": "s1ap",
           "wire_bytes": 186.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 1524.8251,
-            "min_ns": 1518.9188,
-            "max_ns": 1787.6394,
-            "p5_ns": 1521.0226,
-            "p95_ns": 1666.5431,
-            "iqr_pct": 0.3745,
-            "mpps": 0.6558,
-            "gbps": 0.9758,
+            "median_ns": 1608.1835,
+            "min_ns": 1557.6037,
+            "max_ns": 1824.6844,
+            "p5_ns": 1572.3791,
+            "p95_ns": 1724.5591,
+            "iqr_pct": 1.6586,
+            "mpps": 0.6218,
+            "gbps": 0.9253,
             "noisy": false
           },
           "enc": {
-            "median_ns": 1314.6597,
-            "min_ns": 1302.0289,
-            "max_ns": 1345.9134,
-            "p5_ns": 1302.5735,
-            "p95_ns": 1341.8383,
-            "iqr_pct": 1.6344,
-            "mpps": 0.7607,
-            "gbps": 1.1319,
+            "median_ns": 1312.0252,
+            "min_ns": 1304.6244,
+            "max_ns": 1514.9344,
+            "p5_ns": 1306.3243,
+            "p95_ns": 1427.0066,
+            "iqr_pct": 1.8553,
+            "mpps": 0.7622,
+            "gbps": 1.1341,
             "noisy": false
           }
         },
-        "s1ap_186b_t1": {
-          "label": "S1AP 186B (Tier 1)",
+        "s1ap_186b_simd": {
+          "label": "S1AP 186B (SIMD-First)",
           "category": "s1ap",
           "wire_bytes": 186.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 648.4691,
-            "min_ns": 640.0476,
-            "max_ns": 680.6734,
-            "p5_ns": 642.4912,
-            "p95_ns": 679.1884,
-            "iqr_pct": 0.9813,
-            "mpps": 1.5421,
-            "gbps": 2.2946,
+            "median_ns": 1567.0777,
+            "min_ns": 1550.3041,
+            "max_ns": 1613.5201,
+            "p5_ns": 1550.3793,
+            "p95_ns": 1608.8446,
+            "iqr_pct": 2.4933,
+            "mpps": 0.6381,
+            "gbps": 0.9495,
             "noisy": false
           },
           "enc": {
-            "median_ns": 419.3707,
-            "min_ns": 415.3965,
-            "max_ns": 434.101,
-            "p5_ns": 415.8251,
-            "p95_ns": 430.7003,
-            "iqr_pct": 1.4814,
-            "mpps": 2.3845,
-            "gbps": 3.5482,
+            "median_ns": 1332.15,
+            "min_ns": 1309.488,
+            "max_ns": 1368.5645,
+            "p5_ns": 1311.0477,
+            "p95_ns": 1360.7673,
+            "iqr_pct": 1.6122,
+            "mpps": 0.7507,
+            "gbps": 1.117,
             "noisy": false
           }
         },
@@ -331,114 +327,118 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 570.1473,
-            "min_ns": 559.8494,
-            "max_ns": 583.8097,
-            "p5_ns": 561.1307,
-            "p95_ns": 582.6061,
-            "iqr_pct": 2.3647,
-            "mpps": 1.7539,
-            "gbps": 2.6099,
+            "median_ns": 611.4149,
+            "min_ns": 602.824,
+            "max_ns": 672.6428,
+            "p5_ns": 604.6806,
+            "p95_ns": 653.1007,
+            "iqr_pct": 2.5494,
+            "mpps": 1.6356,
+            "gbps": 2.4337,
             "noisy": false
           },
           "enc": {
-            "median_ns": 371.7934,
-            "min_ns": 364.2356,
-            "max_ns": 422.4412,
-            "p5_ns": 365.3027,
-            "p95_ns": 406.3113,
-            "iqr_pct": 4.5629,
-            "mpps": 2.6897,
-            "gbps": 4.0022,
+            "median_ns": 348.0072,
+            "min_ns": 343.4215,
+            "max_ns": 381.4591,
+            "p5_ns": 343.6886,
+            "p95_ns": 379.709,
+            "iqr_pct": 2.6556,
+            "mpps": 2.8735,
+            "gbps": 4.2758,
             "noisy": false
           }
         },
-        "s1ap_186b_t2": {
-          "label": "S1AP 186B (Tier 2)",
+        "s1ap_186b_unrolled": {
+          "label": "S1AP 186B (Unrolled)",
           "category": "s1ap",
           "wire_bytes": 186.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 577.0096,
-            "min_ns": 569.0092,
-            "max_ns": 593.3728,
-            "p5_ns": 570.4618,
-            "p95_ns": 593.1473,
-            "iqr_pct": 1.6151,
-            "mpps": 1.7331,
-            "gbps": 2.5788,
+            "median_ns": 581.2488,
+            "min_ns": 569.4476,
+            "max_ns": 615.326,
+            "p5_ns": 571.3338,
+            "p95_ns": 608.0143,
+            "iqr_pct": 3.6515,
+            "mpps": 1.7204,
+            "gbps": 2.56,
             "noisy": false
           },
           "enc": {
-            "median_ns": 361.9593,
-            "min_ns": 359.6967,
-            "max_ns": 389.4049,
-            "p5_ns": 359.9079,
-            "p95_ns": 388.68,
-            "iqr_pct": 1.6851,
-            "mpps": 2.7627,
-            "gbps": 4.111,
+            "median_ns": 353.3104,
+            "min_ns": 345.7644,
+            "max_ns": 388.0274,
+            "p5_ns": 346.8307,
+            "p95_ns": 379.6787,
+            "iqr_pct": 2.8729,
+            "mpps": 2.8304,
+            "gbps": 4.2116,
             "noisy": false
           }
         },
-        "s1ap_mix_t0": {
-          "label": "S1AP Mix 35/55/186B (Tier 0)",
+        "s1ap_mix_table": {
+          "label": "S1AP Mix 35/55/186B (Table)",
           "category": "s1ap_mix",
           "wire_bytes": 92.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 888.9529,
-            "min_ns": 884.3824,
-            "max_ns": 893.8784,
-            "p5_ns": 885.5341,
-            "p95_ns": 892.5696,
-            "iqr_pct": 0.3874,
-            "mpps": 1.1249,
-            "gbps": 0.8279,
+            "median_ns": 938.8623,
+            "min_ns": 935.1571,
+            "max_ns": 956.99,
+            "p5_ns": 935.381,
+            "p95_ns": 952.3315,
+            "iqr_pct": 0.9437,
+            "mpps": 1.0651,
+            "gbps": 0.7839,
             "noisy": false
           },
           "enc": {
-            "median_ns": 713.4146,
-            "min_ns": 711.6864,
-            "max_ns": 741.0966,
-            "p5_ns": 711.7144,
-            "p95_ns": 728.355,
-            "iqr_pct": 0.3074,
-            "mpps": 1.4017,
-            "gbps": 1.0317,
+            "median_ns": 711.2573,
+            "min_ns": 707.7795,
+            "max_ns": 727.0927,
+            "p5_ns": 707.8467,
+            "p95_ns": 726.5876,
+            "iqr_pct": 1.55,
+            "mpps": 1.406,
+            "gbps": 1.0348,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         },
-        "s1ap_mix_t1": {
-          "label": "S1AP Mix 35/55/186B (Tier 1)",
+        "s1ap_mix_simd": {
+          "label": "S1AP Mix 35/55/186B (SIMD-First)",
           "category": "s1ap_mix",
           "wire_bytes": 92.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 406.9741,
-            "min_ns": 405.8464,
-            "max_ns": 457.2708,
-            "p5_ns": 406.0308,
-            "p95_ns": 434.7553,
-            "iqr_pct": 0.7088,
-            "mpps": 2.4572,
-            "gbps": 1.8085,
+            "median_ns": 940.038,
+            "min_ns": 930.5774,
+            "max_ns": 959.5065,
+            "p5_ns": 931.083,
+            "p95_ns": 957.8866,
+            "iqr_pct": 1.8991,
+            "mpps": 1.0638,
+            "gbps": 0.7829,
             "noisy": false
           },
           "enc": {
-            "median_ns": 256.0991,
-            "min_ns": 254.7673,
-            "max_ns": 257.6959,
-            "p5_ns": 254.9058,
-            "p95_ns": 257.2003,
-            "iqr_pct": 0.4211,
-            "mpps": 3.9047,
-            "gbps": 2.8739,
+            "median_ns": 721.0999,
+            "min_ns": 709.9308,
+            "max_ns": 759.984,
+            "p5_ns": 710.7998,
+            "p95_ns": 751.1504,
+            "iqr_pct": 1.591,
+            "mpps": 1.3868,
+            "gbps": 1.0207,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         },
         "s1ap_mix_hybrid": {
           "label": "S1AP Mix 35/55/186B (Hybrid)",
@@ -447,501 +447,760 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 364.3585,
-            "min_ns": 363.436,
-            "max_ns": 367.5579,
-            "p5_ns": 363.4888,
-            "p95_ns": 367.0204,
-            "iqr_pct": 0.3666,
-            "mpps": 2.7445,
-            "gbps": 2.02,
+            "median_ns": 383.1434,
+            "min_ns": 372.9422,
+            "max_ns": 395.5474,
+            "p5_ns": 373.5286,
+            "p95_ns": 392.3856,
+            "iqr_pct": 1.1871,
+            "mpps": 2.61,
+            "gbps": 1.921,
             "noisy": false
           },
           "enc": {
-            "median_ns": 217.8319,
-            "min_ns": 214.7527,
-            "max_ns": 220.8608,
-            "p5_ns": 215.062,
-            "p95_ns": 220.0198,
-            "iqr_pct": 0.8766,
-            "mpps": 4.5907,
-            "gbps": 3.3788,
+            "median_ns": 224.9041,
+            "min_ns": 219.8882,
+            "max_ns": 230.1585,
+            "p5_ns": 219.9325,
+            "p95_ns": 229.6065,
+            "iqr_pct": 2.4236,
+            "mpps": 4.4463,
+            "gbps": 3.2725,
             "noisy": false
           }
         },
-        "s1ap_mix_t2": {
-          "label": "S1AP Mix 35/55/186B (Tier 2)",
+        "s1ap_mix_unrolled": {
+          "label": "S1AP Mix 35/55/186B (Unrolled)",
           "category": "s1ap_mix",
           "wire_bytes": 92.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 370.7275,
-            "min_ns": 368.8822,
-            "max_ns": 373.2022,
-            "p5_ns": 369.2924,
-            "p95_ns": 372.8401,
-            "iqr_pct": 0.2472,
-            "mpps": 2.6974,
-            "gbps": 1.9853,
+            "median_ns": 376.413,
+            "min_ns": 374.3959,
+            "max_ns": 382.4304,
+            "p5_ns": 374.435,
+            "p95_ns": 381.9588,
+            "iqr_pct": 1.1751,
+            "mpps": 2.6567,
+            "gbps": 1.9553,
             "noisy": false
           },
           "enc": {
-            "median_ns": 213.3496,
-            "min_ns": 211.6089,
-            "max_ns": 214.6512,
-            "p5_ns": 211.8384,
-            "p95_ns": 214.5818,
-            "iqr_pct": 0.7214,
-            "mpps": 4.6871,
-            "gbps": 3.4497,
+            "median_ns": 221.5217,
+            "min_ns": 218.9708,
+            "max_ns": 236.2547,
+            "p5_ns": 219.0813,
+            "p95_ns": 235.2983,
+            "iqr_pct": 1.9787,
+            "mpps": 4.5142,
+            "gbps": 3.3225,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         },
-        "lte_ulccch_6b_t0": {
-          "label": "LTE RRC UL-CCCH 6B (Tier 0)",
+        "lte_ulccch_6b_table": {
+          "label": "LTE RRC UL-CCCH 6B (Table)",
           "category": "lte_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 269.0969,
-            "min_ns": 265.2584,
-            "max_ns": 274.0279,
-            "p5_ns": 266.2519,
-            "p95_ns": 271.9673,
-            "iqr_pct": 0.2125,
-            "mpps": 3.7161,
-            "gbps": 0.1784,
+            "median_ns": 269.1473,
+            "min_ns": 266.4085,
+            "max_ns": 298.8671,
+            "p5_ns": 266.7113,
+            "p95_ns": 289.4145,
+            "iqr_pct": 2.3833,
+            "mpps": 3.7154,
+            "gbps": 0.1783,
             "noisy": false
           },
           "enc": {
-            "median_ns": 233.8128,
-            "min_ns": 232.5254,
-            "max_ns": 241.0221,
-            "p5_ns": 232.9123,
-            "p95_ns": 239.3169,
-            "iqr_pct": 0.5651,
-            "mpps": 4.2769,
-            "gbps": 0.2053,
+            "median_ns": 234.9924,
+            "min_ns": 231.92,
+            "max_ns": 275.2734,
+            "p5_ns": 232.1985,
+            "p95_ns": 256.7083,
+            "iqr_pct": 1.4868,
+            "mpps": 4.2555,
+            "gbps": 0.2043,
             "noisy": false
           }
         },
-        "lte_ulccch_6b_t1": {
-          "label": "LTE RRC UL-CCCH 6B (Tier 1)",
+        "lte_ulccch_6b_simd": {
+          "label": "LTE RRC UL-CCCH 6B (SIMD-First)",
           "category": "lte_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 43.5707,
-            "min_ns": 38.7432,
-            "max_ns": 49.1308,
-            "p5_ns": 38.8095,
-            "p95_ns": 47.619,
-            "iqr_pct": 12.7967,
-            "mpps": 22.9512,
-            "gbps": 1.1017,
-            "noisy": true
-          },
-          "enc": {
-            "median_ns": 15.6346,
-            "min_ns": 15.2652,
-            "max_ns": 18.116,
-            "p5_ns": 15.2918,
-            "p95_ns": 17.3388,
-            "iqr_pct": 2.6576,
-            "mpps": 63.9608,
-            "gbps": 3.0701,
+            "median_ns": 123.3253,
+            "min_ns": 122.4416,
+            "max_ns": 125.5747,
+            "p5_ns": 122.5556,
+            "p95_ns": 124.8733,
+            "iqr_pct": 0.8753,
+            "mpps": 8.1086,
+            "gbps": 0.3892,
             "noisy": false
           },
-          "retried": true,
-          "retry_improved": true
+          "enc": {
+            "median_ns": 79.5207,
+            "min_ns": 78.6684,
+            "max_ns": 85.2342,
+            "p5_ns": 78.9497,
+            "p95_ns": 82.6411,
+            "iqr_pct": 0.2801,
+            "mpps": 12.5753,
+            "gbps": 0.6036,
+            "noisy": false
+          }
         },
-        "lte_ulccch_6b_t2": {
-          "label": "LTE RRC UL-CCCH 6B (Tier 2)",
+        "lte_ulccch_6b_unrolled": {
+          "label": "LTE RRC UL-CCCH 6B (Unrolled)",
           "category": "lte_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 26.3005,
-            "min_ns": 25.7861,
-            "max_ns": 27.3679,
-            "p5_ns": 25.9274,
-            "p95_ns": 27.2566,
-            "iqr_pct": 3.1798,
-            "mpps": 38.0221,
-            "gbps": 1.8251,
+            "median_ns": 26.4216,
+            "min_ns": 26.2772,
+            "max_ns": 26.6484,
+            "p5_ns": 26.2923,
+            "p95_ns": 26.6012,
+            "iqr_pct": 0.6612,
+            "mpps": 37.8478,
+            "gbps": 1.8167,
             "noisy": false
           },
           "enc": {
-            "median_ns": 5.4425,
-            "min_ns": 5.29,
-            "max_ns": 5.8667,
-            "p5_ns": 5.3325,
-            "p95_ns": 5.8079,
-            "iqr_pct": 1.9361,
-            "mpps": 183.7383,
-            "gbps": 8.8194,
+            "median_ns": 6.1495,
+            "min_ns": 6.111,
+            "max_ns": 6.286,
+            "p5_ns": 6.1161,
+            "p95_ns": 6.2656,
+            "iqr_pct": 1.1109,
+            "mpps": 162.6156,
+            "gbps": 7.8056,
             "noisy": false
           }
         },
-        "nr_ulccch_6b_t0": {
-          "label": "NR RRC UL-CCCH 6B (Tier 0)",
+        "nr_ulccch_6b_table": {
+          "label": "NR RRC UL-CCCH 6B (Table)",
           "category": "nr_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 161.3586,
-            "min_ns": 159.9816,
-            "max_ns": 166.0754,
-            "p5_ns": 160.01,
-            "p95_ns": 164.2285,
-            "iqr_pct": 0.936,
-            "mpps": 6.1974,
-            "gbps": 0.2975,
+            "median_ns": 160.8877,
+            "min_ns": 159.6363,
+            "max_ns": 169.9051,
+            "p5_ns": 159.8672,
+            "p95_ns": 167.2348,
+            "iqr_pct": 0.7789,
+            "mpps": 6.2155,
+            "gbps": 0.2983,
             "noisy": false
           },
           "enc": {
-            "median_ns": 166.7404,
-            "min_ns": 164.5503,
-            "max_ns": 180.7719,
-            "p5_ns": 164.6589,
-            "p95_ns": 177.2513,
-            "iqr_pct": 3.0467,
-            "mpps": 5.9973,
-            "gbps": 0.2879,
+            "median_ns": 171.7646,
+            "min_ns": 166.8303,
+            "max_ns": 194.9192,
+            "p5_ns": 167.0513,
+            "p95_ns": 186.6562,
+            "iqr_pct": 3.9172,
+            "mpps": 5.8219,
+            "gbps": 0.2795,
             "noisy": false
           }
         },
-        "nr_ulccch_6b_t1": {
-          "label": "NR RRC UL-CCCH 6B (Tier 1)",
+        "nr_ulccch_6b_simd": {
+          "label": "NR RRC UL-CCCH 6B (SIMD-First)",
           "category": "nr_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 29.8619,
-            "min_ns": 29.5664,
-            "max_ns": 30.264,
-            "p5_ns": 29.6587,
-            "p95_ns": 30.2608,
-            "iqr_pct": 0.2206,
-            "mpps": 33.4875,
-            "gbps": 1.6074,
+            "median_ns": 94.674,
+            "min_ns": 93.3742,
+            "max_ns": 95.8401,
+            "p5_ns": 93.6698,
+            "p95_ns": 95.6692,
+            "iqr_pct": 0.8361,
+            "mpps": 10.5626,
+            "gbps": 0.507,
             "noisy": false
           },
           "enc": {
-            "median_ns": 6.4326,
-            "min_ns": 6.1138,
-            "max_ns": 6.9356,
-            "p5_ns": 6.1691,
-            "p95_ns": 6.8117,
-            "iqr_pct": 3.3623,
-            "mpps": 155.4572,
-            "gbps": 7.4619,
+            "median_ns": 78.8255,
+            "min_ns": 77.4451,
+            "max_ns": 82.2675,
+            "p5_ns": 77.5799,
+            "p95_ns": 82.2583,
+            "iqr_pct": 0.9116,
+            "mpps": 12.6863,
+            "gbps": 0.6089,
             "noisy": false
           }
         },
-        "nr_ulccch_6b_t2": {
-          "label": "NR RRC UL-CCCH 6B (Tier 2)",
+        "nr_ulccch_6b_unrolled": {
+          "label": "NR RRC UL-CCCH 6B (Unrolled)",
           "category": "nr_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 15.3089,
-            "min_ns": 14.4725,
-            "max_ns": 16.4189,
-            "p5_ns": 14.4753,
-            "p95_ns": 16.2511,
-            "iqr_pct": 5.227,
-            "mpps": 65.3215,
-            "gbps": 3.1354,
+            "median_ns": 14.8194,
+            "min_ns": 14.3934,
+            "max_ns": 15.7704,
+            "p5_ns": 14.4123,
+            "p95_ns": 15.7647,
+            "iqr_pct": 3.8091,
+            "mpps": 67.479,
+            "gbps": 3.239,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 6.2413,
+            "min_ns": 5.9761,
+            "max_ns": 7.0711,
+            "p5_ns": 5.9962,
+            "p95_ns": 6.8069,
+            "iqr_pct": 2.7764,
+            "mpps": 160.224,
+            "gbps": 7.6908,
+            "noisy": false
+          }
+        },
+        "mini_batch_32x10b_table": {
+          "label": "MiniBatch 32x10b 41B (Table)",
+          "category": "mini_rrc",
+          "wire_bytes": 41.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 142.6185,
+            "min_ns": 139.1279,
+            "max_ns": 150.6913,
+            "p5_ns": 139.2436,
+            "p95_ns": 147.4065,
+            "iqr_pct": 1.9097,
+            "mpps": 7.0117,
+            "gbps": 2.2998,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 130.5538,
+            "min_ns": 128.9415,
+            "max_ns": 139.8698,
+            "p5_ns": 128.9468,
+            "p95_ns": 137.2573,
+            "iqr_pct": 2.9502,
+            "mpps": 7.6597,
+            "gbps": 2.5124,
+            "noisy": false
+          }
+        },
+        "mini_batch_32x10b_simd": {
+          "label": "MiniBatch 32x10b 41B (SIMD-First)",
+          "category": "mini_rrc",
+          "wire_bytes": 41.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 136.0945,
+            "min_ns": 134.3036,
+            "max_ns": 143.0849,
+            "p5_ns": 134.3953,
+            "p95_ns": 141.4874,
+            "iqr_pct": 2.5591,
+            "mpps": 7.3478,
+            "gbps": 2.4101,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 124.8462,
+            "min_ns": 123.3407,
+            "max_ns": 130.7004,
+            "p5_ns": 123.488,
+            "p95_ns": 130.2478,
+            "iqr_pct": 2.6379,
+            "mpps": 8.0099,
+            "gbps": 2.6272,
+            "noisy": false
+          }
+        },
+        "mini_batch_32x10b_unrolled": {
+          "label": "MiniBatch 32x10b 41B (Unrolled)",
+          "category": "mini_rrc",
+          "wire_bytes": 41.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 137.0684,
+            "min_ns": 134.1142,
+            "max_ns": 144.2239,
+            "p5_ns": 134.3341,
+            "p95_ns": 142.5375,
+            "iqr_pct": 3.8815,
+            "mpps": 7.2956,
+            "gbps": 2.393,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 127.0617,
+            "min_ns": 125.9465,
+            "max_ns": 145.6512,
+            "p5_ns": 126.1734,
+            "p95_ns": 141.5489,
+            "iqr_pct": 4.4341,
+            "mpps": 7.8702,
+            "gbps": 2.5814,
+            "noisy": false
+          }
+        },
+        "mini_fast_ctrl_2b_table": {
+          "label": "MiniFastCtrlBlock 2B (Table)",
+          "category": "mini_rrc",
+          "wire_bytes": 2.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 110.4289,
+            "min_ns": 108.8492,
+            "max_ns": 119.9278,
+            "p5_ns": 108.9919,
+            "p95_ns": 119.5204,
+            "iqr_pct": 6.8622,
+            "mpps": 9.0556,
+            "gbps": 0.1449,
             "noisy": true
           },
           "enc": {
-            "median_ns": 6.2663,
-            "min_ns": 6.1928,
-            "max_ns": 6.376,
-            "p5_ns": 6.2064,
-            "p95_ns": 6.351,
-            "iqr_pct": 0.3636,
-            "mpps": 159.5827,
-            "gbps": 7.66,
+            "median_ns": 113.377,
+            "min_ns": 111.7447,
+            "max_ns": 121.1358,
+            "p5_ns": 111.771,
+            "p95_ns": 119.3093,
+            "iqr_pct": 3.7337,
+            "mpps": 8.8201,
+            "gbps": 0.1411,
             "noisy": false
           },
           "retried": true,
-          "retry_improved": true
+          "retry_improved": false
         },
-        "mini_batch_32x10b_t0": {
-          "label": "MiniBatch 32x10b 41B (Tier 0)",
-          "category": "mini_rrc",
-          "wire_bytes": 41.0,
-          "dec_op": "decode",
-          "enc_op": "encode",
-          "dec": {
-            "median_ns": 136.1876,
-            "min_ns": 130.7868,
-            "max_ns": 142.7253,
-            "p5_ns": 130.8129,
-            "p95_ns": 142.2063,
-            "iqr_pct": 3.936,
-            "mpps": 7.3428,
-            "gbps": 2.4084,
-            "noisy": false
-          },
-          "enc": {
-            "median_ns": 129.8837,
-            "min_ns": 127.332,
-            "max_ns": 140.5493,
-            "p5_ns": 127.4161,
-            "p95_ns": 138.8978,
-            "iqr_pct": 5.604,
-            "mpps": 7.6992,
-            "gbps": 2.5253,
-            "noisy": true
-          },
-          "retried": true,
-          "retry_improved": true
-        },
-        "mini_batch_32x10b_t1": {
-          "label": "MiniBatch 32x10b 41B (Tier 1)",
-          "category": "mini_rrc",
-          "wire_bytes": 41.0,
-          "dec_op": "decode",
-          "enc_op": "encode",
-          "dec": {
-            "median_ns": 130.9129,
-            "min_ns": 128.3063,
-            "max_ns": 136.7074,
-            "p5_ns": 129.038,
-            "p95_ns": 136.6328,
-            "iqr_pct": 3.5753,
-            "mpps": 7.6387,
-            "gbps": 2.5055,
-            "noisy": false
-          },
-          "enc": {
-            "median_ns": 129.323,
-            "min_ns": 124.3787,
-            "max_ns": 142.7625,
-            "p5_ns": 124.858,
-            "p95_ns": 139.2047,
-            "iqr_pct": 2.997,
-            "mpps": 7.7326,
-            "gbps": 2.5363,
-            "noisy": false
-          }
-        },
-        "mini_batch_32x10b_t2": {
-          "label": "MiniBatch 32x10b 41B (Tier 2)",
-          "category": "mini_rrc",
-          "wire_bytes": 41.0,
-          "dec_op": "decode",
-          "enc_op": "encode",
-          "dec": {
-            "median_ns": 132.5293,
-            "min_ns": 130.2222,
-            "max_ns": 135.2163,
-            "p5_ns": 130.8322,
-            "p95_ns": 135.0606,
-            "iqr_pct": 1.195,
-            "mpps": 7.5455,
-            "gbps": 2.4749,
-            "noisy": false
-          },
-          "enc": {
-            "median_ns": 126.4882,
-            "min_ns": 124.9317,
-            "max_ns": 131.0599,
-            "p5_ns": 125.4212,
-            "p95_ns": 130.5916,
-            "iqr_pct": 2.5466,
-            "mpps": 7.9059,
-            "gbps": 2.5931,
-            "noisy": false
-          }
-        },
-        "mini_fast_ctrl_2b_t0": {
-          "label": "MiniFastCtrlBlock 2B (Tier 0)",
+        "mini_fast_ctrl_2b_simd": {
+          "label": "MiniFastCtrlBlock 2B (SIMD-First)",
           "category": "mini_rrc",
           "wire_bytes": 2.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 119.3237,
-            "min_ns": 117.7323,
-            "max_ns": 124.1575,
-            "p5_ns": 118.067,
-            "p95_ns": 123.279,
-            "iqr_pct": 1.881,
-            "mpps": 8.3806,
-            "gbps": 0.1341,
+            "median_ns": 5.8628,
+            "min_ns": 5.7256,
+            "max_ns": 6.1942,
+            "p5_ns": 5.7333,
+            "p95_ns": 6.1056,
+            "iqr_pct": 2.6737,
+            "mpps": 170.5677,
+            "gbps": 2.7291,
             "noisy": false
           },
           "enc": {
-            "median_ns": 121.9439,
-            "min_ns": 118.7801,
-            "max_ns": 130.7335,
-            "p5_ns": 119.2553,
-            "p95_ns": 129.5712,
-            "iqr_pct": 0.9839,
-            "mpps": 8.2005,
-            "gbps": 0.1312,
+            "median_ns": 4.7002,
+            "min_ns": 4.5144,
+            "max_ns": 4.7946,
+            "p5_ns": 4.5336,
+            "p95_ns": 4.7857,
+            "iqr_pct": 3.0075,
+            "mpps": 212.7577,
+            "gbps": 3.4041,
             "noisy": false
           },
           "retried": true,
           "retry_improved": true
         },
-        "mini_fast_ctrl_2b_t1": {
-          "label": "MiniFastCtrlBlock 2B (Tier 1)",
+        "mini_fast_ctrl_2b_unrolled": {
+          "label": "MiniFastCtrlBlock 2B (Unrolled)",
           "category": "mini_rrc",
           "wire_bytes": 2.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8.5689,
-            "min_ns": 8.375,
-            "max_ns": 9.0659,
-            "p5_ns": 8.3815,
-            "p95_ns": 8.8611,
-            "iqr_pct": 1.7677,
-            "mpps": 116.7007,
-            "gbps": 1.8672,
+            "median_ns": 6.6149,
+            "min_ns": 6.454,
+            "max_ns": 6.8647,
+            "p5_ns": 6.4878,
+            "p95_ns": 6.7678,
+            "iqr_pct": 1.5182,
+            "mpps": 151.1739,
+            "gbps": 2.4188,
             "noisy": false
           },
           "enc": {
-            "median_ns": 3.0982,
-            "min_ns": 2.9869,
-            "max_ns": 3.2228,
-            "p5_ns": 3.0109,
-            "p95_ns": 3.1771,
-            "iqr_pct": 2.6309,
-            "mpps": 322.7678,
-            "gbps": 5.1643,
+            "median_ns": 4.7564,
+            "min_ns": 4.6339,
+            "max_ns": 7.2541,
+            "p5_ns": 4.6388,
+            "p95_ns": 7.0715,
+            "iqr_pct": 4.1146,
+            "mpps": 210.2427,
+            "gbps": 3.3639,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         },
-        "mini_fast_ctrl_2b_t2": {
-          "label": "MiniFastCtrlBlock 2B (Tier 2)",
+        "mini_xlayer_hdr_4b_table": {
+          "label": "MiniXLayerHdr 28b 4B (Table)",
           "category": "mini_rrc",
-          "wire_bytes": 2.0,
+          "wire_bytes": 4.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 5.8858,
-            "min_ns": 5.7398,
-            "max_ns": 6.9223,
-            "p5_ns": 5.752,
-            "p95_ns": 6.658,
-            "iqr_pct": 4.3277,
-            "mpps": 169.9007,
-            "gbps": 2.7184,
+            "median_ns": 234.7536,
+            "min_ns": 232.6206,
+            "max_ns": 236.4715,
+            "p5_ns": 233.188,
+            "p95_ns": 236.3109,
+            "iqr_pct": 0.6005,
+            "mpps": 4.2598,
+            "gbps": 0.1363,
             "noisy": false
           },
           "enc": {
-            "median_ns": 3.0973,
-            "min_ns": 3.044,
-            "max_ns": 3.4714,
-            "p5_ns": 3.0443,
-            "p95_ns": 3.3484,
-            "iqr_pct": 2.6273,
-            "mpps": 322.8585,
-            "gbps": 5.1657,
+            "median_ns": 237.1317,
+            "min_ns": 235.7025,
+            "max_ns": 304.2697,
+            "p5_ns": 236.0522,
+            "p95_ns": 284.2169,
+            "iqr_pct": 0.7182,
+            "mpps": 4.2171,
+            "gbps": 0.1349,
             "noisy": false
           },
           "retried": true,
           "retry_improved": true
         },
-        "rrc_mix_t0": {
-          "label": "RRC Mix LTE/NR/Mini (Tier 0)",
-          "category": "rrc_mix",
-          "wire_bytes": 13.75,
+        "mini_xlayer_hdr_4b_simd": {
+          "label": "MiniXLayerHdr 28b 4B (SIMD-First)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 182.1653,
-            "min_ns": 177.1429,
-            "max_ns": 189.7706,
-            "p5_ns": 177.6678,
-            "p95_ns": 188.6578,
-            "iqr_pct": 3.4942,
-            "mpps": 5.4895,
-            "gbps": 0.6038,
+            "median_ns": 13.1374,
+            "min_ns": 13.0178,
+            "max_ns": 13.4216,
+            "p5_ns": 13.0329,
+            "p95_ns": 13.3035,
+            "iqr_pct": 0.7444,
+            "mpps": 76.1187,
+            "gbps": 2.4358,
             "noisy": false
           },
           "enc": {
-            "median_ns": 180.0163,
-            "min_ns": 177.723,
-            "max_ns": 188.6975,
-            "p5_ns": 178.0294,
-            "p95_ns": 187.548,
-            "iqr_pct": 0.4014,
-            "mpps": 5.5551,
-            "gbps": 0.6111,
+            "median_ns": 6.2535,
+            "min_ns": 6.1091,
+            "max_ns": 6.4246,
+            "p5_ns": 6.1351,
+            "p95_ns": 6.3742,
+            "iqr_pct": 1.2928,
+            "mpps": 159.9102,
+            "gbps": 5.1171,
             "noisy": false
           }
         },
-        "rrc_mix_t1": {
-          "label": "RRC Mix LTE/NR/Mini (Tier 1)",
-          "category": "rrc_mix",
-          "wire_bytes": 13.75,
+        "mini_xlayer_hdr_4b_unrolled": {
+          "label": "MiniXLayerHdr 28b 4B (Unrolled)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 52.7589,
-            "min_ns": 52.4402,
-            "max_ns": 59.2675,
-            "p5_ns": 52.4915,
-            "p95_ns": 57.1369,
-            "iqr_pct": 2.2266,
-            "mpps": 18.9541,
-            "gbps": 2.085,
+            "median_ns": 13.1581,
+            "min_ns": 13.0029,
+            "max_ns": 13.5516,
+            "p5_ns": 13.0502,
+            "p95_ns": 13.5333,
+            "iqr_pct": 1.0569,
+            "mpps": 75.9987,
+            "gbps": 2.432,
             "noisy": false
           },
           "enc": {
-            "median_ns": 38.6048,
-            "min_ns": 37.9251,
-            "max_ns": 41.7507,
-            "p5_ns": 37.9876,
-            "p95_ns": 41.7049,
-            "iqr_pct": 4.0661,
-            "mpps": 25.9035,
-            "gbps": 2.8494,
+            "median_ns": 5.8201,
+            "min_ns": 5.7071,
+            "max_ns": 6.1593,
+            "p5_ns": 5.7109,
+            "p95_ns": 6.0587,
+            "iqr_pct": 1.1727,
+            "mpps": 171.8169,
+            "gbps": 5.4981,
             "noisy": false
-          },
-          "retried": true,
-          "retry_improved": true
+          }
         },
-        "rrc_mix_t2": {
-          "label": "RRC Mix LTE/NR/Mini (Tier 2)",
+        "mini_batch_struct_32x24b_table": {
+          "label": "MiniMeasCellList 32x24b 97B (Table)",
+          "category": "mini_rrc",
+          "wire_bytes": 97.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 3975.9713,
+            "min_ns": 3913.6173,
+            "max_ns": 4062.4672,
+            "p5_ns": 3913.9822,
+            "p95_ns": 4049.4275,
+            "iqr_pct": 2.3353,
+            "mpps": 0.2515,
+            "gbps": 0.1952,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 3794.0494,
+            "min_ns": 3680.3813,
+            "max_ns": 3939.7735,
+            "p5_ns": 3700.565,
+            "p95_ns": 3904.1689,
+            "iqr_pct": 2.2815,
+            "mpps": 0.2636,
+            "gbps": 0.2045,
+            "noisy": false
+          }
+        },
+        "mini_batch_struct_32x24b_simd": {
+          "label": "MiniMeasCellList 32x24b 97B (SIMD-First)",
+          "category": "mini_rrc",
+          "wire_bytes": 97.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 122.4121,
+            "min_ns": 119.4343,
+            "max_ns": 127.7374,
+            "p5_ns": 119.4505,
+            "p95_ns": 126.0241,
+            "iqr_pct": 3.3884,
+            "mpps": 8.1691,
+            "gbps": 6.3392,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 175.4886,
+            "min_ns": 173.1993,
+            "max_ns": 184.7425,
+            "p5_ns": 173.3431,
+            "p95_ns": 180.6889,
+            "iqr_pct": 0.679,
+            "mpps": 5.6984,
+            "gbps": 4.4219,
+            "noisy": false
+          }
+        },
+        "mini_batch_struct_32x24b_unrolled": {
+          "label": "MiniMeasCellList 32x24b 97B (Unrolled)",
+          "category": "mini_rrc",
+          "wire_bytes": 97.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 162.9743,
+            "min_ns": 159.5866,
+            "max_ns": 202.4079,
+            "p5_ns": 159.8153,
+            "p95_ns": 185.3699,
+            "iqr_pct": 3.6325,
+            "mpps": 6.1359,
+            "gbps": 4.7615,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 177.3623,
+            "min_ns": 175.8181,
+            "max_ns": 181.6017,
+            "p5_ns": 175.9237,
+            "p95_ns": 180.1977,
+            "iqr_pct": 1.0855,
+            "mpps": 5.6382,
+            "gbps": 4.3752,
+            "noisy": false
+          }
+        },
+        "mini_sparse_opt16_table": {
+          "label": "MiniSparseOpt16 2/16 4B (Table)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 266.9506,
+            "min_ns": 263.2683,
+            "max_ns": 274.0036,
+            "p5_ns": 263.4524,
+            "p95_ns": 271.3699,
+            "iqr_pct": 1.2261,
+            "mpps": 3.746,
+            "gbps": 0.1199,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 381.9438,
+            "min_ns": 377.4599,
+            "max_ns": 384.1329,
+            "p5_ns": 378.6123,
+            "p95_ns": 383.9864,
+            "iqr_pct": 0.6552,
+            "mpps": 2.6182,
+            "gbps": 0.0838,
+            "noisy": false
+          }
+        },
+        "mini_sparse_opt16_simd": {
+          "label": "MiniSparseOpt16 2/16 4B (SIMD-First)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 45.8596,
+            "min_ns": 45.4625,
+            "max_ns": 47.5578,
+            "p5_ns": 45.4739,
+            "p95_ns": 47.3301,
+            "iqr_pct": 2.8917,
+            "mpps": 21.8057,
+            "gbps": 0.6978,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 28.0223,
+            "min_ns": 27.6896,
+            "max_ns": 29.5166,
+            "p5_ns": 27.7995,
+            "p95_ns": 29.1757,
+            "iqr_pct": 1.5193,
+            "mpps": 35.6859,
+            "gbps": 1.1419,
+            "noisy": false
+          }
+        },
+        "mini_sparse_opt16_unrolled": {
+          "label": "MiniSparseOpt16 2/16 4B (Unrolled)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 45.4512,
+            "min_ns": 45.2676,
+            "max_ns": 47.7773,
+            "p5_ns": 45.3039,
+            "p95_ns": 47.7106,
+            "iqr_pct": 3.5552,
+            "mpps": 22.0016,
+            "gbps": 0.7041,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 29.3084,
+            "min_ns": 28.9966,
+            "max_ns": 29.8508,
+            "p5_ns": 29.0768,
+            "p95_ns": 29.8212,
+            "iqr_pct": 1.1539,
+            "mpps": 34.1199,
+            "gbps": 1.0918,
+            "noisy": false
+          }
+        },
+        "rrc_mix_table": {
+          "label": "RRC Mix LTE/NR/Mini (Table)",
           "category": "rrc_mix",
           "wire_bytes": 13.75,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 45.7953,
-            "min_ns": 44.4233,
-            "max_ns": 47.0155,
-            "p5_ns": 44.4471,
-            "p95_ns": 46.9465,
-            "iqr_pct": 3.7162,
-            "mpps": 21.8363,
-            "gbps": 2.402,
+            "median_ns": 183.146,
+            "min_ns": 179.1638,
+            "max_ns": 208.532,
+            "p5_ns": 179.4097,
+            "p95_ns": 206.6909,
+            "iqr_pct": 4.703,
+            "mpps": 5.4601,
+            "gbps": 0.6006,
             "noisy": false
           },
           "enc": {
-            "median_ns": 36.7191,
-            "min_ns": 35.8443,
-            "max_ns": 38.4858,
-            "p5_ns": 35.9406,
-            "p95_ns": 38.2979,
-            "iqr_pct": 2.7203,
-            "mpps": 27.2338,
-            "gbps": 2.9957,
+            "median_ns": 177.9746,
+            "min_ns": 174.5665,
+            "max_ns": 184.7001,
+            "p5_ns": 174.6282,
+            "p95_ns": 184.3425,
+            "iqr_pct": 2.4705,
+            "mpps": 5.6188,
+            "gbps": 0.6181,
+            "noisy": false
+          }
+        },
+        "rrc_mix_simd": {
+          "label": "RRC Mix LTE/NR/Mini (SIMD-First)",
+          "category": "rrc_mix",
+          "wire_bytes": 13.75,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 93.0074,
+            "min_ns": 92.2402,
+            "max_ns": 99.0038,
+            "p5_ns": 92.4115,
+            "p95_ns": 97.8905,
+            "iqr_pct": 1.9317,
+            "mpps": 10.7518,
+            "gbps": 1.1827,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 75.4413,
+            "min_ns": 74.3248,
+            "max_ns": 80.0427,
+            "p5_ns": 74.3655,
+            "p95_ns": 79.2014,
+            "iqr_pct": 2.727,
+            "mpps": 13.2553,
+            "gbps": 1.4581,
+            "noisy": false
+          }
+        },
+        "rrc_mix_unrolled": {
+          "label": "RRC Mix LTE/NR/Mini (Unrolled)",
+          "category": "rrc_mix",
+          "wire_bytes": 13.75,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 46.4754,
+            "min_ns": 45.4035,
+            "max_ns": 50.2389,
+            "p5_ns": 45.4979,
+            "p95_ns": 48.7389,
+            "iqr_pct": 1.976,
+            "mpps": 21.5168,
+            "gbps": 2.3668,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 36.7718,
+            "min_ns": 35.7838,
+            "max_ns": 44.2533,
+            "p5_ns": 35.7962,
+            "p95_ns": 44.1364,
+            "iqr_pct": 4.314,
+            "mpps": 27.1948,
+            "gbps": 2.9914,
             "noisy": false
           }
         },
@@ -952,25 +1211,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 11.8066,
-            "min_ns": 11.413,
-            "max_ns": 14.2563,
-            "p5_ns": 11.4164,
-            "p95_ns": 13.2674,
-            "iqr_pct": 2.8653,
-            "mpps": 84.6982,
-            "gbps": 21.6827,
+            "median_ns": 11.3005,
+            "min_ns": 11.1963,
+            "max_ns": 12.2106,
+            "p5_ns": 11.2116,
+            "p95_ns": 12.1853,
+            "iqr_pct": 3.7123,
+            "mpps": 88.4918,
+            "gbps": 22.6539,
             "noisy": false
           },
           "enc": {
-            "median_ns": 12.8965,
-            "min_ns": 12.519,
-            "max_ns": 15.3863,
-            "p5_ns": 12.5309,
-            "p95_ns": 14.31,
-            "iqr_pct": 4.5444,
-            "mpps": 77.5406,
-            "gbps": 19.8504,
+            "median_ns": 13.1051,
+            "min_ns": 12.6564,
+            "max_ns": 15.7938,
+            "p5_ns": 12.7087,
+            "p95_ns": 14.7847,
+            "iqr_pct": 4.9607,
+            "mpps": 76.3062,
+            "gbps": 19.5344,
             "noisy": false
           }
         },
@@ -981,29 +1240,27 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 28.7508,
-            "min_ns": 28.0601,
-            "max_ns": 30.4379,
-            "p5_ns": 28.1412,
-            "p95_ns": 29.66,
-            "iqr_pct": 1.7336,
-            "mpps": 34.7816,
-            "gbps": 9.1823,
+            "median_ns": 28.0604,
+            "min_ns": 27.7346,
+            "max_ns": 29.1739,
+            "p5_ns": 27.7632,
+            "p95_ns": 28.8297,
+            "iqr_pct": 1.3689,
+            "mpps": 35.6374,
+            "gbps": 9.4083,
             "noisy": false
           },
           "enc": {
-            "median_ns": 37.7677,
-            "min_ns": 36.8315,
-            "max_ns": 39.9779,
-            "p5_ns": 37.0142,
-            "p95_ns": 39.5508,
-            "iqr_pct": 3.6413,
-            "mpps": 26.4776,
-            "gbps": 6.9901,
+            "median_ns": 36.1904,
+            "min_ns": 35.3812,
+            "max_ns": 39.8556,
+            "p5_ns": 35.4565,
+            "p95_ns": 38.5003,
+            "iqr_pct": 3.0344,
+            "mpps": 27.6316,
+            "gbps": 7.2947,
             "noisy": false
-          },
-          "retried": true,
-          "retry_improved": true
+          }
         },
         "simd_batch_int_32x10b_off0": {
           "label": "simd batch_int 32x10b (off=0)",
@@ -1012,29 +1269,27 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 79.1846,
-            "min_ns": 78.5086,
-            "max_ns": 80.6993,
-            "p5_ns": 78.5658,
-            "p95_ns": 80.5207,
-            "iqr_pct": 0.8813,
-            "mpps": 12.6287,
-            "gbps": 4.0412,
+            "median_ns": 83.1863,
+            "min_ns": 81.8782,
+            "max_ns": 88.423,
+            "p5_ns": 82.1427,
+            "p95_ns": 87.0661,
+            "iqr_pct": 1.7205,
+            "mpps": 12.0212,
+            "gbps": 3.8468,
             "noisy": false
           },
           "enc": {
-            "median_ns": 47.563,
-            "min_ns": 46.3873,
-            "max_ns": 49.7195,
-            "p5_ns": 46.3935,
-            "p95_ns": 49.6064,
-            "iqr_pct": 4.0967,
-            "mpps": 21.0247,
-            "gbps": 6.7279,
+            "median_ns": 47.5468,
+            "min_ns": 47.084,
+            "max_ns": 48.6832,
+            "p5_ns": 47.2369,
+            "p95_ns": 48.3712,
+            "iqr_pct": 0.7563,
+            "mpps": 21.0319,
+            "gbps": 6.7302,
             "noisy": false
-          },
-          "retried": true,
-          "retry_improved": true
+          }
         },
         "simd_batch_int_32x10b_off5": {
           "label": "simd batch_int 32x10b (off=5)",
@@ -1043,29 +1298,27 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 100.6387,
-            "min_ns": 97.9084,
-            "max_ns": 102.483,
-            "p5_ns": 98.2796,
-            "p95_ns": 102.4317,
-            "iqr_pct": 2.2404,
-            "mpps": 9.9365,
-            "gbps": 3.2592,
+            "median_ns": 99.026,
+            "min_ns": 98.6527,
+            "max_ns": 100.3424,
+            "p5_ns": 98.7186,
+            "p95_ns": 100.189,
+            "iqr_pct": 0.6632,
+            "mpps": 10.0984,
+            "gbps": 3.3123,
             "noisy": false
           },
           "enc": {
-            "median_ns": 78.7996,
-            "min_ns": 73.6619,
-            "max_ns": 83.7914,
-            "p5_ns": 74.4103,
-            "p95_ns": 82.0926,
-            "iqr_pct": 4.669,
-            "mpps": 12.6904,
-            "gbps": 4.1625,
+            "median_ns": 73.9731,
+            "min_ns": 73.3862,
+            "max_ns": 74.6419,
+            "p5_ns": 73.4602,
+            "p95_ns": 74.6284,
+            "iqr_pct": 1.0173,
+            "mpps": 13.5184,
+            "gbps": 4.434,
             "noisy": false
-          },
-          "retried": true,
-          "retry_improved": true
+          }
         },
         "simd_batch_int_32x12b_off0": {
           "label": "simd batch_int 32x12b (off=0)",
@@ -1074,25 +1327,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 44.5541,
-            "min_ns": 43.963,
-            "max_ns": 46.8712,
-            "p5_ns": 43.9767,
-            "p95_ns": 46.6198,
-            "iqr_pct": 3.1006,
-            "mpps": 22.4446,
-            "gbps": 8.6187,
+            "median_ns": 44.4656,
+            "min_ns": 43.7127,
+            "max_ns": 44.9625,
+            "p5_ns": 43.7966,
+            "p95_ns": 44.9614,
+            "iqr_pct": 1.7343,
+            "mpps": 22.4893,
+            "gbps": 8.6359,
             "noisy": false
           },
           "enc": {
-            "median_ns": 50.6989,
-            "min_ns": 50.3468,
-            "max_ns": 51.5055,
-            "p5_ns": 50.409,
-            "p95_ns": 51.2484,
-            "iqr_pct": 0.6358,
-            "mpps": 19.7243,
-            "gbps": 7.5741,
+            "median_ns": 51.1144,
+            "min_ns": 50.7779,
+            "max_ns": 52.7022,
+            "p5_ns": 50.8404,
+            "p95_ns": 52.1213,
+            "iqr_pct": 0.9106,
+            "mpps": 19.564,
+            "gbps": 7.5126,
             "noisy": false
           }
         },
@@ -1103,25 +1356,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 63.9512,
-            "min_ns": 62.8766,
-            "max_ns": 81.4878,
-            "p5_ns": 63.2431,
-            "p95_ns": 76.7789,
-            "iqr_pct": 1.5227,
-            "mpps": 15.6369,
-            "gbps": 6.1297,
+            "median_ns": 65.4006,
+            "min_ns": 64.854,
+            "max_ns": 66.9735,
+            "p5_ns": 64.8913,
+            "p95_ns": 66.6898,
+            "iqr_pct": 0.6527,
+            "mpps": 15.2904,
+            "gbps": 5.9938,
             "noisy": false
           },
           "enc": {
-            "median_ns": 82.1896,
-            "min_ns": 80.8079,
-            "max_ns": 82.8163,
-            "p5_ns": 81.0854,
-            "p95_ns": 82.6407,
-            "iqr_pct": 1.1523,
-            "mpps": 12.167,
-            "gbps": 4.7695,
+            "median_ns": 80.2103,
+            "min_ns": 79.8305,
+            "max_ns": 83.7137,
+            "p5_ns": 79.8556,
+            "p95_ns": 82.6765,
+            "iqr_pct": 0.4751,
+            "mpps": 12.4672,
+            "gbps": 4.8872,
             "noisy": false
           }
         },
@@ -1132,25 +1385,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 39.521,
-            "min_ns": 38.7771,
-            "max_ns": 40.5002,
-            "p5_ns": 38.8607,
-            "p95_ns": 40.2452,
-            "iqr_pct": 1.2222,
-            "mpps": 25.303,
-            "gbps": 12.9551,
+            "median_ns": 40.1762,
+            "min_ns": 39.2493,
+            "max_ns": 44.5867,
+            "p5_ns": 39.39,
+            "p95_ns": 42.8695,
+            "iqr_pct": 1.886,
+            "mpps": 24.8904,
+            "gbps": 12.7439,
             "noisy": false
           },
           "enc": {
-            "median_ns": 33.2097,
-            "min_ns": 32.6637,
-            "max_ns": 33.435,
-            "p5_ns": 32.8705,
-            "p95_ns": 33.412,
-            "iqr_pct": 0.5309,
-            "mpps": 30.1117,
-            "gbps": 15.4172,
+            "median_ns": 33.0059,
+            "min_ns": 32.4572,
+            "max_ns": 35.8798,
+            "p5_ns": 32.4738,
+            "p95_ns": 35.3512,
+            "iqr_pct": 4.0065,
+            "mpps": 30.2976,
+            "gbps": 15.5124,
             "noisy": false
           }
         },
@@ -1161,14 +1414,14 @@
           "dec_op": "find_u16_sorted",
           "enc_op": null,
           "dec": {
-            "median_ns": 8.5558,
-            "min_ns": 8.4011,
-            "max_ns": 8.597,
-            "p5_ns": 8.4551,
-            "p95_ns": 8.589,
-            "iqr_pct": 0.4277,
-            "mpps": 116.8793,
-            "gbps": 59.8422,
+            "median_ns": 8.7632,
+            "min_ns": 8.6253,
+            "max_ns": 8.9188,
+            "p5_ns": 8.6288,
+            "p95_ns": 8.8739,
+            "iqr_pct": 1.4709,
+            "mpps": 114.1141,
+            "gbps": 58.4264,
             "noisy": false
           },
           "enc": null
@@ -1180,14 +1433,14 @@
           "dec_op": "copy_bits_unaligned",
           "enc_op": null,
           "dec": {
-            "median_ns": 59.1372,
-            "min_ns": 58.6492,
-            "max_ns": 60.3553,
-            "p5_ns": 58.7338,
-            "p95_ns": 59.8933,
-            "iqr_pct": 0.4963,
-            "mpps": 16.9098,
-            "gbps": 8.6578,
+            "median_ns": 60.3479,
+            "min_ns": 59.3777,
+            "max_ns": 61.587,
+            "p5_ns": 59.4268,
+            "p95_ns": 61.5213,
+            "iqr_pct": 1.858,
+            "mpps": 16.5706,
+            "gbps": 8.4841,
             "noisy": false
           },
           "enc": null
@@ -1199,14 +1452,14 @@
           "dec_op": "validate_printable",
           "enc_op": null,
           "dec": {
-            "median_ns": 62.6628,
-            "min_ns": 62.5419,
-            "max_ns": 62.7985,
-            "p5_ns": 62.5469,
-            "p95_ns": 62.7964,
-            "iqr_pct": 0.2228,
-            "mpps": 15.9584,
-            "gbps": 8.1707,
+            "median_ns": 78.3856,
+            "min_ns": 77.011,
+            "max_ns": 79.9718,
+            "p5_ns": 77.3403,
+            "p95_ns": 79.6893,
+            "iqr_pct": 1.0752,
+            "mpps": 12.7574,
+            "gbps": 6.5318,
             "noisy": false
           },
           "enc": null
@@ -1218,27 +1471,29 @@
           "dec_op": "popcount_bitmap",
           "enc_op": "extract_set_indices",
           "dec": {
-            "median_ns": 15.2086,
-            "min_ns": 14.9943,
-            "max_ns": 15.7446,
-            "p5_ns": 15.0608,
-            "p95_ns": 15.5679,
-            "iqr_pct": 0.959,
-            "mpps": 65.7521,
-            "gbps": 33.6651,
+            "median_ns": 15.5096,
+            "min_ns": 15.2528,
+            "max_ns": 16.4559,
+            "p5_ns": 15.2824,
+            "p95_ns": 16.3924,
+            "iqr_pct": 4.6708,
+            "mpps": 64.4761,
+            "gbps": 33.0118,
             "noisy": false
           },
           "enc": {
-            "median_ns": 362.7676,
-            "min_ns": 359.386,
-            "max_ns": 372.9396,
-            "p5_ns": 359.4812,
-            "p95_ns": 370.7634,
-            "iqr_pct": 1.6834,
-            "mpps": 2.7566,
-            "gbps": 1.4114,
+            "median_ns": 370.2841,
+            "min_ns": 361.1292,
+            "max_ns": 384.8468,
+            "p5_ns": 362.0951,
+            "p95_ns": 380.8832,
+            "iqr_pct": 2.2847,
+            "mpps": 2.7006,
+            "gbps": 1.3827,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         }
       }
     },
@@ -1247,65 +1502,63 @@
       "rounds": 11,
       "noisy_iqr_threshold_pct": 5.0,
       "benchmarks": {
-        "s1ap_35b_t0": {
-          "label": "S1AP 35B (Tier 0)",
+        "s1ap_35b_table": {
+          "label": "S1AP 35B (Table)",
           "category": "s1ap",
           "wire_bytes": 35.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 513.8812,
-            "min_ns": 503.5075,
-            "max_ns": 702.2968,
-            "p5_ns": 503.8714,
-            "p95_ns": 618.3929,
-            "iqr_pct": 1.6867,
-            "mpps": 1.946,
-            "gbps": 0.5449,
+            "median_ns": 533.4234,
+            "min_ns": 518.0306,
+            "max_ns": 605.0456,
+            "p5_ns": 519.2835,
+            "p95_ns": 581.8,
+            "iqr_pct": 3.0153,
+            "mpps": 1.8747,
+            "gbps": 0.5249,
             "noisy": false
           },
           "enc": {
-            "median_ns": 330.3363,
-            "min_ns": 328.3572,
-            "max_ns": 344.2918,
-            "p5_ns": 328.6608,
-            "p95_ns": 342.183,
-            "iqr_pct": 1.6134,
-            "mpps": 3.0272,
-            "gbps": 0.8476,
+            "median_ns": 350.6725,
+            "min_ns": 339.4812,
+            "max_ns": 377.0584,
+            "p5_ns": 340.2785,
+            "p95_ns": 367.7647,
+            "iqr_pct": 3.6495,
+            "mpps": 2.8517,
+            "gbps": 0.7985,
             "noisy": false
           }
         },
-        "s1ap_35b_t1": {
-          "label": "S1AP 35B (Tier 1)",
+        "s1ap_35b_simd": {
+          "label": "S1AP 35B (SIMD-First)",
           "category": "s1ap",
           "wire_bytes": 35.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 242.0061,
-            "min_ns": 240.5859,
-            "max_ns": 269.8211,
-            "p5_ns": 240.7736,
-            "p95_ns": 258.2967,
-            "iqr_pct": 0.8331,
-            "mpps": 4.1321,
-            "gbps": 1.157,
+            "median_ns": 519.6944,
+            "min_ns": 513.8783,
+            "max_ns": 536.3176,
+            "p5_ns": 515.244,
+            "p95_ns": 532.1945,
+            "iqr_pct": 1.2317,
+            "mpps": 1.9242,
+            "gbps": 0.5388,
             "noisy": false
           },
           "enc": {
-            "median_ns": 101.4849,
-            "min_ns": 99.6603,
-            "max_ns": 126.4125,
-            "p5_ns": 99.7317,
-            "p95_ns": 117.7334,
-            "iqr_pct": 5.218,
-            "mpps": 9.8537,
-            "gbps": 2.759,
-            "noisy": true
-          },
-          "retried": true,
-          "retry_improved": false
+            "median_ns": 328.7671,
+            "min_ns": 326.0697,
+            "max_ns": 336.2791,
+            "p5_ns": 326.4767,
+            "p95_ns": 334.6802,
+            "iqr_pct": 0.9871,
+            "mpps": 3.0417,
+            "gbps": 0.8517,
+            "noisy": false
+          }
         },
         "s1ap_35b_hybrid": {
           "label": "S1AP 35B (Hybrid hot)",
@@ -1314,112 +1567,112 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 226.9799,
-            "min_ns": 224.7851,
-            "max_ns": 229.7515,
-            "p5_ns": 225.0177,
-            "p95_ns": 229.206,
-            "iqr_pct": 1.0116,
-            "mpps": 4.4057,
-            "gbps": 1.2336,
+            "median_ns": 230.7152,
+            "min_ns": 227.4626,
+            "max_ns": 237.3217,
+            "p5_ns": 227.8069,
+            "p95_ns": 237.2752,
+            "iqr_pct": 1.5885,
+            "mpps": 4.3343,
+            "gbps": 1.2136,
             "noisy": false
           },
           "enc": {
-            "median_ns": 82.7616,
-            "min_ns": 82.5452,
-            "max_ns": 84.9019,
-            "p5_ns": 82.5682,
-            "p95_ns": 84.4323,
-            "iqr_pct": 1.2312,
-            "mpps": 12.0829,
-            "gbps": 3.3832,
+            "median_ns": 91.0668,
+            "min_ns": 88.8253,
+            "max_ns": 96.1302,
+            "p5_ns": 89.0195,
+            "p95_ns": 95.9306,
+            "iqr_pct": 4.5304,
+            "mpps": 10.9809,
+            "gbps": 3.0747,
             "noisy": false
           }
         },
-        "s1ap_35b_t2": {
-          "label": "S1AP 35B (Tier 2)",
+        "s1ap_35b_unrolled": {
+          "label": "S1AP 35B (Unrolled)",
           "category": "s1ap",
           "wire_bytes": 35.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 222.61,
-            "min_ns": 221.2827,
-            "max_ns": 229.3193,
-            "p5_ns": 221.4268,
-            "p95_ns": 226.9479,
-            "iqr_pct": 0.7952,
-            "mpps": 4.4922,
-            "gbps": 1.2578,
+            "median_ns": 233.6833,
+            "min_ns": 229.3224,
+            "max_ns": 242.6056,
+            "p5_ns": 229.5983,
+            "p95_ns": 240.2267,
+            "iqr_pct": 1.3574,
+            "mpps": 4.2793,
+            "gbps": 1.1982,
             "noisy": false
           },
           "enc": {
-            "median_ns": 87.1593,
-            "min_ns": 85.9434,
-            "max_ns": 93.2127,
-            "p5_ns": 86.0946,
-            "p95_ns": 90.4834,
-            "iqr_pct": 0.9942,
-            "mpps": 11.4732,
-            "gbps": 3.2125,
+            "median_ns": 95.8156,
+            "min_ns": 93.0484,
+            "max_ns": 99.2929,
+            "p5_ns": 93.4449,
+            "p95_ns": 98.9259,
+            "iqr_pct": 2.6757,
+            "mpps": 10.4367,
+            "gbps": 2.9223,
             "noisy": false
           }
         },
-        "s1ap_55b_t0": {
-          "label": "S1AP 55B (Tier 0)",
+        "s1ap_55b_table": {
+          "label": "S1AP 55B (Table)",
           "category": "s1ap",
           "wire_bytes": 55.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 607.5801,
-            "min_ns": 603.8966,
-            "max_ns": 619.1455,
-            "p5_ns": 604.8547,
-            "p95_ns": 616.4738,
-            "iqr_pct": 0.7502,
-            "mpps": 1.6459,
-            "gbps": 0.7242,
+            "median_ns": 620.2409,
+            "min_ns": 617.2482,
+            "max_ns": 637.1977,
+            "p5_ns": 617.3063,
+            "p95_ns": 631.1123,
+            "iqr_pct": 0.7834,
+            "mpps": 1.6123,
+            "gbps": 0.7094,
             "noisy": false
           },
           "enc": {
-            "median_ns": 417.8703,
-            "min_ns": 416.7171,
-            "max_ns": 430.7315,
-            "p5_ns": 416.73,
-            "p95_ns": 427.4022,
-            "iqr_pct": 0.4258,
-            "mpps": 2.3931,
-            "gbps": 1.053,
+            "median_ns": 429.3342,
+            "min_ns": 425.587,
+            "max_ns": 437.4979,
+            "p5_ns": 425.6127,
+            "p95_ns": 435.6858,
+            "iqr_pct": 0.8449,
+            "mpps": 2.3292,
+            "gbps": 1.0248,
             "noisy": false
           }
         },
-        "s1ap_55b_t1": {
-          "label": "S1AP 55B (Tier 1)",
+        "s1ap_55b_simd": {
+          "label": "S1AP 55B (SIMD-First)",
           "category": "s1ap",
           "wire_bytes": 55.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 323.1254,
-            "min_ns": 320.2546,
-            "max_ns": 332.7786,
-            "p5_ns": 320.9782,
-            "p95_ns": 331.031,
-            "iqr_pct": 0.946,
-            "mpps": 3.0948,
-            "gbps": 1.3617,
+            "median_ns": 626.3119,
+            "min_ns": 620.4008,
+            "max_ns": 642.8653,
+            "p5_ns": 621.1509,
+            "p95_ns": 641.8766,
+            "iqr_pct": 1.1389,
+            "mpps": 1.5966,
+            "gbps": 0.7025,
             "noisy": false
           },
           "enc": {
-            "median_ns": 177.0505,
-            "min_ns": 174.9615,
-            "max_ns": 184.1619,
-            "p5_ns": 175.5091,
-            "p95_ns": 181.9787,
-            "iqr_pct": 1.205,
-            "mpps": 5.6481,
-            "gbps": 2.4852,
+            "median_ns": 433.3082,
+            "min_ns": 420.8133,
+            "max_ns": 452.425,
+            "p5_ns": 422.9582,
+            "p95_ns": 447.7774,
+            "iqr_pct": 2.4173,
+            "mpps": 2.3078,
+            "gbps": 1.0154,
             "noisy": false
           }
         },
@@ -1430,112 +1683,112 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 308.0437,
-            "min_ns": 307.1922,
-            "max_ns": 325.6725,
-            "p5_ns": 307.2007,
-            "p95_ns": 321.0282,
-            "iqr_pct": 1.7546,
-            "mpps": 3.2463,
-            "gbps": 1.4284,
+            "median_ns": 321.4607,
+            "min_ns": 319.0102,
+            "max_ns": 328.1232,
+            "p5_ns": 319.1419,
+            "p95_ns": 326.9747,
+            "iqr_pct": 1.3183,
+            "mpps": 3.1108,
+            "gbps": 1.3688,
             "noisy": false
           },
           "enc": {
-            "median_ns": 162.3484,
-            "min_ns": 160.7882,
-            "max_ns": 172.58,
-            "p5_ns": 160.9598,
-            "p95_ns": 170.3158,
-            "iqr_pct": 1.1501,
-            "mpps": 6.1596,
-            "gbps": 2.7102,
+            "median_ns": 167.8955,
+            "min_ns": 165.301,
+            "max_ns": 172.3214,
+            "p5_ns": 165.5175,
+            "p95_ns": 172.198,
+            "iqr_pct": 1.3734,
+            "mpps": 5.9561,
+            "gbps": 2.6207,
             "noisy": false
           }
         },
-        "s1ap_55b_t2": {
-          "label": "S1AP 55B (Tier 2)",
+        "s1ap_55b_unrolled": {
+          "label": "S1AP 55B (Unrolled)",
           "category": "s1ap",
           "wire_bytes": 55.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 312.0239,
-            "min_ns": 307.6944,
-            "max_ns": 393.1865,
-            "p5_ns": 308.079,
-            "p95_ns": 366.3965,
-            "iqr_pct": 2.0657,
-            "mpps": 3.2049,
-            "gbps": 1.4101,
+            "median_ns": 322.7952,
+            "min_ns": 318.6063,
+            "max_ns": 329.2441,
+            "p5_ns": 319.5075,
+            "p95_ns": 328.7038,
+            "iqr_pct": 1.5582,
+            "mpps": 3.0979,
+            "gbps": 1.3631,
             "noisy": false
           },
           "enc": {
-            "median_ns": 162.8528,
-            "min_ns": 161.814,
-            "max_ns": 167.6718,
-            "p5_ns": 162.0152,
-            "p95_ns": 167.6612,
-            "iqr_pct": 1.3884,
-            "mpps": 6.1405,
-            "gbps": 2.7018,
+            "median_ns": 171.8902,
+            "min_ns": 168.2798,
+            "max_ns": 178.0238,
+            "p5_ns": 168.3361,
+            "p95_ns": 176.8417,
+            "iqr_pct": 2.4212,
+            "mpps": 5.8177,
+            "gbps": 2.5598,
             "noisy": false
           }
         },
-        "s1ap_186b_t0": {
-          "label": "S1AP 186B (Tier 0)",
+        "s1ap_186b_table": {
+          "label": "S1AP 186B (Table)",
           "category": "s1ap",
           "wire_bytes": 186.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 1447.5859,
-            "min_ns": 1435.4468,
-            "max_ns": 1489.352,
-            "p5_ns": 1436.8334,
-            "p95_ns": 1472.8019,
-            "iqr_pct": 0.7204,
-            "mpps": 0.6908,
-            "gbps": 1.0279,
+            "median_ns": 1515.988,
+            "min_ns": 1483.7883,
+            "max_ns": 1589.021,
+            "p5_ns": 1484.7904,
+            "p95_ns": 1568.6363,
+            "iqr_pct": 2.2578,
+            "mpps": 0.6596,
+            "gbps": 0.9815,
             "noisy": false
           },
           "enc": {
-            "median_ns": 1232.1288,
-            "min_ns": 1215.6727,
-            "max_ns": 1327.7789,
-            "p5_ns": 1216.5024,
-            "p95_ns": 1294.222,
-            "iqr_pct": 2.0531,
-            "mpps": 0.8116,
-            "gbps": 1.2077,
+            "median_ns": 1278.3678,
+            "min_ns": 1238.809,
+            "max_ns": 1313.0925,
+            "p5_ns": 1245.7663,
+            "p95_ns": 1308.0234,
+            "iqr_pct": 2.8203,
+            "mpps": 0.7822,
+            "gbps": 1.164,
             "noisy": false
           }
         },
-        "s1ap_186b_t1": {
-          "label": "S1AP 186B (Tier 1)",
+        "s1ap_186b_simd": {
+          "label": "S1AP 186B (SIMD-First)",
           "category": "s1ap",
           "wire_bytes": 186.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 577.169,
-            "min_ns": 572.2738,
-            "max_ns": 633.912,
-            "p5_ns": 572.8141,
-            "p95_ns": 619.5193,
-            "iqr_pct": 1.6037,
-            "mpps": 1.7326,
-            "gbps": 2.5781,
+            "median_ns": 1504.9676,
+            "min_ns": 1474.3272,
+            "max_ns": 1950.1427,
+            "p5_ns": 1476.8408,
+            "p95_ns": 1732.192,
+            "iqr_pct": 1.0016,
+            "mpps": 0.6645,
+            "gbps": 0.9887,
             "noisy": false
           },
           "enc": {
-            "median_ns": 297.5,
-            "min_ns": 295.3048,
-            "max_ns": 301.5067,
-            "p5_ns": 295.515,
-            "p95_ns": 300.8461,
-            "iqr_pct": 0.5902,
-            "mpps": 3.3613,
-            "gbps": 5.0017,
+            "median_ns": 1229.7126,
+            "min_ns": 1216.1228,
+            "max_ns": 1383.4928,
+            "p5_ns": 1217.4005,
+            "p95_ns": 1323.7664,
+            "iqr_pct": 1.6634,
+            "mpps": 0.8132,
+            "gbps": 1.21,
             "noisy": false
           }
         },
@@ -1546,118 +1799,114 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 498.1015,
-            "min_ns": 496.3686,
-            "max_ns": 520.7935,
-            "p5_ns": 496.4918,
-            "p95_ns": 518.6941,
-            "iqr_pct": 0.602,
-            "mpps": 2.0076,
-            "gbps": 2.9873,
+            "median_ns": 506.009,
+            "min_ns": 493.8594,
+            "max_ns": 520.9943,
+            "p5_ns": 494.4447,
+            "p95_ns": 517.492,
+            "iqr_pct": 2.3952,
+            "mpps": 1.9762,
+            "gbps": 2.9407,
             "noisy": false
           },
           "enc": {
-            "median_ns": 277.0102,
-            "min_ns": 274.8315,
-            "max_ns": 288.9985,
-            "p5_ns": 274.9472,
-            "p95_ns": 285.7985,
-            "iqr_pct": 1.1537,
-            "mpps": 3.61,
-            "gbps": 5.3716,
+            "median_ns": 287.2843,
+            "min_ns": 284.7146,
+            "max_ns": 299.6566,
+            "p5_ns": 284.9629,
+            "p95_ns": 299.2683,
+            "iqr_pct": 2.9082,
+            "mpps": 3.4809,
+            "gbps": 5.1795,
             "noisy": false
           }
         },
-        "s1ap_186b_t2": {
-          "label": "S1AP 186B (Tier 2)",
+        "s1ap_186b_unrolled": {
+          "label": "S1AP 186B (Unrolled)",
           "category": "s1ap",
           "wire_bytes": 186.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 509.1515,
-            "min_ns": 503.8318,
-            "max_ns": 564.3364,
-            "p5_ns": 504.3445,
-            "p95_ns": 545.779,
-            "iqr_pct": 2.5518,
-            "mpps": 1.9641,
-            "gbps": 2.9225,
+            "median_ns": 525.7598,
+            "min_ns": 516.2606,
+            "max_ns": 575.0657,
+            "p5_ns": 516.8411,
+            "p95_ns": 556.7752,
+            "iqr_pct": 2.4441,
+            "mpps": 1.902,
+            "gbps": 2.8302,
             "noisy": false
           },
           "enc": {
-            "median_ns": 262.6333,
-            "min_ns": 258.2011,
-            "max_ns": 271.058,
-            "p5_ns": 258.5822,
-            "p95_ns": 270.3947,
-            "iqr_pct": 2.6167,
-            "mpps": 3.8076,
-            "gbps": 5.6657,
+            "median_ns": 279.5718,
+            "min_ns": 276.6852,
+            "max_ns": 308.3424,
+            "p5_ns": 276.8984,
+            "p95_ns": 302.082,
+            "iqr_pct": 2.2273,
+            "mpps": 3.5769,
+            "gbps": 5.3224,
             "noisy": false
           }
         },
-        "s1ap_mix_t0": {
-          "label": "S1AP Mix 35/55/186B (Tier 0)",
+        "s1ap_mix_table": {
+          "label": "S1AP Mix 35/55/186B (Table)",
           "category": "s1ap_mix",
           "wire_bytes": 92.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 870.8698,
-            "min_ns": 860.9166,
-            "max_ns": 978.6236,
-            "p5_ns": 862.2362,
-            "p95_ns": 948.6324,
-            "iqr_pct": 5.2505,
-            "mpps": 1.1483,
-            "gbps": 0.8451,
-            "noisy": true
-          },
-          "enc": {
-            "median_ns": 677.6233,
-            "min_ns": 671.5571,
-            "max_ns": 709.8127,
-            "p5_ns": 671.6905,
-            "p95_ns": 694.9812,
-            "iqr_pct": 0.7365,
-            "mpps": 1.4757,
-            "gbps": 1.0861,
+            "median_ns": 923.6023,
+            "min_ns": 897.0124,
+            "max_ns": 942.3387,
+            "p5_ns": 897.3421,
+            "p95_ns": 940.7809,
+            "iqr_pct": 3.9788,
+            "mpps": 1.0827,
+            "gbps": 0.7969,
             "noisy": false
           },
-          "retried": true,
-          "retry_improved": true
+          "enc": {
+            "median_ns": 700.3422,
+            "min_ns": 685.783,
+            "max_ns": 722.8701,
+            "p5_ns": 687.7553,
+            "p95_ns": 718.7321,
+            "iqr_pct": 1.9551,
+            "mpps": 1.4279,
+            "gbps": 1.0509,
+            "noisy": false
+          }
         },
-        "s1ap_mix_t1": {
-          "label": "S1AP Mix 35/55/186B (Tier 1)",
+        "s1ap_mix_simd": {
+          "label": "S1AP Mix 35/55/186B (SIMD-First)",
           "category": "s1ap_mix",
           "wire_bytes": 92.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 391.1301,
-            "min_ns": 386.3674,
-            "max_ns": 412.3456,
-            "p5_ns": 386.9412,
-            "p95_ns": 410.3538,
-            "iqr_pct": 1.3995,
-            "mpps": 2.5567,
-            "gbps": 1.8817,
+            "median_ns": 906.4129,
+            "min_ns": 893.9153,
+            "max_ns": 918.7911,
+            "p5_ns": 895.6993,
+            "p95_ns": 915.4133,
+            "iqr_pct": 1.272,
+            "mpps": 1.1032,
+            "gbps": 0.812,
             "noisy": false
           },
           "enc": {
-            "median_ns": 201.3706,
-            "min_ns": 195.9388,
-            "max_ns": 204.912,
-            "p5_ns": 197.7622,
-            "p95_ns": 204.8307,
-            "iqr_pct": 0.9733,
-            "mpps": 4.966,
-            "gbps": 3.655,
+            "median_ns": 713.7423,
+            "min_ns": 686.3089,
+            "max_ns": 730.8885,
+            "p5_ns": 688.604,
+            "p95_ns": 727.0134,
+            "iqr_pct": 3.3444,
+            "mpps": 1.4011,
+            "gbps": 1.0312,
             "noisy": false
-          },
-          "retried": true,
-          "retry_improved": true
+          }
         },
         "s1ap_mix_hybrid": {
           "label": "S1AP Mix 35/55/186B (Hybrid)",
@@ -1666,491 +1915,760 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 336.22,
-            "min_ns": 333.9,
-            "max_ns": 392.2887,
-            "p5_ns": 334.2193,
-            "p95_ns": 368.8348,
-            "iqr_pct": 0.7881,
-            "mpps": 2.9742,
-            "gbps": 2.189,
+            "median_ns": 344.4145,
+            "min_ns": 338.748,
+            "max_ns": 360.5908,
+            "p5_ns": 338.802,
+            "p95_ns": 355.7836,
+            "iqr_pct": 2.8187,
+            "mpps": 2.9035,
+            "gbps": 2.137,
             "noisy": false
           },
           "enc": {
-            "median_ns": 184.195,
-            "min_ns": 183.183,
-            "max_ns": 187.1985,
-            "p5_ns": 183.4016,
-            "p95_ns": 186.5092,
-            "iqr_pct": 0.7849,
-            "mpps": 5.429,
-            "gbps": 3.9958,
+            "median_ns": 193.3571,
+            "min_ns": 190.7354,
+            "max_ns": 198.2102,
+            "p5_ns": 190.959,
+            "p95_ns": 197.2536,
+            "iqr_pct": 1.6879,
+            "mpps": 5.1718,
+            "gbps": 3.8064,
             "noisy": false
-          },
-          "retried": true,
-          "retry_improved": true
+          }
         },
-        "s1ap_mix_t2": {
-          "label": "S1AP Mix 35/55/186B (Tier 2)",
+        "s1ap_mix_unrolled": {
+          "label": "S1AP Mix 35/55/186B (Unrolled)",
           "category": "s1ap_mix",
           "wire_bytes": 92.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 346.6824,
-            "min_ns": 345.066,
-            "max_ns": 361.2228,
-            "p5_ns": 345.3248,
-            "p95_ns": 359.2805,
-            "iqr_pct": 0.8126,
-            "mpps": 2.8845,
-            "gbps": 2.123,
+            "median_ns": 360.4819,
+            "min_ns": 355.6969,
+            "max_ns": 385.6774,
+            "p5_ns": 356.4088,
+            "p95_ns": 379.1427,
+            "iqr_pct": 1.2424,
+            "mpps": 2.7741,
+            "gbps": 2.0417,
             "noisy": false
           },
           "enc": {
-            "median_ns": 180.1718,
-            "min_ns": 178.4344,
-            "max_ns": 193.597,
-            "p5_ns": 178.4433,
-            "p95_ns": 193.3801,
-            "iqr_pct": 2.3306,
-            "mpps": 5.5503,
-            "gbps": 4.085,
+            "median_ns": 194.3541,
+            "min_ns": 191.8008,
+            "max_ns": 202.0571,
+            "p5_ns": 191.8748,
+            "p95_ns": 201.4818,
+            "iqr_pct": 1.5727,
+            "mpps": 5.1452,
+            "gbps": 3.7869,
             "noisy": false
           }
         },
-        "lte_ulccch_6b_t0": {
-          "label": "LTE RRC UL-CCCH 6B (Tier 0)",
+        "lte_ulccch_6b_table": {
+          "label": "LTE RRC UL-CCCH 6B (Table)",
           "category": "lte_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 278.1657,
-            "min_ns": 276.7135,
-            "max_ns": 298.7541,
-            "p5_ns": 276.9114,
-            "p95_ns": 293.5378,
-            "iqr_pct": 1.2851,
-            "mpps": 3.595,
-            "gbps": 0.1726,
+            "median_ns": 275.7167,
+            "min_ns": 272.4565,
+            "max_ns": 285.5325,
+            "p5_ns": 272.5523,
+            "p95_ns": 284.7618,
+            "iqr_pct": 2.9497,
+            "mpps": 3.6269,
+            "gbps": 0.1741,
             "noisy": false
           },
           "enc": {
-            "median_ns": 241.2405,
-            "min_ns": 238.9678,
-            "max_ns": 249.0113,
-            "p5_ns": 239.1489,
-            "p95_ns": 247.8919,
-            "iqr_pct": 2.1897,
-            "mpps": 4.1452,
-            "gbps": 0.199,
+            "median_ns": 242.9637,
+            "min_ns": 239.2199,
+            "max_ns": 254.5795,
+            "p5_ns": 240.0977,
+            "p95_ns": 252.9866,
+            "iqr_pct": 2.3214,
+            "mpps": 4.1158,
+            "gbps": 0.1976,
             "noisy": false
           }
         },
-        "lte_ulccch_6b_t1": {
-          "label": "LTE RRC UL-CCCH 6B (Tier 1)",
+        "lte_ulccch_6b_simd": {
+          "label": "LTE RRC UL-CCCH 6B (SIMD-First)",
           "category": "lte_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 39.8378,
-            "min_ns": 39.3961,
-            "max_ns": 42.262,
-            "p5_ns": 39.4329,
-            "p95_ns": 41.3546,
-            "iqr_pct": 1.5818,
-            "mpps": 25.1018,
-            "gbps": 1.2049,
+            "median_ns": 126.5297,
+            "min_ns": 125.2271,
+            "max_ns": 137.9624,
+            "p5_ns": 125.2484,
+            "p95_ns": 137.4492,
+            "iqr_pct": 4.1668,
+            "mpps": 7.9033,
+            "gbps": 0.3794,
             "noisy": false
           },
           "enc": {
-            "median_ns": 11.9712,
-            "min_ns": 11.7363,
-            "max_ns": 12.3509,
-            "p5_ns": 11.7938,
-            "p95_ns": 12.2861,
-            "iqr_pct": 1.3724,
-            "mpps": 83.5341,
-            "gbps": 4.0096,
+            "median_ns": 83.9187,
+            "min_ns": 83.0615,
+            "max_ns": 93.2494,
+            "p5_ns": 83.0685,
+            "p95_ns": 90.361,
+            "iqr_pct": 2.6212,
+            "mpps": 11.9163,
+            "gbps": 0.572,
             "noisy": false
           }
         },
-        "lte_ulccch_6b_t2": {
-          "label": "LTE RRC UL-CCCH 6B (Tier 2)",
+        "lte_ulccch_6b_unrolled": {
+          "label": "LTE RRC UL-CCCH 6B (Unrolled)",
           "category": "lte_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 26.3709,
-            "min_ns": 26.1965,
-            "max_ns": 26.8499,
-            "p5_ns": 26.2105,
-            "p95_ns": 26.8345,
-            "iqr_pct": 0.6392,
-            "mpps": 37.9206,
-            "gbps": 1.8202,
+            "median_ns": 26.2231,
+            "min_ns": 25.9204,
+            "max_ns": 27.1464,
+            "p5_ns": 25.9296,
+            "p95_ns": 27.0921,
+            "iqr_pct": 3.2429,
+            "mpps": 38.1343,
+            "gbps": 1.8304,
             "noisy": false
           },
           "enc": {
-            "median_ns": 5.4173,
-            "min_ns": 5.2754,
-            "max_ns": 5.9034,
-            "p5_ns": 5.294,
-            "p95_ns": 5.8636,
-            "iqr_pct": 3.9774,
-            "mpps": 184.5933,
-            "gbps": 8.8605,
+            "median_ns": 4.3048,
+            "min_ns": 4.1731,
+            "max_ns": 4.7413,
+            "p5_ns": 4.1773,
+            "p95_ns": 4.7003,
+            "iqr_pct": 3.6772,
+            "mpps": 232.2995,
+            "gbps": 11.1504,
             "noisy": false
           }
         },
-        "nr_ulccch_6b_t0": {
-          "label": "NR RRC UL-CCCH 6B (Tier 0)",
+        "nr_ulccch_6b_table": {
+          "label": "NR RRC UL-CCCH 6B (Table)",
           "category": "nr_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 163.3008,
-            "min_ns": 162.1781,
-            "max_ns": 176.2757,
-            "p5_ns": 162.5124,
-            "p95_ns": 173.1199,
-            "iqr_pct": 0.937,
-            "mpps": 6.1237,
-            "gbps": 0.2939,
+            "median_ns": 165.2248,
+            "min_ns": 162.2156,
+            "max_ns": 168.0531,
+            "p5_ns": 162.4407,
+            "p95_ns": 167.7527,
+            "iqr_pct": 2.0961,
+            "mpps": 6.0524,
+            "gbps": 0.2905,
             "noisy": false
           },
           "enc": {
-            "median_ns": 168.8813,
-            "min_ns": 165.5062,
-            "max_ns": 176.4251,
-            "p5_ns": 165.5674,
-            "p95_ns": 175.067,
-            "iqr_pct": 4.0226,
-            "mpps": 5.9213,
-            "gbps": 0.2842,
+            "median_ns": 173.4933,
+            "min_ns": 169.9228,
+            "max_ns": 182.4434,
+            "p5_ns": 170.6252,
+            "p95_ns": 179.5815,
+            "iqr_pct": 1.4197,
+            "mpps": 5.7639,
+            "gbps": 0.2767,
             "noisy": false
           }
         },
-        "nr_ulccch_6b_t1": {
-          "label": "NR RRC UL-CCCH 6B (Tier 1)",
+        "nr_ulccch_6b_simd": {
+          "label": "NR RRC UL-CCCH 6B (SIMD-First)",
           "category": "nr_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 30.3596,
-            "min_ns": 30.1677,
-            "max_ns": 31.0864,
-            "p5_ns": 30.1838,
-            "p95_ns": 30.9553,
-            "iqr_pct": 1.6577,
-            "mpps": 32.9385,
-            "gbps": 1.581,
+            "median_ns": 94.8442,
+            "min_ns": 93.7411,
+            "max_ns": 108.8574,
+            "p5_ns": 93.7873,
+            "p95_ns": 103.0413,
+            "iqr_pct": 1.4959,
+            "mpps": 10.5436,
+            "gbps": 0.5061,
             "noisy": false
           },
           "enc": {
-            "median_ns": 6.4501,
-            "min_ns": 6.3069,
-            "max_ns": 6.6443,
-            "p5_ns": 6.3363,
-            "p95_ns": 6.6083,
-            "iqr_pct": 1.1942,
-            "mpps": 155.0362,
-            "gbps": 7.4417,
+            "median_ns": 81.2649,
+            "min_ns": 80.3607,
+            "max_ns": 85.3047,
+            "p5_ns": 80.6287,
+            "p95_ns": 84.7223,
+            "iqr_pct": 2.2492,
+            "mpps": 12.3054,
+            "gbps": 0.5907,
             "noisy": false
           }
         },
-        "nr_ulccch_6b_t2": {
-          "label": "NR RRC UL-CCCH 6B (Tier 2)",
+        "nr_ulccch_6b_unrolled": {
+          "label": "NR RRC UL-CCCH 6B (Unrolled)",
           "category": "nr_rrc",
           "wire_bytes": 6.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 14.2351,
-            "min_ns": 14.0238,
-            "max_ns": 14.315,
-            "p5_ns": 14.0256,
-            "p95_ns": 14.295,
-            "iqr_pct": 0.8089,
-            "mpps": 70.2487,
-            "gbps": 3.3719,
+            "median_ns": 13.8226,
+            "min_ns": 13.5712,
+            "max_ns": 14.022,
+            "p5_ns": 13.6569,
+            "p95_ns": 14.0116,
+            "iqr_pct": 1.2245,
+            "mpps": 72.3452,
+            "gbps": 3.4726,
             "noisy": false
           },
           "enc": {
-            "median_ns": 6.2668,
-            "min_ns": 6.0431,
-            "max_ns": 6.5123,
-            "p5_ns": 6.0973,
-            "p95_ns": 6.4419,
-            "iqr_pct": 1.989,
-            "mpps": 159.5722,
-            "gbps": 7.6595,
+            "median_ns": 6.2148,
+            "min_ns": 6.0939,
+            "max_ns": 6.9618,
+            "p5_ns": 6.0974,
+            "p95_ns": 6.6433,
+            "iqr_pct": 2.5545,
+            "mpps": 160.9051,
+            "gbps": 7.7234,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         },
-        "mini_batch_32x10b_t0": {
-          "label": "MiniBatch 32x10b 41B (Tier 0)",
+        "mini_batch_32x10b_table": {
+          "label": "MiniBatch 32x10b 41B (Table)",
           "category": "mini_rrc",
           "wire_bytes": 41.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 70.351,
-            "min_ns": 68.3662,
-            "max_ns": 72.4224,
-            "p5_ns": 69.1011,
-            "p95_ns": 71.9355,
-            "iqr_pct": 1.0481,
-            "mpps": 14.2144,
-            "gbps": 4.6623,
+            "median_ns": 70.1016,
+            "min_ns": 69.1681,
+            "max_ns": 74.5279,
+            "p5_ns": 69.169,
+            "p95_ns": 73.5497,
+            "iqr_pct": 1.7728,
+            "mpps": 14.265,
+            "gbps": 4.6789,
             "noisy": false
           },
           "enc": {
-            "median_ns": 91.0202,
-            "min_ns": 89.515,
-            "max_ns": 92.1525,
-            "p5_ns": 89.7656,
-            "p95_ns": 92.1438,
-            "iqr_pct": 1.1543,
-            "mpps": 10.9866,
-            "gbps": 3.6036,
+            "median_ns": 89.1049,
+            "min_ns": 88.2703,
+            "max_ns": 95.5313,
+            "p5_ns": 88.3963,
+            "p95_ns": 93.3804,
+            "iqr_pct": 2.0845,
+            "mpps": 11.2227,
+            "gbps": 3.6811,
             "noisy": false
           }
         },
-        "mini_batch_32x10b_t1": {
-          "label": "MiniBatch 32x10b 41B (Tier 1)",
+        "mini_batch_32x10b_simd": {
+          "label": "MiniBatch 32x10b 41B (SIMD-First)",
           "category": "mini_rrc",
           "wire_bytes": 41.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 69.6983,
-            "min_ns": 66.7073,
-            "max_ns": 70.4914,
-            "p5_ns": 67.9752,
-            "p95_ns": 70.4799,
-            "iqr_pct": 1.0957,
-            "mpps": 14.3476,
-            "gbps": 4.706,
+            "median_ns": 70.5194,
+            "min_ns": 68.9121,
+            "max_ns": 73.9053,
+            "p5_ns": 69.3373,
+            "p95_ns": 73.3922,
+            "iqr_pct": 3.7726,
+            "mpps": 14.1805,
+            "gbps": 4.6512,
             "noisy": false
           },
           "enc": {
-            "median_ns": 90.5711,
-            "min_ns": 89.8721,
-            "max_ns": 92.2611,
-            "p5_ns": 89.965,
-            "p95_ns": 91.9271,
-            "iqr_pct": 0.7857,
-            "mpps": 11.041,
-            "gbps": 3.6215,
+            "median_ns": 89.0228,
+            "min_ns": 88.3969,
+            "max_ns": 90.8683,
+            "p5_ns": 88.4692,
+            "p95_ns": 90.6023,
+            "iqr_pct": 1.404,
+            "mpps": 11.2331,
+            "gbps": 3.6844,
             "noisy": false
           }
         },
-        "mini_batch_32x10b_t2": {
-          "label": "MiniBatch 32x10b 41B (Tier 2)",
+        "mini_batch_32x10b_unrolled": {
+          "label": "MiniBatch 32x10b 41B (Unrolled)",
           "category": "mini_rrc",
           "wire_bytes": 41.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 68.2474,
-            "min_ns": 65.0896,
-            "max_ns": 69.7796,
-            "p5_ns": 66.0938,
-            "p95_ns": 69.5429,
-            "iqr_pct": 1.1451,
-            "mpps": 14.6526,
-            "gbps": 4.806,
+            "median_ns": 69.2982,
+            "min_ns": 68.9894,
+            "max_ns": 72.5587,
+            "p5_ns": 68.9946,
+            "p95_ns": 71.8027,
+            "iqr_pct": 1.7188,
+            "mpps": 14.4304,
+            "gbps": 4.7332,
             "noisy": false
           },
           "enc": {
-            "median_ns": 90.7338,
-            "min_ns": 89.4376,
-            "max_ns": 91.861,
-            "p5_ns": 89.6012,
-            "p95_ns": 91.6624,
-            "iqr_pct": 0.8446,
-            "mpps": 11.0213,
-            "gbps": 3.615,
+            "median_ns": 87.118,
+            "min_ns": 86.3629,
+            "max_ns": 89.8972,
+            "p5_ns": 86.4016,
+            "p95_ns": 89.5235,
+            "iqr_pct": 1.1634,
+            "mpps": 11.4787,
+            "gbps": 3.765,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         },
-        "mini_fast_ctrl_2b_t0": {
-          "label": "MiniFastCtrlBlock 2B (Tier 0)",
+        "mini_fast_ctrl_2b_table": {
+          "label": "MiniFastCtrlBlock 2B (Table)",
           "category": "mini_rrc",
           "wire_bytes": 2.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 110.0682,
-            "min_ns": 108.5209,
-            "max_ns": 111.4795,
-            "p5_ns": 108.8358,
-            "p95_ns": 111.2741,
-            "iqr_pct": 0.9194,
-            "mpps": 9.0853,
-            "gbps": 0.1454,
+            "median_ns": 115.8436,
+            "min_ns": 114.7367,
+            "max_ns": 122.8658,
+            "p5_ns": 114.9295,
+            "p95_ns": 120.6783,
+            "iqr_pct": 1.7295,
+            "mpps": 8.6323,
+            "gbps": 0.1381,
             "noisy": false
           },
           "enc": {
-            "median_ns": 122.4171,
-            "min_ns": 120.7229,
-            "max_ns": 123.1052,
-            "p5_ns": 120.9459,
-            "p95_ns": 123.0445,
-            "iqr_pct": 0.9872,
-            "mpps": 8.1688,
-            "gbps": 0.1307,
+            "median_ns": 125.7148,
+            "min_ns": 124.0507,
+            "max_ns": 133.4393,
+            "p5_ns": 124.2478,
+            "p95_ns": 130.905,
+            "iqr_pct": 2.2165,
+            "mpps": 7.9545,
+            "gbps": 0.1273,
             "noisy": false
           }
         },
-        "mini_fast_ctrl_2b_t1": {
-          "label": "MiniFastCtrlBlock 2B (Tier 1)",
+        "mini_fast_ctrl_2b_simd": {
+          "label": "MiniFastCtrlBlock 2B (SIMD-First)",
           "category": "mini_rrc",
           "wire_bytes": 2.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8.7886,
-            "min_ns": 8.1191,
-            "max_ns": 9.0473,
-            "p5_ns": 8.1847,
-            "p95_ns": 8.9729,
-            "iqr_pct": 2.119,
-            "mpps": 113.7832,
-            "gbps": 1.8205,
-            "noisy": false
+            "median_ns": 5.8221,
+            "min_ns": 5.3883,
+            "max_ns": 6.2496,
+            "p5_ns": 5.4249,
+            "p95_ns": 6.1163,
+            "iqr_pct": 7.1499,
+            "mpps": 171.7585,
+            "gbps": 2.7481,
+            "noisy": true
           },
           "enc": {
-            "median_ns": 4.1879,
-            "min_ns": 4.0614,
-            "max_ns": 4.4495,
-            "p5_ns": 4.0963,
-            "p95_ns": 4.3881,
-            "iqr_pct": 3.8914,
-            "mpps": 238.7859,
-            "gbps": 3.8206,
+            "median_ns": 5.4334,
+            "min_ns": 5.3302,
+            "max_ns": 5.4965,
+            "p5_ns": 5.331,
+            "p95_ns": 5.4871,
+            "iqr_pct": 2.3331,
+            "mpps": 184.048,
+            "gbps": 2.9448,
             "noisy": false
-          }
+          },
+          "retried": true,
+          "retry_improved": true
         },
-        "mini_fast_ctrl_2b_t2": {
-          "label": "MiniFastCtrlBlock 2B (Tier 2)",
+        "mini_fast_ctrl_2b_unrolled": {
+          "label": "MiniFastCtrlBlock 2B (Unrolled)",
           "category": "mini_rrc",
           "wire_bytes": 2.0,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 5.895,
-            "min_ns": 5.6711,
-            "max_ns": 6.2492,
-            "p5_ns": 5.6969,
-            "p95_ns": 6.1246,
-            "iqr_pct": 3.0147,
-            "mpps": 169.635,
-            "gbps": 2.7142,
+            "median_ns": 5.2884,
+            "min_ns": 5.0332,
+            "max_ns": 5.5029,
+            "p5_ns": 5.0455,
+            "p95_ns": 5.4581,
+            "iqr_pct": 4.1937,
+            "mpps": 189.0929,
+            "gbps": 3.0255,
             "noisy": false
           },
           "enc": {
-            "median_ns": 3.1063,
-            "min_ns": 3.0408,
-            "max_ns": 3.1933,
-            "p5_ns": 3.0471,
-            "p95_ns": 3.1877,
-            "iqr_pct": 2.3471,
-            "mpps": 321.9303,
-            "gbps": 5.1509,
+            "median_ns": 4.2556,
+            "min_ns": 4.2002,
+            "max_ns": 4.4059,
+            "p5_ns": 4.2083,
+            "p95_ns": 4.3965,
+            "iqr_pct": 1.6621,
+            "mpps": 234.9837,
+            "gbps": 3.7597,
+            "noisy": false
+          },
+          "retried": true,
+          "retry_improved": true
+        },
+        "mini_xlayer_hdr_4b_table": {
+          "label": "MiniXLayerHdr 28b 4B (Table)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 242.3878,
+            "min_ns": 240.0772,
+            "max_ns": 246.2225,
+            "p5_ns": 240.6127,
+            "p95_ns": 245.8915,
+            "iqr_pct": 0.4745,
+            "mpps": 4.1256,
+            "gbps": 0.132,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 260.8126,
+            "min_ns": 259.3469,
+            "max_ns": 264.8926,
+            "p5_ns": 259.4538,
+            "p95_ns": 264.2254,
+            "iqr_pct": 0.7764,
+            "mpps": 3.8342,
+            "gbps": 0.1227,
             "noisy": false
           }
         },
-        "rrc_mix_t0": {
-          "label": "RRC Mix LTE/NR/Mini (Tier 0)",
+        "mini_xlayer_hdr_4b_simd": {
+          "label": "MiniXLayerHdr 28b 4B (SIMD-First)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 12.517,
+            "min_ns": 12.3383,
+            "max_ns": 12.6474,
+            "p5_ns": 12.3478,
+            "p95_ns": 12.625,
+            "iqr_pct": 1.462,
+            "mpps": 79.8913,
+            "gbps": 2.5565,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 6.2373,
+            "min_ns": 6.0761,
+            "max_ns": 6.3332,
+            "p5_ns": 6.0897,
+            "p95_ns": 6.3248,
+            "iqr_pct": 1.4611,
+            "mpps": 160.3262,
+            "gbps": 5.1304,
+            "noisy": false
+          }
+        },
+        "mini_xlayer_hdr_4b_unrolled": {
+          "label": "MiniXLayerHdr 28b 4B (Unrolled)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 12.4321,
+            "min_ns": 12.3785,
+            "max_ns": 12.6251,
+            "p5_ns": 12.3878,
+            "p95_ns": 12.6118,
+            "iqr_pct": 1.3167,
+            "mpps": 80.4369,
+            "gbps": 2.574,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 5.829,
+            "min_ns": 5.7135,
+            "max_ns": 5.912,
+            "p5_ns": 5.717,
+            "p95_ns": 5.9029,
+            "iqr_pct": 1.5382,
+            "mpps": 171.5563,
+            "gbps": 5.4898,
+            "noisy": false
+          }
+        },
+        "mini_batch_struct_32x24b_table": {
+          "label": "MiniMeasCellList 32x24b 97B (Table)",
+          "category": "mini_rrc",
+          "wire_bytes": 97.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 3874.9831,
+            "min_ns": 3855.3403,
+            "max_ns": 4055.8,
+            "p5_ns": 3857.3847,
+            "p95_ns": 3977.3242,
+            "iqr_pct": 0.4692,
+            "mpps": 0.2581,
+            "gbps": 0.2003,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 4280.5057,
+            "min_ns": 4124.7784,
+            "max_ns": 4494.5339,
+            "p5_ns": 4126.0221,
+            "p95_ns": 4467.7001,
+            "iqr_pct": 4.4199,
+            "mpps": 0.2336,
+            "gbps": 0.1813,
+            "noisy": false
+          }
+        },
+        "mini_batch_struct_32x24b_simd": {
+          "label": "MiniMeasCellList 32x24b 97B (SIMD-First)",
+          "category": "mini_rrc",
+          "wire_bytes": 97.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 104.372,
+            "min_ns": 100.4349,
+            "max_ns": 115.6484,
+            "p5_ns": 100.6483,
+            "p95_ns": 111.2278,
+            "iqr_pct": 3.9755,
+            "mpps": 9.5811,
+            "gbps": 7.4349,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 167.5809,
+            "min_ns": 158.2522,
+            "max_ns": 174.4227,
+            "p5_ns": 159.5995,
+            "p95_ns": 174.269,
+            "iqr_pct": 3.7914,
+            "mpps": 5.9673,
+            "gbps": 4.6306,
+            "noisy": false
+          }
+        },
+        "mini_batch_struct_32x24b_unrolled": {
+          "label": "MiniMeasCellList 32x24b 97B (Unrolled)",
+          "category": "mini_rrc",
+          "wire_bytes": 97.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 124.4558,
+            "min_ns": 122.2637,
+            "max_ns": 133.7885,
+            "p5_ns": 122.3752,
+            "p95_ns": 131.9631,
+            "iqr_pct": 1.8144,
+            "mpps": 8.035,
+            "gbps": 6.2351,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 162.235,
+            "min_ns": 158.9605,
+            "max_ns": 166.6628,
+            "p5_ns": 159.6549,
+            "p95_ns": 166.4293,
+            "iqr_pct": 2.9158,
+            "mpps": 6.1639,
+            "gbps": 4.7832,
+            "noisy": false
+          }
+        },
+        "mini_sparse_opt16_table": {
+          "label": "MiniSparseOpt16 2/16 4B (Table)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 286.3339,
+            "min_ns": 282.0397,
+            "max_ns": 310.8328,
+            "p5_ns": 282.2577,
+            "p95_ns": 309.4303,
+            "iqr_pct": 4.2663,
+            "mpps": 3.4924,
+            "gbps": 0.1118,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 370.0561,
+            "min_ns": 366.0593,
+            "max_ns": 409.4383,
+            "p5_ns": 366.778,
+            "p95_ns": 391.2946,
+            "iqr_pct": 1.0388,
+            "mpps": 2.7023,
+            "gbps": 0.0865,
+            "noisy": false
+          }
+        },
+        "mini_sparse_opt16_simd": {
+          "label": "MiniSparseOpt16 2/16 4B (SIMD-First)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 45.7917,
+            "min_ns": 45.0775,
+            "max_ns": 46.5872,
+            "p5_ns": 45.0785,
+            "p95_ns": 46.3514,
+            "iqr_pct": 1.2764,
+            "mpps": 21.838,
+            "gbps": 0.6988,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 27.0489,
+            "min_ns": 26.4519,
+            "max_ns": 28.5611,
+            "p5_ns": 26.5291,
+            "p95_ns": 28.3694,
+            "iqr_pct": 3.6752,
+            "mpps": 36.97,
+            "gbps": 1.183,
+            "noisy": false
+          },
+          "retried": true,
+          "retry_improved": true
+        },
+        "mini_sparse_opt16_unrolled": {
+          "label": "MiniSparseOpt16 2/16 4B (Unrolled)",
+          "category": "mini_rrc",
+          "wire_bytes": 4.0,
+          "dec_op": "decode",
+          "enc_op": "encode",
+          "dec": {
+            "median_ns": 45.2967,
+            "min_ns": 44.9164,
+            "max_ns": 47.3786,
+            "p5_ns": 45.0242,
+            "p95_ns": 46.8049,
+            "iqr_pct": 0.9295,
+            "mpps": 22.0766,
+            "gbps": 0.7065,
+            "noisy": false
+          },
+          "enc": {
+            "median_ns": 27.3721,
+            "min_ns": 26.6486,
+            "max_ns": 28.8394,
+            "p5_ns": 26.7583,
+            "p95_ns": 28.4619,
+            "iqr_pct": 2.2749,
+            "mpps": 36.5336,
+            "gbps": 1.1691,
+            "noisy": false
+          }
+        },
+        "rrc_mix_table": {
+          "label": "RRC Mix LTE/NR/Mini (Table)",
           "category": "rrc_mix",
           "wire_bytes": 13.75,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 165.4714,
-            "min_ns": 163.6161,
-            "max_ns": 167.4828,
-            "p5_ns": 163.6184,
-            "p95_ns": 167.3931,
-            "iqr_pct": 0.5429,
-            "mpps": 6.0433,
-            "gbps": 0.6648,
+            "median_ns": 165.963,
+            "min_ns": 164.6249,
+            "max_ns": 170.7571,
+            "p5_ns": 164.8629,
+            "p95_ns": 169.6694,
+            "iqr_pct": 0.6039,
+            "mpps": 6.0254,
+            "gbps": 0.6628,
             "noisy": false
           },
           "enc": {
-            "median_ns": 171.2799,
-            "min_ns": 168.1965,
-            "max_ns": 172.9023,
-            "p5_ns": 168.9713,
-            "p95_ns": 172.6653,
-            "iqr_pct": 0.9562,
-            "mpps": 5.8384,
-            "gbps": 0.6422,
+            "median_ns": 165.568,
+            "min_ns": 163.9946,
+            "max_ns": 168.8779,
+            "p5_ns": 164.1703,
+            "p95_ns": 168.1669,
+            "iqr_pct": 0.8006,
+            "mpps": 6.0398,
+            "gbps": 0.6644,
             "noisy": false
           }
         },
-        "rrc_mix_t1": {
-          "label": "RRC Mix LTE/NR/Mini (Tier 1)",
+        "rrc_mix_simd": {
+          "label": "RRC Mix LTE/NR/Mini (SIMD-First)",
           "category": "rrc_mix",
           "wire_bytes": 13.75,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 36.5354,
-            "min_ns": 36.1205,
-            "max_ns": 36.9844,
-            "p5_ns": 36.1861,
-            "p95_ns": 36.9087,
-            "iqr_pct": 0.9292,
-            "mpps": 27.3707,
-            "gbps": 3.0108,
+            "median_ns": 76.3577,
+            "min_ns": 75.7597,
+            "max_ns": 83.0286,
+            "p5_ns": 75.7796,
+            "p95_ns": 82.8629,
+            "iqr_pct": 2.0269,
+            "mpps": 13.0963,
+            "gbps": 1.4406,
             "noisy": false
           },
           "enc": {
-            "median_ns": 27.102,
-            "min_ns": 26.4165,
-            "max_ns": 27.5513,
-            "p5_ns": 26.5708,
-            "p95_ns": 27.5471,
-            "iqr_pct": 2.2485,
-            "mpps": 36.8977,
-            "gbps": 4.0587,
+            "median_ns": 64.6982,
+            "min_ns": 64.4208,
+            "max_ns": 66.8551,
+            "p5_ns": 64.4501,
+            "p95_ns": 66.2604,
+            "iqr_pct": 1.1859,
+            "mpps": 15.4564,
+            "gbps": 1.7002,
             "noisy": false
           }
         },
-        "rrc_mix_t2": {
-          "label": "RRC Mix LTE/NR/Mini (Tier 2)",
+        "rrc_mix_unrolled": {
+          "label": "RRC Mix LTE/NR/Mini (Unrolled)",
           "category": "rrc_mix",
           "wire_bytes": 13.75,
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 28.6965,
-            "min_ns": 28.1903,
-            "max_ns": 29.1273,
-            "p5_ns": 28.2565,
-            "p95_ns": 29.0835,
-            "iqr_pct": 1.5773,
-            "mpps": 34.8475,
-            "gbps": 3.8332,
+            "median_ns": 28.6991,
+            "min_ns": 28.326,
+            "max_ns": 29.6306,
+            "p5_ns": 28.3822,
+            "p95_ns": 29.3664,
+            "iqr_pct": 1.2592,
+            "mpps": 34.8443,
+            "gbps": 3.8329,
             "noisy": false
           },
           "enc": {
-            "median_ns": 25.4715,
-            "min_ns": 25.0269,
-            "max_ns": 26.0814,
-            "p5_ns": 25.0706,
-            "p95_ns": 25.9969,
-            "iqr_pct": 2.3827,
-            "mpps": 39.2596,
-            "gbps": 4.3186,
+            "median_ns": 25.1688,
+            "min_ns": 24.8384,
+            "max_ns": 25.6702,
+            "p5_ns": 24.8559,
+            "p95_ns": 25.6293,
+            "iqr_pct": 1.4955,
+            "mpps": 39.7317,
+            "gbps": 4.3705,
             "noisy": false
           }
         },
@@ -2161,25 +2679,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 11.8106,
-            "min_ns": 11.7047,
-            "max_ns": 11.9319,
-            "p5_ns": 11.7313,
-            "p95_ns": 11.9295,
-            "iqr_pct": 0.6894,
-            "mpps": 84.67,
-            "gbps": 21.6755,
+            "median_ns": 13.1292,
+            "min_ns": 12.8207,
+            "max_ns": 13.7363,
+            "p5_ns": 12.9041,
+            "p95_ns": 13.5179,
+            "iqr_pct": 1.1752,
+            "mpps": 76.1659,
+            "gbps": 19.4985,
             "noisy": false
           },
           "enc": {
-            "median_ns": 15.1575,
-            "min_ns": 14.9424,
-            "max_ns": 15.2962,
-            "p5_ns": 14.9787,
-            "p95_ns": 15.2763,
-            "iqr_pct": 0.6738,
-            "mpps": 65.974,
-            "gbps": 16.8893,
+            "median_ns": 9.1419,
+            "min_ns": 9.0223,
+            "max_ns": 9.3334,
+            "p5_ns": 9.0335,
+            "p95_ns": 9.3245,
+            "iqr_pct": 1.4016,
+            "mpps": 109.3867,
+            "gbps": 28.003,
             "noisy": false
           }
         },
@@ -2190,25 +2708,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 24.0671,
-            "min_ns": 23.6001,
-            "max_ns": 24.532,
-            "p5_ns": 23.6912,
-            "p95_ns": 24.4974,
-            "iqr_pct": 1.9691,
-            "mpps": 41.5505,
-            "gbps": 10.9693,
+            "median_ns": 25.6071,
+            "min_ns": 25.2212,
+            "max_ns": 26.1954,
+            "p5_ns": 25.3474,
+            "p95_ns": 26.0703,
+            "iqr_pct": 1.1424,
+            "mpps": 39.0517,
+            "gbps": 10.3096,
             "noisy": false
           },
           "enc": {
-            "median_ns": 32.5746,
-            "min_ns": 32.1176,
-            "max_ns": 33.8164,
-            "p5_ns": 32.1827,
-            "p95_ns": 33.5274,
-            "iqr_pct": 1.2157,
-            "mpps": 30.6988,
-            "gbps": 8.1045,
+            "median_ns": 29.169,
+            "min_ns": 29.0612,
+            "max_ns": 32.2692,
+            "p5_ns": 29.0764,
+            "p95_ns": 30.9031,
+            "iqr_pct": 0.8581,
+            "mpps": 34.283,
+            "gbps": 9.0507,
             "noisy": false
           }
         },
@@ -2219,25 +2737,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 16.7557,
-            "min_ns": 16.5308,
-            "max_ns": 17.1863,
-            "p5_ns": 16.5497,
-            "p95_ns": 17.0775,
-            "iqr_pct": 1.7654,
-            "mpps": 59.6812,
-            "gbps": 19.098,
+            "median_ns": 18.5886,
+            "min_ns": 17.8022,
+            "max_ns": 20.3736,
+            "p5_ns": 17.9849,
+            "p95_ns": 19.9823,
+            "iqr_pct": 3.239,
+            "mpps": 53.7963,
+            "gbps": 17.2148,
             "noisy": false
           },
           "enc": {
-            "median_ns": 15.5285,
-            "min_ns": 15.3348,
-            "max_ns": 15.7589,
-            "p5_ns": 15.3563,
-            "p95_ns": 15.679,
-            "iqr_pct": 0.794,
-            "mpps": 64.3978,
-            "gbps": 20.6073,
+            "median_ns": 12.8694,
+            "min_ns": 12.7321,
+            "max_ns": 13.0121,
+            "p5_ns": 12.7386,
+            "p95_ns": 12.983,
+            "iqr_pct": 0.7781,
+            "mpps": 77.7039,
+            "gbps": 24.8652,
             "noisy": false
           }
         },
@@ -2248,25 +2766,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 39.5443,
-            "min_ns": 39.2377,
-            "max_ns": 39.9535,
-            "p5_ns": 39.2936,
-            "p95_ns": 39.9078,
-            "iqr_pct": 0.3397,
-            "mpps": 25.2881,
-            "gbps": 8.2945,
+            "median_ns": 40.2717,
+            "min_ns": 39.5839,
+            "max_ns": 42.4904,
+            "p5_ns": 39.6833,
+            "p95_ns": 41.8591,
+            "iqr_pct": 2.2795,
+            "mpps": 24.8313,
+            "gbps": 8.1447,
             "noisy": false
           },
           "enc": {
-            "median_ns": 36.6889,
-            "min_ns": 35.8599,
-            "max_ns": 37.087,
-            "p5_ns": 36.1182,
-            "p95_ns": 37.082,
-            "iqr_pct": 0.9739,
-            "mpps": 27.2562,
-            "gbps": 8.94,
+            "median_ns": 35.5092,
+            "min_ns": 34.8997,
+            "max_ns": 36.7541,
+            "p5_ns": 34.9432,
+            "p95_ns": 36.6714,
+            "iqr_pct": 2.2893,
+            "mpps": 28.1618,
+            "gbps": 9.2371,
             "noisy": false
           }
         },
@@ -2277,25 +2795,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 14.5284,
-            "min_ns": 14.3497,
-            "max_ns": 15.9696,
-            "p5_ns": 14.3664,
-            "p95_ns": 15.4624,
-            "iqr_pct": 1.3327,
-            "mpps": 68.8305,
-            "gbps": 26.4309,
+            "median_ns": 14.6397,
+            "min_ns": 14.3374,
+            "max_ns": 15.0354,
+            "p5_ns": 14.361,
+            "p95_ns": 15.0301,
+            "iqr_pct": 2.3644,
+            "mpps": 68.3075,
+            "gbps": 26.2301,
             "noisy": false
           },
           "enc": {
-            "median_ns": 16.3889,
-            "min_ns": 16.2656,
-            "max_ns": 16.5574,
-            "p5_ns": 16.2897,
-            "p95_ns": 16.5239,
-            "iqr_pct": 0.6687,
-            "mpps": 61.0168,
-            "gbps": 23.4304,
+            "median_ns": 12.6131,
+            "min_ns": 12.5118,
+            "max_ns": 12.7392,
+            "p5_ns": 12.5403,
+            "p95_ns": 12.7109,
+            "iqr_pct": 0.3589,
+            "mpps": 79.2825,
+            "gbps": 30.4445,
             "noisy": false
           }
         },
@@ -2306,25 +2824,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 29.6764,
-            "min_ns": 29.4812,
-            "max_ns": 29.9641,
-            "p5_ns": 29.5157,
-            "p95_ns": 29.9405,
-            "iqr_pct": 0.5023,
-            "mpps": 33.6968,
-            "gbps": 13.2091,
+            "median_ns": 29.4295,
+            "min_ns": 29.0798,
+            "max_ns": 31.8631,
+            "p5_ns": 29.0966,
+            "p95_ns": 31.2644,
+            "iqr_pct": 1.0062,
+            "mpps": 33.9795,
+            "gbps": 13.32,
             "noisy": false
           },
           "enc": {
-            "median_ns": 36.0858,
-            "min_ns": 35.9003,
-            "max_ns": 36.3587,
-            "p5_ns": 35.9361,
-            "p95_ns": 36.2911,
-            "iqr_pct": 0.4279,
-            "mpps": 27.7117,
-            "gbps": 10.863,
+            "median_ns": 34.8253,
+            "min_ns": 34.6373,
+            "max_ns": 35.5167,
+            "p5_ns": 34.6645,
+            "p95_ns": 35.4529,
+            "iqr_pct": 0.9697,
+            "mpps": 28.7148,
+            "gbps": 11.2562,
             "noisy": false
           }
         },
@@ -2335,25 +2853,25 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 12.4634,
-            "min_ns": 12.2679,
-            "max_ns": 12.6512,
-            "p5_ns": 12.3117,
-            "p95_ns": 12.6297,
-            "iqr_pct": 1.1356,
-            "mpps": 80.235,
-            "gbps": 41.0803,
+            "median_ns": 14.4577,
+            "min_ns": 13.9815,
+            "max_ns": 15.4187,
+            "p5_ns": 14.0666,
+            "p95_ns": 15.0652,
+            "iqr_pct": 2.6698,
+            "mpps": 69.1675,
+            "gbps": 35.4138,
             "noisy": false
           },
           "enc": {
-            "median_ns": 14.0062,
-            "min_ns": 13.9164,
-            "max_ns": 14.6412,
-            "p5_ns": 13.9216,
-            "p95_ns": 14.3658,
-            "iqr_pct": 0.7807,
-            "mpps": 71.3968,
-            "gbps": 36.5552,
+            "median_ns": 10.1648,
+            "min_ns": 10.0938,
+            "max_ns": 10.4468,
+            "p5_ns": 10.0997,
+            "p95_ns": 10.3833,
+            "iqr_pct": 1.4463,
+            "mpps": 98.379,
+            "gbps": 50.37,
             "noisy": false
           }
         },
@@ -2364,14 +2882,14 @@
           "dec_op": "find_u16_sorted",
           "enc_op": null,
           "dec": {
-            "median_ns": 3.7741,
-            "min_ns": 3.7583,
-            "max_ns": 3.8186,
-            "p5_ns": 3.7596,
-            "p95_ns": 3.809,
-            "iqr_pct": 0.3935,
-            "mpps": 264.9657,
-            "gbps": 135.6624,
+            "median_ns": 3.249,
+            "min_ns": 3.1838,
+            "max_ns": 3.3797,
+            "p5_ns": 3.1938,
+            "p95_ns": 3.3476,
+            "iqr_pct": 2.328,
+            "mpps": 307.7832,
+            "gbps": 157.585,
             "noisy": false
           },
           "enc": null
@@ -2383,14 +2901,14 @@
           "dec_op": "copy_bits_unaligned",
           "enc_op": null,
           "dec": {
-            "median_ns": 50.5526,
-            "min_ns": 50.2248,
-            "max_ns": 50.6855,
-            "p5_ns": 50.2774,
-            "p95_ns": 50.6513,
-            "iqr_pct": 0.3368,
-            "mpps": 19.7814,
-            "gbps": 10.1281,
+            "median_ns": 50.9686,
+            "min_ns": 50.6976,
+            "max_ns": 53.6644,
+            "p5_ns": 50.7272,
+            "p95_ns": 52.7172,
+            "iqr_pct": 1.1424,
+            "mpps": 19.6199,
+            "gbps": 10.0454,
             "noisy": false
           },
           "enc": null
@@ -2402,14 +2920,14 @@
           "dec_op": "validate_printable",
           "enc_op": null,
           "dec": {
-            "median_ns": 5.9528,
-            "min_ns": 5.8142,
-            "max_ns": 6.3347,
-            "p5_ns": 5.8211,
-            "p95_ns": 6.2793,
-            "iqr_pct": 3.022,
-            "mpps": 167.9884,
-            "gbps": 86.01,
+            "median_ns": 4.916,
+            "min_ns": 4.8188,
+            "max_ns": 5.0456,
+            "p5_ns": 4.84,
+            "p95_ns": 5.041,
+            "iqr_pct": 0.7592,
+            "mpps": 203.4165,
+            "gbps": 104.1492,
             "noisy": false
           },
           "enc": null
@@ -2421,25 +2939,25 @@
           "dec_op": "popcount_bitmap",
           "enc_op": "extract_set_indices",
           "dec": {
-            "median_ns": 9.8801,
-            "min_ns": 9.8238,
-            "max_ns": 9.924,
-            "p5_ns": 9.8335,
-            "p95_ns": 9.9055,
-            "iqr_pct": 0.2516,
-            "mpps": 101.2139,
-            "gbps": 51.8215,
+            "median_ns": 9.353,
+            "min_ns": 9.2406,
+            "max_ns": 9.8131,
+            "p5_ns": 9.2596,
+            "p95_ns": 9.8048,
+            "iqr_pct": 2.3286,
+            "mpps": 106.917,
+            "gbps": 54.7415,
             "noisy": false
           },
           "enc": {
-            "median_ns": 327.5271,
-            "min_ns": 326.6956,
-            "max_ns": 328.417,
-            "p5_ns": 326.748,
-            "p95_ns": 328.2561,
-            "iqr_pct": 0.1824,
-            "mpps": 3.0532,
-            "gbps": 1.5632,
+            "median_ns": 329.7389,
+            "min_ns": 326.5687,
+            "max_ns": 336.6742,
+            "p5_ns": 326.693,
+            "p95_ns": 335.0967,
+            "iqr_pct": 0.7021,
+            "mpps": 3.0327,
+            "gbps": 1.5527,
             "noisy": false
           }
         }
@@ -2448,65 +2966,65 @@
   },
   "asm_profile": {
     "rlib_generated": {
-      "s1ap_t0": {
+      "s1ap_table": {
         "rule": "aper",
-        "gen_rs_bytes": 3769985,
+        "gen_rs_bytes": 3778592,
         "swar": {
-          "text": 789116,
+          "text": 789138,
           "rodata": 151382,
-          "total": 940498
+          "total": 940520
         },
         "avx2": {
-          "text": 872035,
+          "text": 872057,
           "rodata": 151622,
-          "total": 1023657
+          "total": 1023679
         }
       },
-      "s1ap_t1": {
+      "s1ap_simd": {
         "rule": "aper",
-        "gen_rs_bytes": 2007929,
+        "gen_rs_bytes": 3772321,
         "swar": {
-          "text": 255227,
-          "rodata": 13185,
-          "total": 268412
+          "text": 791993,
+          "rodata": 150934,
+          "total": 942927
         },
         "avx2": {
-          "text": 254467,
-          "rodata": 13185,
-          "total": 267652
+          "text": 874258,
+          "rodata": 151174,
+          "total": 1025432
         }
       },
       "s1ap_hybrid": {
         "rule": "aper",
-        "gen_rs_bytes": 3749196,
+        "gen_rs_bytes": 3751343,
         "swar": {
-          "text": 773572,
-          "rodata": 149690,
-          "total": 923262
+          "text": 774185,
+          "rodata": 149242,
+          "total": 923427
         },
         "avx2": {
-          "text": 843002,
-          "rodata": 149930,
-          "total": 992932
+          "text": 842965,
+          "rodata": 149482,
+          "total": 992447
         }
       },
-      "s1ap_t2": {
+      "s1ap_unrolled": {
         "rule": "aper",
-        "gen_rs_bytes": 2036933,
+        "gen_rs_bytes": 2037045,
         "swar": {
-          "text": 354536,
-          "rodata": 13334,
-          "total": 367870
+          "text": 351650,
+          "rodata": 13274,
+          "total": 364924
         },
         "avx2": {
-          "text": 356111,
-          "rodata": 13334,
-          "total": 369445
+          "text": 352299,
+          "rodata": 13274,
+          "total": 365573
         }
       },
-      "lte_t0": {
+      "lte_table": {
         "rule": "uper",
-        "gen_rs_bytes": 142253,
+        "gen_rs_bytes": 142416,
         "swar": {
           "text": 14902,
           "rodata": 5124,
@@ -2518,37 +3036,37 @@
           "total": 19823
         }
       },
-      "lte_t1": {
+      "lte_simd": {
         "rule": "uper",
-        "gen_rs_bytes": 79658,
+        "gen_rs_bytes": 136963,
         "swar": {
-          "text": 0,
-          "rodata": 344,
-          "total": 344
+          "text": 13145,
+          "rodata": 4484,
+          "total": 17629
         },
         "avx2": {
-          "text": 0,
-          "rodata": 344,
-          "total": 344
+          "text": 12969,
+          "rodata": 4484,
+          "total": 17453
         }
       },
-      "lte_t2": {
+      "lte_unrolled": {
         "rule": "uper",
-        "gen_rs_bytes": 87876,
+        "gen_rs_bytes": 89510,
         "swar": {
-          "text": 6303,
+          "text": 6147,
           "rodata": 393,
-          "total": 6696
+          "total": 6540
         },
         "avx2": {
-          "text": 6408,
+          "text": 6250,
           "rodata": 393,
-          "total": 6801
+          "total": 6643
         }
       },
-      "nr_t0": {
+      "nr_table": {
         "rule": "uper",
-        "gen_rs_bytes": 71373,
+        "gen_rs_bytes": 71434,
         "swar": {
           "text": 5211,
           "rodata": 2836,
@@ -2560,9 +3078,23 @@
           "total": 8098
         }
       },
-      "nr_t1": {
+      "nr_simd": {
         "rule": "uper",
-        "gen_rs_bytes": 38847,
+        "gen_rs_bytes": 74428,
+        "swar": {
+          "text": 5999,
+          "rodata": 2468,
+          "total": 8467
+        },
+        "avx2": {
+          "text": 6054,
+          "rodata": 2468,
+          "total": 8522
+        }
+      },
+      "nr_unrolled": {
+        "rule": "uper",
+        "gen_rs_bytes": 44419,
         "swar": {
           "text": 0,
           "rodata": 344,
@@ -2574,60 +3106,46 @@
           "total": 344
         }
       },
-      "nr_t2": {
+      "mini_table": {
         "rule": "uper",
-        "gen_rs_bytes": 43117,
+        "gen_rs_bytes": 32438,
         "swar": {
-          "text": 0,
-          "rodata": 344,
-          "total": 344
+          "text": 1553,
+          "rodata": 2116,
+          "total": 3669
         },
         "avx2": {
-          "text": 0,
-          "rodata": 344,
-          "total": 344
+          "text": 1545,
+          "rodata": 2116,
+          "total": 3661
         }
       },
-      "mini_t0": {
+      "mini_simd": {
         "rule": "uper",
-        "gen_rs_bytes": 8009,
+        "gen_rs_bytes": 24098,
         "swar": {
-          "text": 519,
-          "rodata": 312,
-          "total": 831
+          "text": 3405,
+          "rodata": 377,
+          "total": 3782
         },
         "avx2": {
-          "text": 521,
-          "rodata": 312,
-          "total": 833
+          "text": 3407,
+          "rodata": 377,
+          "total": 3784
         }
       },
-      "mini_t1": {
+      "mini_unrolled": {
         "rule": "uper",
-        "gen_rs_bytes": 4370,
+        "gen_rs_bytes": 24154,
         "swar": {
-          "text": 404,
-          "rodata": 344,
-          "total": 748
+          "text": 3405,
+          "rodata": 377,
+          "total": 3782
         },
         "avx2": {
-          "text": 406,
-          "rodata": 344,
-          "total": 750
-        }
-      },
-      "mini_t2": {
-        "rule": "uper",
-        "gen_rs_bytes": 5422,
-        "swar": {
-          "text": 404,
-          "rodata": 344,
-          "total": 748
-        },
-        "avx2": {
-          "text": 406,
-          "rodata": 344,
-          "total": 750
+          "text": 3407,
+          "rodata": 377,
+          "total": 3784
         }
       }
     },
@@ -2658,14 +3176,14 @@
       },
       "libvasn_codec_aper.rlib": {
         "swar": {
-          "text": 53408,
+          "text": 53424,
           "rodata": 846,
-          "total": 54254
+          "total": 54270
         },
         "avx2": {
-          "text": 55258,
+          "text": 55274,
           "rodata": 1581,
-          "total": 56839
+          "total": 56855
         }
       },
       "libvasn_codec_uper.rlib": {
@@ -2683,401 +3201,425 @@
     },
     "linked_swar": {
       "modules": {
-        "s1ap_t0": {
-          "text": 734469,
+        "s1ap_table": {
+          "text": 734491,
           "rodata": 135189,
-          "total": 869658,
+          "total": 869680,
           "symbol_count": 3027
         },
-        "s1ap_t1": {
-          "text": 802438,
-          "rodata": 0,
-          "total": 802438,
-          "symbol_count": 768
+        "s1ap_simd": {
+          "text": 738053,
+          "rodata": 134757,
+          "total": 872810,
+          "symbol_count": 3008
         },
         "s1ap_hybrid": {
-          "text": 750265,
-          "rodata": 134741,
-          "total": 885006,
-          "symbol_count": 2961
+          "text": 748244,
+          "rodata": 134309,
+          "total": 882553,
+          "symbol_count": 2944
         },
-        "s1ap_t2": {
-          "text": 1472500,
+        "s1ap_unrolled": {
+          "text": 1429544,
           "rodata": 0,
-          "total": 1472500,
-          "symbol_count": 384
+          "total": 1429544,
+          "symbol_count": 395
         },
-        "lte_t0": {
+        "lte_table": {
           "text": 12209,
           "rodata": 5092,
           "total": 17301,
           "symbol_count": 86
         },
-        "lte_t1": {
-          "text": 10085,
-          "rodata": 0,
-          "total": 10085,
-          "symbol_count": 6
+        "lte_simd": {
+          "text": 13829,
+          "rodata": 4452,
+          "total": 18281,
+          "symbol_count": 66
         },
-        "lte_t2": {
-          "text": 4878,
+        "lte_unrolled": {
+          "text": 4732,
           "rodata": 0,
-          "total": 4878,
-          "symbol_count": 6
+          "total": 4732,
+          "symbol_count": 5
         },
-        "nr_t0": {
+        "nr_table": {
           "text": 4716,
           "rodata": 2804,
           "total": 7520,
           "symbol_count": 40
         },
-        "nr_t1": {
-          "text": 3669,
-          "rodata": 0,
-          "total": 3669,
-          "symbol_count": 2
+        "nr_simd": {
+          "text": 5999,
+          "rodata": 2436,
+          "total": 8435,
+          "symbol_count": 40
         },
-        "nr_t2": {
-          "text": 452,
+        "nr_unrolled": {
+          "text": 446,
           "rodata": 0,
-          "total": 452,
+          "total": 446,
           "symbol_count": 1
         },
-        "mini_t0": {
-          "text": 711,
-          "rodata": 312,
-          "total": 1023,
-          "symbol_count": 11
+        "mini_table": {
+          "text": 2605,
+          "rodata": 2116,
+          "total": 4721,
+          "symbol_count": 26
         },
-        "mini_t1": {
-          "text": 895,
+        "mini_simd": {
+          "text": 10286,
           "rodata": 0,
-          "total": 895,
-          "symbol_count": 4
+          "total": 10286,
+          "symbol_count": 12
         },
-        "mini_t2": {
-          "text": 596,
+        "mini_unrolled": {
+          "text": 10523,
           "rodata": 0,
-          "total": 596,
-          "symbol_count": 4
+          "total": 10523,
+          "symbol_count": 14
         }
       },
       "top_symbols": {
-        "s1ap_t0": [
+        "s1ap_table": [
           {
-            "name": "<s1ap_t0::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
             "size_bytes": 5617,
-            "addr_hex": "0x54a770"
+            "addr_hex": "0x585380"
           },
           {
-            "name": "<s1ap_t0::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
             "size_bytes": 3584,
-            "addr_hex": "0x53b720"
+            "addr_hex": "0x576330"
           },
           {
-            "name": "<s1ap_t0::ERabSetupResponseProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::ERabSetupResponseProtocolIesItemValue>::decode_with_key",
             "size_bytes": 3540,
-            "addr_hex": "0x531920"
+            "addr_hex": "0x56c530"
           },
           {
-            "name": "<s1ap_t0::InitialContextSetupResponseProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::InitialContextSetupResponseProtocolIesItemValue>::decode_with_key",
             "size_bytes": 3427,
-            "addr_hex": "0x52d530"
+            "addr_hex": "0x568140"
           },
           {
-            "name": "<s1ap_t0::InitiatingMessageValue>::decode_with_key",
+            "name": "<s1ap_table::InitiatingMessageValue>::decode_with_key",
             "size_bytes": 3351,
-            "addr_hex": "0x555bf0"
+            "addr_hex": "0x590800"
           }
         ],
-        "s1ap_t1": [
+        "s1ap_simd": [
           {
-            "name": "<s1ap_t1::SuccessfulOutcomeValue>::decode_with_key",
-            "size_bytes": 77915,
-            "addr_hex": "0x3def50"
+            "name": "<s1ap_simd::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 5617,
+            "addr_hex": "0x4d76e0"
           },
           {
-            "name": "<s1ap_t1::MdtMode>::decode",
-            "size_bytes": 22773,
-            "addr_hex": "0x376950"
+            "name": "<s1ap_simd::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 3584,
+            "addr_hex": "0x4c8690"
           },
           {
-            "name": "<s1ap_t1::TraceActivationIeExtensionsItemExtensionValue>::decode_with_key",
-            "size_bytes": 15329,
-            "addr_hex": "0x3da290"
+            "name": "<s1ap_simd::ERabSetupResponseProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 3540,
+            "addr_hex": "0x4be890"
           },
           {
-            "name": "<s1ap_t1::Paging>::decode",
-            "size_bytes": 14063,
-            "addr_hex": "0x3975f0"
+            "name": "<s1ap_simd::InitialContextSetupResponseProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 3427,
+            "addr_hex": "0x4ba4a0"
           },
           {
-            "name": "<s1ap_t1::UnsuccessfulOutcomeValue>::decode_with_key",
-            "size_bytes": 14047,
-            "addr_hex": "0x3f1fb0"
+            "name": "<s1ap_simd::InitiatingMessageValue>::decode_with_key",
+            "size_bytes": 3351,
+            "addr_hex": "0x4e2b60"
           }
         ],
         "s1ap_hybrid": [
           {
             "name": "<vasn_simd::bitstream::BitWriter>::encode_open_type_aper_with_pred::<<s1ap_hybrid::InitiatingMessageValue>::encode_with_key::{closure#17}>",
-            "size_bytes": 9423,
-            "addr_hex": "0x23abf0"
+            "size_bytes": 9810,
+            "addr_hex": "0x279540"
           },
           {
             "name": "s1ap_hybrid::__vasn_decode_slice::<s1ap_hybrid::ProtocolIeFieldS1SetupRequestIes, <s1ap_hybrid::S1SetupRequest>::decode::{closure#0}>",
-            "size_bytes": 6528,
-            "addr_hex": "0x1b98a0"
+            "size_bytes": 6674,
+            "addr_hex": "0x1fd050"
           },
           {
             "name": "<s1ap_hybrid::S1apPdu>::encode_pdu",
             "size_bytes": 6117,
-            "addr_hex": "0x3d5ab0"
+            "addr_hex": "0x378220"
           },
           {
             "name": "<s1ap_hybrid::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
             "size_bytes": 5617,
-            "addr_hex": "0x49e980"
+            "addr_hex": "0x42abf0"
           },
           {
             "name": "<s1ap_hybrid::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
             "size_bytes": 4541,
-            "addr_hex": "0x48efa0"
+            "addr_hex": "0x41b420"
           }
         ],
-        "s1ap_t2": [
+        "s1ap_unrolled": [
           {
-            "name": "<s1ap_t2::S1apPdu>::encode_pdu",
-            "size_bytes": 61469,
-            "addr_hex": "0x3c4a00"
+            "name": "<s1ap_unrolled::S1apPdu>::encode_pdu",
+            "size_bytes": 54463,
+            "addr_hex": "0x36ad60"
           },
           {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldHandoverRequestIes, <s1ap_t2::HandoverRequest>::decode::{closure#0}>",
-            "size_bytes": 25062,
-            "addr_hex": "0x12f3e0"
-          },
-          {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolExtensionFieldTraceActivationExtIes, <s1ap_t2::TraceActivation>::decode::{closure#0}>",
-            "size_bytes": 24385,
-            "addr_hex": "0x175710"
-          },
-          {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldInitialContextSetupRequestIes, <s1ap_t2::InitialContextSetupRequest>::decode::{closure#0}>",
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldInitialContextSetupRequestIes, <s1ap_unrolled::InitialContextSetupRequest>::decode::{closure#0}>",
             "size_bytes": 23859,
-            "addr_hex": "0x184130"
+            "addr_hex": "0x1d39f0"
           },
           {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldPathSwitchRequestAcknowledgeIes, <s1ap_t2::PathSwitchRequestAcknowledge>::decode::{closure#0}>",
-            "size_bytes": 21203,
-            "addr_hex": "0x196d60"
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldHandoverRequestIes, <s1ap_unrolled::HandoverRequest>::decode::{closure#0}>",
+            "size_bytes": 23771,
+            "addr_hex": "0x179350"
+          },
+          {
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldEnbConfigurationTransferIes, <s1ap_unrolled::EnbConfigurationTransfer>::decode::{closure#0}>",
+            "size_bytes": 22057,
+            "addr_hex": "0x1b7bd0"
+          },
+          {
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldMmeConfigurationTransferIes, <s1ap_unrolled::MmeConfigurationTransfer>::decode::{closure#0}>",
+            "size_bytes": 22057,
+            "addr_hex": "0x1bda00"
           }
         ]
       }
     },
     "linked_avx2": {
       "modules": {
-        "s1ap_t0": {
-          "text": 785858,
+        "s1ap_table": {
+          "text": 785880,
           "rodata": 135189,
-          "total": 921047,
+          "total": 921069,
           "symbol_count": 3027
         },
-        "s1ap_t1": {
-          "text": 800628,
-          "rodata": 0,
-          "total": 800628,
-          "symbol_count": 768
+        "s1ap_simd": {
+          "text": 788849,
+          "rodata": 134757,
+          "total": 923606,
+          "symbol_count": 3008
         },
         "s1ap_hybrid": {
-          "text": 796071,
-          "rodata": 134741,
-          "total": 930812,
-          "symbol_count": 2961
+          "text": 792211,
+          "rodata": 134309,
+          "total": 926520,
+          "symbol_count": 2944
         },
-        "s1ap_t2": {
-          "text": 1502830,
+        "s1ap_unrolled": {
+          "text": 1454003,
           "rodata": 0,
-          "total": 1502830,
-          "symbol_count": 384
+          "total": 1454003,
+          "symbol_count": 395
         },
-        "lte_t0": {
+        "lte_table": {
           "text": 12074,
           "rodata": 5092,
           "total": 17166,
           "symbol_count": 86
         },
-        "lte_t1": {
-          "text": 10093,
-          "rodata": 0,
-          "total": 10093,
-          "symbol_count": 6
+        "lte_simd": {
+          "text": 13666,
+          "rodata": 4452,
+          "total": 18118,
+          "symbol_count": 66
         },
-        "lte_t2": {
-          "text": 4971,
+        "lte_unrolled": {
+          "text": 4823,
           "rodata": 0,
-          "total": 4971,
-          "symbol_count": 6
+          "total": 4823,
+          "symbol_count": 5
         },
-        "nr_t0": {
+        "nr_table": {
           "text": 4755,
           "rodata": 2804,
           "total": 7559,
           "symbol_count": 40
         },
-        "nr_t1": {
-          "text": 3671,
-          "rodata": 0,
-          "total": 3671,
-          "symbol_count": 2
+        "nr_simd": {
+          "text": 6054,
+          "rodata": 2436,
+          "total": 8490,
+          "symbol_count": 40
         },
-        "nr_t2": {
-          "text": 452,
+        "nr_unrolled": {
+          "text": 446,
           "rodata": 0,
-          "total": 452,
+          "total": 446,
           "symbol_count": 1
         },
-        "mini_t0": {
-          "text": 713,
-          "rodata": 312,
-          "total": 1025,
-          "symbol_count": 11
+        "mini_table": {
+          "text": 2603,
+          "rodata": 2116,
+          "total": 4719,
+          "symbol_count": 26
         },
-        "mini_t1": {
-          "text": 883,
+        "mini_simd": {
+          "text": 10631,
           "rodata": 0,
-          "total": 883,
-          "symbol_count": 4
+          "total": 10631,
+          "symbol_count": 12
         },
-        "mini_t2": {
-          "text": 598,
+        "mini_unrolled": {
+          "text": 10868,
           "rodata": 0,
-          "total": 598,
-          "symbol_count": 4
+          "total": 10868,
+          "symbol_count": 14
         }
       },
       "top_symbols": {
-        "s1ap_t0": [
+        "s1ap_table": [
           {
-            "name": "<s1ap_t0::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
             "size_bytes": 12799,
-            "addr_hex": "0x556df0"
+            "addr_hex": "0x59bed0"
           },
           {
-            "name": "<s1ap_t0::S1SetupRequestProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::S1SetupRequestProtocolIesItemValue>::decode_with_key",
             "size_bytes": 9937,
-            "addr_hex": "0x552b40"
+            "addr_hex": "0x597c20"
           },
           {
-            "name": "<s1ap_t0::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
             "size_bytes": 7225,
-            "addr_hex": "0x56a080"
+            "addr_hex": "0x5af160"
           },
           {
-            "name": "<s1ap_t0::PwsRestartIndicationProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::PwsRestartIndicationProtocolIesItemValue>::decode_with_key",
             "size_bytes": 6948,
-            "addr_hex": "0x565f50"
+            "addr_hex": "0x5ab030"
           },
           {
-            "name": "<s1ap_t0::ERabSetupResponseProtocolIesItemValue>::decode_with_key",
+            "name": "<s1ap_table::ERabSetupResponseProtocolIesItemValue>::decode_with_key",
             "size_bytes": 4290,
-            "addr_hex": "0x54aed0"
+            "addr_hex": "0x58ffb0"
           }
         ],
-        "s1ap_t1": [
+        "s1ap_simd": [
           {
-            "name": "<s1ap_t1::SuccessfulOutcomeValue>::decode_with_key",
-            "size_bytes": 77775,
-            "addr_hex": "0x3e9390"
+            "name": "<s1ap_simd::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 12799,
+            "addr_hex": "0x4e1500"
           },
           {
-            "name": "<s1ap_t1::MdtMode>::decode",
-            "size_bytes": 22622,
-            "addr_hex": "0x37fa60"
+            "name": "<s1ap_simd::S1SetupRequestProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 9937,
+            "addr_hex": "0x4dd250"
           },
           {
-            "name": "<s1ap_t1::TraceActivationIeExtensionsItemExtensionValue>::decode_with_key",
-            "size_bytes": 15305,
-            "addr_hex": "0x3e4740"
+            "name": "<s1ap_simd::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 7225,
+            "addr_hex": "0x4f4790"
           },
           {
-            "name": "<s1ap_t1::UnsuccessfulOutcomeValue>::decode_with_key",
-            "size_bytes": 14377,
-            "addr_hex": "0x3fc360"
+            "name": "<s1ap_simd::PwsRestartIndicationProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 6948,
+            "addr_hex": "0x4f0660"
           },
           {
-            "name": "<s1ap_t1::Paging>::decode",
-            "size_bytes": 14339,
-            "addr_hex": "0x3a04b0"
+            "name": "<s1ap_simd::ERabSetupResponseProtocolIesItemValue>::decode_with_key",
+            "size_bytes": 4290,
+            "addr_hex": "0x4d5600"
           }
         ],
         "s1ap_hybrid": [
           {
             "name": "<s1ap_hybrid::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key",
             "size_bytes": 11386,
-            "addr_hex": "0x49e300"
+            "addr_hex": "0x4281c0"
           },
           {
             "name": "s1ap_hybrid::__vasn_decode_slice::<s1ap_hybrid::ProtocolIeFieldS1SetupRequestIes, <s1ap_hybrid::S1SetupRequest>::decode::{closure#0}>",
-            "size_bytes": 11247,
-            "addr_hex": "0x1bafe0"
+            "size_bytes": 11327,
+            "addr_hex": "0x1fe9a0"
           },
           {
             "name": "<vasn_simd::bitstream::BitWriter>::encode_open_type_aper_with_pred::<<s1ap_hybrid::InitiatingMessageValue>::encode_with_key::{closure#17}>",
-            "size_bytes": 10373,
-            "addr_hex": "0x240fe0"
+            "size_bytes": 9575,
+            "addr_hex": "0x27f040"
           },
           {
             "name": "<s1ap_hybrid::PwsRestartIndicationProtocolIesItemValue>::decode_with_key",
-            "size_bytes": 7762,
-            "addr_hex": "0x4aced0"
+            "size_bytes": 7535,
+            "addr_hex": "0x436d90"
           },
           {
             "name": "<s1ap_hybrid::ERabModificationIndicationProtocolIesItemValue>::decode_with_key",
             "size_bytes": 7225,
-            "addr_hex": "0x4b16b0"
+            "addr_hex": "0x43b310"
           }
         ],
-        "s1ap_t2": [
+        "s1ap_unrolled": [
           {
-            "name": "<s1ap_t2::S1apPdu>::encode_pdu",
-            "size_bytes": 65573,
-            "addr_hex": "0x3cddd0"
+            "name": "<s1ap_unrolled::S1apPdu>::encode_pdu",
+            "size_bytes": 54028,
+            "addr_hex": "0x3730d0"
           },
           {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolExtensionFieldTraceActivationExtIes, <s1ap_t2::TraceActivation>::decode::{closure#0}>",
-            "size_bytes": 25256,
-            "addr_hex": "0x175f40"
-          },
-          {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldHandoverRequestIes, <s1ap_t2::HandoverRequest>::decode::{closure#0}>",
-            "size_bytes": 25058,
-            "addr_hex": "0x12efb0"
-          },
-          {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldInitialContextSetupRequestIes, <s1ap_t2::InitialContextSetupRequest>::decode::{closure#0}>",
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldInitialContextSetupRequestIes, <s1ap_unrolled::InitialContextSetupRequest>::decode::{closure#0}>",
             "size_bytes": 24234,
-            "addr_hex": "0x184d80"
+            "addr_hex": "0x1d4ae0"
           },
           {
-            "name": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldPathSwitchRequestAcknowledgeIes, <s1ap_t2::PathSwitchRequestAcknowledge>::decode::{closure#0}>",
-            "size_bytes": 22599,
-            "addr_hex": "0x1979c0"
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldHandoverRequestIes, <s1ap_unrolled::HandoverRequest>::decode::{closure#0}>",
+            "size_bytes": 24212,
+            "addr_hex": "0x178c90"
+          },
+          {
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldEnbConfigurationTransferIes, <s1ap_unrolled::EnbConfigurationTransfer>::decode::{closure#0}>",
+            "size_bytes": 22377,
+            "addr_hex": "0x1b84b0"
+          },
+          {
+            "name": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldMmeConfigurationTransferIes, <s1ap_unrolled::MmeConfigurationTransfer>::decode::{closure#0}>",
+            "size_bytes": 22377,
+            "addr_hex": "0x1be420"
           }
         ]
       }
     },
     "hot_functions_avx2": {
-      "nr_t1::UlCcchMessage::encode_pdu": {
+      "nr_simd::UlCcchMessage::encode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 404,
-        "insn_count": 102,
+        "size_bytes": 30,
+        "insn_count": 8,
+        "stack_frame_bytes": 0,
+        "callee_saved_pushes": 0,
+        "call_count": 0,
+        "branch_count": 1,
+        "avx2_bmi2_insns": 0,
+        "symbol": "<nr_simd::UlCcchMessage>::encode",
+        "fallback_inner_symbol": true
+      },
+      "nr_simd::UlCcchMessage::decode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 106,
+        "insn_count": 30,
+        "stack_frame_bytes": 32,
+        "callee_saved_pushes": 1,
+        "call_count": 1,
+        "branch_count": 1,
+        "avx2_bmi2_insns": 0,
+        "symbol": "<nr_simd::UlCcchMessage>::decode",
+        "fallback_inner_symbol": true
+      },
+      "nr_unrolled::UlCcchMessage::encode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 446,
+        "insn_count": 113,
         "stack_frame_bytes": 0,
         "callee_saved_pushes": 0,
         "call_count": 0,
         "branch_count": 13,
         "avx2_bmi2_insns": 0,
-        "symbol": "<nr_t1::UlCcchMessage>::encode_pdu"
+        "symbol": "<nr_unrolled::UlCcchMessage>::encode_pdu"
       },
-      "nr_t1::UlCcchMessage::decode_pdu": {
+      "nr_unrolled::UlCcchMessage::decode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3087,39 +3629,31 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "nr_t2::UlCcchMessage::encode_pdu": {
+      "lte_simd::UlCcchMessage::encode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 452,
-        "insn_count": 115,
+        "size_bytes": 30,
+        "insn_count": 8,
         "stack_frame_bytes": 0,
         "callee_saved_pushes": 0,
         "call_count": 0,
-        "branch_count": 14,
+        "branch_count": 1,
         "avx2_bmi2_insns": 0,
-        "symbol": "<nr_t2::UlCcchMessage>::encode_pdu"
+        "symbol": "<lte_simd::UlCcchMessage>::encode",
+        "fallback_inner_symbol": true
       },
-      "nr_t2::UlCcchMessage::decode_pdu": {
-        "inlined_into_caller": true,
-        "size_bytes": 0,
-        "insn_count": 0,
-        "stack_frame_bytes": 0,
-        "callee_saved_pushes": 0,
-        "call_count": 0,
-        "branch_count": 0,
-        "avx2_bmi2_insns": 0
-      },
-      "lte_t1::UlCcchMessage::encode_pdu": {
+      "lte_simd::UlCcchMessage::decode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 1770,
-        "insn_count": 422,
-        "stack_frame_bytes": 64,
-        "callee_saved_pushes": 5,
-        "call_count": 8,
-        "branch_count": 66,
-        "avx2_bmi2_insns": 7,
-        "symbol": "<lte_t1::UlCcchMessage>::encode_pdu"
+        "size_bytes": 128,
+        "insn_count": 35,
+        "stack_frame_bytes": 80,
+        "callee_saved_pushes": 1,
+        "call_count": 1,
+        "branch_count": 1,
+        "avx2_bmi2_insns": 2,
+        "symbol": "<lte_simd::UlCcchMessage>::decode",
+        "fallback_inner_symbol": true
       },
-      "lte_t1::UlCcchMessage::decode_pdu": {
+      "lte_unrolled::UlCcchMessage::encode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3129,7 +3663,7 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "lte_t2::UlCcchMessage::encode_pdu": {
+      "lte_unrolled::UlCcchMessage::decode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3139,17 +3673,7 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "lte_t2::UlCcchMessage::decode_pdu": {
-        "inlined_into_caller": true,
-        "size_bytes": 0,
-        "insn_count": 0,
-        "stack_frame_bytes": 0,
-        "callee_saved_pushes": 0,
-        "call_count": 0,
-        "branch_count": 0,
-        "avx2_bmi2_insns": 0
-      },
-      "s1ap_t0::S1apPdu::decode_pdu": {
+      "s1ap_table::S1apPdu::decode_pdu": {
         "inlined_into_caller": false,
         "size_bytes": 682,
         "insn_count": 179,
@@ -3158,10 +3682,10 @@
         "call_count": 7,
         "branch_count": 22,
         "avx2_bmi2_insns": 1,
-        "symbol": "<s1ap_t0::S1apPdu>::decode",
+        "symbol": "<s1ap_table::S1apPdu>::decode",
         "fallback_inner_symbol": true
       },
-      "s1ap_t0::S1apPdu::encode_pdu": {
+      "s1ap_table::S1apPdu::encode_pdu": {
         "inlined_into_caller": false,
         "size_bytes": 602,
         "insn_count": 168,
@@ -3170,7 +3694,31 @@
         "call_count": 1,
         "branch_count": 22,
         "avx2_bmi2_insns": 7,
-        "symbol": "<s1ap_t0::S1apPdu>::encode",
+        "symbol": "<s1ap_table::S1apPdu>::encode",
+        "fallback_inner_symbol": true
+      },
+      "s1ap_simd::S1apPdu::decode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 682,
+        "insn_count": 179,
+        "stack_frame_bytes": 56,
+        "callee_saved_pushes": 6,
+        "call_count": 7,
+        "branch_count": 22,
+        "avx2_bmi2_insns": 1,
+        "symbol": "<s1ap_simd::S1apPdu>::decode",
+        "fallback_inner_symbol": true
+      },
+      "s1ap_simd::S1apPdu::encode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 602,
+        "insn_count": 168,
+        "stack_frame_bytes": 0,
+        "callee_saved_pushes": 2,
+        "call_count": 1,
+        "branch_count": 22,
+        "avx2_bmi2_insns": 7,
+        "symbol": "<s1ap_simd::S1apPdu>::encode",
         "fallback_inner_symbol": true
       },
       "s1ap_hybrid::S1apPdu::decode_pdu": {
@@ -3194,7 +3742,7 @@
         "avx2_bmi2_insns": 1,
         "symbol": "<s1ap_hybrid::S1apPdu>::encode_pdu"
       },
-      "s1ap_t2::S1apPdu::decode_pdu": {
+      "s1ap_unrolled::S1apPdu::decode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3204,18 +3752,18 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "s1ap_t2::S1apPdu::encode_pdu": {
+      "s1ap_unrolled::S1apPdu::encode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 65573,
-        "insn_count": 14505,
+        "size_bytes": 54028,
+        "insn_count": 12241,
         "stack_frame_bytes": 312,
         "callee_saved_pushes": 6,
-        "call_count": 353,
-        "branch_count": 2069,
-        "avx2_bmi2_insns": 378,
-        "symbol": "<s1ap_t2::S1apPdu>::encode_pdu"
+        "call_count": 310,
+        "branch_count": 1644,
+        "avx2_bmi2_insns": 367,
+        "symbol": "<s1ap_unrolled::S1apPdu>::encode_pdu"
       },
-      "s1ap_t0::#top1": {
+      "s1ap_table::#top1": {
         "inlined_into_caller": false,
         "size_bytes": 12799,
         "insn_count": 2369,
@@ -3224,9 +3772,9 @@
         "call_count": 12,
         "branch_count": 531,
         "avx2_bmi2_insns": 28,
-        "symbol": "<s1ap_t0::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key"
+        "symbol": "<s1ap_table::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key"
       },
-      "s1ap_t0::#top2": {
+      "s1ap_table::#top2": {
         "inlined_into_caller": false,
         "size_bytes": 9937,
         "insn_count": 1847,
@@ -3235,9 +3783,9 @@
         "call_count": 12,
         "branch_count": 413,
         "avx2_bmi2_insns": 29,
-        "symbol": "<s1ap_t0::S1SetupRequestProtocolIesItemValue>::decode_with_key"
+        "symbol": "<s1ap_table::S1SetupRequestProtocolIesItemValue>::decode_with_key"
       },
-      "s1ap_t0::#top3": {
+      "s1ap_table::#top3": {
         "inlined_into_caller": false,
         "size_bytes": 7225,
         "insn_count": 1439,
@@ -3246,7 +3794,40 @@
         "call_count": 13,
         "branch_count": 275,
         "avx2_bmi2_insns": 158,
-        "symbol": "<s1ap_t0::ERabModificationIndicationProtocolIesItemValue>::decode_with_key"
+        "symbol": "<s1ap_table::ERabModificationIndicationProtocolIesItemValue>::decode_with_key"
+      },
+      "s1ap_simd::#top1": {
+        "inlined_into_caller": false,
+        "size_bytes": 12799,
+        "insn_count": 2369,
+        "stack_frame_bytes": 248,
+        "callee_saved_pushes": 7,
+        "call_count": 12,
+        "branch_count": 531,
+        "avx2_bmi2_insns": 28,
+        "symbol": "<s1ap_simd::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key"
+      },
+      "s1ap_simd::#top2": {
+        "inlined_into_caller": false,
+        "size_bytes": 9937,
+        "insn_count": 1847,
+        "stack_frame_bytes": 248,
+        "callee_saved_pushes": 7,
+        "call_count": 12,
+        "branch_count": 413,
+        "avx2_bmi2_insns": 29,
+        "symbol": "<s1ap_simd::S1SetupRequestProtocolIesItemValue>::decode_with_key"
+      },
+      "s1ap_simd::#top3": {
+        "inlined_into_caller": false,
+        "size_bytes": 7225,
+        "insn_count": 1439,
+        "stack_frame_bytes": 264,
+        "callee_saved_pushes": 6,
+        "call_count": 13,
+        "branch_count": 275,
+        "avx2_bmi2_insns": 158,
+        "symbol": "<s1ap_simd::ERabModificationIndicationProtocolIesItemValue>::decode_with_key"
       },
       "s1ap_hybrid::#top1": {
         "inlined_into_caller": false,
@@ -3261,73 +3842,97 @@
       },
       "s1ap_hybrid::#top2": {
         "inlined_into_caller": false,
-        "size_bytes": 11247,
-        "insn_count": 2294,
+        "size_bytes": 11327,
+        "insn_count": 2321,
         "stack_frame_bytes": 344,
         "callee_saved_pushes": 6,
         "call_count": 29,
-        "branch_count": 412,
+        "branch_count": 411,
         "avx2_bmi2_insns": 60,
         "symbol": "s1ap_hybrid::__vasn_decode_slice::<s1ap_hybrid::ProtocolIeFieldS1SetupRequestIes, <s1ap_hybrid::S1SetupRequest>::decode::{closure#0}>"
       },
       "s1ap_hybrid::#top3": {
         "inlined_into_caller": false,
-        "size_bytes": 10373,
-        "insn_count": 2239,
+        "size_bytes": 9575,
+        "insn_count": 2078,
         "stack_frame_bytes": 280,
         "callee_saved_pushes": 6,
-        "call_count": 50,
-        "branch_count": 280,
+        "call_count": 47,
+        "branch_count": 265,
         "avx2_bmi2_insns": 40,
         "symbol": "<vasn_simd::bitstream::BitWriter>::encode_open_type_aper_with_pred::<<s1ap_hybrid::InitiatingMessageValue>::encode_with_key::{closure#17}>"
       },
-      "s1ap_t2::#top1": {
+      "s1ap_unrolled::#top1": {
         "inlined_into_caller": false,
-        "size_bytes": 65573,
-        "insn_count": 14505,
+        "size_bytes": 54028,
+        "insn_count": 12241,
         "stack_frame_bytes": 312,
         "callee_saved_pushes": 6,
-        "call_count": 353,
-        "branch_count": 2069,
-        "avx2_bmi2_insns": 378,
-        "symbol": "<s1ap_t2::S1apPdu>::encode_pdu"
+        "call_count": 310,
+        "branch_count": 1644,
+        "avx2_bmi2_insns": 367,
+        "symbol": "<s1ap_unrolled::S1apPdu>::encode_pdu"
       },
-      "s1ap_t2::#top2": {
+      "s1ap_unrolled::#top2": {
         "inlined_into_caller": false,
-        "size_bytes": 25256,
-        "insn_count": 5296,
-        "stack_frame_bytes": 872,
+        "size_bytes": 24234,
+        "insn_count": 5213,
+        "stack_frame_bytes": 648,
         "callee_saved_pushes": 6,
-        "call_count": 152,
-        "branch_count": 701,
-        "avx2_bmi2_insns": 124,
-        "symbol": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolExtensionFieldTraceActivationExtIes, <s1ap_t2::TraceActivation>::decode::{closure#0}>"
+        "call_count": 184,
+        "branch_count": 698,
+        "avx2_bmi2_insns": 186,
+        "symbol": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldInitialContextSetupRequestIes, <s1ap_unrolled::InitialContextSetupRequest>::decode::{closure#0}>"
       },
-      "s1ap_t2::#top3": {
+      "s1ap_unrolled::#top3": {
         "inlined_into_caller": false,
-        "size_bytes": 25058,
-        "insn_count": 5381,
+        "size_bytes": 24212,
+        "insn_count": 5178,
         "stack_frame_bytes": 616,
         "callee_saved_pushes": 6,
-        "call_count": 194,
-        "branch_count": 743,
-        "avx2_bmi2_insns": 177,
-        "symbol": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldHandoverRequestIes, <s1ap_t2::HandoverRequest>::decode::{closure#0}>"
+        "call_count": 187,
+        "branch_count": 694,
+        "avx2_bmi2_insns": 169,
+        "symbol": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldHandoverRequestIes, <s1ap_unrolled::HandoverRequest>::decode::{closure#0}>"
       }
     },
     "hot_functions_swar": {
-      "nr_t1::UlCcchMessage::encode_pdu": {
+      "nr_simd::UlCcchMessage::encode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 404,
-        "insn_count": 102,
+        "size_bytes": 30,
+        "insn_count": 8,
+        "stack_frame_bytes": 0,
+        "callee_saved_pushes": 0,
+        "call_count": 0,
+        "branch_count": 1,
+        "avx2_bmi2_insns": 0,
+        "symbol": "<nr_simd::UlCcchMessage>::encode",
+        "fallback_inner_symbol": true
+      },
+      "nr_simd::UlCcchMessage::decode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 102,
+        "insn_count": 30,
+        "stack_frame_bytes": 32,
+        "callee_saved_pushes": 1,
+        "call_count": 1,
+        "branch_count": 1,
+        "avx2_bmi2_insns": 0,
+        "symbol": "<nr_simd::UlCcchMessage>::decode",
+        "fallback_inner_symbol": true
+      },
+      "nr_unrolled::UlCcchMessage::encode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 446,
+        "insn_count": 113,
         "stack_frame_bytes": 0,
         "callee_saved_pushes": 0,
         "call_count": 0,
         "branch_count": 13,
         "avx2_bmi2_insns": 0,
-        "symbol": "<nr_t1::UlCcchMessage>::encode_pdu"
+        "symbol": "<nr_unrolled::UlCcchMessage>::encode_pdu"
       },
-      "nr_t1::UlCcchMessage::decode_pdu": {
+      "nr_unrolled::UlCcchMessage::decode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3337,39 +3942,31 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "nr_t2::UlCcchMessage::encode_pdu": {
+      "lte_simd::UlCcchMessage::encode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 452,
-        "insn_count": 115,
+        "size_bytes": 30,
+        "insn_count": 8,
         "stack_frame_bytes": 0,
         "callee_saved_pushes": 0,
         "call_count": 0,
-        "branch_count": 14,
+        "branch_count": 1,
         "avx2_bmi2_insns": 0,
-        "symbol": "<nr_t2::UlCcchMessage>::encode_pdu"
+        "symbol": "<lte_simd::UlCcchMessage>::encode",
+        "fallback_inner_symbol": true
       },
-      "nr_t2::UlCcchMessage::decode_pdu": {
-        "inlined_into_caller": true,
-        "size_bytes": 0,
-        "insn_count": 0,
-        "stack_frame_bytes": 0,
-        "callee_saved_pushes": 0,
-        "call_count": 0,
-        "branch_count": 0,
-        "avx2_bmi2_insns": 0
-      },
-      "lte_t1::UlCcchMessage::encode_pdu": {
+      "lte_simd::UlCcchMessage::decode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 1770,
-        "insn_count": 426,
-        "stack_frame_bytes": 64,
-        "callee_saved_pushes": 5,
-        "call_count": 8,
-        "branch_count": 66,
+        "size_bytes": 143,
+        "insn_count": 39,
+        "stack_frame_bytes": 80,
+        "callee_saved_pushes": 1,
+        "call_count": 1,
+        "branch_count": 1,
         "avx2_bmi2_insns": 0,
-        "symbol": "<lte_t1::UlCcchMessage>::encode_pdu"
+        "symbol": "<lte_simd::UlCcchMessage>::decode",
+        "fallback_inner_symbol": true
       },
-      "lte_t1::UlCcchMessage::decode_pdu": {
+      "lte_unrolled::UlCcchMessage::encode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3379,7 +3976,7 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "lte_t2::UlCcchMessage::encode_pdu": {
+      "lte_unrolled::UlCcchMessage::decode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3389,17 +3986,7 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "lte_t2::UlCcchMessage::decode_pdu": {
-        "inlined_into_caller": true,
-        "size_bytes": 0,
-        "insn_count": 0,
-        "stack_frame_bytes": 0,
-        "callee_saved_pushes": 0,
-        "call_count": 0,
-        "branch_count": 0,
-        "avx2_bmi2_insns": 0
-      },
-      "s1ap_t0::S1apPdu::decode_pdu": {
+      "s1ap_table::S1apPdu::decode_pdu": {
         "inlined_into_caller": false,
         "size_bytes": 677,
         "insn_count": 180,
@@ -3408,10 +3995,10 @@
         "call_count": 7,
         "branch_count": 22,
         "avx2_bmi2_insns": 0,
-        "symbol": "<s1ap_t0::S1apPdu>::decode",
+        "symbol": "<s1ap_table::S1apPdu>::decode",
         "fallback_inner_symbol": true
       },
-      "s1ap_t0::S1apPdu::encode_pdu": {
+      "s1ap_table::S1apPdu::encode_pdu": {
         "inlined_into_caller": false,
         "size_bytes": 609,
         "insn_count": 171,
@@ -3420,7 +4007,31 @@
         "call_count": 1,
         "branch_count": 22,
         "avx2_bmi2_insns": 0,
-        "symbol": "<s1ap_t0::S1apPdu>::encode",
+        "symbol": "<s1ap_table::S1apPdu>::encode",
+        "fallback_inner_symbol": true
+      },
+      "s1ap_simd::S1apPdu::decode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 677,
+        "insn_count": 180,
+        "stack_frame_bytes": 56,
+        "callee_saved_pushes": 6,
+        "call_count": 7,
+        "branch_count": 22,
+        "avx2_bmi2_insns": 0,
+        "symbol": "<s1ap_simd::S1apPdu>::decode",
+        "fallback_inner_symbol": true
+      },
+      "s1ap_simd::S1apPdu::encode_pdu": {
+        "inlined_into_caller": false,
+        "size_bytes": 609,
+        "insn_count": 171,
+        "stack_frame_bytes": 0,
+        "callee_saved_pushes": 2,
+        "call_count": 1,
+        "branch_count": 22,
+        "avx2_bmi2_insns": 0,
+        "symbol": "<s1ap_simd::S1apPdu>::encode",
         "fallback_inner_symbol": true
       },
       "s1ap_hybrid::S1apPdu::decode_pdu": {
@@ -3444,7 +4055,7 @@
         "avx2_bmi2_insns": 0,
         "symbol": "<s1ap_hybrid::S1apPdu>::encode_pdu"
       },
-      "s1ap_t2::S1apPdu::decode_pdu": {
+      "s1ap_unrolled::S1apPdu::decode_pdu": {
         "inlined_into_caller": true,
         "size_bytes": 0,
         "insn_count": 0,
@@ -3454,18 +4065,18 @@
         "branch_count": 0,
         "avx2_bmi2_insns": 0
       },
-      "s1ap_t2::S1apPdu::encode_pdu": {
+      "s1ap_unrolled::S1apPdu::encode_pdu": {
         "inlined_into_caller": false,
-        "size_bytes": 61469,
-        "insn_count": 14470,
-        "stack_frame_bytes": 280,
+        "size_bytes": 54463,
+        "insn_count": 12909,
+        "stack_frame_bytes": 296,
         "callee_saved_pushes": 6,
-        "call_count": 337,
-        "branch_count": 1987,
+        "call_count": 318,
+        "branch_count": 1666,
         "avx2_bmi2_insns": 0,
-        "symbol": "<s1ap_t2::S1apPdu>::encode_pdu"
+        "symbol": "<s1ap_unrolled::S1apPdu>::encode_pdu"
       },
-      "s1ap_t0::#top1": {
+      "s1ap_table::#top1": {
         "inlined_into_caller": false,
         "size_bytes": 5617,
         "insn_count": 1204,
@@ -3474,9 +4085,9 @@
         "call_count": 13,
         "branch_count": 204,
         "avx2_bmi2_insns": 38,
-        "symbol": "<s1ap_t0::ERabModificationIndicationProtocolIesItemValue>::decode_with_key"
+        "symbol": "<s1ap_table::ERabModificationIndicationProtocolIesItemValue>::decode_with_key"
       },
-      "s1ap_t0::#top2": {
+      "s1ap_table::#top2": {
         "inlined_into_caller": false,
         "size_bytes": 3584,
         "insn_count": 833,
@@ -3485,9 +4096,9 @@
         "call_count": 12,
         "branch_count": 158,
         "avx2_bmi2_insns": 0,
-        "symbol": "<s1ap_t0::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key"
+        "symbol": "<s1ap_table::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key"
       },
-      "s1ap_t0::#top3": {
+      "s1ap_table::#top3": {
         "inlined_into_caller": false,
         "size_bytes": 3540,
         "insn_count": 771,
@@ -3496,24 +4107,57 @@
         "call_count": 10,
         "branch_count": 126,
         "avx2_bmi2_insns": 19,
-        "symbol": "<s1ap_t0::ERabSetupResponseProtocolIesItemValue>::decode_with_key"
+        "symbol": "<s1ap_table::ERabSetupResponseProtocolIesItemValue>::decode_with_key"
+      },
+      "s1ap_simd::#top1": {
+        "inlined_into_caller": false,
+        "size_bytes": 5617,
+        "insn_count": 1204,
+        "stack_frame_bytes": 264,
+        "callee_saved_pushes": 6,
+        "call_count": 13,
+        "branch_count": 204,
+        "avx2_bmi2_insns": 38,
+        "symbol": "<s1ap_simd::ERabModificationIndicationProtocolIesItemValue>::decode_with_key"
+      },
+      "s1ap_simd::#top2": {
+        "inlined_into_caller": false,
+        "size_bytes": 3584,
+        "insn_count": 833,
+        "stack_frame_bytes": 248,
+        "callee_saved_pushes": 7,
+        "call_count": 12,
+        "branch_count": 158,
+        "avx2_bmi2_insns": 0,
+        "symbol": "<s1ap_simd::EnbConfigurationUpdateProtocolIesItemValue>::decode_with_key"
+      },
+      "s1ap_simd::#top3": {
+        "inlined_into_caller": false,
+        "size_bytes": 3540,
+        "insn_count": 771,
+        "stack_frame_bytes": 264,
+        "callee_saved_pushes": 6,
+        "call_count": 10,
+        "branch_count": 126,
+        "avx2_bmi2_insns": 19,
+        "symbol": "<s1ap_simd::ERabSetupResponseProtocolIesItemValue>::decode_with_key"
       },
       "s1ap_hybrid::#top1": {
         "inlined_into_caller": false,
-        "size_bytes": 9423,
-        "insn_count": 2145,
+        "size_bytes": 9810,
+        "insn_count": 2256,
         "stack_frame_bytes": 296,
         "callee_saved_pushes": 6,
-        "call_count": 49,
-        "branch_count": 262,
+        "call_count": 51,
+        "branch_count": 277,
         "avx2_bmi2_insns": 0,
         "symbol": "<vasn_simd::bitstream::BitWriter>::encode_open_type_aper_with_pred::<<s1ap_hybrid::InitiatingMessageValue>::encode_with_key::{closure#17}>"
       },
       "s1ap_hybrid::#top2": {
         "inlined_into_caller": false,
-        "size_bytes": 6528,
-        "insn_count": 1507,
-        "stack_frame_bytes": 344,
+        "size_bytes": 6674,
+        "insn_count": 1548,
+        "stack_frame_bytes": 360,
         "callee_saved_pushes": 6,
         "call_count": 29,
         "branch_count": 225,
@@ -3531,38 +4175,38 @@
         "avx2_bmi2_insns": 0,
         "symbol": "<s1ap_hybrid::S1apPdu>::encode_pdu"
       },
-      "s1ap_t2::#top1": {
+      "s1ap_unrolled::#top1": {
         "inlined_into_caller": false,
-        "size_bytes": 61469,
-        "insn_count": 14470,
-        "stack_frame_bytes": 280,
+        "size_bytes": 54463,
+        "insn_count": 12909,
+        "stack_frame_bytes": 296,
         "callee_saved_pushes": 6,
-        "call_count": 337,
-        "branch_count": 1987,
+        "call_count": 318,
+        "branch_count": 1666,
         "avx2_bmi2_insns": 0,
-        "symbol": "<s1ap_t2::S1apPdu>::encode_pdu"
+        "symbol": "<s1ap_unrolled::S1apPdu>::encode_pdu"
       },
-      "s1ap_t2::#top2": {
+      "s1ap_unrolled::#top2": {
         "inlined_into_caller": false,
-        "size_bytes": 25062,
-        "insn_count": 5410,
-        "stack_frame_bytes": 616,
+        "size_bytes": 23859,
+        "insn_count": 5163,
+        "stack_frame_bytes": 648,
         "callee_saved_pushes": 6,
-        "call_count": 194,
-        "branch_count": 741,
+        "call_count": 184,
+        "branch_count": 697,
         "avx2_bmi2_insns": 0,
-        "symbol": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolIeFieldHandoverRequestIes, <s1ap_t2::HandoverRequest>::decode::{closure#0}>"
+        "symbol": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldInitialContextSetupRequestIes, <s1ap_unrolled::InitialContextSetupRequest>::decode::{closure#0}>"
       },
-      "s1ap_t2::#top3": {
+      "s1ap_unrolled::#top3": {
         "inlined_into_caller": false,
-        "size_bytes": 24385,
-        "insn_count": 5201,
-        "stack_frame_bytes": 856,
+        "size_bytes": 23771,
+        "insn_count": 5131,
+        "stack_frame_bytes": 632,
         "callee_saved_pushes": 6,
-        "call_count": 149,
-        "branch_count": 684,
+        "call_count": 187,
+        "branch_count": 694,
         "avx2_bmi2_insns": 0,
-        "symbol": "s1ap_t2::__vasn_decode_slice::<s1ap_t2::ProtocolExtensionFieldTraceActivationExtIes, <s1ap_t2::TraceActivation>::decode::{closure#0}>"
+        "symbol": "s1ap_unrolled::__vasn_decode_slice::<s1ap_unrolled::ProtocolIeFieldHandoverRequestIes, <s1ap_unrolled::HandoverRequest>::decode::{closure#0}>"
       }
     },
     "simd_isa_audit": {
@@ -3744,536 +4388,5 @@
         }
       }
     }
-  },
-  "verdict": {
-    "decision": "REVERT",
-    "target": "s1ap_35b_hybrid",
-    "goal": "latency",
-    "profile": "avx2",
-    "op": "both",
-    "hypothesis": "Track D: eliminate redundant double IOC lookup in decode_with_key + fast byte-aligned APER BitReader/BitWriter & short-slice OpenType decode/encode",
-    "target_keys": [
-      "s1ap_35b_hybrid"
-    ],
-    "primary_gain": {
-      "passed": true,
-      "details": [
-        {
-          "profile": "avx2",
-          "key": "s1ap_35b_hybrid",
-          "op": "dec",
-          "base_ns": 355.0688,
-          "cand_ns": 226.9799,
-          "improvement_pct": 36.07,
-          "met_threshold": true,
-          "regressed": false
-        },
-        {
-          "profile": "avx2",
-          "key": "s1ap_35b_hybrid",
-          "op": "enc",
-          "base_ns": 169.6038,
-          "cand_ns": 82.7616,
-          "improvement_pct": 51.2,
-          "met_threshold": true,
-          "regressed": false
-        }
-      ],
-      "reasons": []
-    },
-    "guardrails": {
-      "passed": false,
-      "non_target_regressions": [
-        {
-          "profile": "avx2",
-          "key": "lte_ulccch_6b_t0",
-          "op": "enc",
-          "base_ns": 229.7854,
-          "cand_ns": 241.2405,
-          "regression_pct": 4.99,
-          "allowed_pct": 3.28,
-          "max_iqr_pct": 2.19
-        },
-        {
-          "profile": "avx2",
-          "key": "lte_ulccch_6b_t2",
-          "op": "enc",
-          "base_ns": 4.1398,
-          "cand_ns": 5.4173,
-          "regression_pct": 30.86,
-          "allowed_pct": 5.97,
-          "max_iqr_pct": 3.98
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_batch_32x10b_t0",
-          "op": "dec",
-          "base_ns": 62.2858,
-          "cand_ns": 70.351,
-          "regression_pct": 12.95,
-          "allowed_pct": 2.25,
-          "max_iqr_pct": 1.5
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_batch_32x10b_t0",
-          "op": "enc",
-          "base_ns": 85.7903,
-          "cand_ns": 91.0202,
-          "regression_pct": 6.1,
-          "allowed_pct": 3.42,
-          "max_iqr_pct": 2.28
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_batch_32x10b_t1",
-          "op": "dec",
-          "base_ns": 60.8972,
-          "cand_ns": 69.6983,
-          "regression_pct": 14.45,
-          "allowed_pct": 2.93,
-          "max_iqr_pct": 1.95
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_batch_32x10b_t1",
-          "op": "enc",
-          "base_ns": 84.7033,
-          "cand_ns": 90.5711,
-          "regression_pct": 6.93,
-          "allowed_pct": 4.28,
-          "max_iqr_pct": 2.85
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_batch_32x10b_t2",
-          "op": "dec",
-          "base_ns": 60.1974,
-          "cand_ns": 68.2474,
-          "regression_pct": 13.37,
-          "allowed_pct": 3.51,
-          "max_iqr_pct": 2.34
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_batch_32x10b_t2",
-          "op": "enc",
-          "base_ns": 85.968,
-          "cand_ns": 90.7338,
-          "regression_pct": 5.54,
-          "allowed_pct": 3.48,
-          "max_iqr_pct": 2.32
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_fast_ctrl_2b_t0",
-          "op": "dec",
-          "base_ns": 105.5944,
-          "cand_ns": 110.0682,
-          "regression_pct": 4.24,
-          "allowed_pct": 3.47,
-          "max_iqr_pct": 2.31
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_fast_ctrl_2b_t0",
-          "op": "enc",
-          "base_ns": 112.7285,
-          "cand_ns": 122.4171,
-          "regression_pct": 8.59,
-          "allowed_pct": 3.44,
-          "max_iqr_pct": 2.29
-        },
-        {
-          "profile": "avx2",
-          "key": "mini_fast_ctrl_2b_t1",
-          "op": "enc",
-          "base_ns": 3.2615,
-          "cand_ns": 4.1879,
-          "regression_pct": 28.4,
-          "allowed_pct": 6.69,
-          "max_iqr_pct": 4.46
-        },
-        {
-          "profile": "avx2",
-          "key": "rrc_mix_t0",
-          "op": "enc",
-          "base_ns": 162.8221,
-          "cand_ns": 171.2799,
-          "regression_pct": 5.19,
-          "allowed_pct": 3.21,
-          "max_iqr_pct": 2.14
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_batch_int_32x10b_off0",
-          "op": "enc",
-          "base_ns": 14.3841,
-          "cand_ns": 15.5285,
-          "regression_pct": 7.96,
-          "allowed_pct": 7.47,
-          "max_iqr_pct": 4.98
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_batch_int_32x10b_off5",
-          "op": "enc",
-          "base_ns": 34.4163,
-          "cand_ns": 36.6889,
-          "regression_pct": 6.6,
-          "allowed_pct": 5.53,
-          "max_iqr_pct": 3.69
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_batch_int_32x12b_off0",
-          "op": "enc",
-          "base_ns": 15.1713,
-          "cand_ns": 16.3889,
-          "regression_pct": 8.03,
-          "allowed_pct": 3.08,
-          "max_iqr_pct": 2.05
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_batch_int_32x12b_off5",
-          "op": "enc",
-          "base_ns": 32.4463,
-          "cand_ns": 36.0858,
-          "regression_pct": 11.22,
-          "allowed_pct": 7.1,
-          "max_iqr_pct": 4.73
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_batch_int_32x16b_off0",
-          "op": "enc",
-          "base_ns": 12.3726,
-          "cand_ns": 14.0062,
-          "regression_pct": 13.2,
-          "allowed_pct": 3.46,
-          "max_iqr_pct": 2.3
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_batch_int_32x8b_off0",
-          "op": "enc",
-          "base_ns": 13.314,
-          "cand_ns": 15.1575,
-          "regression_pct": 13.85,
-          "allowed_pct": 4.73,
-          "max_iqr_pct": 3.15
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_batch_int_32x8b_off5",
-          "op": "enc",
-          "base_ns": 29.9964,
-          "cand_ns": 32.5746,
-          "regression_pct": 8.6,
-          "allowed_pct": 4.24,
-          "max_iqr_pct": 2.83
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_bit_copy_64b_unaligned",
-          "op": "dec",
-          "base_ns": 48.7166,
-          "cand_ns": 50.5526,
-          "regression_pct": 3.77,
-          "allowed_pct": 2.26,
-          "max_iqr_pct": 1.51
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_char_str_printable_64b",
-          "op": "dec",
-          "base_ns": 4.8223,
-          "cand_ns": 5.9528,
-          "regression_pct": 23.44,
-          "allowed_pct": 4.53,
-          "max_iqr_pct": 3.02
-        },
-        {
-          "profile": "avx2",
-          "key": "simd_ioc_u16_32keys",
-          "op": "dec",
-          "base_ns": 3.1012,
-          "cand_ns": 3.7741,
-          "regression_pct": 21.7,
-          "allowed_pct": 2.25,
-          "max_iqr_pct": 1.5
-        },
-        {
-          "profile": "swar",
-          "key": "lte_ulccch_6b_t1",
-          "op": "enc",
-          "base_ns": 14.2568,
-          "cand_ns": 15.6346,
-          "regression_pct": 9.66,
-          "allowed_pct": 3.99,
-          "max_iqr_pct": 2.66
-        },
-        {
-          "profile": "swar",
-          "key": "lte_ulccch_6b_t2",
-          "op": "enc",
-          "base_ns": 4.7062,
-          "cand_ns": 5.4425,
-          "regression_pct": 15.65,
-          "allowed_pct": 8.76,
-          "max_iqr_pct": 5.84
-        },
-        {
-          "profile": "swar",
-          "key": "mini_batch_32x10b_t0",
-          "op": "enc",
-          "base_ns": 119.0006,
-          "cand_ns": 129.8837,
-          "regression_pct": 9.15,
-          "allowed_pct": 8.41,
-          "max_iqr_pct": 5.6
-        },
-        {
-          "profile": "swar",
-          "key": "mini_batch_32x10b_t1",
-          "op": "enc",
-          "base_ns": 119.5064,
-          "cand_ns": 129.323,
-          "regression_pct": 8.21,
-          "allowed_pct": 4.5,
-          "max_iqr_pct": 3.0
-        },
-        {
-          "profile": "swar",
-          "key": "mini_batch_32x10b_t2",
-          "op": "enc",
-          "base_ns": 120.3478,
-          "cand_ns": 126.4882,
-          "regression_pct": 5.1,
-          "allowed_pct": 3.82,
-          "max_iqr_pct": 2.55
-        },
-        {
-          "profile": "swar",
-          "key": "mini_fast_ctrl_2b_t0",
-          "op": "dec",
-          "base_ns": 114.5591,
-          "cand_ns": 119.3237,
-          "regression_pct": 4.16,
-          "allowed_pct": 3.07,
-          "max_iqr_pct": 2.05
-        },
-        {
-          "profile": "swar",
-          "key": "mini_fast_ctrl_2b_t0",
-          "op": "enc",
-          "base_ns": 111.2942,
-          "cand_ns": 121.9439,
-          "regression_pct": 9.57,
-          "allowed_pct": 2.0,
-          "max_iqr_pct": 0.98
-        },
-        {
-          "profile": "swar",
-          "key": "rrc_mix_t0",
-          "op": "enc",
-          "base_ns": 163.6263,
-          "cand_ns": 180.0163,
-          "regression_pct": 10.02,
-          "allowed_pct": 3.0,
-          "max_iqr_pct": 2.0
-        },
-        {
-          "profile": "swar",
-          "key": "rrc_mix_t2",
-          "op": "enc",
-          "base_ns": 34.3045,
-          "cand_ns": 36.7191,
-          "regression_pct": 7.04,
-          "allowed_pct": 4.08,
-          "max_iqr_pct": 2.72
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x10b_off0",
-          "op": "enc",
-          "base_ns": 44.4703,
-          "cand_ns": 47.563,
-          "regression_pct": 6.95,
-          "allowed_pct": 6.15,
-          "max_iqr_pct": 4.1
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x10b_off5",
-          "op": "dec",
-          "base_ns": 97.0394,
-          "cand_ns": 100.6387,
-          "regression_pct": 3.71,
-          "allowed_pct": 3.36,
-          "max_iqr_pct": 2.24
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x10b_off5",
-          "op": "enc",
-          "base_ns": 70.053,
-          "cand_ns": 78.7996,
-          "regression_pct": 12.49,
-          "allowed_pct": 7.0,
-          "max_iqr_pct": 4.67
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x12b_off0",
-          "op": "dec",
-          "base_ns": 41.4053,
-          "cand_ns": 44.5541,
-          "regression_pct": 7.6,
-          "allowed_pct": 4.65,
-          "max_iqr_pct": 3.1
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x12b_off5",
-          "op": "dec",
-          "base_ns": 62.1203,
-          "cand_ns": 63.9512,
-          "regression_pct": 2.95,
-          "allowed_pct": 2.72,
-          "max_iqr_pct": 1.82
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x12b_off5",
-          "op": "enc",
-          "base_ns": 76.5696,
-          "cand_ns": 82.1896,
-          "regression_pct": 7.34,
-          "allowed_pct": 3.51,
-          "max_iqr_pct": 2.34
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x16b_off0",
-          "op": "dec",
-          "base_ns": 38.1858,
-          "cand_ns": 39.521,
-          "regression_pct": 3.5,
-          "allowed_pct": 3.47,
-          "max_iqr_pct": 2.31
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x16b_off0",
-          "op": "enc",
-          "base_ns": 30.9964,
-          "cand_ns": 33.2097,
-          "regression_pct": 7.14,
-          "allowed_pct": 2.76,
-          "max_iqr_pct": 1.84
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x8b_off5",
-          "op": "dec",
-          "base_ns": 26.8226,
-          "cand_ns": 28.7508,
-          "regression_pct": 7.19,
-          "allowed_pct": 4.98,
-          "max_iqr_pct": 3.32
-        },
-        {
-          "profile": "swar",
-          "key": "simd_batch_int_32x8b_off5",
-          "op": "enc",
-          "base_ns": 33.1859,
-          "cand_ns": 37.7677,
-          "regression_pct": 13.81,
-          "allowed_pct": 6.2,
-          "max_iqr_pct": 4.13
-        },
-        {
-          "profile": "swar",
-          "key": "simd_ioc_u16_32keys",
-          "op": "dec",
-          "base_ns": 8.2793,
-          "cand_ns": 8.5558,
-          "regression_pct": 3.34,
-          "allowed_pct": 2.0,
-          "max_iqr_pct": 1.21
-        },
-        {
-          "profile": "swar",
-          "key": "simd_preamble_64b",
-          "op": "enc",
-          "base_ns": 340.5973,
-          "cand_ns": 362.7676,
-          "regression_pct": 6.51,
-          "allowed_pct": 3.83,
-          "max_iqr_pct": 2.55
-        }
-      ],
-      "s1ap_hybrid_footprint": {
-        "base_total_bytes": 911833,
-        "cand_total_bytes": 930812,
-        "growth_pct": 2.08,
-        "max_allowed_pct": 5.0,
-        "passed": true
-      },
-      "reasons": [
-        "43 non-target benchmark regression(s) exceeded noise-aware floor."
-      ]
-    },
-    "conformance": {
-      "skipped": false,
-      "passed": true,
-      "checks": [
-        {
-          "name": "cargo_test_workspace",
-          "cmd": "cargo test --workspace",
-          "passed": true,
-          "returncode": 0,
-          "elapsed_s": 26.56,
-          "error_tail": ""
-        },
-        {
-          "name": "cargo_clippy_workspace",
-          "cmd": "cargo clippy --workspace --all-targets -- -D warnings",
-          "passed": true,
-          "returncode": 0,
-          "elapsed_s": 0.21,
-          "error_tail": ""
-        },
-        {
-          "name": "qemu_aarch64_neon",
-          "cmd": "cargo test -p vasn-simd -p vasn-codec-aper -p vasn-codec-uper --target aarch64-unknown-linux-gnu",
-          "passed": true,
-          "returncode": 0,
-          "elapsed_s": 2.15,
-          "error_tail": ""
-        },
-        {
-          "name": "qemu_aarch64_sve",
-          "cmd": "cargo test -p vasn-simd --target aarch64-unknown-linux-gnu",
-          "passed": true,
-          "returncode": 0,
-          "elapsed_s": 0.86,
-          "error_tail": ""
-        },
-        {
-          "name": "tshark_differential",
-          "cmd": "/opt/pyenv/versions/3.12.16/bin/python3 /home/antigravity/ycroft/vasn/tests/tshark_harness/verify_tshark.py",
-          "passed": true,
-          "returncode": 0,
-          "elapsed_s": 1.04,
-          "error_tail": ""
-        }
-      ]
-    },
-    "reasons": [
-      "43 non-target benchmark regression(s) exceeded noise-aware floor."
-    ]
   }
 }

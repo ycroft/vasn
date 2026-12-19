@@ -10,7 +10,7 @@ See [`EVOLVE_PROTOCOL.md`](./EVOLVE_PROTOCOL.md) for the authoritative 4-gate se
 | :--- | :--- |
 | [`evolve.py`](./evolve.py) | Pure Python 3 stdlib self-evolution orchestrator (`baseline`, `run`, `compare`, `append-ledger`) and **Tiered Pareto Judge** (Primary Gain + Noise-Aware Guardrails + Full Cross-Arch & `tshark` Conformance Gate). |
 | [`asm_profile.py`](./asm_profile.py) | Pure Python 3 stdlib dual-arch ASM profiler & diff tool: `.rlib` `.text`/`.rodata` (`objdump -h`), linked `nm --print-size` symbol footprints, deep x86_64 hot-function frame profiles (`stack_frame_bytes`, `callee_saved_pushes`, `call_count`, `branch_count`, `avx2_bmi2_insns`), and 4-ISA `libvasn_simd.rlib` audits (`x86_64` AVX2+BMI2, `aarch64` NEON, `aarch64` SVE, `x86_64` AVX-512). |
-| [`bench_driver.rs`](./bench_driver.rs) | Pure `std` Rust release microbenchmark driver (42 benchmarks across 3GPP S1AP APER 35B/55B/186B/Mix, LTE RRC UPER, NR RRC UPER, Mini-RRC, RRC Mix, and 11 `vasn-simd` microkernels). Verifies bit-exact round-trip before timing; collects **11 timed rounds** (`median_ns`, `min_ns`, `max_ns`, `p5_ns`, `p95_ns`, `iqr_pct`, `mpps`, `gbps`, `noisy`); supports `--json`, `--only`, and `--filter`. |
+| [`bench_driver.rs`](./bench_driver.rs) | Pure `std` Rust release microbenchmark driver (51 benchmarks across 3GPP S1AP APER 35B/55B/186B/Mix, LTE RRC UPER, NR RRC UPER, Mini-RRC including cross-layer SIMD families, RRC Mix, and 11 `vasn-simd` microkernels). Verifies bit-exact round-trip before timing; collects **11 timed rounds** (`median_ns`, `min_ns`, `max_ns`, `p5_ns`, `p95_ns`, `iqr_pct`, `mpps`, `gbps`, `noisy`); supports `--json`, `--only`, and `--filter`. |
 | [`snapshots/baseline.json`](./snapshots/baseline.json) | Canonical structured baseline snapshot (timings, footprints, deep ASM profiles, and multi-ISA SIMD counts). |
 | [`EVOLVE_PROTOCOL.md`](./EVOLVE_PROTOCOL.md) | 4-gate self-evolution loop protocol, exact CLI recipes, and safe `/goal` agent execution rules. |
 | [`run_phase3_baseline.sh`](./run_phase3_baseline.sh) | Legacy Phase 3 shell runner (preserved for Entry #0 reproduction). |
@@ -23,7 +23,7 @@ python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
 
 # 2. Evaluate a candidate optimization against baseline (full 4-gate Tiered Pareto Judge)
 python3 benches/evolve.py run \
-  --target nr_ulccch_6b_t2 \
+  --target nr_ulccch_6b_unrolled \
   --goal latency \
   --hypothesis "Outline cold CHOICE arms in Unrolled UPER encode for zero-frame SROA" \
   --baseline benches/snapshots/baseline.json \
@@ -36,21 +36,24 @@ python3 benches/evolve.py compare benches/snapshots/baseline.json benches/snapsh
 python3 benches/asm_profile.py diff benches/snapshots/baseline.json benches/snapshots/candidate.json --markdown
 ```
 
-## Benchmark Corpus (42 Tracked Benchmarks)
+## Benchmark Corpus (51 Tracked Benchmarks)
 
-*(Codec mode suffixes: `t0` = `Table`, `t1` = `SIMD Auto-Unroll`, `hybrid` = `Hybrid HOT`, `t2` = `Unrolled`.)*
+*(Codec mode suffixes: `table` = `Table`, `simd` = `SIMD Auto-Unroll`, `hybrid` = `Hybrid HOT`, `unrolled` = `Unrolled`.)*
 
 - **3GPP S1AP APER (`S1AP-PDU`, 16 benchmarks)**:
-  - `s1ap_35b_{t0,t1,hybrid,t2}` — 35B 3-IE `S1SetupRequest` (`tshark 4.2.2` verified)
-  - `s1ap_55b_{t0,t1,hybrid,t2}` — 55B 4-IE `S1SetupRequest` (`eNBname` + 2 Broadcast PLMNs)
-  - `s1ap_186b_{t0,t1,hybrid,t2}` — 186B `>=128B` 2-byte OpenType length `S1SetupRequest` (78-char `eNBname` + 8 `SupportedTAs` x 2 PLMNs, `tshark 4.2.2` verified)
-  - `s1ap_mix_{t0,t1,hybrid,t2}` — Rotating multi-message S1AP L1i pressure mix (35B + 55B + 186B, avg 92B/msg)
-- **3GPP LTE / NR / Mini RRC UPER (15 benchmarks)**:
-  - `lte_ulccch_6b_{t0,t1,t2}` — 6B LTE RRC `UL-CCCH-Message` (`RRCConnectionRequest`)
-  - `nr_ulccch_6b_{t0,t1,t2}` — 6B NR RRC `UL-CCCH-Message` (`RRCSetupRequest`)
-  - `mini_batch_32x10b_{t0,t1,t2}` — 41B `MiniMeasurementBatch` (`32x10-bit` `SEQUENCE OF INTEGER`)
-  - `mini_fast_ctrl_2b_{t0,t1,t2}` — 2B `MiniFastControlBlock` (`FixedBitWindow` fusion target)
-  - `rrc_mix_{t0,t1,t2}` — Rotating multi-message RRC L1i pressure mix (LTE + NR + MiniBatch + MiniFCB, avg 13.75B/msg)
+  - `s1ap_35b_{table,simd,hybrid,unrolled}` — 35B 3-IE `S1SetupRequest` (`tshark 4.2.2` verified)
+  - `s1ap_55b_{table,simd,hybrid,unrolled}` — 55B 4-IE `S1SetupRequest` (`eNBname` + 2 Broadcast PLMNs)
+  - `s1ap_186b_{table,simd,hybrid,unrolled}` — 186B `>=128B` 2-byte OpenType length `S1SetupRequest` (78-char `eNBname` + 8 `SupportedTAs` x 2 PLMNs, `tshark 4.2.2` verified)
+  - `s1ap_mix_{table,simd,hybrid,unrolled}` — Rotating multi-message S1AP L1i pressure mix (35B + 55B + 186B, avg 92B/msg)
+- **3GPP LTE / NR / Mini RRC UPER (24 benchmarks)**:
+  - `lte_ulccch_6b_{table,simd,unrolled}` — 6B LTE RRC `UL-CCCH-Message` (`RRCConnectionRequest`)
+  - `nr_ulccch_6b_{table,simd,unrolled}` — 6B NR RRC `UL-CCCH-Message` (`RRCSetupRequest`)
+  - `mini_batch_32x10b_{table,simd,unrolled}` — 41B `MiniMeasurementBatch` (`32x10-bit` `SEQUENCE OF INTEGER`)
+  - `mini_fast_ctrl_2b_{table,simd,unrolled}` — 2B `MiniFastControlBlock` (`FixedBitWindow` fusion target)
+  - `mini_xlayer_hdr_4b_{table,simd,unrolled}` — 4B Mini-RRC nested fixed-width header (Cross-Layer `FixedBitWindow` fusion target)
+  - `mini_batch_struct_32x24b_{table,simd,unrolled}` — `32x24-bit` Mini-RRC `SEQUENCE OF` fixed-width `SEQUENCE` (2-Layer UPER `BatchStruct` SIMD target)
+  - `mini_sparse_opt16_{table,simd,unrolled}` — Mini-RRC 16-field sparse `OPTIONAL` `SEQUENCE` (1-Layer `SparsePreamble` dispatch target)
+  - `rrc_mix_{table,simd,unrolled}` — Rotating multi-message RRC L1i pressure mix (LTE + NR + MiniBatch + MiniFCB, avg 13.75B/msg)
 - **Direct `vasn-simd` Microkernels (11 benchmarks)**:
   - `simd_batch_int_32x8b_off0`, `simd_batch_int_32x8b_off5`
   - `simd_batch_int_32x10b_off0`, `simd_batch_int_32x10b_off5`

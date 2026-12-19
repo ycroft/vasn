@@ -11,7 +11,10 @@ use vasn_ir::{
 };
 
 use crate::codegen::profile::{CodegenConfig, CodegenError, CodegenRule};
-use crate::codegen::rust_common::{FusedBitField, find_fused_bit_runs};
+use crate::codegen::rust_common::{
+    FusedBitField, SparsePreambleRun, analyze_fixed_width_seq, find_fused_bit_runs,
+    find_sparse_preamble_runs, size_bounds_of,
+};
 
 /// Zero-dependency bitflags describing why a reachable type was promoted to [`UnrollTier::Unrolled`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -50,17 +53,43 @@ impl UnrollReason {
     }
 }
 
+/// Compiler plan for 2-layer `BatchStruct` SIMD specialization of a UPER `SEQUENCE OF`/`SET OF`
+/// whose element type is a fixed-width `1..=64`-bit `SEQUENCE`/`SET`.
+#[derive(Clone, Debug)]
+pub struct BatchStructPlan {
+    /// Concrete element `SEQUENCE`/`SET` [`TypeId`].
+    pub elem_tid: TypeId,
+    /// Exact element bit stride (`1..=64`).
+    pub stride_bits: u32,
+    /// Recursively flattened fixed-width field tree for `elem_tid` (0-based bit offsets).
+    pub fields: Vec<FusedBitField>,
+}
+
 /// Extensible classification of compiler-recognized SIMD specialization patterns.
 #[derive(Clone, Debug)]
 pub enum SimdPatternKind {
-    /// Single-struct `FixedBitWindow` runs (`>= 2` consecutive mandatory fixed-width fields <= 64b).
+    /// Single- or cross-layer `FixedBitWindow` runs (`>= 2` consecutive mandatory fixed-width
+    /// fields or nested fixed-width `SEQUENCE`/`SET`s <= 64b).
     FixedBitWindow {
         /// `(start_member_offset, fused_fields, total_bits)` for each fused run in the struct.
         runs: Vec<(usize, Vec<FusedBitField>, u32)>,
-        /// Total count of root fields covered across all runs.
+        /// Total count of top-level root fields covered across all runs (`<= root_cnt`).
         fused_fields: usize,
-        /// Number of `BitReader::read_bits` / `BitWriter::write_bits` calls saved (`fused_fields - runs.len()`).
+        /// Total count of leaf scalar fields covered across all runs (including flattened children).
+        fused_leaf_fields: usize,
+        /// Number of `BitReader::read_bits` / `BitWriter::write_bits` calls saved (`fused_leaf_fields - runs.len()`).
         saved_reads: usize,
+        /// Total root member count (`desc.payload_count`) of the anchor `SEQUENCE`/`SET`.
+        root_cnt: usize,
+    },
+    /// 2-layer UPER `SEQUENCE OF`/`SET OF` bulk fixed-width struct SIMD batching (`1..=64`-bit stride).
+    BatchStruct(BatchStructPlan),
+    /// 1-layer sparse `PreambleScan` runs (`>= 8` contiguous optional/default root members).
+    SparsePreamble {
+        /// Contiguous optional/default root member runs (`>= 8` members each).
+        runs: Vec<SparsePreambleRun>,
+        /// Total root `OPTIONAL`/`DEFAULT` preamble bit count.
+        opt_count: usize,
         /// Total root member count (`desc.payload_count`) of the anchor `SEQUENCE`/`SET`.
         root_cnt: usize,
     },
@@ -145,6 +174,12 @@ pub struct CodegenPlan {
     pub forced_unrolled: bool,
     /// Activated `FixedBitWindow` runs `(start_member_offset, fields, total_bits)` per `SEQUENCE`/`SET`.
     pub fused_runs: BTreeMap<TypeId, Vec<(usize, Vec<FusedBitField>, u32)>>,
+    /// Activated UPER 2-layer `BatchStruct` plans keyed by `SEQUENCE OF`/`SET OF` [`TypeId`].
+    pub batch_structs: BTreeMap<TypeId, BatchStructPlan>,
+    /// Activated `BatchStruct` element `(stride_bits, fields)` keyed by concrete element `SEQUENCE`/`SET` [`TypeId`].
+    pub batch_struct_elems: BTreeMap<TypeId, (u32, Vec<FusedBitField>)>,
+    /// Activated 1-layer sparse `PreambleScan` runs keyed by `SEQUENCE`/`SET` [`TypeId`].
+    pub sparse_preambles: BTreeMap<TypeId, Vec<SparsePreambleRun>>,
     /// Edges broken via arena-allocated `&'a Target<'a>` references to prevent infinite struct sizes.
     pub boxed_edges: BTreeSet<(TypeId, BoxEdge)>,
     /// Reachable composite [`TypeId`]s participating in any runtime recursion cycle (guarded via
@@ -190,6 +225,25 @@ impl CodegenPlan {
     #[inline]
     pub fn fused_runs_of(&self, tid: TypeId) -> &[(usize, Vec<FusedBitField>, u32)] {
         self.fused_runs.get(&tid).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the activated `BatchStructPlan` for a UPER `SEQUENCE OF`/`SET OF` `tid`, if any.
+    #[inline]
+    pub fn batch_struct_of(&self, tid: TypeId) -> Option<&BatchStructPlan> {
+        self.batch_structs.get(&tid)
+    }
+
+    /// Returns `(stride_bits, fields)` if `tid` is the element `SEQUENCE`/`SET` of an activated
+    /// UPER `BatchStruct` `SEQUENCE OF`/`SET OF` (so `__from_bit_window` / `__to_bit_window` are emitted).
+    #[inline]
+    pub fn batch_struct_elem_of(&self, tid: TypeId) -> Option<&(u32, Vec<FusedBitField>)> {
+        self.batch_struct_elems.get(&tid)
+    }
+
+    /// Returns the activated sparse `PreambleScan` runs for `tid` (empty slice if none).
+    #[inline]
+    pub fn sparse_preamble_runs_of(&self, tid: TypeId) -> &[SparsePreambleRun] {
+        self.sparse_preambles.get(&tid).map_or(&[], Vec::as_slice)
     }
 
     /// Returns `true` if the value edge `(parent, edge)` must be arena-indirected as `&'a Child`.
@@ -394,8 +448,10 @@ pub fn plan_codegen(
     let boxed_edges = detect_cycles(tables, &roots, &reachable);
     let recursive_types = detect_recursive_types(tables, &reachable);
 
-    // 4. 3-Pass SIMD-First + Monotonic Merge planning into tiers, unroll_reasons, and fused_runs.
-    let (tiers, unroll_reasons, fused_runs) = assign_tiers_and_simd(tables, config, &reachable);
+    // 4. 3-Pass SIMD-First + Monotonic Merge planning into tiers, unroll_reasons, fused_runs,
+    //    batch_structs, and sparse_preambles.
+    let (tiers, unroll_reasons, fused_runs, batch_structs, batch_struct_elems, sparse_preambles) =
+        assign_tiers_and_simd(tables, config, &reachable, &boxed_edges, &recursive_types);
 
     // 5. Compute lifetime `'a` fixed-point across reachable types.
     let needs_lifetime = compute_lifetimes(tables, &reachable, &boxed_edges);
@@ -414,6 +470,9 @@ pub fn plan_codegen(
         unroll_reasons,
         forced_unrolled: config.profile.force_tier == Some(UnrollTier::Unrolled),
         fused_runs,
+        batch_structs,
+        batch_struct_elems,
+        sparse_preambles,
         boxed_edges,
         recursive_types,
         needs_lifetime,
@@ -697,44 +756,142 @@ fn is_naturally_non_table_seq(tables: &IrTables<'_>, tid: TypeId) -> bool {
     (0..root_count).any(|idx| seq_member_open_type_key(tables, tid, idx).is_some())
 }
 
-/// Pass 1: Scans all reachable `SEQUENCE`/`SET` types for compiler-recognized SIMD patterns
-/// (currently single-struct `FixedBitWindow` runs) and evaluates the Plan 2+ cold gain gate.
+/// Pass 1: Scans all reachable `SEQUENCE`/`SET` and UPER `SEQUENCE OF`/`SET OF` types for
+/// compiler-recognized SIMD patterns (`FixedBitWindow` and `BatchStruct`) and evaluates the
+/// Plan 2+ cold gain gate.
 fn analyze_simd_patterns(
     tables: &IrTables<'_>,
     rule: CodegenRule,
     reachable: &[TypeId],
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    recursive_types: &BTreeSet<TypeId>,
 ) -> Vec<SimdMatch> {
     let mut matches = Vec::new();
     for &tid in reachable {
         let Some(desc) = tables.aper_type(tid) else {
             continue;
         };
-        if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
-            continue;
+        match desc.type_kind() {
+            Some(TypeKind::Sequence | TypeKind::Set) => {
+                let root_cnt = usize::from(desc.payload_count);
+                let runs = find_fused_bit_runs(tables, rule, tid, boxed_edges, recursive_types);
+                if !runs.is_empty() {
+                    let fused_top_fields: usize = runs.iter().map(|(_, r, _)| r.len()).sum();
+                    let fused_leaf_fields: usize = runs
+                        .iter()
+                        .map(|(_, r, _)| r.iter().map(FusedBitField::leaf_count).sum::<usize>())
+                        .sum();
+                    let saved_reads = fused_leaf_fields - runs.len();
+                    // Plan 2+ Cold Gain Gate:
+                    // Require meaningful read reduction (`saved_reads >= 2` or `>= 1/3` root fields fused)
+                    // AND cap cold bloat on large structs (`root_cnt <= 24` or `>= 1/3` fused).
+                    let passes_cold_gain_gate = (saved_reads >= 2 || fused_top_fields * 3 >= root_cnt)
+                        && (root_cnt <= 24 || fused_top_fields * 3 >= root_cnt);
+
+                    let mut required_unroll = vec![tid];
+                    let mut seen = BTreeSet::new();
+                    seen.insert(tid);
+                    let mut nested = Vec::new();
+                    for (_, run, _) in &runs {
+                        for f in run {
+                            f.collect_nested_seqs(&mut nested);
+                        }
+                    }
+                    for child_tid in nested {
+                        if seen.insert(child_tid) {
+                            required_unroll.push(child_tid);
+                        }
+                    }
+
+                    matches.push(SimdMatch {
+                        anchor: tid,
+                        required_unroll,
+                        passes_cold_gain_gate,
+                        kind: SimdPatternKind::FixedBitWindow {
+                            runs,
+                            fused_fields: fused_top_fields,
+                            fused_leaf_fields,
+                            saved_reads,
+                            root_cnt,
+                        },
+                    });
+                }
+
+                let sparse_runs = find_sparse_preamble_runs(tables, tid);
+                if !sparse_runs.is_empty() {
+                    let start = desc.payload_start as usize;
+                    let opt_count = (0..root_cnt)
+                        .filter(|&idx| tables.members[start + idx].has_preamble_bit())
+                        .count();
+                    // Auto-unroll compact RRC structs (<= 24 root fields); prevent cold `.text`
+                    // bloat on huge structs (e.g. 160-field `BandNR`) unless HOT or already unrolled.
+                    let passes_cold_gain_gate = root_cnt <= 24;
+                    matches.push(SimdMatch {
+                        anchor: tid,
+                        required_unroll: vec![tid],
+                        passes_cold_gain_gate,
+                        kind: SimdPatternKind::SparsePreamble {
+                            runs: sparse_runs,
+                            opt_count,
+                            root_cnt,
+                        },
+                    });
+                }
+            }
+            Some(TypeKind::SequenceOf | TypeKind::SetOf) if rule == CodegenRule::Uper => {
+                let Some(uper_desc) = tables.uper_type(tid) else {
+                    continue;
+                };
+                if (uper_desc.storage() == Some(StorageRepr::StaticCapVec)
+                    && uper_desc.static_cap > 0)
+                    || boxed_edges.contains(&(tid, BoxEdge::SeqOfElem))
+                {
+                    continue;
+                }
+                let (_, ub, _) = size_bounds_of(tables, tid);
+                if ub == Some(0) {
+                    continue;
+                }
+                let elem_tid = resolve_alias(tables, TypeId::new(uper_desc.payload_start));
+                let Some((fields, stride_bits)) = analyze_fixed_width_seq(
+                    tables,
+                    CodegenRule::Uper,
+                    elem_tid,
+                    boxed_edges,
+                    recursive_types,
+                    0,
+                ) else {
+                    continue;
+                };
+                if !(1..=64).contains(&stride_bits) {
+                    continue;
+                }
+                let mut required_unroll = vec![tid, elem_tid];
+                let mut seen = BTreeSet::new();
+                seen.insert(tid);
+                seen.insert(elem_tid);
+                let mut nested = Vec::new();
+                for f in &fields {
+                    f.collect_nested_seqs(&mut nested);
+                }
+                for child_tid in nested {
+                    if seen.insert(child_tid) {
+                        required_unroll.push(child_tid);
+                    }
+                }
+                matches.push(SimdMatch {
+                    anchor: tid,
+                    required_unroll,
+                    passes_cold_gain_gate: ub.is_none_or(|u| u >= 2),
+                    kind: SimdPatternKind::BatchStruct(BatchStructPlan {
+                        elem_tid,
+                        stride_bits,
+                        fields,
+                    }),
+                });
+            }
+            _ => {}
         }
-        let runs = find_fused_bit_runs(tables, rule, tid);
-        if runs.is_empty() {
-            continue;
-        }
-        let fused_fields: usize = runs.iter().map(|(_, r, _)| r.len()).sum();
-        let saved_reads = fused_fields - runs.len();
-        let root_cnt = usize::from(desc.payload_count);
-        // Plan 2+ Cold Gain Gate:
-        // Require meaningful read reduction (`saved_reads >= 2` or `>= 1/3` root fields fused)
-        // AND cap cold bloat on large structs (`root_cnt <= 24` or `>= 1/3` fused).
-        let passes_cold_gain_gate = (saved_reads >= 2 || fused_fields * 3 >= root_cnt)
-            && (root_cnt <= 24 || fused_fields * 3 >= root_cnt);
-        matches.push(SimdMatch {
-            anchor: tid,
-            required_unroll: vec![tid],
-            passes_cold_gain_gate,
-            kind: SimdPatternKind::FixedBitWindow {
-                runs,
-                fused_fields,
-                saved_reads,
-                root_cnt,
-            },
-        });
     }
     matches
 }
@@ -838,30 +995,46 @@ type TierSimdPlan = (
     BTreeMap<TypeId, UnrollTier>,
     BTreeMap<TypeId, UnrollReason>,
     BTreeMap<TypeId, Vec<(usize, Vec<FusedBitField>, u32)>>,
+    BTreeMap<TypeId, BatchStructPlan>,
+    BTreeMap<TypeId, (u32, Vec<FusedBitField>)>,
+    BTreeMap<TypeId, Vec<SparsePreambleRun>>,
 );
 
 /// Pass 3: Monotonically merges Pass 1 (SIMD) and Pass 2 (HOT) results into final `tiers`,
-/// `unroll_reasons`, and activated `fused_runs`.
+/// `unroll_reasons`, activated `fused_runs`, `batch_structs`, and `sparse_preambles`.
 fn assign_tiers_and_simd(
     tables: &IrTables<'_>,
     config: &CodegenConfig,
     reachable: &[TypeId],
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    recursive_types: &BTreeSet<TypeId>,
 ) -> TierSimdPlan {
     let mut tiers = BTreeMap::new();
     let mut unroll_reasons = BTreeMap::new();
     let mut fused_runs = BTreeMap::new();
+    let mut batch_structs = BTreeMap::new();
+    let mut batch_struct_elems = BTreeMap::new();
+    let mut sparse_preambles = BTreeMap::new();
 
-    // Pure table baseline override: zero unrolled types, zero fused runs.
+    // Pure table baseline override: zero unrolled types, zero SIMD activations.
     if config.profile.force_tier == Some(UnrollTier::Table) {
         for &tid in reachable {
             tiers.insert(tid, UnrollTier::Table);
             unroll_reasons.insert(tid, UnrollReason::NONE);
         }
-        return (tiers, unroll_reasons, fused_runs);
+        return (
+            tiers,
+            unroll_reasons,
+            fused_runs,
+            batch_structs,
+            batch_struct_elems,
+            sparse_preambles,
+        );
     }
 
-    // Pass 1: Analyze SIMD patterns across all reachable SEQUENCE/SET types.
-    let simd_matches = analyze_simd_patterns(tables, config.rule, reachable);
+    // Pass 1: Analyze SIMD patterns across all reachable SEQUENCE/SET & UPER SEQUENCE OF types.
+    let simd_matches =
+        analyze_simd_patterns(tables, config.rule, reachable, boxed_edges, recursive_types);
 
     // Pure unrolled override: every reachable type is HOT, and every SIMD match activates.
     if config.profile.force_tier == Some(UnrollTier::Unrolled) {
@@ -870,16 +1043,37 @@ fn assign_tiers_and_simd(
             unroll_reasons.insert(tid, UnrollReason::HOT);
         }
         for m in simd_matches {
-            let SimdPatternKind::FixedBitWindow { runs, .. } = m.kind;
-            fused_runs.insert(m.anchor, runs);
-            let prev = unroll_reasons
-                .get(&m.anchor)
-                .copied()
-                .unwrap_or(UnrollReason::HOT);
-            unroll_reasons.insert(m.anchor, prev.union(UnrollReason::SIMD));
+            for &t in &m.required_unroll {
+                let prev = unroll_reasons
+                    .get(&t)
+                    .copied()
+                    .unwrap_or(UnrollReason::HOT);
+                unroll_reasons.insert(t, prev.union(UnrollReason::SIMD));
+            }
+            match m.kind {
+                SimdPatternKind::FixedBitWindow { runs, .. } => {
+                    fused_runs.insert(m.anchor, runs);
+                }
+                SimdPatternKind::BatchStruct(plan) => {
+                    batch_struct_elems
+                        .entry(plan.elem_tid)
+                        .or_insert_with(|| (plan.stride_bits, plan.fields.clone()));
+                    batch_structs.insert(m.anchor, plan);
+                }
+                SimdPatternKind::SparsePreamble { runs, .. } => {
+                    sparse_preambles.insert(m.anchor, runs);
+                }
+            }
         }
         mirror_aliases(tables, reachable, &mut tiers, &mut unroll_reasons);
-        return (tiers, unroll_reasons, fused_runs);
+        return (
+            tiers,
+            unroll_reasons,
+            fused_runs,
+            batch_structs,
+            batch_struct_elems,
+            sparse_preambles,
+        );
     }
 
     // Normal 2-tier SIMD-first hybrid mode (`force_tier == None`).
@@ -891,7 +1085,7 @@ fn assign_tiers_and_simd(
     // Pass 2: Propagate HOT paths from `.vasn-profile`.
     let hot_set = propagate_hot_paths(tables, config, reachable);
 
-    // Apply Pass 1 (SIMD): atomic single-point unroll for matches passing the cold gain gate.
+    // Apply Pass 1 (SIMD): atomic multi-layer unroll for matches passing the cold gain gate.
     if config.profile.simd_auto_unroll {
         for m in &simd_matches {
             if m.passes_cold_gain_gate {
@@ -917,28 +1111,91 @@ fn assign_tiers_and_simd(
         unroll_reasons.insert(tid, prev.union(UnrollReason::HOT));
     }
 
-    // Unconditional SIMD activation on already-unrolled or naturally non-table-eligible types.
+    // Activate `BatchStruct` first so any `HOT`-promoted `SEQUENCE OF` promotes its `elem_tid`
+    // before `FixedBitWindow` and `SparsePreamble` activation runs (zero TypeId-order dependence!).
+    let mut deferred_fbw = Vec::new();
+    let mut deferred_sparse = Vec::new();
     for m in simd_matches {
-        let can_activate = m.required_unroll.iter().all(|&t| {
-            tiers.get(&t).copied() == Some(UnrollTier::Unrolled)
-                || (is_naturally_non_table_seq(tables, t)
-                    && (config.profile.simd_auto_unroll || hot_set.contains(&t)))
-        });
-        if can_activate {
-            let SimdPatternKind::FixedBitWindow { runs, .. } = m.kind;
-            fused_runs.insert(m.anchor, runs);
-            if tiers.get(&m.anchor).copied() == Some(UnrollTier::Unrolled) {
+        match m.kind {
+            SimdPatternKind::BatchStruct(plan) => {
+                if tiers.get(&m.anchor).copied() == Some(UnrollTier::Unrolled) {
+                    for &t in &m.required_unroll {
+                        tiers.insert(t, UnrollTier::Unrolled);
+                        let prev = unroll_reasons
+                            .get(&t)
+                            .copied()
+                            .unwrap_or(UnrollReason::NONE);
+                        unroll_reasons.insert(t, prev.union(UnrollReason::SIMD));
+                    }
+                    batch_struct_elems
+                        .entry(plan.elem_tid)
+                        .or_insert_with(|| (plan.stride_bits, plan.fields.clone()));
+                    batch_structs.insert(m.anchor, plan);
+                }
+            }
+            SimdPatternKind::FixedBitWindow { runs, .. } => {
+                deferred_fbw.push((m.anchor, m.required_unroll, runs));
+            }
+            SimdPatternKind::SparsePreamble { runs, .. } => {
+                deferred_sparse.push((m.anchor, runs));
+            }
+        }
+    }
+
+    // Unconditional `FixedBitWindow` activation on already-unrolled or naturally non-table anchors.
+    // Note: flattened `NestedSeq` children have `preamble_bits == 0 && ext_count == 0` (no `AsnOpt`
+    // and no lifetime), so inline struct construction inside `anchor` is valid regardless of the
+    // child's tier; when `anchor` is `Unrolled` and `simd_auto_unroll` is enabled, we also
+    // promote flattened children to `Unrolled | SIMD`.
+    for (anchor, required_unroll, runs) in deferred_fbw {
+        let anchor_unrolled = tiers.get(&anchor).copied() == Some(UnrollTier::Unrolled);
+        let anchor_free_win = is_naturally_non_table_seq(tables, anchor)
+            && (config.profile.simd_auto_unroll || hot_set.contains(&anchor));
+        if anchor_unrolled || anchor_free_win {
+            fused_runs.insert(anchor, runs);
+            if anchor_unrolled {
+                for &t in &required_unroll {
+                    if config.profile.simd_auto_unroll
+                        || tiers.get(&t).copied() == Some(UnrollTier::Unrolled)
+                    {
+                        tiers.insert(t, UnrollTier::Unrolled);
+                        let prev = unroll_reasons
+                            .get(&t)
+                            .copied()
+                            .unwrap_or(UnrollReason::NONE);
+                        unroll_reasons.insert(t, prev.union(UnrollReason::SIMD));
+                    }
+                }
+            }
+        }
+    }
+
+    // Unconditional `SparsePreamble` activation on already-unrolled or naturally non-table anchors.
+    for (anchor, runs) in deferred_sparse {
+        let anchor_unrolled = tiers.get(&anchor).copied() == Some(UnrollTier::Unrolled);
+        let anchor_free_win = is_naturally_non_table_seq(tables, anchor)
+            && (config.profile.simd_auto_unroll || hot_set.contains(&anchor));
+        if anchor_unrolled || anchor_free_win {
+            sparse_preambles.insert(anchor, runs);
+            if anchor_unrolled {
                 let prev = unroll_reasons
-                    .get(&m.anchor)
+                    .get(&anchor)
                     .copied()
                     .unwrap_or(UnrollReason::NONE);
-                unroll_reasons.insert(m.anchor, prev.union(UnrollReason::SIMD));
+                unroll_reasons.insert(anchor, prev.union(UnrollReason::SIMD));
             }
         }
     }
 
     mirror_aliases(tables, reachable, &mut tiers, &mut unroll_reasons);
-    (tiers, unroll_reasons, fused_runs)
+    (
+        tiers,
+        unroll_reasons,
+        fused_runs,
+        batch_structs,
+        batch_struct_elems,
+        sparse_preambles,
+    )
 }
 
 /// Mirrors resolved `tier` and `unroll_reasons` back onto any `Alias` pointing to a concrete type.

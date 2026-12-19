@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **SIMD-First Auto-Unrolling & CLI Control**: Added global SIMD pattern recognition with a cold gain gate (`SimdAnalysisPass`) that automatically promotes qualifying types to `Unrolled` with gentle `#[inline]`, configurable via `.vasn-profile` (`simd_auto_unroll = true|false`) and `vasn-compiler-cli gen-rust --no-simd-auto-unroll`.
+- **Cross-Layer `FixedBitWindow` (APER & UPER)**: Flattens 1..N nested mandatory, non-extensible, zero-preamble, fixed-width `SEQUENCE`/`SET` layers (up to depth 4) directly into parent 64-bit `bit_window` loads and stores.
+- **2-Layer UPER `BatchStruct` SIMD**: Added `vasn_codec_uper::{decode,encode}_batch_fixed_struct` runtime primitives (reusing 6-ISA `batch_int` for `4|8|10|12|16`-bit strides and 6-ISA `bit_copy` tiled pre-shift + branchless `load_window_be` for general `1..=64`-bit strides) and 2-layer compiler lowering (`[seq_of, elem_seq]` atomic unrolling with `#[inline(always)] __from_bit_window`/`__to_bit_window`).
+- **1-Layer `SparsePreamble` (APER & UPER)**: Added sparse optional-field jump dispatch (`leading_zeros()` loops for `8..=64` contiguous root `OPTIONAL`/`DEFAULT` fields and 6-ISA `vasn_simd::ops::preamble::extract_set_indices` for `> 64` fields, cold-gated at `root_cnt <= 24`), strictly disjoint from and composable with `FixedBitWindow` on the same struct.
 
 ### Changed
 - **2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid Compiler & IR v2**:

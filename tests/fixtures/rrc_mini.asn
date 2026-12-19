@@ -141,4 +141,48 @@ MiniCapabilityEnquiry ::= SEQUENCE {
                                 }) OPTIONAL
 }
 
+-- =========================================================================
+-- Cross-Layer SIMD Benchmark Targets (Phases A, B, C)
+-- =========================================================================
+
+-- Phase A: 2-layer Cross-Layer FixedBitWindow (16b + 5b + 6b + 1b = 28 bits)
+MiniNestedCellTag ::= SEQUENCE {
+    cellGroupId INTEGER (0..15),
+    rnti        INTEGER (0..4095)
+}
+MiniCrossLayerHeader ::= SEQUENCE {
+    tag         MiniNestedCellTag,
+    drbId       INTEGER (0..31),
+    qfi         INTEGER (0..63),
+    active      BOOLEAN
+}
+
+-- Phase B: 2-layer BatchStruct SIMD (32 x 24-bit RRC cell measurements)
+MiniMeasCell ::= SEQUENCE {
+    pci         INTEGER (0..1007),
+    rsrp        INTEGER (0..127),
+    rsrq        INTEGER (0..127)
+}
+MiniMeasCellList ::= SEQUENCE (SIZE(1..32)) OF MiniMeasCell
+
+-- Phase C: 1-layer SparsePreamble (16 contiguous OPTIONAL fields)
+MiniSparseConfig ::= SEQUENCE {
+    opt0  INTEGER (0..255) OPTIONAL,
+    opt1  INTEGER (0..255) OPTIONAL,
+    opt2  INTEGER (0..255) OPTIONAL,
+    opt3  INTEGER (0..255) OPTIONAL,
+    opt4  INTEGER (0..255) OPTIONAL,
+    opt5  INTEGER (0..255) OPTIONAL,
+    opt6  INTEGER (0..255) OPTIONAL,
+    opt7  INTEGER (0..255) OPTIONAL,
+    opt8  INTEGER (0..255) OPTIONAL,
+    opt9  INTEGER (0..255) OPTIONAL,
+    opt10 INTEGER (0..255) OPTIONAL,
+    opt11 INTEGER (0..255) OPTIONAL,
+    opt12 INTEGER (0..255) OPTIONAL,
+    opt13 INTEGER (0..255) OPTIONAL,
+    opt14 INTEGER (0..255) OPTIONAL,
+    opt15 INTEGER (0..255) OPTIONAL
+}
+
 END

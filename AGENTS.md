@@ -81,7 +81,7 @@ vasn/
 To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses a **2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid Strategy** across strictly separate **APER** and **UPER** compilation spaces, driven by a **3-pass planner pipeline**:
 
 - **Pass 1 (`SimdAnalysisPass`) — Global SIMD Pattern Recognition & Cold Gain Gate**:
-  - Scans all reachable types globally for vectorizable patterns (`FixedBitWindow`, `BatchConstrainedInt`, `UnalignedBitCopy`, `PreambleScan`, `SimdIocU16`, `RestrictedStringPack`).
+  - Scans all reachable types globally for vectorizable patterns (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `UnalignedBitCopy`, `PreambleScan`, `SimdIocU16`, `RestrictedStringPack`).
   - Applies the **Plan 2+ cold gain gate** to drive automatic 1..N layer unrolling for non-HOT types:
     ```text
     (saved_reads >= 2 || fused_fields * 3 >= root_cnt) && (root_cnt <= 24 || fused_fields * 3 >= root_cnt)
@@ -92,14 +92,13 @@ To balance **peak throughput** against **binary `.text` size & L1i cache hit rat
 - **Pass 3 (Monotonic Merge) — Two Execution Tiers (`Table` vs `Unrolled`) & `UnrollReason` Bitflags**:
   - Merges Pass 1 and Pass 2 monotonically into two execution tiers (`Table` vs `Unrolled`) annotated with monotonic `UnrollReason` bitflags (`SIMD | HOT`):
     - **`Table`**: Cold / rare types emit zero per-type generated codec functions and execute via compact `#[repr(C)]` `TypeTable` (`T`) and `MemberTable` (`M`) static tables in `.rodata`, minimizing binary size and keeping cold paths out of L1i cache.
-    - **`Unrolled` (Pure `SIMD`)**: Emits specialized unrolled codecs with gentle `#[inline]` to unlock recognized SIMD operators (`FixedBitWindow`, `BatchConstrainedInt`, `SimdSoaU16`, etc.) without aggressive inlining bloat.
+    - **`Unrolled` (Pure `SIMD`)**: Emits specialized unrolled codecs with gentle `#[inline]` to unlock recognized SIMD operators (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `PreambleScan`, `SimdSoaU16`, etc.) without aggressive inlining bloat.
     - **`Unrolled` (`HOT`, with or without `SIMD`)**: Applies aggressive `#[inline(always)]`, `#[cold]` extension outlining into `.text.unlikely` (strict invariant: skip outlining if any extension member is `HOT` or `SIMD`), OpenType `in_place` encoding (`OpenTypeLenPredictor`), and UPER SROA register promotion.
 
-#### Next-Batch Cross-Layer SIMD Roadmap
-Owner-approved follow-up targets backed by 3GPP measurements:
-1. **Cross-Layer `FixedBitWindow`**: 1..N layers flattening mandatory fixed-width child `SEQUENCE`s into fused bit-window operations (26 NR-RRC / 52 LTE-RRC candidates).
-2. **2-Layer `BatchStruct` SIMD**: Vectorized pack/unpack for `SEQUENCE OF` fixed-width `SEQUENCE` containers (51 NR-RRC / 43 LTE-RRC candidates).
-3. **1-Layer Sparse `PreambleScan`**: `tzcnt`-driven sparse optional-field dispatch for large RRC `*-IEs`.
+#### Implemented Cross-Layer & Structural SIMD Passes (`SimdAnalysisPass`)
+1. **Cross-Layer `FixedBitWindow` (1..N layers, max depth 4)**: Flattens mandatory, non-extensible, zero-preamble, non-recursive fixed-width child `SEQUENCE`/`SET`s directly into parent 64-bit `bit_window` loads/stores across APER & UPER (verified 8 cross-layer runs in NR-RRC `DL-DCCH-Message`, 27 in LTE-RRC `DL-DCCH-Message`).
+2. **2-Layer `BatchStruct` SIMD (UPER `SEQUENCE OF` fixed-width `SEQUENCE`)**: Atomically unrolls `[seq_of, elem_seq]` and emits `#[inline(always)] __from_bit_window`/`__to_bit_window` lowered to `vasn_codec_uper::{decode,encode}_batch_fixed_struct` (reusing 6-ISA `batch_int` for `4|8|10|12|16`-bit strides and 6-ISA `bit_copy` tiled pre-shift + branchless `load_window_be` for general `1..=64`-bit strides; verified 25 sites in NR-RRC and 32 in LTE-RRC).
+3. **1-Layer Sparse `PreambleScan` (APER & UPER)**: Detects contiguous `>= 8` root `OPTIONAL`/`DEFAULT` runs (strictly disjoint from `FixedBitWindow`, so both compose on the same struct) and emits `leading_zeros()` sparse jump loops (`8..=64` optional fields) or 6-ISA `vasn_simd::ops::preamble::extract_set_indices` (`> 64` optional fields), cold-gated at `root_cnt <= 24` (verified 30 runs in NR-RRC, 17 in LTE-RRC).
 
 ---
 

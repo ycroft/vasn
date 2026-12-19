@@ -11,7 +11,7 @@ use vasn_ir::{
 
 use crate::codegen::planner::{
     BoxEdge, CodegenPlan, CompactedIr, ioc_entries, is_inline_bit_string, is_inline_octet_string,
-    open_type_ioc_set, resolve_alias,
+    open_type_ioc_set, resolve_alias, seq_member_open_type_key,
 };
 use crate::codegen::profile::{CodegenRule, CodegenStats};
 
@@ -1467,17 +1467,63 @@ pub fn emit_compact_ir_tables(
     let _ = writeln!(out, "}};\n");
 }
 
-/// Describes one fixed-width unaligned scalar field eligible for Tier 2 `FixedBitWindow` fusion.
+/// Maximum nesting depth for cross-layer `FixedBitWindow` flattening of nested fixed-width
+/// `SEQUENCE`/`SET` components (depth `0..MAX_CROSS_LAYER_FUSE_DEPTH`).
+pub const MAX_CROSS_LAYER_FUSE_DEPTH: usize = 4;
+
+/// Kind of fixed-width item packed inside a `FixedBitWindow` run.
+#[derive(Clone, Debug)]
+pub enum FusedBitKind {
+    /// Leaf scalar (`Boolean`, constrained `Integer`, `Enumerated`, inline `BitString`).
+    Scalar {
+        /// Concrete `TypeId` of the leaf scalar.
+        concrete_tid: TypeId,
+    },
+    /// Recursively flattened mandatory fixed-width `SEQUENCE`/`SET` child.
+    NestedSeq {
+        /// Concrete `TypeId` of the nested `SEQUENCE`/`SET`.
+        seq_tid: TypeId,
+        /// Flattened children whose `bit_offset`s are relative to this `NestedSeq`'s start bit.
+        children: Vec<FusedBitField>,
+    },
+}
+
+/// Describes one fixed-width item (leaf scalar or recursively flattened `SEQUENCE`/`SET`)
+/// eligible for `FixedBitWindow` fusion.
 #[derive(Clone, Debug)]
 pub struct FusedBitField {
-    /// Member offset inside the enclosing `SEQUENCE`/`SET`.
+    /// Member offset inside the immediately enclosing `SEQUENCE`/`SET`.
     pub member_offset: usize,
-    /// Concrete `TypeId` of the field.
-    pub concrete_tid: TypeId,
-    /// Bit offset (MSB-first) within the fused 64-bit window.
+    /// Bit offset (MSB-first) within the enclosing window or nested `SEQUENCE`/`SET`.
     pub bit_offset: u32,
     /// Exact bit width (`1..=64`).
     pub width: u32,
+    /// Leaf scalar or recursively flattened nested `SEQUENCE`/`SET`.
+    pub kind: FusedBitKind,
+}
+
+impl FusedBitField {
+    /// Returns the total number of leaf scalar fields covered by this item (`1` for a scalar,
+    /// or the sum of descendant leaf counts for a `NestedSeq`).
+    pub fn leaf_count(&self) -> usize {
+        match &self.kind {
+            FusedBitKind::Scalar { .. } => 1,
+            FusedBitKind::NestedSeq { children, .. } => {
+                children.iter().map(Self::leaf_count).sum()
+            }
+        }
+    }
+
+    /// Appends every descendant `NestedSeq` `TypeId` (pre-order) to `out` for multi-layer
+    /// `required_unroll` tracking.
+    pub fn collect_nested_seqs(&self, out: &mut Vec<TypeId>) {
+        if let FusedBitKind::NestedSeq { seq_tid, children } = &self.kind {
+            out.push(*seq_tid);
+            for child in children {
+                child.collect_nested_seqs(out);
+            }
+        }
+    }
 }
 
 /// Checks if a mandatory root member is eligible for Tier 2 `FixedBitWindow` fusion (unaligned
@@ -1574,13 +1620,112 @@ pub fn fused_field_bit_width(
     }
 }
 
-/// Groups consecutive fixed-width mandatory root members of a Tier 2 `SEQUENCE`/`SET` into
-/// `FixedBitWindow` runs (`>= 2` consecutive fields summing to `<= 64` bits) for single-load
+/// Recursively analyzes whether `raw_seq_tid` is a pure fixed-width non-extensible
+/// `SEQUENCE`/`SET` (`preamble_bits == 0`, `ext_count == 0`, `payload_count >= 1`, no boxed or
+/// keyed `OpenType` members, no 0-bit/`NULL` members, total width in `1..=64` bits) within
+/// `depth < MAX_CROSS_LAYER_FUSE_DEPTH`.
+///
+/// Returned child `bit_offset`s are 0-based relative to the start of `raw_seq_tid`.
+pub(crate) fn analyze_fixed_width_seq(
+    tables: &IrTables<'_>,
+    rule: CodegenRule,
+    raw_seq_tid: TypeId,
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    recursive_types: &BTreeSet<TypeId>,
+    depth: usize,
+) -> Option<(Vec<FusedBitField>, u32)> {
+    if depth >= MAX_CROSS_LAYER_FUSE_DEPTH {
+        return None;
+    }
+    let seq_tid = resolve_alias(tables, raw_seq_tid);
+    if recursive_types.contains(&seq_tid) {
+        return None;
+    }
+    let desc = tables.aper_type(seq_tid)?;
+    if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
+        return None;
+    }
+    if desc.is_extensible()
+        || desc.ext_count != 0
+        || desc.preamble_bits != 0
+        || desc.payload_count == 0
+    {
+        return None;
+    }
+    if rule == CodegenRule::Aper
+        && (TypeFlags::has(desc.flags, TypeFlags::ALIGN_BEFORE)
+            || TypeFlags::has(desc.flags, TypeFlags::ALIGN_PAYLOAD))
+    {
+        return None;
+    }
+
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let members = tables.members.get(start..start + root_cnt)?;
+    let mut children = Vec::with_capacity(root_cnt);
+    let mut total_bits = 0u32;
+
+    for (offset, m) in members.iter().enumerate() {
+        if m.has_preamble_bit()
+            || m.is_extension()
+            || boxed_edges.contains(&(seq_tid, BoxEdge::Member(offset)))
+            || seq_member_open_type_key(tables, seq_tid, offset).is_some()
+        {
+            return None;
+        }
+        let field = if let Some((concrete_tid, w)) = fused_field_bit_width(tables, rule, m) {
+            if w == 0 || total_bits + w > 64 {
+                return None;
+            }
+            FusedBitField {
+                member_offset: offset,
+                bit_offset: total_bits,
+                width: w,
+                kind: FusedBitKind::Scalar { concrete_tid },
+            }
+        } else {
+            let child_concrete = resolve_alias(tables, m.type_id);
+            let (grand_children, w) = analyze_fixed_width_seq(
+                tables,
+                rule,
+                child_concrete,
+                boxed_edges,
+                recursive_types,
+                depth + 1,
+            )?;
+            if w == 0 || total_bits + w > 64 {
+                return None;
+            }
+            FusedBitField {
+                member_offset: offset,
+                bit_offset: total_bits,
+                width: w,
+                kind: FusedBitKind::NestedSeq {
+                    seq_tid: child_concrete,
+                    children: grand_children,
+                },
+            }
+        };
+        total_bits += field.width;
+        children.push(field);
+    }
+
+    if total_bits == 0 || total_bits > 64 {
+        return None;
+    }
+    Some((children, total_bits))
+}
+
+/// Groups consecutive fixed-width mandatory root members (scalars or recursively flattened
+/// fixed-width `SEQUENCE`/`SET`s) of a `SEQUENCE`/`SET` into `FixedBitWindow` runs (`>= 2`
+/// consecutive parent items summing to `2..=64` bits) for single-load
 /// `vasn_simd::ops::bit_window::{extract_field, pack_field}` specialization.
 pub fn find_fused_bit_runs(
     tables: &IrTables<'_>,
     rule: CodegenRule,
     seq_tid: TypeId,
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    recursive_types: &BTreeSet<TypeId>,
 ) -> Vec<(usize, Vec<FusedBitField>, u32)> {
     let Some(desc) = tables.aper_type(seq_tid) else {
         return Vec::new();
@@ -1596,19 +1741,50 @@ pub fn find_fused_bit_runs(
         let run_start = i;
         while i < root_cnt {
             let m = &tables.members[start + i];
-            let Some((concrete, w)) = fused_field_bit_width(tables, rule, m) else {
-                break;
-            };
-            if total_bits + w > 64 {
+            if m.has_preamble_bit()
+                || m.is_extension()
+                || boxed_edges.contains(&(seq_tid, BoxEdge::Member(i)))
+                || seq_member_open_type_key(tables, seq_tid, i).is_some()
+            {
                 break;
             }
-            run.push(FusedBitField {
-                member_offset: i,
-                concrete_tid: concrete,
-                bit_offset: total_bits,
-                width: w,
-            });
-            total_bits += w;
+            let item = if let Some((concrete_tid, w)) = fused_field_bit_width(tables, rule, m) {
+                if total_bits + w > 64 {
+                    break;
+                }
+                FusedBitField {
+                    member_offset: i,
+                    bit_offset: total_bits,
+                    width: w,
+                    kind: FusedBitKind::Scalar { concrete_tid },
+                }
+            } else {
+                let child_concrete = resolve_alias(tables, m.type_id);
+                let Some((children, w)) = analyze_fixed_width_seq(
+                    tables,
+                    rule,
+                    child_concrete,
+                    boxed_edges,
+                    recursive_types,
+                    0,
+                ) else {
+                    break;
+                };
+                if total_bits + w > 64 {
+                    break;
+                }
+                FusedBitField {
+                    member_offset: i,
+                    bit_offset: total_bits,
+                    width: w,
+                    kind: FusedBitKind::NestedSeq {
+                        seq_tid: child_concrete,
+                        children,
+                    },
+                }
+            };
+            total_bits += item.width;
+            run.push(item);
             i += 1;
         }
         if run.len() >= 2 && total_bits >= 2 {
@@ -1620,3 +1796,154 @@ pub fn find_fused_bit_runs(
 
     runs
 }
+
+/// Describes a contiguous run of `>= 8` non-extension `OPTIONAL`/`DEFAULT` root members
+/// (none of which are keyed `OpenType`s) eligible for 1-layer sparse `PreambleScan` codegen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SparsePreambleRun {
+    /// Starting member offset in `0..root_cnt` where this contiguous optional run begins.
+    pub member_start: usize,
+    /// Number of contiguous optional/default root members in this run (`>= 8`).
+    pub member_count: usize,
+    /// Starting bit position (`0..opt_count`) in the root preamble bitmap.
+    pub opt_bit_start: usize,
+}
+
+/// Minimum contiguous optional/default root member run length for `SparsePreambleRun` emission.
+pub const MIN_SPARSE_PREAMBLE_RUN: usize = 8;
+
+/// Finds all contiguous runs of `>= 8` optional/default non-extension, non-keyed-`OpenType`
+/// root members in `seq_tid` for sparse `leading_zeros()` / `extract_set_indices` codegen.
+///
+/// Member ranges returned here are strictly disjoint from `FixedBitWindow` runs (which only
+/// cover mandatory `!m.has_preamble_bit()` root members).
+pub fn find_sparse_preamble_runs(
+    tables: &IrTables<'_>,
+    seq_tid: TypeId,
+) -> Vec<SparsePreambleRun> {
+    let Some(desc) = tables.aper_type(seq_tid) else {
+        return Vec::new();
+    };
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let Some(members) = tables.members.get(start..start + root_cnt) else {
+        return Vec::new();
+    };
+
+    let mut runs = Vec::new();
+    let mut opt_pos = 0usize;
+    let mut run_member_start: Option<usize> = None;
+    let mut run_opt_start = 0usize;
+    let mut run_len = 0usize;
+
+    let flush = |runs: &mut Vec<SparsePreambleRun>,
+                 run_member_start: &mut Option<usize>,
+                 run_opt_start: usize,
+                 run_len: &mut usize| {
+        if let Some(ms) = run_member_start.take() {
+            if *run_len >= MIN_SPARSE_PREAMBLE_RUN {
+                runs.push(SparsePreambleRun {
+                    member_start: ms,
+                    member_count: *run_len,
+                    opt_bit_start: run_opt_start,
+                });
+            }
+        }
+        *run_len = 0;
+    };
+
+    for (i, m) in members.iter().enumerate() {
+        let has_bit = m.has_preamble_bit();
+        let eligible = has_bit
+            && !m.is_extension()
+            && seq_member_open_type_key(tables, seq_tid, i).is_none();
+        if eligible {
+            if run_member_start.is_none() {
+                run_member_start = Some(i);
+                run_opt_start = opt_pos;
+                run_len = 1;
+            } else {
+                run_len += 1;
+            }
+        } else {
+            flush(&mut runs, &mut run_member_start, run_opt_start, &mut run_len);
+        }
+        if has_bit {
+            opt_pos += 1;
+        }
+    }
+    flush(&mut runs, &mut run_member_start, run_opt_start, &mut run_len);
+
+    runs
+}
+
+/// Computes the MSB-aligned `u64` bitmask expression for a [`SparsePreambleRun`] when
+/// `opt_count <= 64`, masking off any fused extension bit in APER when `member_count < 64`.
+pub fn sparse_preamble_u64_rem_expr(opt_count: usize, srun: &SparsePreambleRun) -> String {
+    let shift = opt_count - (srun.opt_bit_start + srun.member_count);
+    let shifted = if shift == 0 {
+        "preamble".to_owned()
+    } else {
+        format!("(preamble >> {shift})")
+    };
+    let masked = if srun.member_count == 64 {
+        shifted
+    } else {
+        let mask = (1u64 << srun.member_count) - 1;
+        format!("({shifted} & 0x{mask:x}u64)")
+    };
+    let align_shift = 64 - srun.member_count;
+    if align_shift == 0 {
+        masked
+    } else {
+        format!("{masked} << {align_shift}")
+    }
+}
+
+/// Emits packed byte-array preamble construction, bulk `BitWriter::write_unaligned_bytes`, and
+/// `vasn_simd::ops::preamble::extract_set_indices` for `opt_count > 64` when sparse runs exist.
+pub fn emit_wide_preamble_encode_and_scan(
+    out: &mut String,
+    opt_root_indices: &[usize],
+    field_names: &[String],
+) {
+    let opt_count = opt_root_indices.len();
+    let byte_len = opt_count.div_ceil(8);
+    let full = opt_count >> 3;
+    let rem = opt_count & 7;
+    let _ = writeln!(out, "        let mut preamble = [0u8; {byte_len}];");
+    for byte_idx in 0..byte_len {
+        let bit_start = byte_idx * 8;
+        let bit_end = (bit_start + 8).min(opt_count);
+        let mut terms = Vec::with_capacity(bit_end - bit_start);
+        for (k, &m_idx) in opt_root_indices[bit_start..bit_end].iter().enumerate() {
+            let fname = &field_names[m_idx];
+            let sh = 7 - k;
+            if sh == 0 {
+                terms.push(format!("(self.{fname}.is_some() as u8)"));
+            } else {
+                terms.push(format!("((self.{fname}.is_some() as u8) << {sh})"));
+            }
+        }
+        let _ = writeln!(out, "        preamble[{byte_idx}] = {};", terms.join(" | "));
+    }
+    if full > 0 {
+        let _ = writeln!(
+            out,
+            "        writer.write_unaligned_bytes(&preamble[..{full}])?;"
+        );
+    }
+    if rem > 0 {
+        let _ = writeln!(
+            out,
+            "        writer.write_bits((preamble[{full}] >> {}) as u64, {rem})?;",
+            8 - rem
+        );
+    }
+    let _ = writeln!(out, "        let mut __present_idx = [0u16; {opt_count}];");
+    let _ = writeln!(
+        out,
+        "        let __present_len = vasn_simd::ops::preamble::extract_set_indices(&preamble, {opt_count}, &mut __present_idx);"
+    );
+}
+

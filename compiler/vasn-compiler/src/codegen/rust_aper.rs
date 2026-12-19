@@ -19,10 +19,11 @@ use crate::codegen::planner::{
 };
 use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
 use crate::codegen::rust_common::{
-    IntScalar, NameRegistry, SeqExtItem, bit_string_scalar, compute_stats, emit_arena_slice_helper,
-    emit_compact_ir_tables, emit_type_definitions, int_constrained_bounds, int_scalar_for,
-    partition_seq_extensions, rust_type_expr, should_outline_extensions, size_bounds_of,
-    to_snake_case,
+    FusedBitField, FusedBitKind, IntScalar, NameRegistry, SeqExtItem, SparsePreambleRun,
+    bit_string_scalar, compute_stats, emit_arena_slice_helper, emit_compact_ir_tables,
+    emit_type_definitions, emit_wide_preamble_encode_and_scan, int_constrained_bounds,
+    int_scalar_for, partition_seq_extensions, rust_type_expr, should_outline_extensions,
+    size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
 };
 
 /// Generates a complete `#![no_std]` APER Rust codec module from `tables` and `plan`.
@@ -188,6 +189,7 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
             self.trampoline_code,
             "    let val: &{field_ty_elided} = unsafe {{ &*src.cast::<{field_ty_elided}>() }};"
         );
+        let _ = writeln!(self.trampoline_code, "    let _ = val;");
         let _ = writeln!(self.trampoline_code, "    {enc_stmt}");
         let _ = writeln!(self.trampoline_code, "    Ok(())");
         let _ = writeln!(self.trampoline_code, "}}\n");
@@ -642,6 +644,11 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
         .iter()
         .map(|(s, run, bits)| (*s, (run, *bits)))
         .collect();
+    let sparse_runs = ctx.plan.sparse_preamble_runs_of(tid);
+    let sparse_by_start: BTreeMap<usize, &SparsePreambleRun> = sparse_runs
+        .iter()
+        .map(|r| (r.member_start, r))
+        .collect();
 
     let _ = writeln!(out, "{impl_hdr} {{");
 
@@ -694,10 +701,17 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
                     8 - rem
                 );
             }
+            if !sparse_runs.is_empty() {
+                let _ = writeln!(out, "        let mut __present_idx = [0u16; {opt_count}];");
+                let _ = writeln!(
+                    out,
+                    "        let __present_len = vasn_simd::ops::preamble::extract_set_indices(&preamble, {opt_count}, &mut __present_idx);"
+                );
+            }
         }
     }
 
-    // Decode root fields (with Tier 2 FixedBitWindow fusion when available).
+    // Decode root fields (with FixedBitWindow and SparsePreamble fusion when available).
     let mut i = 0usize;
     let mut opt_pos_map = BTreeMap::new();
     for (p, &m_idx) in opt_root_indices.iter().enumerate() {
@@ -713,9 +727,92 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
             );
             for f in *run {
                 let fname = &field_names[f.member_offset];
-                emit_fused_field_decode(out, ctx, fname, f.concrete_tid, f.bit_offset, f.width);
+                emit_fused_field_decode(out, ctx, fname, f, 0);
             }
             i += run.len();
+            continue;
+        }
+
+        if let Some(&srun) = sparse_by_start.get(&i) {
+            let some_ctor = if is_table { "AsnOpt::some" } else { "Some" };
+            let none_ctor = if is_table { "AsnOpt::none()" } else { "None" };
+            for k in 0..srun.member_count {
+                let fname = &field_names[srun.member_start + k];
+                let _ = writeln!(out, "        let mut {fname} = {none_ctor};");
+            }
+            if opt_count <= 64 {
+                let rem_expr = sparse_preamble_u64_rem_expr(opt_count, srun);
+                let _ = writeln!(out, "        let mut __rem: u64 = {rem_expr};");
+                let _ = writeln!(out, "        while __rem != 0 {{");
+                let _ = writeln!(out, "            let __idx = __rem.leading_zeros();");
+                let _ = writeln!(out, "            __rem ^= 1u64 << (63 - __idx);");
+                let _ = writeln!(out, "            match __idx {{");
+                for k in 0..srun.member_count {
+                    let m_idx = srun.member_start + k;
+                    let m = ctx.tables.members[start + m_idx];
+                    let fname = &field_names[m_idx];
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let decode_expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
+                    let _ = writeln!(
+                        out,
+                        "                {k} => {{ {fname} = {some_ctor}({decode_expr}); }}"
+                    );
+                }
+                let _ = writeln!(out, "                _ => unreachable!(),");
+                let _ = writeln!(out, "            }}");
+                let _ = writeln!(out, "        }}");
+            } else {
+                let opt_end = srun.opt_bit_start + srun.member_count;
+                let _ = writeln!(out, "        for &__bit in &__present_idx[..__present_len] {{");
+                let (indent, idx_expr, has_guard) =
+                    if srun.opt_bit_start == 0 && opt_end == opt_count {
+                        ("            ", "__bit as usize".to_owned(), false)
+                    } else if srun.opt_bit_start == 0 {
+                        let _ = writeln!(out, "            if (__bit as usize) < {opt_end} {{");
+                        ("                ", "__bit as usize".to_owned(), true)
+                    } else if opt_end == opt_count {
+                        let _ = writeln!(
+                            out,
+                            "            if (__bit as usize) >= {} {{",
+                            srun.opt_bit_start
+                        );
+                        (
+                            "                ",
+                            format!("(__bit as usize) - {}", srun.opt_bit_start),
+                            true,
+                        )
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "            if (__bit as usize) >= {} && (__bit as usize) < {opt_end} {{",
+                            srun.opt_bit_start
+                        );
+                        (
+                            "                ",
+                            format!("(__bit as usize) - {}", srun.opt_bit_start),
+                            true,
+                        )
+                    };
+                let _ = writeln!(out, "{indent}match {idx_expr} {{");
+                for k in 0..srun.member_count {
+                    let m_idx = srun.member_start + k;
+                    let m = ctx.tables.members[start + m_idx];
+                    let fname = &field_names[m_idx];
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let decode_expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
+                    let _ = writeln!(
+                        out,
+                        "{indent}    {k} => {{ {fname} = {some_ctor}({decode_expr}); }}"
+                    );
+                }
+                let _ = writeln!(out, "{indent}    _ => unreachable!(),");
+                let _ = writeln!(out, "{indent}}}");
+                if has_guard {
+                    let _ = writeln!(out, "            }}");
+                }
+                let _ = writeln!(out, "        }}");
+            }
+            i += srun.member_count;
             continue;
         }
 
@@ -887,9 +984,13 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
             }
             let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
         } else if opt_count > 64 {
-            for &m_idx in &opt_root_indices {
-                let fname = &field_names[m_idx];
-                let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
+            if !sparse_runs.is_empty() {
+                emit_wide_preamble_encode_and_scan(out, &opt_root_indices, field_names);
+            } else {
+                for &m_idx in &opt_root_indices {
+                    let fname = &field_names[m_idx];
+                    let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
+                }
             }
         }
     }
@@ -902,20 +1003,114 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
             let _ = writeln!(out, "        let mut __win: u64 = 0;");
             for f in *run {
                 let fname = &field_names[f.member_offset];
-                emit_fused_field_encode(
-                    out,
-                    ctx,
-                    &format!("self.{fname}"),
-                    f.concrete_tid,
-                    f.bit_offset,
-                    f.width,
-                );
+                emit_fused_field_encode(out, ctx, &format!("self.{fname}"), f, 0);
             }
             let _ = writeln!(
                 out,
                 "        writer.write_bits(__win >> {shift}, {total_bits})?;"
             );
             i += run.len();
+            continue;
+        }
+
+        if let Some(&srun) = sparse_by_start.get(&i) {
+            if opt_count <= 64 {
+                let rem_expr = sparse_preamble_u64_rem_expr(opt_count, srun);
+                let _ = writeln!(out, "        let mut __rem: u64 = {rem_expr};");
+                let _ = writeln!(out, "        while __rem != 0 {{");
+                let _ = writeln!(out, "            let __idx = __rem.leading_zeros();");
+                let _ = writeln!(out, "            __rem ^= 1u64 << (63 - __idx);");
+                let _ = writeln!(out, "            match __idx {{");
+                for k in 0..srun.member_count {
+                    let m_idx = srun.member_start + k;
+                    let m = ctx.tables.members[start + m_idx];
+                    let fname = &field_names[m_idx];
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let stmt = emit_encode_value_stmt(
+                        ctx,
+                        m.type_id,
+                        boxed,
+                        "v",
+                        "writer",
+                        "predictor",
+                        false,
+                    );
+                    if stmt.is_empty() {
+                        let _ = writeln!(out, "                {k} => {{}}");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "                {k} => {{ if let Some(v) = self.{fname}.as_ref() {{ {stmt} }} }}"
+                        );
+                    }
+                }
+                let _ = writeln!(out, "                _ => unreachable!(),");
+                let _ = writeln!(out, "            }}");
+                let _ = writeln!(out, "        }}");
+            } else {
+                let opt_end = srun.opt_bit_start + srun.member_count;
+                let _ = writeln!(out, "        for &__bit in &__present_idx[..__present_len] {{");
+                let (indent, idx_expr, has_guard) =
+                    if srun.opt_bit_start == 0 && opt_end == opt_count {
+                        ("            ", "__bit as usize".to_owned(), false)
+                    } else if srun.opt_bit_start == 0 {
+                        let _ = writeln!(out, "            if (__bit as usize) < {opt_end} {{");
+                        ("                ", "__bit as usize".to_owned(), true)
+                    } else if opt_end == opt_count {
+                        let _ = writeln!(
+                            out,
+                            "            if (__bit as usize) >= {} {{",
+                            srun.opt_bit_start
+                        );
+                        (
+                            "                ",
+                            format!("(__bit as usize) - {}", srun.opt_bit_start),
+                            true,
+                        )
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "            if (__bit as usize) >= {} && (__bit as usize) < {opt_end} {{",
+                            srun.opt_bit_start
+                        );
+                        (
+                            "                ",
+                            format!("(__bit as usize) - {}", srun.opt_bit_start),
+                            true,
+                        )
+                    };
+                let _ = writeln!(out, "{indent}match {idx_expr} {{");
+                for k in 0..srun.member_count {
+                    let m_idx = srun.member_start + k;
+                    let m = ctx.tables.members[start + m_idx];
+                    let fname = &field_names[m_idx];
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let stmt = emit_encode_value_stmt(
+                        ctx,
+                        m.type_id,
+                        boxed,
+                        "v",
+                        "writer",
+                        "predictor",
+                        false,
+                    );
+                    if stmt.is_empty() {
+                        let _ = writeln!(out, "{indent}    {k} => {{}}");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{indent}    {k} => {{ if let Some(v) = self.{fname}.as_ref() {{ {stmt} }} }}"
+                        );
+                    }
+                }
+                let _ = writeln!(out, "{indent}    _ => unreachable!(),");
+                let _ = writeln!(out, "{indent}}}");
+                if has_guard {
+                    let _ = writeln!(out, "            }}");
+                }
+                let _ = writeln!(out, "        }}");
+            }
+            i += srun.member_count;
             continue;
         }
 
@@ -941,7 +1136,6 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
                 );
             }
         } else if m.has_preamble_bit() {
-            let _ = writeln!(out, "        if let Some(v) = self.{fname}.as_ref() {{");
             let stmt = emit_encode_value_stmt(
                 ctx,
                 m.type_id,
@@ -951,8 +1145,11 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
                 "predictor",
                 false,
             );
-            let _ = writeln!(out, "            {stmt}");
-            let _ = writeln!(out, "        }}");
+            if !stmt.is_empty() {
+                let _ = writeln!(out, "        if let Some(v) = self.{fname}.as_ref() {{");
+                let _ = writeln!(out, "            {stmt}");
+                let _ = writeln!(out, "        }}");
+            }
         } else {
             let stmt = emit_encode_value_stmt(
                 ctx,
@@ -1707,50 +1904,87 @@ fn emit_fused_field_decode(
     out: &mut String,
     ctx: &AperEmitCtx<'_, '_, '_>,
     fname: &str,
-    concrete_tid: TypeId,
-    bit_offset: u32,
-    width: u32,
+    field: &FusedBitField,
+    base_offset: u32,
 ) {
-    let desc = ctx.tables.aper_types[concrete_tid.index()];
-    let raw_expr = format!("vasn_simd::ops::bit_window::extract_field(__win, {bit_offset}, {width})");
-    match desc.type_kind() {
-        Some(TypeKind::Boolean) => {
-            let _ = writeln!(out, "        let {fname} = ({raw_expr}) != 0;");
-        }
-        Some(TypeKind::BitString) => {
-            let scalar = bit_string_scalar(width);
-            let _ = writeln!(out, "        let {fname} = ({raw_expr}) as {scalar};");
-        }
-        Some(TypeKind::Integer) => {
-            let lb = desc.lb_or_aux;
-            let range = desc.range_or_ub as u64;
-            let scalar = int_scalar_for(ctx.tables, concrete_tid).as_str();
-            let _ = writeln!(out, "        let {fname} = {{");
-            let _ = writeln!(out, "            let __v = {raw_expr};");
-            if (range & (range - 1)) != 0 {
-                let _ = writeln!(
-                    out,
-                    "            if __v >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                );
-            }
-            let _ = writeln!(
-                out,
-                "            (({lb}i64 as i128) + (__v as i128)) as {scalar}"
+    let _ = write!(out, "        let {fname} = ");
+    emit_fused_decode_value(out, ctx, field, base_offset, "        ");
+    let _ = writeln!(out, ";");
+}
+
+fn emit_fused_decode_value(
+    out: &mut String,
+    ctx: &AperEmitCtx<'_, '_, '_>,
+    field: &FusedBitField,
+    base_offset: u32,
+    indent: &str,
+) {
+    let abs_offset = base_offset + field.bit_offset;
+    match &field.kind {
+        FusedBitKind::Scalar { concrete_tid } => {
+            let desc = ctx.tables.aper_types[concrete_tid.index()];
+            let width = field.width;
+            let raw_expr = format!(
+                "vasn_simd::ops::bit_window::extract_field(__win, {abs_offset}, {width})"
             );
-            let _ = writeln!(out, "        }};");
-        }
-        Some(TypeKind::Enumerated) => {
-            let ename = ctx.names.type_name(concrete_tid);
-            let variants = &ctx.names.enum_variants[&concrete_tid];
-            let root_cnt = usize::from(desc.payload_count);
-            let _ = writeln!(out, "        let {fname} = match {raw_expr} {{");
-            for (i, vname) in variants.iter().take(root_cnt).enumerate() {
-                let _ = writeln!(out, "            {i} => {ename}::{vname},");
+            match desc.type_kind() {
+                Some(TypeKind::Boolean) => {
+                    let _ = write!(out, "{raw_expr} != 0");
+                }
+                Some(TypeKind::BitString) => {
+                    let scalar = bit_string_scalar(width);
+                    let _ = write!(out, "{raw_expr} as {scalar}");
+                }
+                Some(TypeKind::Integer) => {
+                    let lb = desc.lb_or_aux;
+                    let range = desc.range_or_ub as u64;
+                    let scalar = int_scalar_for(ctx.tables, *concrete_tid).as_str();
+                    let _ = writeln!(out, "{{");
+                    let _ = writeln!(out, "{indent}    let __v = {raw_expr};");
+                    if (range & (range - 1)) != 0 {
+                        let _ = writeln!(
+                            out,
+                            "{indent}    if __v >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{indent}    (({lb}i64 as i128) + (__v as i128)) as {scalar}"
+                    );
+                    let _ = write!(out, "{indent}}}");
+                }
+                Some(TypeKind::Enumerated) => {
+                    let ename = ctx.names.type_name(*concrete_tid);
+                    let variants = &ctx.names.enum_variants[concrete_tid];
+                    let root_cnt = usize::from(desc.payload_count);
+                    let _ = writeln!(out, "match {raw_expr} {{");
+                    for (i, vname) in variants.iter().take(root_cnt).enumerate() {
+                        let _ = writeln!(out, "{indent}    {i} => {ename}::{vname},");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{indent}    _ => return Err(CodecError::InvalidEnumIndex),"
+                    );
+                    let _ = write!(out, "{indent}}}");
+                }
+                _ => {
+                    let _ = write!(out, "()");
+                }
             }
-            let _ = writeln!(out, "            _ => return Err(CodecError::InvalidEnumIndex),");
-            let _ = writeln!(out, "        }};");
         }
-        _ => {}
+        FusedBitKind::NestedSeq { seq_tid, children } => {
+            let sname = ctx.names.type_name(*seq_tid);
+            let child_fields = &ctx.names.field_names[seq_tid];
+            let next_indent = format!("{indent}    ");
+            let _ = writeln!(out, "{sname} {{");
+            for child in children {
+                let sub_fname = &child_fields[child.member_offset];
+                let _ = write!(out, "{next_indent}{sub_fname}: ");
+                emit_fused_decode_value(out, ctx, child, abs_offset, &next_indent);
+                let _ = writeln!(out, ",");
+            }
+            let _ = write!(out, "{indent}}}");
+        }
     }
 }
 
@@ -1758,54 +1992,61 @@ fn emit_fused_field_encode(
     out: &mut String,
     ctx: &AperEmitCtx<'_, '_, '_>,
     val_expr: &str,
-    concrete_tid: TypeId,
-    bit_offset: u32,
-    width: u32,
+    field: &FusedBitField,
+    base_offset: u32,
 ) {
-    let desc = ctx.tables.aper_types[concrete_tid.index()];
-    match desc.type_kind() {
-        Some(TypeKind::Boolean) => {
-            let _ = writeln!(
-                out,
-                "        __win = vasn_simd::ops::bit_window::pack_field(__win, {val_expr} as u64, {bit_offset}, {width});"
-            );
+    let abs_offset = base_offset + field.bit_offset;
+    match &field.kind {
+        FusedBitKind::Scalar { concrete_tid } => {
+            let desc = ctx.tables.aper_types[concrete_tid.index()];
+            let width = field.width;
+            match desc.type_kind() {
+                Some(TypeKind::Boolean) | Some(TypeKind::BitString) => {
+                    let _ = writeln!(
+                        out,
+                        "        __win = vasn_simd::ops::bit_window::pack_field(__win, {val_expr} as u64, {abs_offset}, {width});"
+                    );
+                }
+                Some(TypeKind::Integer) => {
+                    let lb = desc.lb_or_aux;
+                    let range = desc.range_or_ub as u64;
+                    let _ = writeln!(out, "        {{");
+                    let _ = writeln!(out, "            let __v = {val_expr} as i64;");
+                    let _ = writeln!(
+                        out,
+                        "            if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "            let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "            if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "            __win = vasn_simd::ops::bit_window::pack_field(__win, __off, {abs_offset}, {width});"
+                    );
+                    let _ = writeln!(out, "        }}");
+                }
+                Some(TypeKind::Enumerated) => {
+                    let _ = writeln!(
+                        out,
+                        "        __win = vasn_simd::ops::bit_window::pack_field(__win, ({val_expr} as u32) as u64, {abs_offset}, {width});"
+                    );
+                }
+                _ => {}
+            }
         }
-        Some(TypeKind::BitString) => {
-            let _ = writeln!(
-                out,
-                "        __win = vasn_simd::ops::bit_window::pack_field(__win, {val_expr} as u64, {bit_offset}, {width});"
-            );
+        FusedBitKind::NestedSeq { seq_tid, children } => {
+            let child_fields = &ctx.names.field_names[seq_tid];
+            for child in children {
+                let sub_fname = &child_fields[child.member_offset];
+                let sub_expr = format!("{val_expr}.{sub_fname}");
+                emit_fused_field_encode(out, ctx, &sub_expr, child, abs_offset);
+            }
         }
-        Some(TypeKind::Integer) => {
-            let lb = desc.lb_or_aux;
-            let range = desc.range_or_ub as u64;
-            let _ = writeln!(out, "        {{");
-            let _ = writeln!(out, "            let __v = {val_expr} as i64;");
-            let _ = writeln!(
-                out,
-                "            if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
-            );
-            let _ = writeln!(
-                out,
-                "            let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
-            );
-            let _ = writeln!(
-                out,
-                "            if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-            );
-            let _ = writeln!(
-                out,
-                "            __win = vasn_simd::ops::bit_window::pack_field(__win, __off, {bit_offset}, {width});"
-            );
-            let _ = writeln!(out, "        }}");
-        }
-        Some(TypeKind::Enumerated) => {
-            let _ = writeln!(
-                out,
-                "        __win = vasn_simd::ops::bit_window::pack_field(__win, ({val_expr} as u32) as u64, {bit_offset}, {width});"
-            );
-        }
-        _ => {}
     }
 }
 

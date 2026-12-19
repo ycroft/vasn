@@ -112,10 +112,13 @@ MINI_ASN=("$REPO_ROOT"/tests/fixtures/rrc_mini.asn)
 "$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier unrolled --out "$BUILD_DIR/gen/nr_unrolled.rs"
 
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
+    --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
     --force-tier table --out "$BUILD_DIR/gen/mini_table.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
+    --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
     --out "$BUILD_DIR/gen/mini_simd.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
+    --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
     --force-tier unrolled --out "$BUILD_DIR/gen/mini_unrolled.rs"
 
 # ------------------------------------------------------------------------------

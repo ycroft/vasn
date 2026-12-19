@@ -282,9 +282,9 @@ def _build_isolated_workspace(build_dir: Path, *, include_optional_isa: bool = T
         [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "table", "--out", str(gen_dir / "nr_table.rs")],
         [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "nr_simd.rs")],
         [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "unrolled", "--out", str(gen_dir / "nr_unrolled.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--force-tier", "table", "--out", str(gen_dir / "mini_table.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--out", str(gen_dir / "mini_simd.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--force-tier", "unrolled", "--out", str(gen_dir / "mini_unrolled.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--force-tier", "table", "--out", str(gen_dir / "mini_table.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--out", str(gen_dir / "mini_simd.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--force-tier", "unrolled", "--out", str(gen_dir / "mini_unrolled.rs")],
     ]
 
     max_workers = min(4, os.cpu_count() or 2)
@@ -920,6 +920,9 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
         "nr_ulccch_6b_unrolled",
         "mini_batch_32x10b_simd",
         "mini_batch_32x10b_unrolled",
+        "mini_xlayer_hdr_4b_simd",
+        "mini_batch_struct_32x24b_simd",
+        "mini_sparse_opt16_simd",
         "rrc_mix_simd",
         "rrc_mix_unrolled",
         "simd_batch_int_32x10b_off5",

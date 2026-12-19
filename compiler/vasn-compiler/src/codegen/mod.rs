@@ -20,8 +20,10 @@ pub mod rust_common;
 pub mod rust_uper;
 
 pub use planner::{
-    BoxEdge, CodegenPlan, CompactedIr, SimdMatch, SimdPatternKind, UnrollReason, plan_codegen,
+    BatchStructPlan, BoxEdge, CodegenPlan, CompactedIr, SimdMatch, SimdPatternKind, UnrollReason,
+    plan_codegen,
 };
+pub use rust_common::SparsePreambleRun;
 pub use profile::{
     CodegenConfig, CodegenError, CodegenRule, CodegenStats, GeneratedCode, HotProfile,
     parse_unroll_tier,

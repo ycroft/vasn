@@ -603,6 +603,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn simd_batch_fixed_struct_rrc_meas_result_list() {
+        // RRC pattern: SEQUENCE (SIZE(1..32)) OF SEQUENCE { pci(10b), rsrp(7b), rsrq(7b) } (stride = 24b).
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct MeasCell {
+            pci: u16,
+            rsrp: u8,
+            rsrq: u8,
+        }
+
+        let cells: Vec<MeasCell> = (0..32)
+            .map(|i| MeasCell {
+                pci: ((i * 31 + 17) & 1023) as u16,
+                rsrp: ((i * 5 + 3) & 127) as u8,
+                rsrq: ((i * 3 + 11) & 127) as u8,
+            })
+            .collect();
+
+        for lead_bits in 0..8u32 {
+            let lead_val = if lead_bits == 0 {
+                0
+            } else {
+                (1u64 << lead_bits) - 1
+            };
+
+            let mut buf = [0u8; 256];
+            let mut w = BitWriter::new(&mut buf);
+            w.write_bits(lead_val, lead_bits).unwrap();
+            encode_length_constrained(&mut w, 1, 32, cells.len()).unwrap();
+            crate::encode_batch_fixed_struct::<MeasCell, 24, _>(&mut w, &cells, |c| {
+                Ok(((c.pci as u64) << 14) | ((c.rsrp as u64) << 7) | (c.rsrq as u64))
+            })
+            .unwrap();
+            w.write_bits(0b101, 3).unwrap();
+            let (encoded, total_bits) = w.finish_bit_len().unwrap();
+            assert_eq!(total_bits, (lead_bits as usize) + 5 + 32 * 24 + 3);
+
+            // Compare bit-for-bit against scalar field-by-field encode.
+            let mut sbuf = [0u8; 256];
+            let mut ws = BitWriter::new(&mut sbuf);
+            ws.write_bits(lead_val, lead_bits).unwrap();
+            encode_length_constrained(&mut ws, 1, 32, cells.len()).unwrap();
+            for c in &cells {
+                encode_constrained_int(&mut ws, 0, 1024, c.pci as i64).unwrap();
+                encode_constrained_int(&mut ws, 0, 128, c.rsrp as i64).unwrap();
+                encode_constrained_int(&mut ws, 0, 128, c.rsrq as i64).unwrap();
+            }
+            ws.write_bits(0b101, 3).unwrap();
+            let (senc, _) = ws.finish_bit_len().unwrap();
+            assert_eq!(encoded, senc);
+
+            // Decode via crate-root re-export into BumpArena.
+            let mut arena_buf = [0u8; 512];
+            let mut arena = BumpArena::new(&mut arena_buf);
+            let mut r = BitReader::new(encoded);
+            assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+            let count = decode_length_constrained(&mut r, 1, 32).unwrap();
+            let decoded =
+                crate::decode_batch_fixed_struct::<MeasCell, 24, _>(&mut r, &mut arena, count, |win| {
+                    Ok(MeasCell {
+                        pci: ((win >> 14) & 0x3FF) as u16,
+                        rsrp: ((win >> 7) & 0x7F) as u8,
+                        rsrq: (win & 0x7F) as u8,
+                    })
+                })
+                .unwrap();
+            assert_eq!(decoded, cells.as_slice());
+            assert_eq!(r.read_bits(3).unwrap(), 0b101);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 6. ENUMERATED, Open Type & SIMD IOC Lookup
     // -----------------------------------------------------------------------

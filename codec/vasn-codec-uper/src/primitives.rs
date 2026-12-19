@@ -9,7 +9,7 @@
 use vasn_ir::{
     AlphabetEntry, IocDispatchKind, IocLookupResult, IocSetId, IocTables,
 };
-use vasn_simd::ops::{batch_int, char_str, ioc_u16};
+use vasn_simd::ops::{batch_int, bit_window, char_str, ioc_u16};
 use vasn_simd::{
     BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor,
 };
@@ -1674,6 +1674,523 @@ pub fn encode_batch_constrained_u8(
     }
 }
 
+/// Drop guard ensuring any elements `0..initialized` written into an arena-allocated raw buffer
+/// are dropped cleanly if `decode_elem` returns `Err` or unwinds mid-batch.
+///
+/// Compiles to a zero-cost no-op whenever `!core::mem::needs_drop::<T>()`.
+struct SliceInitGuard<T> {
+    ptr: *mut T,
+    initialized: usize,
+}
+
+impl<T> Drop for SliceInitGuard<T> {
+    #[inline]
+    fn drop(&mut self) {
+        if core::mem::needs_drop::<T>() && self.initialized > 0 {
+            // SAFETY: Elements `0..self.initialized` were initialized via `ptr::write`
+            // and have not yet been handed out to the caller.
+            unsafe {
+                let slice = core::ptr::slice_from_raw_parts_mut(self.ptr, self.initialized);
+                core::ptr::drop_in_place(slice);
+            }
+        }
+    }
+}
+
+/// Decodes `count` fixed-width `STRIDE_BITS`-bit (`1..=64`) elements from `reader` directly
+/// into `arena` as `&'a [T]`, invoking `decode_elem(window_u64)` where `window_u64` holds
+/// the element's `STRIDE_BITS` MSB-first bits right-aligned in the lowest `STRIDE_BITS` bits
+/// (identical to `reader.read_bits(STRIDE_BITS as u32)`).
+///
+/// Performs ONE upfront bounds check (`count * STRIDE_BITS`), ONE upfront arena allocation,
+/// and SIMD-accelerated bulk unaligned bit-shifting / `batch_int` k-bit unpacking:
+/// - When `STRIDE_BITS` is 4, 8, 10, 12, or 16: leverages 6-ISA `vasn_simd::ops::batch_int::unpack_kbit_u16_uninit`
+///   (tiles of 64 elements into `[MaybeUninit<u16>; 64]`), zero per-element `BitReader` refills.
+/// - For general `1 <= STRIDE_BITS <= 64`: tiles through `BitReader::read_unaligned_bytes`
+///   (6-ISA `vasn_simd::ops::bit_copy::copy_bits_unaligned`) when unaligned or direct zero-copy
+///   slice when byte-aligned, extracting each `u64` window via unaligned big-endian loads and
+///   `vasn_simd::ops::bit_window::load_window_be` with zero per-element bounds checks.
+#[inline]
+pub fn decode_batch_fixed_struct<'a, T, const STRIDE_BITS: usize, F>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    mut decode_elem: F,
+) -> Result<&'a [T], CodecError>
+where
+    F: FnMut(u64) -> Result<T, CodecError>,
+{
+    if STRIDE_BITS == 0 || STRIDE_BITS > 64 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if count == 0 {
+        return Ok(&[]);
+    }
+
+    let total_bits = count
+        .checked_mul(STRIDE_BITS)
+        .ok_or(CodecError::UnexpectedEof)?;
+    if total_bits > reader.remaining_bits() {
+        return Err(CodecError::UnexpectedEof);
+    }
+
+    if count == 1 {
+        let win = reader.read_bits(STRIDE_BITS as u32)?;
+        let elem = decode_elem(win)?;
+        return arena.alloc_one(elem).map(|slot| core::slice::from_ref(&*slot));
+    }
+
+    let elem_size = core::mem::size_of::<T>();
+    let byte_len = count.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;
+    let raw_ptr: *mut T = if byte_len == 0 {
+        core::ptr::NonNull::<T>::dangling().as_ptr()
+    } else {
+        arena
+            .alloc_raw(byte_len, core::mem::align_of::<T>())?
+            .cast::<T>()
+    };
+
+    let mut guard = SliceInitGuard {
+        ptr: raw_ptr,
+        initialized: 0,
+    };
+
+    if matches!(STRIDE_BITS, 4 | 8 | 10 | 12 | 16) {
+        const TILE_ELEMS: usize = 64; // 64 * k bits is ALWAYS a multiple of 8 and <= 128 bytes.
+        let mut unpacked = [const { core::mem::MaybeUninit::<u16>::uninit() }; TILE_ELEMS];
+
+        if reader.is_octet_aligned() && (total_bits & 7) == 0 {
+            let raw = reader.read_aligned_bytes(total_bits >> 3)?;
+            let mut idx = 0usize;
+            while idx < count {
+                let take = (count - idx).min(TILE_ELEMS);
+                let byte_off = (idx * STRIDE_BITS) >> 3;
+                let vals = batch_int::unpack_kbit_u16_uninit(
+                    &raw[byte_off..],
+                    0,
+                    STRIDE_BITS as u32,
+                    &mut unpacked[..take],
+                )?;
+                for &v in vals.iter() {
+                    let elem = decode_elem(v as u64)?;
+                    // SAFETY: `guard.initialized < count` and `guard.ptr` points to `count`
+                    // properly aligned writable slots (or a dangling aligned ZST pointer).
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                }
+                idx += take;
+            }
+        } else {
+            let mut tile_buf = [0u8; 128];
+            let mut idx = 0usize;
+            while idx < count {
+                let take = (count - idx).min(TILE_ELEMS);
+                let tile_bits = take * STRIDE_BITS;
+                let full_bytes = tile_bits >> 3;
+                let rem_bits = (tile_bits & 7) as u32;
+                let tile_bytes = full_bytes + usize::from(rem_bits != 0);
+                if full_bytes > 0 {
+                    reader.read_unaligned_bytes(&mut tile_buf[..full_bytes])?;
+                }
+                if rem_bits > 0 {
+                    let tail = reader.read_bits(rem_bits)? as u8;
+                    tile_buf[full_bytes] = tail << (8 - rem_bits);
+                }
+                let vals = batch_int::unpack_kbit_u16_uninit(
+                    &tile_buf[..tile_bytes],
+                    0,
+                    STRIDE_BITS as u32,
+                    &mut unpacked[..take],
+                )?;
+                for &v in vals.iter() {
+                    let elem = decode_elem(v as u64)?;
+                    // SAFETY: `guard.initialized < count` and `guard.ptr` points to `count`
+                    // properly aligned writable slots (or a dangling aligned ZST pointer).
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                }
+                idx += take;
+            }
+        }
+    } else {
+        let rshift = 64usize.saturating_sub(STRIDE_BITS) as u32;
+
+        if reader.is_octet_aligned() && (total_bits & 7) == 0 {
+            let raw = reader.read_aligned_bytes(total_bits >> 3)?;
+            if STRIDE_BITS == 64 {
+                for i in 0..count {
+                    // SAFETY: `raw.len() == count * 8`, so `i * 8 + 8 <= raw.len()`.
+                    let win = u64::from_be(unsafe {
+                        core::ptr::read_unaligned(raw.as_ptr().add(i * 8).cast::<u64>())
+                    });
+                    let elem = decode_elem(win)?;
+                    // SAFETY: `guard.initialized < count`.
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                }
+            } else if (STRIDE_BITS & 7) == 0 {
+                let stride_bytes = STRIDE_BITS >> 3;
+                let mut byte_idx = 0usize;
+                while guard.initialized < count && byte_idx + 8 <= raw.len() {
+                    // SAFETY: `byte_idx + 8 <= raw.len()`.
+                    let word = u64::from_be(unsafe {
+                        core::ptr::read_unaligned(raw.as_ptr().add(byte_idx).cast::<u64>())
+                    });
+                    let elem = decode_elem(word >> rshift)?;
+                    // SAFETY: `guard.initialized < count`.
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                    byte_idx += stride_bytes;
+                }
+                while guard.initialized < count {
+                    let win = bit_window::load_window_be(raw, byte_idx << 3) >> rshift;
+                    let elem = decode_elem(win)?;
+                    // SAFETY: `guard.initialized < count`.
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                    byte_idx += stride_bytes;
+                }
+            } else if STRIDE_BITS <= 57 {
+                let mut bit_off = 0usize;
+                while guard.initialized < count && (bit_off >> 3) + 8 <= raw.len() {
+                    let byte_idx = bit_off >> 3;
+                    let rem = (bit_off & 7) as u32;
+                    // SAFETY: `byte_idx + 8 <= raw.len()`, and `rem + STRIDE_BITS <= 7 + 57 = 64`.
+                    let word = u64::from_be(unsafe {
+                        core::ptr::read_unaligned(raw.as_ptr().add(byte_idx).cast::<u64>())
+                    });
+                    let elem = decode_elem((word << rem) >> rshift)?;
+                    // SAFETY: `guard.initialized < count`.
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                    bit_off += STRIDE_BITS;
+                }
+                while guard.initialized < count {
+                    let win = bit_window::load_window_be(raw, bit_off) >> rshift;
+                    let elem = decode_elem(win)?;
+                    // SAFETY: `guard.initialized < count`.
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                    bit_off += STRIDE_BITS;
+                }
+            } else {
+                let mut bit_off = 0usize;
+                while guard.initialized < count && (bit_off >> 3) + 9 <= raw.len() {
+                    let byte_idx = bit_off >> 3;
+                    let rem = (bit_off & 7) as u32;
+                    // SAFETY: `byte_idx + 9 <= raw.len()`, so both the 8-byte read and byte `+ 8`
+                    // are strictly in bounds.
+                    let (word, next) = unsafe {
+                        let w = u64::from_be(core::ptr::read_unaligned(
+                            raw.as_ptr().add(byte_idx).cast::<u64>(),
+                        ));
+                        let n = *raw.get_unchecked(byte_idx + 8) as u64;
+                        (w, n)
+                    };
+                    let win = ((word << rem) | (next >> (8 - rem))) >> rshift;
+                    let elem = decode_elem(win)?;
+                    // SAFETY: `guard.initialized < count`.
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                    bit_off += STRIDE_BITS;
+                }
+                while guard.initialized < count {
+                    let win = bit_window::load_window_be(raw, bit_off) >> rshift;
+                    let elem = decode_elem(win)?;
+                    // SAFETY: `guard.initialized < count`.
+                    unsafe {
+                        guard.ptr.add(guard.initialized).write(elem);
+                    }
+                    guard.initialized += 1;
+                    bit_off += STRIDE_BITS;
+                }
+            }
+        } else {
+            // Multiple of 8 elements per tile so non-final tiles are always exact whole bytes
+            // and never exceed 128 data bytes (+ 8 trailing slack bytes = 136 bytes total).
+            let tile_elems: usize = if STRIDE_BITS <= 16 {
+                64
+            } else if STRIDE_BITS <= 32 {
+                32
+            } else {
+                16
+            };
+            let mut tile_buf = [0u8; 136];
+
+            while guard.initialized < count {
+                let take = (count - guard.initialized).min(tile_elems);
+                let tile_bits = take * STRIDE_BITS;
+                let full_bytes = tile_bits >> 3;
+                let rem_bits = (tile_bits & 7) as u32;
+                if full_bytes > 0 {
+                    reader.read_unaligned_bytes(&mut tile_buf[..full_bytes])?;
+                }
+                if rem_bits > 0 {
+                    let tail = reader.read_bits(rem_bits)? as u8;
+                    tile_buf[full_bytes] = tail << (8 - rem_bits);
+                }
+
+                if STRIDE_BITS == 64 {
+                    for i in 0..take {
+                        // SAFETY: `take <= 16`, so `i * 8 + 8 <= 128 < tile_buf.len()`.
+                        let win = u64::from_be(unsafe {
+                            core::ptr::read_unaligned(tile_buf.as_ptr().add(i * 8).cast::<u64>())
+                        });
+                        let elem = decode_elem(win)?;
+                        // SAFETY: `guard.initialized < count`.
+                        unsafe {
+                            guard.ptr.add(guard.initialized).write(elem);
+                        }
+                        guard.initialized += 1;
+                    }
+                } else if (STRIDE_BITS & 7) == 0 {
+                    let stride_bytes = STRIDE_BITS >> 3;
+                    let mut byte_idx = 0usize;
+                    for _ in 0..take {
+                        // SAFETY: `byte_idx <= tile_bytes - 1 <= 127`, so `byte_idx + 8 <= 135 < 136`.
+                        let word = u64::from_be(unsafe {
+                            core::ptr::read_unaligned(
+                                tile_buf.as_ptr().add(byte_idx).cast::<u64>(),
+                            )
+                        });
+                        let elem = decode_elem(word >> rshift)?;
+                        // SAFETY: `guard.initialized < count`.
+                        unsafe {
+                            guard.ptr.add(guard.initialized).write(elem);
+                        }
+                        guard.initialized += 1;
+                        byte_idx += stride_bytes;
+                    }
+                } else if STRIDE_BITS <= 57 {
+                    let mut bit_off = 0usize;
+                    for _ in 0..take {
+                        let byte_idx = bit_off >> 3;
+                        let rem = (bit_off & 7) as u32;
+                        // SAFETY: `bit_off < tile_bits <= 1024`, so `byte_idx <= 127` and
+                        // `byte_idx + 8 <= 135 < 136`; `rem + STRIDE_BITS <= 7 + 57 = 64`.
+                        let word = u64::from_be(unsafe {
+                            core::ptr::read_unaligned(
+                                tile_buf.as_ptr().add(byte_idx).cast::<u64>(),
+                            )
+                        });
+                        let elem = decode_elem((word << rem) >> rshift)?;
+                        // SAFETY: `guard.initialized < count`.
+                        unsafe {
+                            guard.ptr.add(guard.initialized).write(elem);
+                        }
+                        guard.initialized += 1;
+                        bit_off += STRIDE_BITS;
+                    }
+                } else {
+                    let mut bit_off = 0usize;
+                    for _ in 0..take {
+                        let byte_idx = bit_off >> 3;
+                        let rem = (bit_off & 7) as u32;
+                        // SAFETY: `bit_off < tile_bits <= 1024`, so `byte_idx <= 127` and
+                        // `byte_idx + 8 <= 135 < 136 == tile_buf.len()`.
+                        let (word, next) = unsafe {
+                            let w = u64::from_be(core::ptr::read_unaligned(
+                                tile_buf.as_ptr().add(byte_idx).cast::<u64>(),
+                            ));
+                            let n = *tile_buf.get_unchecked(byte_idx + 8) as u64;
+                            (w, n)
+                        };
+                        let win = ((word << rem) | (next >> (8 - rem))) >> rshift;
+                        let elem = decode_elem(win)?;
+                        // SAFETY: `guard.initialized < count`.
+                        unsafe {
+                            guard.ptr.add(guard.initialized).write(elem);
+                        }
+                        guard.initialized += 1;
+                        bit_off += STRIDE_BITS;
+                    }
+                }
+            }
+        }
+    }
+
+    debug_assert_eq!(guard.initialized, count);
+    core::mem::forget(guard);
+    // SAFETY: All `count` elements at `raw_ptr` have been initialized and belong exclusively to `'a`.
+    Ok(unsafe { core::slice::from_raw_parts(raw_ptr, count) })
+}
+
+/// Encodes `values` where each element produces a `STRIDE_BITS`-bit (`1..=64`) right-aligned
+/// `u64` bit-window via `encode_elem(&T) -> Result<u64, CodecError>`.
+///
+/// Performs upfront overflow validation, packs in fixed stack tiles via:
+/// - 6-ISA `vasn_simd::ops::batch_int::pack_kbit_u16` when `STRIDE_BITS` is 4, 8, 10, 12, or 16,
+/// - branchless big-endian unaligned word stores when `STRIDE_BITS` is a multiple of 8 (`24..=64`), or
+/// - a fast 64-bit MSB-first bit-accumulator into a stack byte tile for general `1 <= STRIDE_BITS <= 64`.
+///
+/// Flushes each tile via `BitWriter::write_unaligned_bytes` (6-ISA `bit_copy` SIMD) plus
+/// `BitWriter::write_bits` for any final `< 8` tail bits.
+#[inline]
+pub fn encode_batch_fixed_struct<T, const STRIDE_BITS: usize, F>(
+    writer: &mut BitWriter<'_>,
+    values: &[T],
+    mut encode_elem: F,
+) -> Result<(), CodecError>
+where
+    F: FnMut(&T) -> Result<u64, CodecError>,
+{
+    if STRIDE_BITS == 0 || STRIDE_BITS > 64 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if values.is_empty() {
+        return Ok(());
+    }
+    let _total_bits = values
+        .len()
+        .checked_mul(STRIDE_BITS)
+        .ok_or(CodecError::BufferTooSmall)?;
+
+    if values.len() == 1 {
+        let win = encode_elem(&values[0])?;
+        return writer.write_bits(win, STRIDE_BITS as u32);
+    }
+
+    if matches!(STRIDE_BITS, 4 | 8 | 10 | 12 | 16) {
+        const TILE_ELEMS: usize = 64; // 64 * k bits is ALWAYS a multiple of 8 and <= 128 bytes.
+        let mut vals = [const { core::mem::MaybeUninit::<u16>::uninit() }; TILE_ELEMS];
+        let mut tile_buf = [0u8; 128];
+        let mut idx = 0usize;
+
+        while idx < values.len() {
+            let take = (values.len() - idx).min(TILE_ELEMS);
+            for (slot, v) in vals[..take].iter_mut().zip(&values[idx..idx + take]) {
+                slot.write(encode_elem(v)? as u16);
+            }
+            // SAFETY: `vals[0..take]` were all initialized in the loop above.
+            let vals_init =
+                unsafe { core::slice::from_raw_parts(vals.as_ptr().cast::<u16>(), take) };
+            let tile_bits = take * STRIDE_BITS;
+            let tile_bytes = tile_bits.div_ceil(8);
+            tile_buf[tile_bytes - 1] = 0;
+            batch_int::pack_kbit_u16(
+                vals_init,
+                STRIDE_BITS as u32,
+                &mut tile_buf[..tile_bytes],
+                0,
+            )?;
+            write_raw_bits_from_bytes(writer, &tile_buf[..tile_bytes], tile_bits)?;
+            idx += take;
+        }
+        return Ok(());
+    }
+
+    if (STRIDE_BITS & 7) == 0 {
+        let tile_elems: usize = if STRIDE_BITS <= 32 { 32 } else { 16 };
+        let stride_bytes = STRIDE_BITS >> 3;
+        let lshift = 64usize.saturating_sub(STRIDE_BITS) as u32;
+        // 128 max data bytes + 8 slack bytes so overlapping 8-byte BE stores stay in bounds.
+        let mut tile_buf = [0u8; 136];
+        let mut idx = 0usize;
+
+        while idx < values.len() {
+            let take = (values.len() - idx).min(tile_elems);
+            let mut byte_pos = 0usize;
+            for v in &values[idx..idx + take] {
+                let word = (encode_elem(v)? << lshift).to_be();
+                // SAFETY: `byte_pos <= (tile_elems - 1) * stride_bytes <= 128 - stride_bytes`,
+                // so `byte_pos + 8 <= 133 <= 136 == tile_buf.len()`.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        tile_buf.as_mut_ptr().add(byte_pos).cast::<u64>(),
+                        word,
+                    );
+                }
+                byte_pos += stride_bytes;
+            }
+            writer.write_unaligned_bytes(&tile_buf[..byte_pos])?;
+            idx += take;
+        }
+        return Ok(());
+    }
+
+    let tile_elems: usize = if STRIDE_BITS <= 16 {
+        64
+    } else if STRIDE_BITS <= 32 {
+        32
+    } else {
+        16
+    };
+    let mask: u64 = if STRIDE_BITS >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << (STRIDE_BITS & 63)) - 1
+    };
+    let n = STRIDE_BITS as u32;
+    let mut tile_buf = [0u8; 128];
+    let mut idx = 0usize;
+
+    while idx < values.len() {
+        let take = (values.len() - idx).min(tile_elems);
+        let mut acc: u64 = 0;
+        let mut bits_used: u32 = 0;
+        let mut byte_pos: usize = 0;
+
+        for v in &values[idx..idx + take] {
+            let masked = encode_elem(v)? & mask;
+            let space = 64 - bits_used;
+            if n < space {
+                acc |= masked << (space - n);
+                bits_used += n;
+            } else {
+                let overflow = n - space;
+                let word = acc | (masked >> overflow);
+                // SAFETY: Every full 64-bit flush satisfies `(byte_pos + 8) * 8 <= tile_bits <= 1024`,
+                // so `byte_pos + 8 <= 128 == tile_buf.len()`.
+                unsafe {
+                    core::ptr::write_unaligned(
+                        tile_buf.as_mut_ptr().add(byte_pos).cast::<u64>(),
+                        word.to_be(),
+                    );
+                }
+                byte_pos += 8;
+                if overflow == 0 {
+                    acc = 0;
+                    bits_used = 0;
+                } else {
+                    acc = masked << (64 - overflow);
+                    bits_used = overflow;
+                }
+            }
+        }
+        if bits_used > 0 {
+            // SAFETY: `byte_pos` is a multiple of 8 with `byte_pos * 8 + bits_used <= 1024`
+            // and `bits_used >= 1`, so `byte_pos <= 120` and `byte_pos + 8 <= 128 == tile_buf.len()`.
+            unsafe {
+                core::ptr::write_unaligned(
+                    tile_buf.as_mut_ptr().add(byte_pos).cast::<u64>(),
+                    acc.to_be(),
+                );
+            }
+        }
+        let tile_bits = take * STRIDE_BITS;
+        let tile_bytes = tile_bits.div_ceil(8);
+        write_raw_bits_from_bytes(writer, &tile_buf[..tile_bytes], tile_bits)?;
+        idx += take;
+    }
+    Ok(())
+}
+
 // ===========================================================================
 // 8. Restricted Character Strings (X.691 §30.5 & §30.6)
 // ===========================================================================
@@ -2485,5 +3002,313 @@ mod batch_int_tests {
             encode_batch_constrained_u8(&mut we, &[0, 128], 0, 128),
             Err(CodecError::InvalidConstraint)
         );
+    }
+
+    fn verify_fixed_struct_stride<const S: usize>() {
+        const COUNTS: &[usize] = &[0, 1, 2, 7, 8, 15, 16, 31, 32, 33, 64, 65, 130];
+        let mask: u64 = if S == 64 { u64::MAX } else { (1u64 << S) - 1 };
+
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct Elem(u64);
+
+        for &count in COUNTS {
+            // Deterministic pseudo-random `S`-bit values covering MSB/LSB boundaries.
+            let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ ((S as u64) << 32) ^ (count as u64);
+            let elems: Vec<Elem> = (0..count)
+                .map(|i| {
+                    state ^= state >> 12;
+                    state ^= state << 25;
+                    state ^= state >> 27;
+                    let raw = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                    let val = match i {
+                        0 => 0,
+                        1 => mask,
+                        _ => raw & mask,
+                    };
+                    Elem(val)
+                })
+                .collect();
+
+            for lead_bits in 0..8u32 {
+                let lead_val = if lead_bits == 0 {
+                    0
+                } else {
+                    ((0xA5u64) & ((1u64 << lead_bits) - 1)) | 1
+                };
+                let max_bytes = ((lead_bits as usize) + count * S + 3).div_ceil(8) + 16;
+
+                // Batch encode (deliberately inject dirty upper bits when S < 64 to verify masking!).
+                let mut batch_buf = vec![0x5Au8; max_bytes];
+                let mut wb = BitWriter::new(&mut batch_buf);
+                wb.write_bits(lead_val, lead_bits).unwrap();
+                let mut idx_enc = 0u64;
+                encode_batch_fixed_struct::<Elem, S, _>(&mut wb, &elems, |e| {
+                    idx_enc += 1;
+                    let dirty = if S == 64 {
+                        e.0
+                    } else {
+                        e.0 | (idx_enc.wrapping_mul(0xDEAD_BEEF_CAFE_BABEu64) & !mask)
+                    };
+                    Ok(dirty)
+                })
+                .unwrap();
+                wb.write_bits(0b101, 3).unwrap();
+                let (batch_enc, batch_bits) = wb.finish_bit_len().unwrap();
+
+                // Scalar reference encode via `writer.write_bits(v, S)`.
+                let mut scalar_buf = vec![0xA5u8; max_bytes];
+                let mut ws = BitWriter::new(&mut scalar_buf);
+                ws.write_bits(lead_val, lead_bits).unwrap();
+                for e in &elems {
+                    ws.write_bits(e.0, S as u32).unwrap();
+                }
+                ws.write_bits(0b101, 3).unwrap();
+                let (scalar_enc, scalar_bits) = ws.finish_bit_len().unwrap();
+
+                assert_eq!(
+                    batch_bits, scalar_bits,
+                    "bit length mismatch: S={S}, count={count}, lead={lead_bits}"
+                );
+                assert_eq!(
+                    batch_enc, scalar_enc,
+                    "wire bytes mismatch: S={S}, count={count}, lead={lead_bits}"
+                );
+
+                // Batch decode and verify exact bit-cursor + trailing sentinel bits.
+                let mut arena_buf = vec![0u8; count * core::mem::size_of::<Elem>() + 64];
+                let mut arena = BumpArena::new(&mut arena_buf);
+                let mut rb = BitReader::new(batch_enc);
+                assert_eq!(rb.read_bits(lead_bits).unwrap(), lead_val);
+                let decoded = decode_batch_fixed_struct::<Elem, S, _>(&mut rb, &mut arena, count, |w| {
+                    assert_eq!(
+                        w & !mask,
+                        0,
+                        "upper bits not zeroed: S={S}, count={count}, lead={lead_bits}, w={w:#x}"
+                    );
+                    Ok(Elem(w))
+                })
+                .unwrap();
+                assert_eq!(
+                    decoded,
+                    elems.as_slice(),
+                    "decoded mismatch: S={S}, count={count}, lead={lead_bits}"
+                );
+                assert_eq!(
+                    rb.read_bits(3).unwrap(),
+                    0b101,
+                    "trailing sentinel mismatch: S={S}, count={count}, lead={lead_bits}"
+                );
+                if count == 0 {
+                    assert_eq!(arena.used(), 0, "count=0 must not allocate from arena");
+                }
+
+                // Also verify against scalar `reader.read_bits(S)` directly.
+                let mut rs = BitReader::new(batch_enc);
+                assert_eq!(rs.read_bits(lead_bits).unwrap(), lead_val);
+                for (i, expected) in decoded.iter().enumerate() {
+                    let scalar_val = rs.read_bits(S as u32).unwrap();
+                    assert_eq!(
+                        expected.0, scalar_val,
+                        "scalar read_bits mismatch at i={i}: S={S}, count={count}, lead={lead_bits}"
+                    );
+                }
+                assert_eq!(rs.read_bits(3).unwrap(), 0b101);
+            }
+        }
+    }
+
+    #[test]
+    fn batch_fixed_struct_all_strides_offsets_and_counts() {
+        verify_fixed_struct_stride::<1>();
+        verify_fixed_struct_stride::<2>();
+        verify_fixed_struct_stride::<3>();
+        verify_fixed_struct_stride::<4>();
+        verify_fixed_struct_stride::<5>();
+        verify_fixed_struct_stride::<7>();
+        verify_fixed_struct_stride::<8>();
+        verify_fixed_struct_stride::<9>();
+        verify_fixed_struct_stride::<10>();
+        verify_fixed_struct_stride::<11>();
+        verify_fixed_struct_stride::<12>();
+        verify_fixed_struct_stride::<13>();
+        verify_fixed_struct_stride::<15>();
+        verify_fixed_struct_stride::<16>();
+        verify_fixed_struct_stride::<17>();
+        verify_fixed_struct_stride::<20>();
+        verify_fixed_struct_stride::<24>();
+        verify_fixed_struct_stride::<31>();
+        verify_fixed_struct_stride::<32>();
+        verify_fixed_struct_stride::<33>();
+        verify_fixed_struct_stride::<40>();
+        verify_fixed_struct_stride::<48>();
+        verify_fixed_struct_stride::<57>();
+        verify_fixed_struct_stride::<63>();
+        verify_fixed_struct_stride::<64>();
+    }
+
+    #[test]
+    fn batch_fixed_struct_errors_drop_safety_and_zst() {
+        use core::cell::Cell;
+
+        // 1. Invalid STRIDE_BITS (0 and > 64).
+        let mut arena_buf = [0u8; 256];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(&[0u8; 16]);
+        assert_eq!(
+            decode_batch_fixed_struct::<u64, 0, _>(&mut r, &mut arena, 4, Ok),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            decode_batch_fixed_struct::<u64, 65, _>(&mut r, &mut arena, 4, Ok),
+            Err(CodecError::InvalidConstraint)
+        );
+        let mut out = [0u8; 16];
+        let mut w = BitWriter::new(&mut out);
+        assert_eq!(
+            encode_batch_fixed_struct::<u64, 0, _>(&mut w, &[1, 2], |&v| Ok(v)),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            encode_batch_fixed_struct::<u64, 65, _>(&mut w, &[1, 2], |&v| Ok(v)),
+            Err(CodecError::InvalidConstraint)
+        );
+
+        // 2. Truncated input -> UnexpectedEof (both aligned and unaligned, SIMD & general strides).
+        let mut r_short = BitReader::new(&[0xFFu8; 3]); // 24 bits available
+        assert_eq!(
+            decode_batch_fixed_struct::<u64, 10, _>(&mut r_short, &mut arena, 3, Ok),
+            Err(CodecError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode_batch_fixed_struct::<u64, 24, _>(&mut r_short, &mut arena, 2, Ok),
+            Err(CodecError::UnexpectedEof)
+        );
+        assert_eq!(
+            decode_batch_fixed_struct::<u64, 64, _>(&mut r_short, &mut arena, 1, Ok),
+            Err(CodecError::UnexpectedEof)
+        );
+        // Overflowing count * STRIDE_BITS -> UnexpectedEof.
+        assert_eq!(
+            decode_batch_fixed_struct::<u64, 10, _>(&mut r_short, &mut arena, usize::MAX, Ok),
+            Err(CodecError::UnexpectedEof)
+        );
+
+        // 3. Output buffer overflow -> BufferTooSmall across SIMD (10b), byte-multiple (24b), and general (17b).
+        let vals = [0x123u64; 10];
+        let mut tiny = [0u8; 4];
+        let mut wt1 = BitWriter::new(&mut tiny);
+        assert_eq!(
+            encode_batch_fixed_struct::<u64, 10, _>(&mut wt1, &vals, |&v| Ok(v)),
+            Err(CodecError::BufferTooSmall)
+        );
+        let mut wt2 = BitWriter::new(&mut tiny);
+        assert_eq!(
+            encode_batch_fixed_struct::<u64, 24, _>(&mut wt2, &vals, |&v| Ok(v)),
+            Err(CodecError::BufferTooSmall)
+        );
+        let mut wt3 = BitWriter::new(&mut tiny);
+        assert_eq!(
+            encode_batch_fixed_struct::<u64, 17, _>(&mut wt3, &vals, |&v| Ok(v)),
+            Err(CodecError::BufferTooSmall)
+        );
+
+        // 4. Mid-batch callback error drops ALL already-initialized `Drop` elements cleanly!
+        struct DropTracker<'c>(&'c Cell<usize>);
+        impl Drop for DropTracker<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        for &(stride_kind, fail_at) in &[(0u8, 5usize), (1, 5), (2, 5), (3, 5)] {
+            let drops = Cell::new(0usize);
+            let wire = [0xAAu8; 256];
+            let mut abuf = [0u8; 1024];
+            let mut a = BumpArena::new(&mut abuf);
+            let mut rd = BitReader::new(&wire);
+            let mut seen = 0usize;
+            let res: Result<&[DropTracker<'_>], CodecError> = match stride_kind {
+                0 => decode_batch_fixed_struct::<DropTracker<'_>, 10, _>(&mut rd, &mut a, 12, |_| {
+                    if seen == fail_at {
+                        return Err(CodecError::InvalidConstraint);
+                    }
+                    seen += 1;
+                    Ok(DropTracker(&drops))
+                }),
+                1 => {
+                    rd.read_bits(3).unwrap();
+                    decode_batch_fixed_struct::<DropTracker<'_>, 10, _>(&mut rd, &mut a, 12, |_| {
+                        if seen == fail_at {
+                            return Err(CodecError::InvalidConstraint);
+                        }
+                        seen += 1;
+                        Ok(DropTracker(&drops))
+                    })
+                }
+                2 => decode_batch_fixed_struct::<DropTracker<'_>, 24, _>(&mut rd, &mut a, 12, |_| {
+                    if seen == fail_at {
+                        return Err(CodecError::InvalidConstraint);
+                    }
+                    seen += 1;
+                    Ok(DropTracker(&drops))
+                }),
+                _ => {
+                    rd.read_bits(5).unwrap();
+                    decode_batch_fixed_struct::<DropTracker<'_>, 59, _>(&mut rd, &mut a, 12, |_| {
+                        if seen == fail_at {
+                            return Err(CodecError::InvalidConstraint);
+                        }
+                        seen += 1;
+                        Ok(DropTracker(&drops))
+                    })
+                }
+            };
+            assert_eq!(res.err(), Some(CodecError::InvalidConstraint));
+            assert_eq!(
+                drops.get(),
+                fail_at,
+                "expected exactly {fail_at} drops on mid-batch error (kind={stride_kind})"
+            );
+        }
+
+        // 5. Encoder mid-batch callback error propagation.
+        let mut ebuf = [0u8; 64];
+        let mut we = BitWriter::new(&mut ebuf);
+        let mut enc_calls = 0usize;
+        assert_eq!(
+            encode_batch_fixed_struct::<u64, 24, _>(&mut we, &[1, 2, 3, 4], |&v| {
+                enc_calls += 1;
+                if v == 3 {
+                    Err(CodecError::InvalidEnumIndex)
+                } else {
+                    Ok(v)
+                }
+            }),
+            Err(CodecError::InvalidEnumIndex)
+        );
+        assert_eq!(enc_calls, 3);
+
+        // 6. Zero-sized type (`T = ()`) decode & encode.
+        let mut zbuf = [0u8; 32];
+        let mut wz = BitWriter::new(&mut zbuf);
+        let mut seq = 0u64;
+        encode_batch_fixed_struct::<(), 12, _>(&mut wz, &[(); 10], |_| {
+            seq += 1;
+            Ok(seq)
+        })
+        .unwrap();
+        let zenc = finish_uper_pdu(&mut wz).unwrap();
+        let mut z_arena_buf = [0u8; 16];
+        let mut z_arena = BumpArena::new(&mut z_arena_buf);
+        let mut rz = BitReader::new(zenc);
+        let mut dec_vals = Vec::new();
+        let zdec = decode_batch_fixed_struct::<(), 12, _>(&mut rz, &mut z_arena, 10, |w| {
+            dec_vals.push(w);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(zdec.len(), 10);
+        assert_eq!(z_arena.used(), 0);
+        assert_eq!(dec_vals, (1..=10).collect::<Vec<u64>>());
     }
 }

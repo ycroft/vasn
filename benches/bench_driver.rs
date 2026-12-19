@@ -754,6 +754,193 @@ macro_rules! bench_mini_fcb_tier {
     }};
 }
 
+/// Phase A: 2-layer Cross-Layer `FixedBitWindow` (`MiniCrossLayerHeader`, 28 bits -> 4B).
+macro_rules! bench_mini_xlayer_hdr_tier {
+    ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $iters:expr) => {{
+        if $cfg.should_run($key) {
+            let hdr = $mod_name::MiniCrossLayerHeader {
+                tag: $mod_name::MiniNestedCellTag {
+                    cell_group_id: 11,
+                    rnti: 0x0A5F,
+                },
+                drb_id: 23,
+                qfi: 45,
+                active: true,
+            };
+            let mut wire_buf = [0u8; 16];
+            let mut pred = UperPred::new();
+            let wire_len = hdr
+                .encode_pdu(&mut wire_buf, &mut pred)
+                .expect(concat!("encode failed for ", $label))
+                .len();
+            let wire = &wire_buf[..wire_len];
+            assert_eq!(wire.len(), 4, "MiniCrossLayerHeader = 28 bits = 4 bytes");
+
+            let mut arena_mem = [0u8; 1024];
+            let mut out_buf = [0u8; 16];
+            {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let dec = $mod_name::MiniCrossLayerHeader::decode_pdu(wire, &mut arena)
+                    .expect(concat!("decode failed for ", $label));
+                assert_eq!(dec, hdr, "decoded struct mismatch for {}", $label);
+                let reenc = dec
+                    .encode_pdu(&mut out_buf, &mut pred)
+                    .expect(concat!("re-encode failed for ", $label));
+                assert_eq!(reenc, wire, "round-trip mismatch for {}", $label);
+            }
+
+            let dec_stats = measure($iters / 10, $iters, wire.len(), || {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let dec =
+                    $mod_name::MiniCrossLayerHeader::decode_pdu(black_box(wire), &mut arena)
+                        .unwrap();
+                black_box(&dec);
+            });
+
+            let enc_stats = measure($iters / 10, $iters, wire.len(), || {
+                let encoded = black_box(&hdr)
+                    .encode_pdu(black_box(&mut out_buf), &mut pred)
+                    .unwrap();
+                black_box(encoded.len());
+                black_box(encoded.as_ptr());
+            });
+
+            $cfg.record(BenchEntry {
+                key: $key.to_owned(),
+                label: $label.to_owned(),
+                category: "mini_rrc",
+                wire_bytes: wire.len() as f64,
+                dec_op: "decode",
+                enc_op: Some("encode"),
+                dec: dec_stats,
+                enc: Some(enc_stats),
+            });
+        }
+    }};
+}
+
+/// Phase B: 2-layer `BatchStruct` SIMD (`MiniMeasCellList`, 32 x 24-bit cells -> 97B).
+macro_rules! bench_mini_batch_struct_tier {
+    ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $iters:expr) => {{
+        if $cfg.should_run($key) {
+            let cells: [$mod_name::MiniMeasCell; 32] =
+                core::array::from_fn(|i| $mod_name::MiniMeasCell {
+                    pci: ((i as u16) * 31 + 7) % 1008,
+                    rsrp: ((i as u8) * 3 + 11) & 0x7F,
+                    rsrq: ((i as u8) * 5 + 3) & 0x7F,
+                });
+            let cells_slice: &[$mod_name::MiniMeasCell] = &cells;
+            let mut wire_buf = [0u8; 128];
+            let mut pred = UperPred::new();
+            let wire_len = {
+                let mut w = BitWriter::new(&mut wire_buf);
+                $mod_name::encode_mini_meas_cell_list(&cells_slice, &mut w, &mut pred)
+                    .expect(concat!("encode failed for ", $label));
+                finish_uper_pdu(&mut w).unwrap().len()
+            };
+            let wire = &wire_buf[..wire_len];
+            assert_eq!(wire.len(), 97, "32x24-bit + 5-bit len = 773 bits = 97 bytes");
+
+            let mut arena_mem = [0u8; 4096];
+            let mut out_buf = [0u8; 128];
+            {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let mut r = BitReader::new(wire);
+                let dec = $mod_name::decode_mini_meas_cell_list(&mut r, &mut arena)
+                    .expect(concat!("decode failed for ", $label));
+                assert_eq!(dec, cells_slice, "cell list mismatch for {}", $label);
+
+                let mut w = BitWriter::new(&mut out_buf);
+                $mod_name::encode_mini_meas_cell_list(&dec, &mut w, &mut pred).unwrap();
+                let reenc = finish_uper_pdu(&mut w).unwrap();
+                assert_eq!(reenc, wire, "round-trip mismatch for {}", $label);
+            }
+
+            let dec_stats = measure($iters / 10, $iters, wire.len(), || {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let mut r = BitReader::new(black_box(wire));
+                let dec = $mod_name::decode_mini_meas_cell_list(&mut r, &mut arena).unwrap();
+                black_box(dec.len());
+                black_box(dec.as_ptr());
+            });
+
+            let enc_stats = measure($iters / 10, $iters, wire.len(), || {
+                let mut w = BitWriter::new(black_box(&mut out_buf));
+                let sl = black_box(&cells_slice);
+                $mod_name::encode_mini_meas_cell_list(sl, &mut w, &mut pred).unwrap();
+                let encoded = finish_uper_pdu(&mut w).unwrap();
+                black_box(encoded.len());
+                black_box(encoded.as_ptr());
+            });
+
+            $cfg.record(BenchEntry {
+                key: $key.to_owned(),
+                label: $label.to_owned(),
+                category: "mini_rrc",
+                wire_bytes: wire.len() as f64,
+                dec_op: "decode",
+                enc_op: Some("encode"),
+                dec: dec_stats,
+                enc: Some(enc_stats),
+            });
+        }
+    }};
+}
+
+/// Phase C: 1-layer `SparsePreamble` (`MiniSparseConfig`, 16 OPTIONAL fields, 2/16 present -> 4B).
+macro_rules! bench_mini_sparse_opt16_tier {
+    ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $wire:expr, $iters:expr) => {{
+        if $cfg.should_run($key) {
+            let wire: &[u8] = &$wire;
+            assert_eq!(wire.len(), 4, "MiniSparseConfig 2/16 = 16b preamble + 2x8b = 4 bytes");
+
+            let mut arena_mem = [0u8; 1024];
+            let mut out_buf = [0u8; 32];
+            let mut pred = UperPred::new();
+
+            // Strict bit-for-bit round-trip check across both AsnOpt (table) and Option (simd/unrolled).
+            {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let dec = $mod_name::MiniSparseConfig::decode_pdu(wire, &mut arena)
+                    .expect(concat!("decode failed for ", $label));
+                let reenc = dec
+                    .encode_pdu(&mut out_buf, &mut pred)
+                    .expect(concat!("encode failed for ", $label));
+                assert_eq!(reenc, wire, "round-trip mismatch for {}", $label);
+            }
+
+            let dec_stats = measure($iters / 10, $iters, wire.len(), || {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let dec =
+                    $mod_name::MiniSparseConfig::decode_pdu(black_box(wire), &mut arena).unwrap();
+                black_box(&dec);
+            });
+
+            let mut encode_arena_mem = [0u8; 1024];
+            let mut encode_arena = UperArena::new(&mut encode_arena_mem);
+            let cfg_val = $mod_name::MiniSparseConfig::decode_pdu(wire, &mut encode_arena).unwrap();
+            let enc_stats = measure($iters / 10, $iters, wire.len(), || {
+                let encoded = black_box(&cfg_val)
+                    .encode_pdu(black_box(&mut out_buf), &mut pred)
+                    .unwrap();
+                black_box(encoded.len());
+                black_box(encoded.as_ptr());
+            });
+
+            $cfg.record(BenchEntry {
+                key: $key.to_owned(),
+                label: $label.to_owned(),
+                category: "mini_rrc",
+                wire_bytes: wire.len() as f64,
+                dec_op: "decode",
+                enc_op: Some("encode"),
+                dec: dec_stats,
+                enc: Some(enc_stats),
+            });
+        }
+    }};
+}
+
 /// Multi-Message RRC L1i Pressure Mix: alternating LTE UL-CCCH (6B), NR UL-CCCH (6B),
 /// MiniMeasurementBatch (41B), and MiniFastControlBlock (2B) — avg 13.75B/msg.
 macro_rules! bench_rrc_mix_tier {
@@ -1213,6 +1400,53 @@ fn main() {
     bench_mini_fcb_tier!(cfg, mini_table, "mini_fast_ctrl_2b_table", "MiniFastCtrlBlock 2B (Table)", 180_000);
     bench_mini_fcb_tier!(cfg, mini_simd, "mini_fast_ctrl_2b_simd", "MiniFastCtrlBlock 2B (SIMD-First)", 400_000);
     bench_mini_fcb_tier!(cfg, mini_unrolled, "mini_fast_ctrl_2b_unrolled", "MiniFastCtrlBlock 2B (Unrolled)", 400_000);
+
+    // 4b. Cross-Layer SIMD Benchmarks (Phases A, B, C)
+    // Phase A: 2-layer Cross-Layer FixedBitWindow (`MiniCrossLayerHeader`, 28b -> 4B)
+    bench_mini_xlayer_hdr_tier!(cfg, mini_table, "mini_xlayer_hdr_4b_table", "MiniXLayerHdr 28b 4B (Table)", 180_000);
+    bench_mini_xlayer_hdr_tier!(cfg, mini_simd, "mini_xlayer_hdr_4b_simd", "MiniXLayerHdr 28b 4B (SIMD-First)", 400_000);
+    bench_mini_xlayer_hdr_tier!(cfg, mini_unrolled, "mini_xlayer_hdr_4b_unrolled", "MiniXLayerHdr 28b 4B (Unrolled)", 400_000);
+
+    // Phase B: 2-layer BatchStruct SIMD (`MiniMeasCellList`, 32 x 24b -> 97B)
+    bench_mini_batch_struct_tier!(cfg, mini_table, "mini_batch_struct_32x24b_table", "MiniMeasCellList 32x24b 97B (Table)", 40_000);
+    bench_mini_batch_struct_tier!(cfg, mini_simd, "mini_batch_struct_32x24b_simd", "MiniMeasCellList 32x24b 97B (SIMD-First)", 150_000);
+    bench_mini_batch_struct_tier!(cfg, mini_unrolled, "mini_batch_struct_32x24b_unrolled", "MiniMeasCellList 32x24b 97B (Unrolled)", 150_000);
+
+    // Phase C: 1-layer SparsePreamble (`MiniSparseConfig`, 16 OPTIONAL fields, 2/16 present -> 4B)
+    let sparse_opt16_wire: [u8; 4] = {
+        let sparse_cfg = mini_unrolled::MiniSparseConfig {
+            opt0: None,
+            opt1: None,
+            opt2: Some(0x5A),
+            opt3: None,
+            opt4: None,
+            opt5: None,
+            opt6: None,
+            opt7: None,
+            opt8: None,
+            opt9: None,
+            opt10: None,
+            opt11: None,
+            opt12: None,
+            opt13: None,
+            opt14: Some(0xC3),
+            opt15: None,
+        };
+        let mut buf = [0u8; 16];
+        let mut pred = UperPred::new();
+        let enc = sparse_cfg
+            .encode_pdu(&mut buf, &mut pred)
+            .expect("canonical MiniSparseConfig encode failed");
+        assert_eq!(
+            enc,
+            &[0x20, 0x02, 0x5A, 0xC3],
+            "MiniSparseConfig 2/16 canonical wire mismatch"
+        );
+        [enc[0], enc[1], enc[2], enc[3]]
+    };
+    bench_mini_sparse_opt16_tier!(cfg, mini_table, "mini_sparse_opt16_table", "MiniSparseOpt16 2/16 4B (Table)", sparse_opt16_wire, 120_000);
+    bench_mini_sparse_opt16_tier!(cfg, mini_simd, "mini_sparse_opt16_simd", "MiniSparseOpt16 2/16 4B (SIMD-First)", sparse_opt16_wire, 300_000);
+    bench_mini_sparse_opt16_tier!(cfg, mini_unrolled, "mini_sparse_opt16_unrolled", "MiniSparseOpt16 2/16 4B (Unrolled)", sparse_opt16_wire, 300_000);
 
     // 5. Multi-Message RRC L1i Pressure Mix
     bench_rrc_mix_tier!(cfg, lte_table, nr_table, mini_table, "rrc_mix_table", "RRC Mix LTE/NR/Mini (Table)", batch_samples, 30_000);
