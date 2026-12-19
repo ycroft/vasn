@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+
+## [0.2.0] - 2026-12-19
+
 ### Added
 - **Bit-Level Failed-Bitstream Diagnostics & Unified Strict / Tolerant Mode** across `vasn-value`, `vasn-tracer`, `vasn-tracer-cli` (`--tolerant`, `--diagnose`), and VASN Studio:
   - Preserves partial decoded trees, in-place `ERR` / `WARN` nodes, exact ASN.1 call stacks, ITU-T X.691 clause citations, Expected vs. Actual diagnostics, clickable Bit Context Microscope, and unconsumed trailing bytes on decode failure.
