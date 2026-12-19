@@ -18,7 +18,7 @@ import {
   type TargetTabKind,
 } from "./components/ManualPathModal";
 import { MenuBar, type ThemeMode } from "./components/MenuBar";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type SettingsSectionId } from "./components/SettingsModal";
 import { StatusBar } from "./components/StatusBar";
 import { TabBar, type TabKind } from "./components/TabBar";
 import { type TabStatusReport, TraceTab } from "./components/TraceTab";
@@ -139,7 +139,13 @@ function AppContent() {
     useState<PendingMissingRecovery | null>(null);
 
   const [activeDialog, setActiveDialog] = useState<DialogKind>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsModal, setSettingsModal] = useState<{
+    open: boolean;
+    section: SettingsSectionId;
+  }>({ open: false, section: "appearance" });
+  const openSettings = useCallback((section: SettingsSectionId = "appearance") => {
+    setSettingsModal({ open: true, section });
+  }, []);
   const [resetLayoutSeq, setResetLayoutSeq] = useState(0);
 
   // Manual path fallback modal (HTTP browser mode & File -> Open Path Manually)
@@ -642,7 +648,7 @@ function AppContent() {
       }
       if (mod && e.key === ",") {
         e.preventDefault();
-        setSettingsOpen(true);
+        openSettings("appearance");
         return;
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "t") {
@@ -681,6 +687,7 @@ function AppContent() {
     handleNewBlankTab,
     handleCloseTab,
     openFilesIntoTab,
+    openSettings,
   ]);
 
   const activeStatus = activeTab ? tabStatuses[activeTab.id] : undefined;
@@ -715,7 +722,7 @@ function AppContent() {
           void handleOpenRecent(entry, kind, activeBlankId)
         }
         onClearRecent={handleClearRecent}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => openSettings("appearance")}
         onCloseCurrentTab={() => handleCloseTab(activeTabId)}
         onCloseAllTabs={handleCloseAllTabs}
         onResetLayouts={() => setResetLayoutSeq((s) => s + 1)}
@@ -810,7 +817,7 @@ function AppContent() {
                     void handleOpenRecent(entry, kind, tab.id)
                   }
                   onClearRecent={handleClearRecent}
-                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenSettings={openSettings}
                 />
               ) : tab.kind === "trace" ? (
                 <TraceTab
@@ -827,7 +834,7 @@ function AppContent() {
                   }
                   onLoadProtocolForTab={loadProtocolWorkspace}
                   onRememberHexDir={rememberHexDir}
-                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenSettings={() => openSettings("custom")}
                   onOpenInCompilerTab={(ws) =>
                     openOrUpgradeTab("compiler", ws)
                   }
@@ -846,7 +853,7 @@ function AppContent() {
                     pickFilesIntoExistingTab(id, "compiler")
                   }
                   onLoadProtocolForTab={loadProtocolWorkspace}
-                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenSettings={() => openSettings("custom")}
                   onRememberDir={rememberAsnDir}
                   onOpenInTraceTab={(ws) => openOrUpgradeTab("trace", ws)}
                   onStatusReport={handleStatusReport}
@@ -893,14 +900,16 @@ function AppContent() {
       />
 
       <SettingsModal
-        open={settingsOpen}
+        open={settingsModal.open}
+        initialSection={settingsModal.section}
         userDir={userDir}
         protocolsDir={protocolsDir}
+        examplesDir={examplesDir}
         protocols={protocols}
         lastAsnDir={lastAsnDir}
         theme={theme}
-        onClose={() => setSettingsOpen(false)}
-        onToggleTheme={handleToggleTheme}
+        onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
+        onSetTheme={setTheme}
         onProtocolsChanged={refreshProtocols}
         onRememberAsnDir={rememberAsnDir}
       />
