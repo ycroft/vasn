@@ -1,0 +1,6 @@
+# Protocol: s1ap
+# Rule: APER
+# Root: S1AP-PDU
+# Description: S1AP Reset (s1-Interface reset-all, Cause misc=om-intervention)
+00 0E 00 0D 00 00 02 00 02 40 01 43 00 5C 00 01
+00

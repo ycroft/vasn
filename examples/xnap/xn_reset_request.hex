@@ -1,0 +1,6 @@
+# Protocol: xnap
+# Rule: APER
+# Root: XnAP-PDU
+# Description: XnAP ResetRequest (fullReset, Cause misc=o-and-M-intervention)
+00 14 00 0D 00 00 02 00 38 00 01 00 00 07 40 01
+64

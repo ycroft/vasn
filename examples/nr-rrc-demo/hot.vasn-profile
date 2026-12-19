@@ -1,5 +1,0 @@
-# NR-RRC-Demo 3-Tier Hybrid Hot Profile
-hot = DL-DCCH-Message, RRCReconfiguration, RRCReconfiguration-IEs, FastPhyGrant, RsrpMeasBatch, CellPciBatch
-tier1_budget = 64
-tier1_depth = 2
-hot_depth = 4

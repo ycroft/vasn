@@ -77,8 +77,8 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
                   <td>{t("menu.openFilesTrace")}</td>
                 </tr>
                 <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td>
-                  <td>{t("menu.openFolderTrace")}</td>
+                  <td><kbd>Ctrl</kbd>+<kbd>,</kbd></td>
+                  <td>{t("settings.menuEntry")}</td>
                 </tr>
                 <tr>
                   <td><kbd>F5</kbd></td>

@@ -1,0 +1,5 @@
+# Protocol: lte-rrc
+# Rule: UPER
+# Root: BCCH-BCH-Message
+# Description: LTE RRC BCCH-BCH MasterInformationBlock (dl-Bandwidth=n100, SFN=0x2A)
+A8 A8 00

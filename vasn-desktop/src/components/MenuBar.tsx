@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import type { ExampleEntryDto, RecentWorkspaceEntry } from "../api/types";
+import type { ProtocolEntryDto, RecentWorkspaceEntry } from "../api/types";
 import { useI18n } from "../i18n";
 import type { TargetTabKind } from "./ManualPathModal";
 
 export type ThemeMode = "dark" | "light";
 
 export interface MenuBarProps {
-  examples: ExampleEntryDto[];
+  protocols: ProtocolEntryDto[];
   recentWorkspaces: RecentWorkspaceEntry[];
   tabCount: number;
   theme: ThemeMode;
@@ -15,11 +15,11 @@ export interface MenuBarProps {
   onNewCompilerTab: () => void;
   onNewBlankTab: () => void;
   onOpenFilesIntoTab: (kind: TargetTabKind) => void;
-  onOpenFolderIntoTab: (kind: TargetTabKind) => void;
   onOpenManualPaths: (kind: TargetTabKind) => void;
+  onOpenProtocol: (protocol: ProtocolEntryDto, kind: TargetTabKind) => void;
   onOpenRecent: (entry: RecentWorkspaceEntry, kind: TargetTabKind) => void;
   onClearRecent: () => void;
-  onOpenExample: (example: ExampleEntryDto, kind: TargetTabKind) => void;
+  onOpenSettings: () => void;
   onCloseCurrentTab: () => void;
   onCloseAllTabs: () => void;
   onResetLayouts: () => void;
@@ -32,12 +32,11 @@ type MenuId = "file" | "view" | "help";
 
 /**
  * Pure Global Desktop Menu Bar (File / View / Help):
- * Strictly application-level actions (tab creation/opening, recent files,
- * examples, global theme/language/layout reset, help).
- * Contains ZERO pane-internal or mode-specific controls.
+ * Strictly application-level actions (tab lifecycle, opening .asn files,
+ * built-in/custom protocols, settings, global theme/language/layout reset, help).
  */
 export function MenuBar({
-  examples,
+  protocols,
   recentWorkspaces,
   tabCount,
   theme,
@@ -46,11 +45,11 @@ export function MenuBar({
   onNewCompilerTab,
   onNewBlankTab,
   onOpenFilesIntoTab,
-  onOpenFolderIntoTab,
   onOpenManualPaths,
+  onOpenProtocol,
   onOpenRecent,
   onClearRecent,
-  onOpenExample,
+  onOpenSettings,
   onCloseCurrentTab,
   onCloseAllTabs,
   onResetLayouts,
@@ -109,7 +108,12 @@ export function MenuBar({
   }
 
   return (
-    <nav ref={barRef} className="menubar" role="menubar" aria-label={t("menu.aria")}>
+    <nav
+      ref={barRef}
+      className="menubar"
+      role="menubar"
+      aria-label={t("menu.aria")}
+    >
       {/* Brand Mark */}
       <div className="menubar-brand">
         <span className="menubar-brand-icon" aria-hidden="true">
@@ -185,31 +189,10 @@ export function MenuBar({
               role="menuitem"
               className="menu-entry"
               disabled={loading}
-              onClick={() => runAndClose(() => onOpenFolderIntoTab("trace"))}
-            >
-              <span className="menu-check" />
-              <span className="menu-label">{t("menu.openFolderTrace")}</span>
-              <span className="menu-shortcut">Ctrl+Shift+O</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="menu-entry"
-              disabled={loading}
               onClick={() => runAndClose(() => onOpenFilesIntoTab("compiler"))}
             >
               <span className="menu-check" />
               <span className="menu-label">{t("menu.openFilesCompiler")}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="menu-entry"
-              disabled={loading}
-              onClick={() => runAndClose(() => onOpenFolderIntoTab("compiler"))}
-            >
-              <span className="menu-check" />
-              <span className="menu-label">{t("menu.openFolderCompiler")}</span>
             </button>
             <button
               type="button"
@@ -222,19 +205,48 @@ export function MenuBar({
               <span className="menu-label">{t("menu.fileOpenManual")}</span>
             </button>
 
+            {protocols.length > 0 && (
+              <>
+                <div className="menu-sep" />
+                <div className="menu-section-label">
+                  {t("protocols.libraryTitle")}
+                </div>
+                {protocols.slice(0, 10).map((proto) => (
+                  <button
+                    key={proto.id}
+                    type="button"
+                    role="menuitem"
+                    className="menu-entry"
+                    disabled={loading}
+                    onClick={() =>
+                      runAndClose(() => onOpenProtocol(proto, "trace"))
+                    }
+                  >
+                    <span className="menu-check" />
+                    <span className="menu-label">{proto.name}</span>
+                    <span className="menu-shortcut">
+                      {proto.defaultRule.toUpperCase()}
+                    </span>
+                  </button>
+                ))}
+              </>
+            )}
+
             {recentWorkspaces.length > 0 && (
               <>
                 <div className="menu-sep" />
                 <div className="menu-section-label">{t("menu.fileRecent")}</div>
                 {recentWorkspaces.slice(0, 5).map((entry) => (
                   <button
-                    key={`${entry.name}:${entry.paths.join("|")}`}
+                    key={`${entry.name}:${entry.protocolId ?? entry.paths.join("|")}`}
                     type="button"
                     role="menuitem"
                     className="menu-entry"
                     disabled={loading}
-                    onClick={() => runAndClose(() => onOpenRecent(entry, "trace"))}
-                    title={entry.paths.join("\n")}
+                    onClick={() =>
+                      runAndClose(() => onOpenRecent(entry, "trace"))
+                    }
+                    title={entry.paths.join("\n") || entry.parentDir}
                   >
                     <span className="menu-check" />
                     <span className="menu-label">{entry.name}</span>
@@ -255,28 +267,17 @@ export function MenuBar({
               </>
             )}
 
-            {examples.length > 0 && (
-              <>
-                <div className="menu-sep" />
-                <div className="menu-section-label">{t("menu.fileExamples")}</div>
-                {examples.map((ex) => (
-                  <button
-                    key={ex.id}
-                    type="button"
-                    role="menuitem"
-                    className="menu-entry"
-                    disabled={loading}
-                    onClick={() => runAndClose(() => onOpenExample(ex, "trace"))}
-                  >
-                    <span className="menu-check" />
-                    <span className="menu-label">{ex.name}</span>
-                    <span className="menu-shortcut">
-                      {ex.defaultRule.toUpperCase()}
-                    </span>
-                  </button>
-                ))}
-              </>
-            )}
+            <div className="menu-sep" />
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-entry"
+              onClick={() => runAndClose(onOpenSettings)}
+            >
+              <span className="menu-check">⚙</span>
+              <span className="menu-label">{t("settings.menuEntry")}</span>
+              <span className="menu-shortcut">Ctrl+,</span>
+            </button>
 
             <div className="menu-sep" />
             <button
@@ -302,7 +303,7 @@ export function MenuBar({
         )}
       </div>
 
-      {/* 2. View (Strictly global appearance & layout only — zero pane controls!) */}
+      {/* 2. View */}
       <div className="menubar-item">
         {renderTrigger("view", t("menu.view"))}
         {openMenu === "view" && (

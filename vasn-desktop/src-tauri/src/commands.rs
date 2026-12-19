@@ -6,29 +6,59 @@ use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::core::{
-    self, ApiError, ApiResult, AppState, CompileSourcesRequest, DecodePduRequest,
-    DefaultPathsResponse, EncodeAndTraceRequest, ExportRustRequest, ExportRustResponse,
-    GenerateRustRequest, GenerateRustResponse, InspectIrRequest, IrInspectResponse,
-    LoadLocalPathsRequest, LoadPresetRequest, PickDialogRequest, PickDialogResponse,
-    PresetSummary, TraceResponse, WorkspaceLoadedResponse,
+    self, AddCustomProtocolRequest, ApiError, ApiResult, AppState, CompileSourcesRequest,
+    DecodePduRequest, DeleteCustomProtocolRequest, EncodeAndTraceRequest, ExportRustRequest,
+    ExportRustResponse, GenerateRustRequest, GenerateRustResponse, InspectIrRequest,
+    IrInspectResponse, LoadLocalPathsRequest, LoadProtocolRequest, PickDialogRequest,
+    PickDialogResponse, ProtocolEntryDto, ProtocolListResponse, ReadHexFileRequest,
+    ReadHexFileResponse, TraceResponse, UserConfigDto, WorkspaceLoadedResponse,
 };
 
 #[tauri::command]
-pub fn list_presets() -> Vec<PresetSummary> {
-    core::list_presets()
+pub fn list_protocols(state: State<'_, AppState>) -> ApiResult<ProtocolListResponse> {
+    state.list_protocols()
 }
 
 #[tauri::command]
-pub fn get_default_paths() -> DefaultPathsResponse {
-    core::get_default_paths()
-}
-
-#[tauri::command]
-pub fn load_preset(
+pub fn load_protocol(
     state: State<'_, AppState>,
-    req: LoadPresetRequest,
+    req: LoadProtocolRequest,
 ) -> ApiResult<WorkspaceLoadedResponse> {
-    state.load_preset(req)
+    state.load_protocol(req)
+}
+
+#[tauri::command]
+pub fn add_custom_protocol(
+    state: State<'_, AppState>,
+    req: AddCustomProtocolRequest,
+) -> ApiResult<ProtocolEntryDto> {
+    state.add_custom_protocol(req)
+}
+
+#[tauri::command]
+pub fn delete_custom_protocol(
+    state: State<'_, AppState>,
+    req: DeleteCustomProtocolRequest,
+) -> ApiResult<ProtocolListResponse> {
+    state.delete_custom_protocol(req)
+}
+
+#[tauri::command]
+pub fn reset_builtin_protocols(state: State<'_, AppState>) -> ApiResult<ProtocolListResponse> {
+    state.reset_builtin_protocols()
+}
+
+#[tauri::command]
+pub fn get_user_config(state: State<'_, AppState>) -> ApiResult<UserConfigDto> {
+    state.get_user_config()
+}
+
+#[tauri::command]
+pub fn save_user_config(
+    state: State<'_, AppState>,
+    req: UserConfigDto,
+) -> ApiResult<UserConfigDto> {
+    state.save_user_config(req)
 }
 
 #[tauri::command]
@@ -45,6 +75,11 @@ pub fn load_local_paths(
     req: LoadLocalPathsRequest,
 ) -> ApiResult<WorkspaceLoadedResponse> {
     state.load_local_paths(req)
+}
+
+#[tauri::command]
+pub fn read_hex_file(req: ReadHexFileRequest) -> ApiResult<ReadHexFileResponse> {
+    core::read_hex_file(&req.path)
 }
 
 #[tauri::command]
@@ -81,7 +116,7 @@ pub fn export_rust_file(req: ExportRustRequest) -> ApiResult<ExportRustResponse>
     core::export_rust_file(req)
 }
 
-fn resolve_initial_dialog_dir(requested: Option<&str>) -> Option<PathBuf> {
+fn resolve_initial_dialog_dir(requested: Option<&str>, prefer_examples: bool) -> Option<PathBuf> {
     if let Some(raw) = requested {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && !trimmed.contains('\0') {
@@ -96,10 +131,17 @@ fn resolve_initial_dialog_dir(requested: Option<&str>) -> Option<PathBuf> {
             }
         }
     }
-    core::get_default_paths()
-        .examples_dir
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
+    if prefer_examples
+        && let Some(ex) = core::find_examples_dir()
+        && ex.is_dir()
+    {
+        return Some(ex);
+    }
+    let builtin_dir = core::resolve_user_dir().join("protocols").join("builtin");
+    if builtin_dir.is_dir() {
+        return Some(builtin_dir);
+    }
+    None
 }
 
 #[tauri::command]
@@ -107,12 +149,12 @@ pub async fn pick_asn_files(
     app: AppHandle,
     req: PickDialogRequest,
 ) -> ApiResult<PickDialogResponse> {
-    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref());
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), false);
     tauri::async_runtime::spawn_blocking(move || {
         let mut builder = app
             .dialog()
             .file()
-            .set_title("Open ASN.1 Schema File(s)")
+            .set_title("Open ASN.1 File(s) — Select one or multiple related module files")
             .add_filter("ASN.1 Schema", &["asn", "asn1"]);
         if let Some(dir) = initial_dir {
             builder = builder.set_directory(dir);
@@ -137,32 +179,33 @@ pub async fn pick_asn_files(
 }
 
 #[tauri::command]
-pub async fn pick_asn_folder(
+pub async fn pick_hex_file(
     app: AppHandle,
     req: PickDialogRequest,
 ) -> ApiResult<PickDialogResponse> {
-    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref());
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), true);
     tauri::async_runtime::spawn_blocking(move || {
         let mut builder = app
             .dialog()
             .file()
-            .set_title("Open ASN.1 Schema Folder");
+            .set_title("Open Signaling Payload (.hex / .txt / .bin)")
+            .add_filter("Signaling Payload", &["hex", "txt", "bin", "per"]);
         if let Some(dir) = initial_dir {
             builder = builder.set_directory(dir);
         }
-        let picked = builder.blocking_pick_folder();
+        let picked = builder.blocking_pick_file();
         let mut paths = Vec::new();
         let mut parent_dir = None;
         if let Some(fp) = picked
             && let Ok(pb) = fp.into_path()
         {
-            parent_dir = Some(pb.to_string_lossy().into_owned());
+            parent_dir = pb.parent().map(|p| p.to_string_lossy().into_owned());
             paths.push(pb.to_string_lossy().into_owned());
         }
         PickDialogResponse { paths, parent_dir }
     })
     .await
-    .map_err(|e| ApiError::with_detail("DIALOG_ERROR", "folder dialog task failed", e.to_string()))
+    .map_err(|e| ApiError::with_detail("DIALOG_ERROR", "hex file dialog task failed", e.to_string()))
 }
 
 #[tauri::command]
@@ -170,7 +213,7 @@ pub async fn pick_export_rust_path(
     app: AppHandle,
     req: PickDialogRequest,
 ) -> ApiResult<PickDialogResponse> {
-    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref());
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), false);
     let default_name = req
         .default_name
         .filter(|s| !s.trim().is_empty())

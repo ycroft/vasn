@@ -59,7 +59,8 @@ export const PayloadPanel = memo(function PayloadPanel({
       : drafts[activeTab];
 
   const originalValue = trace ? trace.formats[activeTab] : "";
-  const isDirty = !isReadOnly && trace !== null && currentValue !== originalValue;
+  const isDirty = !isReadOnly && currentValue !== originalValue;
+  const canEncode = !isReadOnly && !encoding && currentValue.trim().length > 0;
 
   async function handleCopy() {
     if (!currentValue) return;
@@ -80,16 +81,16 @@ export const PayloadPanel = memo(function PayloadPanel({
   });
 
   function handleReset() {
-    if (!trace || isReadOnly) return;
+    if (isReadOnly) return;
     setDrafts((prev) => ({
       ...prev,
-      [activeTab]: trace.formats[activeTab],
+      [activeTab]: trace ? trace.formats[activeTab] : "",
     }));
     onDismissError();
   }
 
   async function handleReEncode() {
-    if (!trace || isReadOnly) return;
+    if (isReadOnly || !drafts[activeTab].trim()) return;
     await onReEncode(activeTab, drafts[activeTab]);
   }
 
@@ -119,25 +120,36 @@ export const PayloadPanel = memo(function PayloadPanel({
         <span
           className={`payload-status ${isDirty ? "dirty" : ""}`}
           title={
-            !trace
-              ? t("payload.statusEmpty")
-              : isReadOnly
-                ? t("payload.statusReadOnly")
+            isReadOnly
+              ? t("payload.statusReadOnly")
+              : !trace
+                ? currentValue.trim()
+                  ? t("payload.statusReadyEncode")
+                  : t("payload.statusEmpty")
                 : isDirty
                   ? t("payload.statusDirty")
                   : t("payload.statusSynced")
           }
         >
-          {!trace
-            ? t("payload.statusEmpty")
-            : isReadOnly
-              ? t("payload.statusReadOnly")
+          {isReadOnly
+            ? t("payload.statusReadOnly")
+            : !trace
+              ? currentValue.trim()
+                ? t("payload.statusReadyEncode")
+                : t("payload.statusEmpty")
               : isDirty
                 ? t("payload.statusDirty")
                 : t("payload.statusSynced")}
         </span>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 5,
+            flexShrink: 0,
+          }}
+        >
           <button
             type="button"
             className="ui-btn xs"
@@ -161,10 +173,14 @@ export const PayloadPanel = memo(function PayloadPanel({
                 type="button"
                 className="ui-btn xs primary"
                 onClick={() => void handleReEncode()}
-                disabled={!trace || encoding}
+                disabled={!canEncode}
                 title={t("payload.reEncodeTitle")}
               >
-                {encoding ? t("payload.encoding") : t("payload.reEncode")}
+                {encoding
+                  ? t("payload.encoding")
+                  : trace
+                    ? t("payload.reEncode")
+                    : t("payload.encodeForward")}
               </button>
             </>
           )}
@@ -174,7 +190,13 @@ export const PayloadPanel = memo(function PayloadPanel({
       {/* Encode Error Banner */}
       {encodeError && (
         <div className="inline-error" role="alert">
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+            }}
+          >
             <span className="inline-error-msg">
               [{encodeError.code}] {encodeError.message}
             </span>
@@ -193,8 +215,8 @@ export const PayloadPanel = memo(function PayloadPanel({
         </div>
       )}
 
-      {/* Code Textarea */}
-      {!trace ? (
+      {/* Editable Code Textarea (stays editable even when trace === null for forward encoding!) */}
+      {isReadOnly && !trace ? (
         <div className="empty-state">
           <div className="empty-state-title">{t("payload.emptyTitle")}</div>
           <div>{t("payload.emptyHint")}</div>
@@ -205,6 +227,9 @@ export const PayloadPanel = memo(function PayloadPanel({
             className="payload-textarea"
             spellCheck={false}
             readOnly={isReadOnly}
+            placeholder={
+              !isReadOnly ? t("payload.forwardPlaceholder") : undefined
+            }
             value={currentValue}
             onChange={(e) => {
               if (isReadOnly) return;

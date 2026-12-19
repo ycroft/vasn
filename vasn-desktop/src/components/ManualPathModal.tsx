@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import type { ExampleEntryDto } from "../api/types";
+import type { ProtocolEntryDto } from "../api/types";
 import { useI18n } from "../i18n";
 
 export type TargetTabKind = "trace" | "compiler";
@@ -7,21 +7,23 @@ export type TargetTabKind = "trace" | "compiler";
 interface ManualPathModalProps {
   open: boolean;
   targetKind: TargetTabKind;
+  initialPaths?: string[];
   defaultPathHint: string;
-  examples: ExampleEntryDto[];
+  protocols: ProtocolEntryDto[];
   onClose: () => void;
   onSubmitPaths: (paths: string[], targetKind: TargetTabKind) => void;
-  onSelectExample: (example: ExampleEntryDto, targetKind: TargetTabKind) => void;
+  onSelectProtocol: (protocol: ProtocolEntryDto, targetKind: TargetTabKind) => void;
 }
 
 export function ManualPathModal({
   open,
   targetKind,
+  initialPaths,
   defaultPathHint,
-  examples,
+  protocols,
   onClose,
   onSubmitPaths,
-  onSelectExample,
+  onSelectProtocol,
 }: ManualPathModalProps) {
   const { t } = useI18n();
   const [pathsText, setPathsText] = useState("");
@@ -30,11 +32,15 @@ export function ManualPathModal({
   useEffect(() => {
     if (open) {
       setChosenKind(targetKind);
-      if (defaultPathHint) {
+      if (initialPaths && initialPaths.length > 0) {
+        setPathsText(initialPaths.join("\n"));
+      } else if (defaultPathHint) {
         setPathsText(defaultPathHint);
+      } else {
+        setPathsText("");
       }
     }
-  }, [open, targetKind, defaultPathHint]);
+  }, [open, targetKind, initialPaths, defaultPathHint]);
 
   if (!open) return null;
 
@@ -108,7 +114,7 @@ export function ManualPathModal({
 
           <textarea
             className="popover-textarea"
-            placeholder={defaultPathHint || "/path/to/S1AP-PDU-Descriptions.asn"}
+            placeholder={defaultPathHint || "/path/to/MyProtocol-Module1.asn"}
             value={pathsText}
             onChange={(e) => setPathsText(e.target.value)}
             onKeyDown={(e) => {
@@ -122,20 +128,20 @@ export function ManualPathModal({
             autoFocus
           />
 
-          {examples.length > 0 && (
+          {protocols.length > 0 && (
             <div className="manual-examples-row">
-              <span className="ws-label">{t("welcome.examplesTitle")}:</span>
-              {examples.map((ex) => (
+              <span className="ws-label">{t("protocols.libraryTitle")}:</span>
+              {protocols.slice(0, 8).map((proto) => (
                 <button
-                  key={ex.id}
+                  key={proto.id}
                   type="button"
                   className="ui-btn xs"
                   onClick={() => {
                     onClose();
-                    onSelectExample(ex, chosenKind);
+                    onSelectProtocol(proto, chosenKind);
                   }}
                 >
-                  {ex.name}
+                  {proto.name}
                 </button>
               ))}
             </div>

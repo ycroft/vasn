@@ -1,5 +1,0 @@
-# LTE-RRC-Mini 3-Tier Hybrid Hot Profile
-hot = Mini-DL-DCCH-Message, MiniRRCReconfiguration, MiniMeasurementBatch, MiniFastControlBlock
-tier1_budget = 64
-tier1_depth = 2
-hot_depth = 4

@@ -1,0 +1,5 @@
+# Protocol: x2ap
+# Rule: APER
+# Root: X2AP-PDU
+# Description: X2AP ResetResponse (empty optional protocolIEs)
+20 07 00 03 00 00 00

@@ -1,0 +1,6 @@
+# Protocol: ngap
+# Rule: APER
+# Root: NGAP-PDU
+# Description: NGAP NGReset (nG-Interface reset-all, Cause misc=om-intervention)
+00 14 00 0D 00 00 02 00 0F 40 01 86 00 58 00 01
+00

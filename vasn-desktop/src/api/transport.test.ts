@@ -2,18 +2,18 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseApiError, vasnApi, VasnApiError } from "./transport";
 
 describe("parseApiError", () => {
-  it("parses structured ApiError JSON strings from Tauri rejections", () => {
+  it("parses structured ApiError JSON strings including missingModules", () => {
     const err = parseApiError(
       JSON.stringify({
-        code: "SYNTAX_ERROR",
-        message: "Unexpected token at line 12",
-        detail: "expected '::=' near 'FOO'",
+        code: "COMPILE_ERROR",
+        message: "Missing imported ASN.1 module(s): S1AP-CommonDataTypes",
+        detail: "unresolved import 'Criticality' from 'S1AP-CommonDataTypes'",
+        missingModules: ["S1AP-CommonDataTypes", "S1AP-IEs"],
       }),
     );
     expect(err).toBeInstanceOf(VasnApiError);
-    expect(err.code).toBe("SYNTAX_ERROR");
-    expect(err.message).toBe("Unexpected token at line 12");
-    expect(err.detail).toBe("expected '::=' near 'FOO'");
+    expect(err.code).toBe("COMPILE_ERROR");
+    expect(err.missingModules).toEqual(["S1AP-CommonDataTypes", "S1AP-IEs"]);
   });
 
   it("parses structured ApiError objects", () => {
@@ -24,6 +24,7 @@ describe("parseApiError", () => {
     expect(err.code).toBe("DECODE_ERROR");
     expect(err.message).toBe("Truncated bitstream");
     expect(err.detail).toBeUndefined();
+    expect(err.missingModules).toBeUndefined();
   });
 });
 
@@ -33,10 +34,10 @@ describe("vasnApi transport dispatch", () => {
     vi.unstubAllGlobals();
   });
 
-  it("dispatches list_presets as zero-arg Tauri invoke and payload commands with { req }", async () => {
+  it("dispatches list_protocols as zero-arg Tauri invoke and load_protocol with { req }", async () => {
     const invokeMock = vi
       .fn()
-      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce({ userDir: "/home/u/.vasn", protocolsDir: "/home/u/.vasn/protocols", protocols: [] })
       .mockResolvedValueOnce({ workspaceId: "ws1" });
 
     vi.stubGlobal("window", {
@@ -44,12 +45,12 @@ describe("vasnApi transport dispatch", () => {
       location: { search: "" },
     });
 
-    await vasnApi.listPresets();
-    expect(invokeMock).toHaveBeenNthCalledWith(1, "list_presets");
+    await vasnApi.listProtocols();
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "list_protocols");
 
-    await vasnApi.loadPreset({ presetId: "s1ap-demo" });
-    expect(invokeMock).toHaveBeenNthCalledWith(2, "load_preset", {
-      req: { presetId: "s1ap-demo" },
+    await vasnApi.loadProtocol({ protocolId: "s1ap" });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "load_protocol", {
+      req: { protocolId: "s1ap" },
     });
   });
 
@@ -57,10 +58,13 @@ describe("vasnApi transport dispatch", () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        new Response(JSON.stringify([]), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+        new Response(
+          JSON.stringify({ userDir: "/tmp/.vasn", protocolsDir: "/tmp/.vasn/protocols", protocols: [] }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
       )
       .mockResolvedValueOnce(
         new Response(
@@ -79,8 +83,8 @@ describe("vasnApi transport dispatch", () => {
     vi.stubGlobal("window", { location: { search: "" } });
     vi.stubGlobal("fetch", fetchMock);
 
-    await vasnApi.listPresets();
-    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/list_presets", {
+    await vasnApi.listProtocols();
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/list_protocols", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}",
@@ -114,32 +118,33 @@ describe("vasnApi transport dispatch", () => {
   it("ignores non-loopback or tricky ?apiBase= query params and falls back to same-origin", async () => {
     const fetchMock = vi.fn().mockImplementation(
       () =>
-        new Response(JSON.stringify([]), {
-          status: 200,
-          headers: { "Content-Type": "application/json" },
-        }),
+        new Response(
+          JSON.stringify({ userDir: "/tmp/.vasn", protocolsDir: "/tmp/.vasn/protocols", protocols: [] }),
+          {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    // Attacker external host -> ignored
     vi.stubGlobal("window", {
       location: {
         origin: "http://127.0.0.1:1420",
         search: "?apiBase=https://attacker.tld",
       },
     });
-    await vasnApi.listPresets();
-    expect(fetchMock).toHaveBeenLastCalledWith("/api/list_presets", expect.any(Object));
+    await vasnApi.listProtocols();
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/list_protocols", expect.any(Object));
 
-    // Credentials or path tricks on loopback -> ignored
     vi.stubGlobal("window", {
       location: {
         origin: "http://127.0.0.1:1420",
         search: "?apiBase=http://user:pass@127.0.0.1:47110",
       },
     });
-    await vasnApi.listPresets();
-    expect(fetchMock).toHaveBeenLastCalledWith("/api/list_presets", expect.any(Object));
+    await vasnApi.listProtocols();
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/list_protocols", expect.any(Object));
 
     vi.stubGlobal("window", {
       location: {
@@ -147,19 +152,18 @@ describe("vasnApi transport dispatch", () => {
         search: "?apiBase=http://127.0.0.1:47110/steal",
       },
     });
-    await vasnApi.listPresets();
-    expect(fetchMock).toHaveBeenLastCalledWith("/api/list_presets", expect.any(Object));
+    await vasnApi.listProtocols();
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/list_protocols", expect.any(Object));
 
-    // Valid loopback origins -> allowed
     vi.stubGlobal("window", {
       location: {
         origin: "http://127.0.0.1:1420",
         search: "?apiBase=http://127.0.0.1:47110",
       },
     });
-    await vasnApi.listPresets();
+    await vasnApi.listProtocols();
     expect(fetchMock).toHaveBeenLastCalledWith(
-      "http://127.0.0.1:47110/api/list_presets",
+      "http://127.0.0.1:47110/api/list_protocols",
       expect.any(Object),
     );
 
@@ -169,9 +173,9 @@ describe("vasnApi transport dispatch", () => {
         search: "?apiBase=http://[::1]:47110",
       },
     });
-    await vasnApi.listPresets();
+    await vasnApi.listProtocols();
     expect(fetchMock).toHaveBeenLastCalledWith(
-      "http://[::1]:47110/api/list_presets",
+      "http://[::1]:47110/api/list_protocols",
       expect.any(Object),
     );
   });

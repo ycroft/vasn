@@ -1,36 +1,35 @@
-import type { ExampleEntryDto, RecentWorkspaceEntry } from "../api/types";
+import type { ProtocolEntryDto, RecentWorkspaceEntry } from "../api/types";
 import { useI18n } from "../i18n";
 import type { TargetTabKind } from "./ManualPathModal";
 
 interface WelcomeScreenProps {
+  userDir: string | null;
   examplesDir: string | null;
-  lastDir: string | null;
-  examples: ExampleEntryDto[];
+  protocols: ProtocolEntryDto[];
   recentWorkspaces: RecentWorkspaceEntry[];
   loading: boolean;
   onOpenFiles: (kind: TargetTabKind) => void;
-  onOpenFolder: (kind: TargetTabKind) => void;
   onCreateEmptyTab: (kind: TargetTabKind) => void;
+  onOpenProtocol: (protocol: ProtocolEntryDto, kind: TargetTabKind) => void;
   onOpenRecent: (entry: RecentWorkspaceEntry, kind: TargetTabKind) => void;
   onClearRecent: () => void;
-  onOpenExample: (example: ExampleEntryDto, kind: TargetTabKind) => void;
+  onOpenSettings: () => void;
 }
 
 export function WelcomeScreen({
+  userDir,
   examplesDir,
-  lastDir,
-  examples,
+  protocols,
   recentWorkspaces,
   loading,
   onOpenFiles,
-  onOpenFolder,
   onCreateEmptyTab,
+  onOpenProtocol,
   onOpenRecent,
   onClearRecent,
-  onOpenExample,
+  onOpenSettings,
 }: WelcomeScreenProps) {
   const { t } = useI18n();
-  const initialDirDisplay = lastDir || examplesDir || "";
 
   return (
     <div className="welcome-screen">
@@ -47,13 +46,21 @@ export function WelcomeScreen({
               />
             </svg>
           </div>
-          <div>
+          <div style={{ flex: 1 }}>
             <h1 className="welcome-title">VASN Studio</h1>
             <p className="welcome-subtitle">{t("welcome.subtitle")}</p>
           </div>
+          <button
+            type="button"
+            className="ui-btn"
+            onClick={onOpenSettings}
+            title={t("settings.openTitle")}
+          >
+            ⚙ {t("settings.openBtn")}
+          </button>
         </div>
 
-        {/* Dual-track Tab Launchers: Trace Tab vs Compiler Tab */}
+        {/* Dual-track Tab Launchers: Trace Tab vs Compiler Tab (Multi-File ASN.1 Only) */}
         <div className="welcome-launch-grid">
           <div className="welcome-launch-box kind-trace">
             <div className="welcome-launch-head">
@@ -72,15 +79,7 @@ export function WelcomeScreen({
                 onClick={() => onOpenFiles("trace")}
                 disabled={loading}
               >
-                {t("bar.openFiles")}
-              </button>
-              <button
-                type="button"
-                className="ui-btn"
-                onClick={() => onOpenFolder("trace")}
-                disabled={loading}
-              >
-                {t("bar.openFolder")}
+                {t("welcome.openFiles")}
               </button>
               <button
                 type="button"
@@ -110,15 +109,7 @@ export function WelcomeScreen({
                 onClick={() => onOpenFiles("compiler")}
                 disabled={loading}
               >
-                {t("bar.openFiles")}
-              </button>
-              <button
-                type="button"
-                className="ui-btn"
-                onClick={() => onOpenFolder("compiler")}
-                disabled={loading}
-              >
-                {t("bar.openFolder")}
+                {t("welcome.openFiles")}
               </button>
               <button
                 type="button"
@@ -132,18 +123,88 @@ export function WelcomeScreen({
           </div>
         </div>
 
-        {initialDirDisplay && (
-          <div className="welcome-dir-hint" title={initialDirDisplay}>
-            <span className="welcome-dir-label">
-              {lastDir ? t("welcome.lastDirLabel") : t("welcome.defaultDirLabel")}
-            </span>
-            <code className="welcome-dir-path">{initialDirDisplay}</code>
-          </div>
-        )}
+        <div className="welcome-dir-hint">
+          <span className="welcome-dir-label">{t("welcome.multiSelectLabel")}</span>
+          <span className="welcome-tip-text">{t("welcome.multiSelectTip")}</span>
+        </div>
 
         <div className="welcome-columns">
-          {/* Left: Recent Workspaces */}
-          <section className="welcome-section" aria-label={t("welcome.recentTitle")}>
+          {/* Left: Built-in 3GPP & User Custom Protocols (~/.vasn/protocols/) */}
+          <section
+            className="welcome-section"
+            aria-label={t("protocols.libraryTitle")}
+          >
+            <div className="welcome-section-head">
+              <h2 className="welcome-section-title">
+                {t("protocols.libraryTitle")}
+              </h2>
+              <button
+                type="button"
+                className="welcome-link-btn"
+                onClick={onOpenSettings}
+              >
+                + {t("protocols.addCustomShort")}
+              </button>
+            </div>
+
+            {protocols.length === 0 ? (
+              <div className="welcome-empty-note">{t("protocols.noneFound")}</div>
+            ) : (
+              <div className="welcome-list">
+                {protocols.map((proto) => (
+                  <div
+                    key={proto.id}
+                    className="welcome-list-card"
+                    title={`${proto.dirPath}\n${proto.files.join(", ")}`}
+                  >
+                    <div className="welcome-item-top">
+                      <span className="welcome-item-name">
+                        {proto.name}
+                        <span
+                          className={`proto-source-badge ${proto.sourceKind}`}
+                        >
+                          {proto.sourceKind === "builtin"
+                            ? proto.spec
+                            : t("protocols.badgeCustom")}
+                        </span>
+                      </span>
+                      <span className="welcome-rule-badge">
+                        {proto.defaultRule.toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="welcome-item-desc">
+                      {proto.description} ·{" "}
+                      {t("protocols.fileCount", { count: proto.fileCount })}
+                    </div>
+                    <div className="welcome-item-actions">
+                      <button
+                        type="button"
+                        className="ui-btn xs primary"
+                        disabled={loading}
+                        onClick={() => onOpenProtocol(proto, "trace")}
+                      >
+                        {t("tabs.openTraceAction")}
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn xs"
+                        disabled={loading}
+                        onClick={() => onOpenProtocol(proto, "compiler")}
+                      >
+                        {t("tabs.openCompilerAction")}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Right: Recent Opened + User Directory & Hex Samples Note */}
+          <section
+            className="welcome-section"
+            aria-label={t("welcome.recentTitle")}
+          >
             <div className="welcome-section-head">
               <h2 className="welcome-section-title">{t("welcome.recentTitle")}</h2>
               {recentWorkspaces.length > 0 && (
@@ -163,9 +224,9 @@ export function WelcomeScreen({
               <div className="welcome-list">
                 {recentWorkspaces.map((item) => (
                   <div
-                    key={`${item.name}:${item.paths.join("|")}`}
+                    key={`${item.name}:${item.protocolId ?? item.paths.join("|")}`}
                     className="welcome-list-card"
-                    title={item.paths.join("\n")}
+                    title={item.paths.join("\n") || item.parentDir}
                   >
                     <div className="welcome-item-top">
                       <span className="welcome-item-name">{item.name}</span>
@@ -174,7 +235,11 @@ export function WelcomeScreen({
                       </span>
                     </div>
                     <div className="welcome-item-path">
-                      {item.paths[0] || item.parentDir}
+                      {item.protocolId
+                        ? `~/.vasn/protocols (${item.protocolId})`
+                        : item.paths.length > 1
+                          ? `${item.paths[0]} (+${item.paths.length - 1})`
+                          : item.paths[0] || item.parentDir}
                     </div>
                     <div className="welcome-item-actions">
                       <button
@@ -198,54 +263,20 @@ export function WelcomeScreen({
                 ))}
               </div>
             )}
-          </section>
 
-          {/* Right: Physical Examples Directory */}
-          <section className="welcome-section" aria-label={t("welcome.examplesTitle")}>
-            <div className="welcome-section-head">
-              <h2 className="welcome-section-title">{t("welcome.examplesTitle")}</h2>
-              <span className="welcome-section-tag mono">examples/</span>
-            </div>
-
-            {examples.length === 0 ? (
-              <div className="welcome-empty-note">{t("welcome.noExamples")}</div>
-            ) : (
-              <div className="welcome-list">
-                {examples.map((ex) => (
-                  <div
-                    key={ex.id}
-                    className="welcome-list-card"
-                    title={ex.path}
-                  >
-                    <div className="welcome-item-top">
-                      <span className="welcome-item-name">{ex.name}</span>
-                      <span className="welcome-rule-badge">
-                        {ex.defaultRule.toUpperCase()}
-                      </span>
-                    </div>
-                    <div className="welcome-item-desc">{ex.description}</div>
-                    <div className="welcome-item-actions">
-                      <button
-                        type="button"
-                        className="ui-btn xs primary"
-                        disabled={loading}
-                        onClick={() => onOpenExample(ex, "trace")}
-                      >
-                        {t("tabs.openTraceAction")}
-                      </button>
-                      <button
-                        type="button"
-                        className="ui-btn xs"
-                        disabled={loading}
-                        onClick={() => onOpenExample(ex, "compiler")}
-                      >
-                        {t("tabs.openCompilerAction")}
-                      </button>
-                    </div>
-                  </div>
-                ))}
+            <div className="welcome-info-card">
+              <div className="welcome-info-row">
+                <span className="welcome-dir-label">{t("settings.userDirLabel")}</span>
+                <code className="welcome-dir-path">{userDir || "~/.vasn"}</code>
               </div>
-            )}
+              {examplesDir && (
+                <div className="welcome-info-row">
+                  <span className="welcome-dir-label">{t("welcome.hexSamplesLabel")}</span>
+                  <code className="welcome-dir-path">{examplesDir}</code>
+                </div>
+              )}
+              <div className="welcome-info-note">{t("welcome.hexSamplesNote")}</div>
+            </div>
           </section>
         </div>
       </div>

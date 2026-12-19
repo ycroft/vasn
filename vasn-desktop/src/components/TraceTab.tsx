@@ -1,12 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { parseApiError, vasnApi, type VasnApiError } from "../api/transport";
+import { type ChangeEvent, useCallback, useEffect, useRef, useState } from "react";
+import {
+  isTauriRuntime,
+  parseApiError,
+  vasnApi,
+  type VasnApiError,
+} from "../api/transport";
 import type {
   EncodingRule,
   PayloadFormat,
+  ProtocolEntryDto,
   TraceResponse,
   WorkspaceLoadedResponse,
 } from "../api/types";
+import { parseBrowserHexFile } from "../engine/hexFile";
 import { useI18n } from "../i18n";
+import { ProtocolPickerButton } from "./ProtocolPickerButton";
 import { RootCombobox } from "./RootCombobox";
 import type { SelectionSummary } from "./StatusBar";
 import { formatHexPairs, TraceWorkspace } from "./TraceWorkspace";
@@ -28,10 +36,15 @@ interface TraceTabProps {
   tabId: string;
   isActive: boolean;
   initialWorkspace: WorkspaceLoadedResponse | null;
+  protocols: ProtocolEntryDto[];
+  lastHexDir: string | null;
+  examplesDir: string | null;
   resetLayoutSeq: number;
   onTitleChange: (tabId: string, title: string) => void;
   onPickFilesForTab: (tabId: string) => Promise<WorkspaceLoadedResponse | null>;
-  onPickFolderForTab: (tabId: string) => Promise<WorkspaceLoadedResponse | null>;
+  onLoadProtocolForTab: (protocolId: string) => Promise<WorkspaceLoadedResponse | null>;
+  onRememberHexDir: (dir: string | null | undefined) => void;
+  onOpenSettings: () => void;
   onOpenInCompilerTab: (ws: WorkspaceLoadedResponse) => void;
   onStatusReport: (tabId: string, status: TabStatusReport) => void;
 }
@@ -40,10 +53,15 @@ export function TraceTab({
   tabId,
   isActive,
   initialWorkspace,
+  protocols,
+  lastHexDir,
+  examplesDir,
   resetLayoutSeq,
   onTitleChange,
   onPickFilesForTab,
-  onPickFolderForTab,
+  onLoadProtocolForTab,
+  onRememberHexDir,
+  onOpenSettings,
   onOpenInCompilerTab,
   onStatusReport,
 }: TraceTabProps) {
@@ -55,11 +73,14 @@ export function TraceTab({
     initialWorkspace?.defaultRule ?? "aper",
   );
   const [selectedRoot, setSelectedRoot] = useState<string>(
-    initialWorkspace?.defaultRoot || initialWorkspace?.rootTypes[0] || "",
+    initialWorkspace?.defaultRoot ||
+      initialWorkspace?.recommendedRoots[0] ||
+      initialWorkspace?.rootTypes[0] ||
+      "",
   );
-  const [hexInput, setHexInput] = useState<string>(
-    formatHexPairs(initialWorkspace?.sampleHex || ""),
-  );
+  // Always starts blank — never prefill or auto-decode toy sample hex!
+  const [hexInput, setHexInput] = useState<string>("");
+  const [hexFileName, setHexFileName] = useState<string | null>(null);
   const [trace, setTrace] = useState<TraceResponse | null>(null);
 
   const [loadingWs, setLoadingWs] = useState(false);
@@ -79,8 +100,8 @@ export function TraceTab({
     useState<SelectionSummary | null>(null);
 
   const decodeSeqRef = useRef(0);
-  const initialDecodedRef = useRef(false);
   const resetSeqRef = useRef(resetLayoutSeq);
+  const hexFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (resetLayoutSeq !== resetSeqRef.current) {
@@ -125,64 +146,45 @@ export function TraceTab({
     [],
   );
 
-  // Auto-decode sample.hex once on mount if initialWorkspace came with one
-  useEffect(() => {
-    if (
-      !initialDecodedRef.current &&
-      initialWorkspace &&
-      initialWorkspace.sampleHex &&
-      (initialWorkspace.defaultRoot || initialWorkspace.rootTypes[0])
-    ) {
-      initialDecodedRef.current = true;
-      const root =
-        initialWorkspace.defaultRoot || initialWorkspace.rootTypes[0];
-      void runDecode(
-        initialWorkspace.workspaceId,
-        initialWorkspace.defaultRule,
-        root,
-        initialWorkspace.sampleHex,
-      );
-    }
-  }, [initialWorkspace, runDecode]);
-
   const applyWorkspace = useCallback(
-    async (ws: WorkspaceLoadedResponse) => {
+    (ws: WorkspaceLoadedResponse) => {
       setWorkspace(ws);
       setRule(ws.defaultRule);
-      const nextRoot = ws.defaultRoot || ws.rootTypes[0] || "";
+      const nextRoot =
+        ws.defaultRoot || ws.recommendedRoots[0] || ws.rootTypes[0] || "";
       setSelectedRoot(nextRoot);
-      const formatted = formatHexPairs(ws.sampleHex || "");
-      setHexInput(formatted);
+      setHexInput("");
+      setHexFileName(null);
       setTrace(null);
       setTabError(null);
       setEncodeError(null);
       onTitleChange(tabId, ws.name);
-      if (formatted && nextRoot) {
-        await runDecode(ws.workspaceId, ws.defaultRule, nextRoot, formatted);
-      }
     },
-    [tabId, onTitleChange, runDecode],
+    [tabId, onTitleChange],
   );
 
   const handleLoadFiles = useCallback(async () => {
     setLoadingWs(true);
     try {
       const ws = await onPickFilesForTab(tabId);
-      if (ws) await applyWorkspace(ws);
+      if (ws) applyWorkspace(ws);
     } finally {
       setLoadingWs(false);
     }
   }, [tabId, onPickFilesForTab, applyWorkspace]);
 
-  const handleLoadFolder = useCallback(async () => {
-    setLoadingWs(true);
-    try {
-      const ws = await onPickFolderForTab(tabId);
-      if (ws) await applyWorkspace(ws);
-    } finally {
-      setLoadingWs(false);
-    }
-  }, [tabId, onPickFolderForTab, applyWorkspace]);
+  const handleSelectProtocol = useCallback(
+    async (protocolId: string) => {
+      setLoadingWs(true);
+      try {
+        const ws = await onLoadProtocolForTab(protocolId);
+        if (ws) applyWorkspace(ws);
+      } finally {
+        setLoadingWs(false);
+      }
+    },
+    [onLoadProtocolForTab, applyWorkspace],
+  );
 
   const handleChangeRule = useCallback(
     (nextRule: EncodingRule) => {
@@ -217,6 +219,85 @@ export function TraceTab({
     [workspace, rule, selectedRoot, hexInput, runDecode],
   );
 
+  const applyLoadedHexFile = useCallback(
+    async (
+      filename: string,
+      hex: string,
+      hintRule?: EncodingRule | null,
+      hintRoot?: string | null,
+    ) => {
+      if (!workspace) return;
+      const formatted = formatHexPairs(hex);
+      const nextRule = hintRule ?? rule;
+      const nextRoot =
+        hintRoot && workspace.rootTypes.includes(hintRoot)
+          ? hintRoot
+          : selectedRoot;
+      setHexInput(formatted);
+      setHexFileName(filename);
+      if (nextRule !== rule) setRule(nextRule);
+      if (nextRoot !== selectedRoot) setSelectedRoot(nextRoot);
+      if (formatted && nextRoot) {
+        await runDecode(workspace.workspaceId, nextRule, nextRoot, formatted);
+      }
+    },
+    [workspace, rule, selectedRoot, runDecode],
+  );
+
+  const handleOpenHexFile = useCallback(async () => {
+    if (!workspace) return;
+    if (!isTauriRuntime()) {
+      // Browser HTTP mode: native file chooser via hidden <input type="file">
+      if (hexFileInputRef.current) {
+        hexFileInputRef.current.value = "";
+        hexFileInputRef.current.click();
+      }
+      return;
+    }
+    try {
+      const defaultDir = lastHexDir || examplesDir || undefined;
+      const picked = await vasnApi.pickHexFile({ defaultDir });
+      if (picked.paths.length === 0) return;
+      if (picked.parentDir) {
+        onRememberHexDir(picked.parentDir);
+      }
+      const res = await vasnApi.readHexFile({ path: picked.paths[0] });
+      await applyLoadedHexFile(
+        res.filename,
+        res.hex,
+        res.hintRule,
+        res.hintRoot,
+      );
+    } catch (err) {
+      setTabError(parseApiError(err, "HEX_FILE_ERROR"));
+    }
+  }, [
+    workspace,
+    lastHexDir,
+    examplesDir,
+    onRememberHexDir,
+    applyLoadedHexFile,
+  ]);
+
+  const handleBrowserHexFileChange = useCallback(
+    async (e: ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = await parseBrowserHexFile(file);
+        await applyLoadedHexFile(
+          parsed.filename,
+          parsed.hex,
+          parsed.hintRule,
+          parsed.hintRoot,
+        );
+      } catch (err) {
+        setTabError(parseApiError(err, "HEX_FILE_ERROR"));
+      }
+    },
+    [applyLoadedHexFile],
+  );
+
   const handleReEncode = useCallback(
     async (inputFormat: PayloadFormat, payload: string) => {
       if (!workspace || !selectedRoot) return;
@@ -234,6 +315,7 @@ export function TraceTab({
         });
         setTrace(nextTrace);
         setHexInput(formatHexPairs(nextTrace.hex));
+        setHexFileName(null);
       } catch (err) {
         setEncodeError(parseApiError(err, "ENCODE_ERROR"));
       } finally {
@@ -304,26 +386,36 @@ export function TraceTab({
 
   return (
     <div className="tab-pane-container">
+      {/* Hidden browser file picker for .hex / .txt / .bin in HTTP bridge mode */}
+      <input
+        ref={hexFileInputRef}
+        type="file"
+        accept=".hex,.txt,.bin,.per"
+        style={{ display: "none" }}
+        onChange={(e) => void handleBrowserHexFileChange(e)}
+      />
+
       {/* Tab-Internal Trace Toolbar (Belongs strictly inside this Trace Tab!) */}
-      <div className="tab-toolbar" role="toolbar" aria-label={t("tabs.traceToolbarAria")}>
+      <div
+        className="tab-toolbar"
+        role="toolbar"
+        aria-label={t("tabs.traceToolbarAria")}
+      >
         <div className="tb-group">
+          <ProtocolPickerButton
+            protocols={protocols}
+            disabled={busy}
+            onSelectProtocol={(id) => void handleSelectProtocol(id)}
+            onOpenSettings={onOpenSettings}
+          />
           <button
             type="button"
             className="ui-btn"
             onClick={() => void handleLoadFiles()}
             disabled={busy}
-            title={t("menu.fileOpenFiles")}
+            title={t("welcome.multiSelectTip")}
           >
             {t("bar.openFiles")}
-          </button>
-          <button
-            type="button"
-            className="ui-btn"
-            onClick={() => void handleLoadFolder()}
-            disabled={busy}
-            title={t("menu.fileOpenFolder")}
-          >
-            {t("bar.openFolder")}
           </button>
         </div>
 
@@ -333,7 +425,11 @@ export function TraceTab({
 
             <div className="tb-group">
               <span className="ws-label">{t("bar.rule")}</span>
-              <div className="segmented" role="group" aria-label={t("bar.ruleAria")}>
+              <div
+                className="segmented"
+                role="group"
+                aria-label={t("bar.ruleAria")}
+              >
                 <button
                   type="button"
                   className={`mono ${rule === "aper" ? "active" : ""}`}
@@ -355,6 +451,7 @@ export function TraceTab({
               <span className="ws-label">{t("bar.root")}</span>
               <RootCombobox
                 rootTypes={workspace.rootTypes}
+                recommendedRoots={workspace.recommendedRoots}
                 selectedRoot={selectedRoot}
                 disabled={busy}
                 onChangeRoot={handleChangeRoot}
@@ -411,10 +508,38 @@ export function TraceTab({
               title={t("menu.viewTreePane")}
               aria-pressed={showTreePane}
             >
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <rect x="1.5" y="2" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
-                <rect x="2" y="2.5" width="4.5" height="11" fill="currentColor" fillOpacity={showTreePane ? "0.3" : "0.08"} />
-                <line x1="6.5" y1="2" x2="6.5" y2="14" stroke="currentColor" strokeWidth="1.3" />
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="1.5"
+                  y="2"
+                  width="13"
+                  height="12"
+                  rx="1.5"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
+                <rect
+                  x="2"
+                  y="2.5"
+                  width="4.5"
+                  height="11"
+                  fill="currentColor"
+                  fillOpacity={showTreePane ? "0.3" : "0.08"}
+                />
+                <line
+                  x1="6.5"
+                  y1="2"
+                  x2="6.5"
+                  y2="14"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
               </svg>
             </button>
             <button
@@ -424,10 +549,38 @@ export function TraceTab({
               title={`${t("menu.viewInspectorDock")} (Ctrl+J)`}
               aria-pressed={showInspectorDock}
             >
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <rect x="1.5" y="2" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
-                <rect x="2" y="9.5" width="12" height="4" fill="currentColor" fillOpacity={showInspectorDock ? "0.3" : "0.08"} />
-                <line x1="1.5" y1="9.5" x2="14.5" y2="9.5" stroke="currentColor" strokeWidth="1.3" />
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="1.5"
+                  y="2"
+                  width="13"
+                  height="12"
+                  rx="1.5"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
+                <rect
+                  x="2"
+                  y="9.5"
+                  width="12"
+                  height="4"
+                  fill="currentColor"
+                  fillOpacity={showInspectorDock ? "0.3" : "0.08"}
+                />
+                <line
+                  x1="1.5"
+                  y1="9.5"
+                  x2="14.5"
+                  y2="9.5"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
               </svg>
             </button>
             <button
@@ -437,10 +590,38 @@ export function TraceTab({
               title={t("menu.viewPayloadPane")}
               aria-pressed={showPayloadPane}
             >
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <rect x="1.5" y="2" width="13" height="12" rx="1.5" stroke="currentColor" strokeWidth="1.3" />
-                <rect x="9.5" y="2.5" width="4.5" height="11" fill="currentColor" fillOpacity={showPayloadPane ? "0.3" : "0.08"} />
-                <line x1="9.5" y1="2" x2="9.5" y2="14" stroke="currentColor" strokeWidth="1.3" />
+              <svg
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="1.5"
+                  y="2"
+                  width="13"
+                  height="12"
+                  rx="1.5"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
+                <rect
+                  x="9.5"
+                  y="2.5"
+                  width="4.5"
+                  height="11"
+                  fill="currentColor"
+                  fillOpacity={showPayloadPane ? "0.3" : "0.08"}
+                />
+                <line
+                  x1="9.5"
+                  y1="2"
+                  x2="9.5"
+                  y2="14"
+                  stroke="currentColor"
+                  strokeWidth="1.3"
+                />
               </svg>
             </button>
           </div>
@@ -473,26 +654,35 @@ export function TraceTab({
         <div className="empty-state">
           <div className="empty-state-title">{t("tabs.emptyTraceTitle")}</div>
           <div>{t("tabs.emptyTraceHint")}</div>
-          <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              marginTop: 8,
+              flexWrap: "wrap",
+              justifyContent: "center",
+            }}
+          >
+            <ProtocolPickerButton
+              protocols={protocols}
+              disabled={busy}
+              onSelectProtocol={(id) => void handleSelectProtocol(id)}
+              onOpenSettings={onOpenSettings}
+            />
             <button
               type="button"
               className="ui-btn primary"
               onClick={() => void handleLoadFiles()}
+              disabled={busy}
             >
               {t("welcome.openFiles")}
-            </button>
-            <button
-              type="button"
-              className="ui-btn"
-              onClick={() => void handleLoadFolder()}
-            >
-              {t("welcome.openFolder")}
             </button>
           </div>
         </div>
       ) : (
         <TraceWorkspace
           hexInput={hexInput}
+          hexFileName={hexFileName}
           trace={trace}
           decoding={decoding}
           encoding={encoding}
@@ -505,8 +695,12 @@ export function TraceTab({
           clearSelectionSeq={clearSelectionSeq}
           copyPayloadSeq={0}
           resetLayoutSeq={resetLayoutSeq}
-          onChangeHexInput={setHexInput}
+          onChangeHexInput={(v) => {
+            setHexInput(v);
+            if (!v.trim()) setHexFileName(null);
+          }}
           onDecodeHex={handleDecodeHex}
+          onOpenHexFile={() => void handleOpenHexFile()}
           onReEncode={handleReEncode}
           onDismissEncodeError={() => setEncodeError(null)}
           onCollapseInspectorDock={() => setShowInspectorDock(false)}

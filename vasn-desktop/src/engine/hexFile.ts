@@ -1,0 +1,99 @@
+import type { EncodingRule } from "../api/types";
+
+export interface ParsedHexFile {
+  filename: string;
+  hex: string;
+  byteLen: number;
+  hintProtocol?: string;
+  hintRule?: EncodingRule;
+  hintRoot?: string;
+  hintDescription?: string;
+}
+
+/**
+ * Parses a `.hex`, `.txt`, `.bin`, or `.per` File in browser mode with the exact same
+ * header-comment (`# Protocol / Rule / Root / Description`) and hex/binary semantics
+ * as the Rust backend `core::read_hex_file`.
+ */
+export async function parseBrowserHexFile(file: File): Promise<ParsedHexFile> {
+  const filename = file.name || "payload.hex";
+  const lower = filename.toLowerCase();
+  const isBinaryExt = lower.endsWith(".bin") || lower.endsWith(".per");
+
+  if (isBinaryExt) {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    if (buf.length === 0) {
+      throw new Error(`Binary payload file '${filename}' is empty`);
+    }
+    const hex = Array.from(buf, (b) => b.toString(16).toUpperCase().padStart(2, "0")).join(" ");
+    return { filename, hex, byteLen: buf.length };
+  }
+
+  const text = await file.text();
+  let hintProtocol: string | undefined;
+  let hintRule: EncodingRule | undefined;
+  let hintRoot: string | undefined;
+  let hintDescription: string | undefined;
+  let digits = "";
+
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+
+    if (
+      trimmed.startsWith("#") ||
+      trimmed.startsWith("//") ||
+      trimmed.startsWith("--")
+    ) {
+      const comment = trimmed.replace(/^(#|\/\/|--)\s*/, "");
+      const colonIdx = comment.indexOf(":");
+      if (colonIdx > 0) {
+        const key = comment.slice(0, colonIdx).trim().toLowerCase();
+        const val = comment.slice(colonIdx + 1).trim();
+        if (val) {
+          if (key === "protocol") hintProtocol = val;
+          else if (key === "rule") {
+            if (val.toLowerCase() === "aper") hintRule = "aper";
+            else if (val.toLowerCase() === "uper") hintRule = "uper";
+          } else if (key === "root") hintRoot = val;
+          else if (key === "description") hintDescription = val;
+        }
+      }
+      continue;
+    }
+
+    const dataPart = trimmed.split("#")[0].split("//")[0];
+    for (const rawTok of dataPart.split(/[\s:,\-_]+/)) {
+      if (!rawTok) continue;
+      const tok = rawTok.replace(/^0[xX]/, "");
+      if (!/^[0-9a-fA-F]+$/.test(tok)) {
+        throw new Error(`Unexpected token '${rawTok}' in hex file '${filename}'`);
+      }
+      digits += tok.toUpperCase();
+    }
+  }
+
+  if (!digits) {
+    throw new Error(`No hexadecimal bytes found in '${filename}'`);
+  }
+  if (digits.length % 2 !== 0) {
+    throw new Error(
+      `Odd number of hexadecimal digits (${digits.length}) in '${filename}'`,
+    );
+  }
+
+  const pairs: string[] = [];
+  for (let i = 0; i < digits.length; i += 2) {
+    pairs.push(digits.slice(i, i + 2));
+  }
+
+  return {
+    filename,
+    hex: pairs.join(" "),
+    byteLen: pairs.length,
+    hintProtocol,
+    hintRule,
+    hintRoot,
+    hintDescription,
+  };
+}

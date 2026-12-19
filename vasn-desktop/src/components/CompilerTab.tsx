@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { EncodingRule, WorkspaceLoadedResponse } from "../api/types";
+import type {
+  EncodingRule,
+  ProtocolEntryDto,
+  WorkspaceLoadedResponse,
+} from "../api/types";
 import { useI18n } from "../i18n";
 import { CompilerStudio } from "./CompilerStudio";
+import { ProtocolPickerButton } from "./ProtocolPickerButton";
 import { RootCombobox } from "./RootCombobox";
 import type { TabStatusReport } from "./TraceTab";
 
@@ -9,11 +14,13 @@ interface CompilerTabProps {
   tabId: string;
   isActive: boolean;
   initialWorkspace: WorkspaceLoadedResponse | null;
+  protocols: ProtocolEntryDto[];
   defaultExportDir: string | null;
   resetLayoutSeq: number;
   onTitleChange: (tabId: string, title: string) => void;
   onPickFilesForTab: (tabId: string) => Promise<WorkspaceLoadedResponse | null>;
-  onPickFolderForTab: (tabId: string) => Promise<WorkspaceLoadedResponse | null>;
+  onLoadProtocolForTab: (protocolId: string) => Promise<WorkspaceLoadedResponse | null>;
+  onOpenSettings: () => void;
   onRememberDir: (dir: string | null | undefined) => void;
   onOpenInTraceTab: (ws: WorkspaceLoadedResponse) => void;
   onStatusReport: (tabId: string, status: TabStatusReport) => void;
@@ -23,11 +30,13 @@ export function CompilerTab({
   tabId,
   isActive,
   initialWorkspace,
+  protocols,
   defaultExportDir,
   resetLayoutSeq,
   onTitleChange,
   onPickFilesForTab,
-  onPickFolderForTab,
+  onLoadProtocolForTab,
+  onOpenSettings,
   onRememberDir,
   onOpenInTraceTab,
   onStatusReport,
@@ -40,7 +49,10 @@ export function CompilerTab({
     initialWorkspace?.defaultRule ?? "aper",
   );
   const [selectedRoot, setSelectedRoot] = useState<string>(
-    initialWorkspace?.defaultRoot || initialWorkspace?.rootTypes[0] || "",
+    initialWorkspace?.defaultRoot ||
+      initialWorkspace?.recommendedRoots[0] ||
+      initialWorkspace?.rootTypes[0] ||
+      "",
   );
   const [loadingWs, setLoadingWs] = useState(false);
 
@@ -62,7 +74,8 @@ export function CompilerTab({
     (ws: WorkspaceLoadedResponse) => {
       setWorkspace(ws);
       setRule(ws.defaultRule);
-      const nextRoot = ws.defaultRoot || ws.rootTypes[0] || "";
+      const nextRoot =
+        ws.defaultRoot || ws.recommendedRoots[0] || ws.rootTypes[0] || "";
       setSelectedRoot(nextRoot);
       onTitleChange(tabId, ws.name);
     },
@@ -79,29 +92,31 @@ export function CompilerTab({
     }
   }, [tabId, onPickFilesForTab, applyWorkspace]);
 
-  const handleLoadFolder = useCallback(async () => {
-    setLoadingWs(true);
-    try {
-      const ws = await onPickFolderForTab(tabId);
-      if (ws) applyWorkspace(ws);
-    } finally {
-      setLoadingWs(false);
-    }
-  }, [tabId, onPickFolderForTab, applyWorkspace]);
+  const handleSelectProtocol = useCallback(
+    async (protocolId: string) => {
+      setLoadingWs(true);
+      try {
+        const ws = await onLoadProtocolForTab(protocolId);
+        if (ws) applyWorkspace(ws);
+      } finally {
+        setLoadingWs(false);
+      }
+    },
+    [onLoadProtocolForTab, applyWorkspace],
+  );
 
   const handleWorkspaceCompiled = useCallback(
     (ws: WorkspaceLoadedResponse) => {
       setWorkspace(ws);
       const nextRoot = ws.rootTypes.includes(selectedRoot)
         ? selectedRoot
-        : ws.defaultRoot || ws.rootTypes[0] || "";
+        : ws.defaultRoot || ws.recommendedRoots[0] || ws.rootTypes[0] || "";
       setSelectedRoot(nextRoot);
       onTitleChange(tabId, ws.name);
     },
     [selectedRoot, tabId, onTitleChange],
   );
 
-  // Tab-local keyboard shortcuts (only active when this tab is focused!)
   useEffect(() => {
     if (!isActive || !workspace) return;
     function onKeyDown(e: KeyboardEvent) {
@@ -121,7 +136,6 @@ export function CompilerTab({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isActive, workspace]);
 
-  // Report live status to bottom StatusBar when active
   useEffect(() => {
     if (!isActive) return;
     onStatusReport(tabId, {
@@ -145,23 +159,20 @@ export function CompilerTab({
         aria-label={t("tabs.compilerToolbarAria")}
       >
         <div className="tb-group">
+          <ProtocolPickerButton
+            protocols={protocols}
+            disabled={loadingWs}
+            onSelectProtocol={(id) => void handleSelectProtocol(id)}
+            onOpenSettings={onOpenSettings}
+          />
           <button
             type="button"
             className="ui-btn"
             onClick={() => void handleLoadFiles()}
             disabled={loadingWs}
-            title={t("menu.fileOpenFiles")}
+            title={t("welcome.multiSelectTip")}
           >
             {t("bar.openFiles")}
-          </button>
-          <button
-            type="button"
-            className="ui-btn"
-            onClick={() => void handleLoadFolder()}
-            disabled={loadingWs}
-            title={t("menu.fileOpenFolder")}
-          >
-            {t("bar.openFolder")}
           </button>
         </div>
 
@@ -171,7 +182,11 @@ export function CompilerTab({
 
             <div className="tb-group">
               <span className="ws-label">{t("bar.rule")}</span>
-              <div className="segmented" role="group" aria-label={t("bar.ruleAria")}>
+              <div
+                className="segmented"
+                role="group"
+                aria-label={t("bar.ruleAria")}
+              >
                 <button
                   type="button"
                   className={`mono ${rule === "aper" ? "active" : ""}`}
@@ -191,6 +206,7 @@ export function CompilerTab({
               <span className="ws-label">{t("bar.root")}</span>
               <RootCombobox
                 rootTypes={workspace.rootTypes}
+                recommendedRoots={workspace.recommendedRoots}
                 selectedRoot={selectedRoot}
                 onChangeRoot={setSelectedRoot}
               />
@@ -254,20 +270,28 @@ export function CompilerTab({
         <div className="empty-state">
           <div className="empty-state-title">{t("tabs.emptyCompilerTitle")}</div>
           <div>{t("tabs.emptyCompilerHint")}</div>
-          <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+          <div
+            style={{
+              display: "flex",
+              gap: 8,
+              marginTop: 8,
+              flexWrap: "wrap",
+              justifyContent: "center",
+            }}
+          >
+            <ProtocolPickerButton
+              protocols={protocols}
+              disabled={loadingWs}
+              onSelectProtocol={(id) => void handleSelectProtocol(id)}
+              onOpenSettings={onOpenSettings}
+            />
             <button
               type="button"
               className="ui-btn primary"
               onClick={() => void handleLoadFiles()}
+              disabled={loadingWs}
             >
               {t("welcome.openFiles")}
-            </button>
-            <button
-              type="button"
-              className="ui-btn"
-              onClick={() => void handleLoadFolder()}
-            >
-              {t("welcome.openFolder")}
             </button>
           </div>
         </div>

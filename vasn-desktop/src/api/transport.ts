@@ -1,8 +1,9 @@
 import type {
+  AddCustomProtocolRequest,
   ApiError,
   CompileSourcesRequest,
   DecodePduRequest,
-  DefaultPathsResponse,
+  DeleteCustomProtocolRequest,
   EncodeAndTraceRequest,
   ExportRustRequest,
   ExportRustResponse,
@@ -12,11 +13,15 @@ import type {
   InspectIrRequest,
   IrInspectResponse,
   LoadLocalPathsRequest,
-  LoadPresetRequest,
+  LoadProtocolRequest,
   PickDialogRequest,
   PickDialogResponse,
-  PresetSummary,
+  ProtocolEntryDto,
+  ProtocolListResponse,
+  ReadHexFileRequest,
+  ReadHexFileResponse,
   TraceResponse,
+  UserConfigDto,
   WorkspaceLoadedResponse,
 } from "./types";
 
@@ -37,12 +42,20 @@ declare global {
 export class VasnApiError extends Error implements ApiError {
   readonly code: string;
   readonly detail?: string;
+  readonly missingModules?: string[];
 
-  constructor(code: string, message: string, detail?: string) {
+  constructor(
+    code: string,
+    message: string,
+    detail?: string,
+    missingModules?: string[],
+  ) {
     super(message);
     this.name = "VasnApiError";
     this.code = code;
     this.detail = detail;
+    this.missingModules =
+      missingModules && missingModules.length > 0 ? missingModules : undefined;
   }
 }
 
@@ -89,7 +102,10 @@ export function validateLoopbackApiBase(raw: string): string | null {
   }
 
   // Allow strictly HTTP loopback hosts (127.0.0.1, localhost, [::1])
-  if (parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+  if (
+    parsed.protocol === "http:" &&
+    LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+  ) {
     return parsed.origin;
   }
 
@@ -112,7 +128,16 @@ function getHttpApiBase(): string {
   return "";
 }
 
-export function parseApiError(err: unknown, fallbackCode = "UNKNOWN_ERROR"): VasnApiError {
+function extractMissingModules(val: unknown): string[] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  const list = val.filter((x): x is string => typeof x === "string" && x.length > 0);
+  return list.length > 0 ? list : undefined;
+}
+
+export function parseApiError(
+  err: unknown,
+  fallbackCode = "UNKNOWN_ERROR",
+): VasnApiError {
   if (err instanceof VasnApiError) {
     return err;
   }
@@ -127,6 +152,7 @@ export function parseApiError(err: unknown, fallbackCode = "UNKNOWN_ERROR"): Vas
             typeof parsed.code === "string" ? parsed.code : fallbackCode,
             parsed.message,
             typeof parsed.detail === "string" ? parsed.detail : undefined,
+            extractMissingModules(parsed.missingModules),
           );
         }
       } catch {
@@ -139,7 +165,6 @@ export function parseApiError(err: unknown, fallbackCode = "UNKNOWN_ERROR"): Vas
   if (err && typeof err === "object") {
     const record = err as Record<string, unknown>;
     if (typeof record.message === "string") {
-      // Handle Error whose message itself is stringified JSON ApiError
       const msg = record.message.trim();
       if (msg.startsWith("{")) {
         try {
@@ -149,6 +174,7 @@ export function parseApiError(err: unknown, fallbackCode = "UNKNOWN_ERROR"): Vas
               typeof parsed.code === "string" ? parsed.code : fallbackCode,
               parsed.message,
               typeof parsed.detail === "string" ? parsed.detail : undefined,
+              extractMissingModules(parsed.missingModules),
             );
           }
         } catch {
@@ -159,6 +185,7 @@ export function parseApiError(err: unknown, fallbackCode = "UNKNOWN_ERROR"): Vas
         typeof record.code === "string" ? record.code : fallbackCode,
         record.message,
         typeof record.detail === "string" ? record.detail : undefined,
+        extractMissingModules(record.missingModules),
       );
     }
   }
@@ -230,8 +257,11 @@ async function handleHttpResponse<Res>(response: Response): Promise<Res> {
         const parsed = JSON.parse(text) as Partial<ApiError>;
         throw new VasnApiError(
           typeof parsed.code === "string" ? parsed.code : `HTTP_${response.status}`,
-          typeof parsed.message === "string" ? parsed.message : response.statusText || "Request failed",
+          typeof parsed.message === "string"
+            ? parsed.message
+            : response.statusText || "Request failed",
           typeof parsed.detail === "string" ? parsed.detail : undefined,
+          extractMissingModules(parsed.missingModules),
         );
       } catch (e) {
         if (e instanceof VasnApiError) throw e;
@@ -255,24 +285,64 @@ async function handleHttpResponse<Res>(response: Response): Promise<Res> {
 }
 
 export const vasnApi = {
-  listPresets(): Promise<PresetSummary[]> {
-    return callZeroArg<PresetSummary[]>("list_presets");
+  listProtocols(): Promise<ProtocolListResponse> {
+    return callZeroArg<ProtocolListResponse>("list_protocols");
   },
 
-  getDefaultPaths(): Promise<DefaultPathsResponse> {
-    return callZeroArg<DefaultPathsResponse>("get_default_paths");
+  loadProtocol(req: LoadProtocolRequest): Promise<WorkspaceLoadedResponse> {
+    return callCommand<LoadProtocolRequest, WorkspaceLoadedResponse>(
+      "load_protocol",
+      req,
+    );
   },
 
-  loadPreset(req: LoadPresetRequest): Promise<WorkspaceLoadedResponse> {
-    return callCommand<LoadPresetRequest, WorkspaceLoadedResponse>("load_preset", req);
+  addCustomProtocol(req: AddCustomProtocolRequest): Promise<ProtocolEntryDto> {
+    return callCommand<AddCustomProtocolRequest, ProtocolEntryDto>(
+      "add_custom_protocol",
+      req,
+    );
+  },
+
+  deleteCustomProtocol(
+    req: DeleteCustomProtocolRequest,
+  ): Promise<ProtocolListResponse> {
+    return callCommand<DeleteCustomProtocolRequest, ProtocolListResponse>(
+      "delete_custom_protocol",
+      req,
+    );
+  },
+
+  resetBuiltinProtocols(): Promise<ProtocolListResponse> {
+    return callZeroArg<ProtocolListResponse>("reset_builtin_protocols");
+  },
+
+  getUserConfig(): Promise<UserConfigDto> {
+    return callZeroArg<UserConfigDto>("get_user_config");
+  },
+
+  saveUserConfig(req: UserConfigDto): Promise<UserConfigDto> {
+    return callCommand<UserConfigDto, UserConfigDto>("save_user_config", req);
   },
 
   compileSources(req: CompileSourcesRequest): Promise<WorkspaceLoadedResponse> {
-    return callCommand<CompileSourcesRequest, WorkspaceLoadedResponse>("compile_sources", req);
+    return callCommand<CompileSourcesRequest, WorkspaceLoadedResponse>(
+      "compile_sources",
+      req,
+    );
   },
 
   loadLocalPaths(req: LoadLocalPathsRequest): Promise<WorkspaceLoadedResponse> {
-    return callCommand<LoadLocalPathsRequest, WorkspaceLoadedResponse>("load_local_paths", req);
+    return callCommand<LoadLocalPathsRequest, WorkspaceLoadedResponse>(
+      "load_local_paths",
+      req,
+    );
+  },
+
+  readHexFile(req: ReadHexFileRequest): Promise<ReadHexFileResponse> {
+    return callCommand<ReadHexFileRequest, ReadHexFileResponse>(
+      "read_hex_file",
+      req,
+    );
   },
 
   decodePdu(req: DecodePduRequest): Promise<TraceResponse> {
@@ -280,7 +350,10 @@ export const vasnApi = {
   },
 
   encodeAndTrace(req: EncodeAndTraceRequest): Promise<TraceResponse> {
-    return callCommand<EncodeAndTraceRequest, TraceResponse>("encode_and_trace", req);
+    return callCommand<EncodeAndTraceRequest, TraceResponse>(
+      "encode_and_trace",
+      req,
+    );
   },
 
   inspectIr(req: InspectIrRequest): Promise<IrInspectResponse> {
@@ -288,23 +361,38 @@ export const vasnApi = {
   },
 
   generateRust(req: GenerateRustRequest): Promise<GenerateRustResponse> {
-    return callCommand<GenerateRustRequest, GenerateRustResponse>("generate_rust", req);
+    return callCommand<GenerateRustRequest, GenerateRustResponse>(
+      "generate_rust",
+      req,
+    );
   },
 
   exportRustFile(req: ExportRustRequest): Promise<ExportRustResponse> {
-    return callCommand<ExportRustRequest, ExportRustResponse>("export_rust_file", req);
+    return callCommand<ExportRustRequest, ExportRustResponse>(
+      "export_rust_file",
+      req,
+    );
   },
 
   pickAsnFiles(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
-    return callCommand<PickDialogRequest, PickDialogResponse>("pick_asn_files", req);
+    return callCommand<PickDialogRequest, PickDialogResponse>(
+      "pick_asn_files",
+      req,
+    );
   },
 
-  pickAsnFolder(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
-    return callCommand<PickDialogRequest, PickDialogResponse>("pick_asn_folder", req);
+  pickHexFile(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
+    return callCommand<PickDialogRequest, PickDialogResponse>(
+      "pick_hex_file",
+      req,
+    );
   },
 
   pickExportRustPath(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
-    return callCommand<PickDialogRequest, PickDialogResponse>("pick_export_rust_path", req);
+    return callCommand<PickDialogRequest, PickDialogResponse>(
+      "pick_export_rust_path",
+      req,
+    );
   },
 
   async checkHealth(): Promise<HealthResponse> {

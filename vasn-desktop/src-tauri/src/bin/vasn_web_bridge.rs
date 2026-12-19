@@ -15,8 +15,9 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use vasn_desktop_lib::core::{
-    self, ApiError, AppState, CompileSourcesRequest, DecodePduRequest, EncodeAndTraceRequest,
-    GenerateRustRequest, InspectIrRequest, LoadLocalPathsRequest, LoadPresetRequest,
+    self, AddCustomProtocolRequest, ApiError, AppState, CompileSourcesRequest, DecodePduRequest,
+    DeleteCustomProtocolRequest, EncodeAndTraceRequest, GenerateRustRequest, InspectIrRequest,
+    LoadLocalPathsRequest, LoadProtocolRequest, ReadHexFileRequest, UserConfigDto,
 };
 
 const DEFAULT_PORT: u16 = 1421;
@@ -146,8 +147,12 @@ fn main() {
     };
     let bound_port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
     let canonical_dist = fs::canonicalize(&cfg.dist_dir).ok().map(Arc::new);
+    let state = Arc::new(AppState::new());
+    if let Err(err) = state.init_user_store(None) {
+        eprintln!("vasn_web_bridge: warning initializing ~/.vasn user store: {err}");
+    }
     let ctx = ServerContext {
-        state: Arc::new(AppState::new()),
+        state,
         canonical_dist,
         listen_port: bound_port,
         allow_local_fs: cfg.allow_local_fs,
@@ -491,11 +496,79 @@ fn dispatch_api_command<W: Write>(
     allowed_origin: Option<&str>,
 ) -> io::Result<()> {
     match cmd {
-        "list_presets" => write_json_ok(writer, &core::list_presets(), allowed_origin),
-        "get_default_paths" => write_json_ok(writer, &core::get_default_paths(), allowed_origin),
-        "load_preset" => handle_json_cmd(writer, body, allowed_origin, |req: LoadPresetRequest| {
-            ctx.state.load_preset(req)
-        }),
+        "list_protocols" => match ctx.state.list_protocols() {
+            Ok(resp) => write_json_ok(writer, &resp, allowed_origin),
+            Err(err) => write_api_error(writer, &err, allowed_origin),
+        },
+        "load_protocol" => {
+            handle_json_cmd(writer, body, allowed_origin, |req: LoadProtocolRequest| {
+                ctx.state.load_protocol(req)
+            })
+        }
+        "get_user_config" => match ctx.state.get_user_config() {
+            Ok(resp) => write_json_ok(writer, &resp, allowed_origin),
+            Err(err) => write_api_error(writer, &err, allowed_origin),
+        },
+        "save_user_config" => {
+            handle_json_cmd(writer, body, allowed_origin, |req: UserConfigDto| {
+                ctx.state.save_user_config(req)
+            })
+        }
+        "add_custom_protocol" => {
+            if !ctx.allow_local_fs {
+                let err = ApiError::new(
+                    "LOCAL_FS_DISABLED",
+                    "Local filesystem endpoints are disabled in HTTP bridge mode unless --allow-local-fs is passed",
+                );
+                return write_api_error(writer, &err, allowed_origin);
+            }
+            handle_json_cmd(
+                writer,
+                body,
+                allowed_origin,
+                |req: AddCustomProtocolRequest| ctx.state.add_custom_protocol(req),
+            )
+        }
+        "delete_custom_protocol" => {
+            if !ctx.allow_local_fs {
+                let err = ApiError::new(
+                    "LOCAL_FS_DISABLED",
+                    "Local filesystem endpoints are disabled in HTTP bridge mode unless --allow-local-fs is passed",
+                );
+                return write_api_error(writer, &err, allowed_origin);
+            }
+            handle_json_cmd(
+                writer,
+                body,
+                allowed_origin,
+                |req: DeleteCustomProtocolRequest| ctx.state.delete_custom_protocol(req),
+            )
+        }
+        "reset_builtin_protocols" => {
+            if !ctx.allow_local_fs {
+                let err = ApiError::new(
+                    "LOCAL_FS_DISABLED",
+                    "Local filesystem endpoints are disabled in HTTP bridge mode unless --allow-local-fs is passed",
+                );
+                return write_api_error(writer, &err, allowed_origin);
+            }
+            match ctx.state.reset_builtin_protocols() {
+                Ok(resp) => write_json_ok(writer, &resp, allowed_origin),
+                Err(err) => write_api_error(writer, &err, allowed_origin),
+            }
+        }
+        "read_hex_file" => {
+            if !ctx.allow_local_fs {
+                let err = ApiError::new(
+                    "LOCAL_FS_DISABLED",
+                    "Local filesystem endpoints are disabled in HTTP bridge mode unless --allow-local-fs is passed",
+                );
+                return write_api_error(writer, &err, allowed_origin);
+            }
+            handle_json_cmd(writer, body, allowed_origin, |req: ReadHexFileRequest| {
+                core::read_hex_file(&req.path)
+            })
+        }
         "compile_sources" => {
             handle_json_cmd(writer, body, allowed_origin, |req: CompileSourcesRequest| {
                 ctx.state.compile_sources(req)
@@ -970,7 +1043,7 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 403 Forbidden"), "{resp}");
         assert!(resp.contains("FORBIDDEN_HOST"), "{resp}");
 
-        let post_rebind = b"POST /api/list_presets HTTP/1.1\r\nHost: evil.com\r\nContent-Length: 2\r\n\r\n{}";
+        let post_rebind = b"POST /api/list_protocols HTTP/1.1\r\nHost: evil.com\r\nContent-Length: 2\r\n\r\n{}";
         let resp2 = run_raw_http(post_rebind, &ctx);
         assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"), "{resp2}");
         assert!(resp2.contains("FORBIDDEN_HOST"), "{resp2}");
@@ -997,13 +1070,13 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
 
         // Duplicate Content-Length -> 400
-        let dup_cl = b"POST /api/list_presets HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
+        let dup_cl = b"POST /api/list_protocols HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}";
         let resp = run_raw_http(dup_cl, &ctx);
         assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
         assert!(resp.contains("duplicate Content-Length"), "{resp}");
 
         // Transfer-Encoding -> 501
-        let te_req = b"POST /api/list_presets HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let te_req = b"POST /api/list_protocols HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
         let resp = run_raw_http(te_req, &ctx);
         assert!(resp.starts_with("HTTP/1.1 501 Not Implemented"), "{resp}");
         assert!(resp.contains("NOT_IMPLEMENTED"), "{resp}");

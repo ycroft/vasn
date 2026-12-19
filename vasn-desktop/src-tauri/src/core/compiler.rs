@@ -67,6 +67,21 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         matched.push(entry);
     }
 
+    if let Some(ref q) = query_lower {
+        matched.sort_by_key(|e| {
+            let name_l = e.name.to_ascii_lowercase();
+            if name_l == *q {
+                0u8
+            } else if name_l.starts_with(q) {
+                1u8
+            } else if name_l.contains(q) {
+                2u8
+            } else {
+                3u8
+            }
+        });
+    }
+
     let total_types = matched.len();
     matched.truncate(limit);
 

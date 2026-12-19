@@ -1,0 +1,7 @@
+# Protocol: xnap
+# Rule: APER
+# Root: XnAP-PDU
+# Description: XnAP XnSetupRequest (GlobalgNB-ID, TAISupport-List, AMF-Region-Information)
+00 11 00 2C 00 00 03 00 0E 00 08 00 00 F1 10 00
+00 00 04 00 4B 00 10 00 00 00 00 01 00 00 F1 10
+00 00 40 20 01 02 03 00 04 00 05 00 00 F1 10 01

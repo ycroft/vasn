@@ -1,0 +1,5 @@
+# Protocol: x2ap
+# Rule: APER
+# Root: X2AP-PDU
+# Description: X2AP ResetRequest (Cause misc=hardware-failure)
+00 07 00 08 00 00 01 00 05 40 01 62

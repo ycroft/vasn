@@ -1,0 +1,5 @@
+# Protocol: nr-rrc
+# Rule: UPER
+# Root: UL-CCCH-Message
+# Description: NR RRC UL-CCCH RRCSetupRequest (randomValue, mo-Data)
+15 4A AC CE F1 08

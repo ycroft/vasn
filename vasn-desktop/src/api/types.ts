@@ -1,6 +1,7 @@
 export type EncodingRule = "aper" | "uper";
 export type PayloadFormat = "json" | "xml" | "asn1";
 export type UnrollTierName = "tier0" | "tier1" | "tier2";
+export type ProtocolSourceKind = "builtin" | "custom";
 
 export type SpanRoleName =
   | "value"
@@ -27,6 +28,7 @@ export interface ApiError {
   code: string;
   message: string;
   detail?: string;
+  missingModules?: string[];
 }
 
 export interface HealthResponse {
@@ -39,16 +41,32 @@ export interface SourceFileDto {
   content: string;
 }
 
-export interface PresetSummary {
+export interface ProtocolEntryDto {
   id: string;
   name: string;
+  spec: string;
   description: string;
+  sourceKind: ProtocolSourceKind;
   defaultRule: EncodingRule;
   defaultRoot: string;
-  sampleHex: string;
-  sampleName: string;
-  defaultProfile: string;
-  isLocal3gpp: boolean;
+  fileCount: number;
+  files: string[];
+  dirPath: string;
+}
+
+export interface ProtocolListResponse {
+  userDir: string;
+  protocolsDir: string;
+  examplesDir?: string | null;
+  protocols: ProtocolEntryDto[];
+}
+
+export interface UserConfigDto {
+  locale: "zh" | "en";
+  theme: "light" | "dark";
+  lastAsnDir?: string | null;
+  lastHexDir?: string | null;
+  lastExportDir?: string | null;
 }
 
 export interface SchemaStatsDto {
@@ -78,9 +96,10 @@ export interface WorkspaceLoadedResponse {
   workspaceId: string;
   name: string;
   sources: SourceFileDto[];
+  sourcePaths: string[];
   defaultRule: EncodingRule;
   defaultRoot: string;
-  sampleHex: string;
+  recommendedRoots: string[];
   defaultProfile: string;
   modules: string[];
   rootTypes: string[];
@@ -195,10 +214,37 @@ export interface ExportRustResponse {
   bytesWritten: number;
 }
 
+export interface ReadHexFileResponse {
+  path: string;
+  filename: string;
+  hex: string;
+  byteLen: number;
+  hintProtocol?: string | null;
+  hintRule?: EncodingRule | null;
+  hintRoot?: string | null;
+  hintDescription?: string | null;
+}
+
 // Request Shapes
 
-export interface LoadPresetRequest {
-  presetId: string;
+export interface LoadProtocolRequest {
+  protocolId: string;
+}
+
+export interface AddCustomProtocolRequest {
+  name: string;
+  description?: string;
+  defaultRule?: EncodingRule | null;
+  defaultRoot?: string | null;
+  paths: string[];
+}
+
+export interface DeleteCustomProtocolRequest {
+  protocolId: string;
+}
+
+export interface ReadHexFileRequest {
+  path: string;
 }
 
 export interface CompileSourcesRequest {
@@ -250,19 +296,6 @@ export interface ExportRustRequest {
   content: string;
 }
 
-export interface ExampleEntryDto {
-  id: string;
-  name: string;
-  path: string;
-  description: string;
-  defaultRule: EncodingRule;
-}
-
-export interface DefaultPathsResponse {
-  examplesDir?: string | null;
-  examples: ExampleEntryDto[];
-}
-
 export interface PickDialogRequest {
   defaultDir?: string | null;
   defaultName?: string | null;
@@ -279,5 +312,5 @@ export interface RecentWorkspaceEntry {
   parentDir: string;
   rule: EncodingRule;
   openedAt: number;
-  presetFallbackId?: string;
+  protocolId?: string;
 }

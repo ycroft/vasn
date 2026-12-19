@@ -1,0 +1,5 @@
+# Protocol: nr-rrc
+# Rule: UPER
+# Root: BCCH-BCH-Message
+# Description: NR RRC BCCH-BCH MIB (SFN=0x15, scs30or120, notBarred)
+2B 45 04

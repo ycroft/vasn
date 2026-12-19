@@ -24,6 +24,7 @@ const TRACE_DEFAULT_RATIOS = [0.25, 0.52, 0.23] as const;
 
 interface TraceWorkspaceProps {
   hexInput: string;
+  hexFileName?: string | null;
   trace: TraceResponse | null;
   decoding: boolean;
   encoding: boolean;
@@ -38,6 +39,7 @@ interface TraceWorkspaceProps {
   resetLayoutSeq: number;
   onChangeHexInput: (hex: string) => void;
   onDecodeHex: (hex?: string) => Promise<void>;
+  onOpenHexFile: () => void;
   onReEncode: (format: PayloadFormat, payload: string) => Promise<void>;
   onDismissEncodeError: () => void;
   onCollapseInspectorDock: () => void;
@@ -56,6 +58,7 @@ export function formatHexPairs(raw: string): string {
 
 export function TraceWorkspace({
   hexInput,
+  hexFileName,
   trace,
   decoding,
   encoding,
@@ -70,6 +73,7 @@ export function TraceWorkspace({
   resetLayoutSeq,
   onChangeHexInput,
   onDecodeHex,
+  onOpenHexFile,
   onReEncode,
   onDismissEncodeError,
   onCollapseInspectorDock,
@@ -89,12 +93,10 @@ export function TraceWorkspace({
 
   const bitIndex = useMemo(() => (trace ? buildBitIndex(trace) : null), [trace]);
 
-  // Reset hover/pin state when a new trace loads
   useEffect(() => {
     setHoverState(EMPTY_HOVER_STATE);
   }, [trace]);
 
-  // External clear selection trigger (MenuBar / StatusBar)
   useEffect(() => {
     if (clearSelectionSeq !== clearSeqRef.current) {
       clearSeqRef.current = clearSelectionSeq;
@@ -107,7 +109,6 @@ export function TraceWorkspace({
     }
   }, [clearSelectionSeq]);
 
-  // Publish live selection/preview summary to StatusBar
   useEffect(() => {
     if (!bitIndex || bitIndex.totalBits === 0) {
       onSelectionSummaryChange(null);
@@ -143,7 +144,6 @@ export function TraceWorkspace({
     onSelectionSummaryChange(null);
   }, [bitIndex, hoverState, onSelectionSummaryChange]);
 
-  // Escape key clears pinned bit/node selection
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
@@ -325,7 +325,7 @@ export function TraceWorkspace({
 
   return (
     <div className="trace-workspace">
-      {/* Compact Wireshark-style PDU Hex Input Strip */}
+      {/* Compact Wireshark-style PDU Hex Input Strip with Open .hex File */}
       <div className="hex-strip">
         <span className="hex-strip-label">{t("trace.pduHex")}</span>
         <textarea
@@ -342,6 +342,20 @@ export function TraceWorkspace({
             }
           }}
         />
+        {hexFileName && (
+          <span className="hex-file-pill mono" title={hexFileName}>
+            {hexFileName}
+          </span>
+        )}
+        <button
+          type="button"
+          className="ui-btn"
+          onClick={onOpenHexFile}
+          disabled={decoding}
+          title={t("trace.openHexFileTitle")}
+        >
+          {t("trace.openHexFile")}
+        </button>
         <button
           type="button"
           className="ui-btn primary"

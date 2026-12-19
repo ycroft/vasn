@@ -102,7 +102,7 @@ cargo run --release -p vasn-tracer-cli -- encode --help
 
 ### 4. VASN Studio Desktop Workbench (`vasn-desktop`)
 
-VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust and ships with built-in S1AP (APER), NR RRC (UPER), and LTE RRC (UPER) demo presets, bidirectional Trace ↔ Hex ↔ Binary Bit-Grid hover highlighting, Compiler Studio, Light/Dark themes (Light by default), and EN/中文 UI switching.
+VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust, ships with 6 built-in **3GPP Rel-17 (V17.5.0)** protocols (**S1AP**, **X2AP**, **NGAP**, **XnAP**, **LTE RRC**, **NR RRC**) automatically seeded into `~/.vasn/protocols/builtin/` (`%USERPROFILE%\.vasn\` on Windows), supports saving custom `.asn` protocols in Settings, multi-tab Trace/Compiler workbenches, graph-ranked top-level `ROOT` selection, `.hex`/`.bin` signaling file decoding (with Wireshark-verified samples in [`examples/`](examples/README.md)), Light/Dark themes (Light by default), and EN/中文 UI switching.
 
 **One-click local launch scripts** (automatically install frontend dependencies if needed, build `dist/`, and start the app):
 
@@ -156,7 +156,7 @@ npm run build   # TypeScript check + production bundle -> vasn-desktop/dist/
   ```bash
   cd src-tauri
   cargo run --release --bin vasn_web_bridge -- --port 1421 --dist ../dist
-  # Pass --allow-local-fs if you also want to load local .asn paths or export .rs files over HTTP
+  # Pass --allow-local-fs if you also want to load local .asn paths, add custom protocols, or export .rs files over HTTP
   ```
   Open `http://127.0.0.1:1421/` in your browser.
 
@@ -164,13 +164,12 @@ npm run build   # TypeScript check + production bundle -> vasn-desktop/dist/
 
 ---
 
-## Optional: Local 3GPP Schemas, ITU-T Specs & Benchmarks
+## Optional: ITU-T Specifications & Benchmarks
 
-To respect copyright, no ITU-T PDFs or 3GPP `.asn` files are committed to this repository. Helper scripts fetch them locally into the gitignored `.specs/` directory:
+Built-in 3GPP Rel-17 (V17.5.0) `.asn` modules for VASN Studio live in [`vasn-desktop/src-tauri/resources/protocols/`](vasn-desktop/src-tauri/resources/protocols/NOTICE.md). Official ITU-T specification PDFs and local test copies can be fetched into the gitignored `.specs/` directory via helper scripts:
 
 ```bash
-# Fetch real 3GPP S1AP, LTE RRC, and NR RRC ASN.1 schemas (21 files) into .specs/3gpp/
-# (VASN Studio automatically detects .specs/3gpp/ as optional local presets)
+# Fetch local 3GPP ASN.1 specs into .specs/3gpp/ for workspace conformance tests
 ./scripts/fetch_3gpp_asn.sh
 
 # Fetch official ITU-T X.680–X.683 and X.691–X.693 specifications into .specs/

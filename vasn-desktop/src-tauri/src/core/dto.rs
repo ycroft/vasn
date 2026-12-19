@@ -1,4 +1,4 @@
-//! Frozen v1 IPC & HTTP Bridge DTOs matching `docs/desktop-ipc-contract.md` 1:1.
+//! IPC & HTTP Bridge DTOs shared identically by Tauri v2 commands and `vasn_web_bridge`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +17,10 @@ pub struct ApiError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Populated on `COMPILE_ERROR` when one or more imported ASN.1 modules are missing
+    /// from the selected file set so the UI can guide the user to append them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_modules: Option<Vec<String>>,
 }
 
 impl ApiError {
@@ -26,6 +30,7 @@ impl ApiError {
             code: code.into(),
             message: message.into(),
             detail: None,
+            missing_modules: None,
         }
     }
 
@@ -39,6 +44,26 @@ impl ApiError {
             code: code.into(),
             message: message.into(),
             detail: Some(detail.into()),
+            missing_modules: None,
+        }
+    }
+
+    /// Creates an [`ApiError`] with diagnostic detail and missing ASN.1 module names.
+    pub fn with_missing_modules(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        detail: impl Into<String>,
+        missing_modules: Vec<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            detail: Some(detail.into()),
+            missing_modules: if missing_modules.is_empty() {
+                None
+            } else {
+                Some(missing_modules)
+            },
         }
     }
 
@@ -48,7 +73,8 @@ impl ApiError {
             "BAD_REQUEST" | "INVALID_HEX" | "INVALID_PATH" | "INVALID_STORAGE_POLICY"
             | "INVALID_JSON" => 400,
             "FORBIDDEN_ORIGIN" | "FORBIDDEN_HOST" | "PATH_TRAVERSAL" | "LOCAL_FS_DISABLED" => 403,
-            "NOT_FOUND" | "WORKSPACE_NOT_FOUND" | "PRESET_NOT_FOUND" | "TYPE_NOT_FOUND" => 404,
+            "NOT_FOUND" | "WORKSPACE_NOT_FOUND" | "PROTOCOL_NOT_FOUND" | "TYPE_NOT_FOUND" => 404,
+            "PROTOCOL_EXISTS" => 409,
             "PAYLOAD_TOO_LARGE" => 413,
             "COMPILE_ERROR" | "DECODE_ERROR" | "ENCODE_ERROR" | "FORMAT_ERROR"
             | "CODEGEN_ERROR" | "PROFILE_ERROR" => 422,
@@ -222,20 +248,65 @@ pub struct SourceFileDto {
     pub content: String,
 }
 
-/// Summary descriptor for a built-in or local 3GPP schema preset.
+/// Provenance of a protocol registered in `~/.vasn/protocols/`.
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ProtocolSourceKindDto {
+    Builtin,
+    Custom,
+}
+
+/// Summary descriptor for a built-in (3GPP Rel-17) or user-saved custom protocol.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct PresetSummary {
+pub struct ProtocolEntryDto {
     pub id: String,
     pub name: String,
+    pub spec: String,
     pub description: String,
+    pub source_kind: ProtocolSourceKindDto,
     pub default_rule: EncodingRuleDto,
     pub default_root: String,
-    pub sample_hex: String,
-    pub sample_name: String,
-    pub default_profile: String,
-    #[serde(rename = "isLocal3gpp")]
-    pub is_local_3gpp: bool,
+    pub file_count: usize,
+    pub files: Vec<String>,
+    pub dir_path: String,
+}
+
+/// Response listing all protocols stored in `~/.vasn/protocols/` plus user paths.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProtocolListResponse {
+    pub user_dir: String,
+    pub protocols_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub examples_dir: Option<String>,
+    pub protocols: Vec<ProtocolEntryDto>,
+}
+
+/// Persisted user-level settings in `~/.vasn/config.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UserConfigDto {
+    pub locale: String,
+    pub theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_asn_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_hex_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_export_dir: Option<String>,
+}
+
+impl Default for UserConfigDto {
+    fn default() -> Self {
+        Self {
+            locale: "zh".to_owned(),
+            theme: "light".to_owned(),
+            last_asn_dir: None,
+            last_hex_dir: None,
+            last_export_dir: None,
+        }
+    }
 }
 
 /// Breakdown of Information Object Set dispatch strategies in compiled IR.
@@ -277,16 +348,20 @@ pub struct SchemaStatsDto {
     pub simd_hint_counts: SimdHintCountsDto,
 }
 
-/// Response returned after loading a preset, compiling sources, or loading local paths.
+/// Response returned after loading a built-in/custom protocol, compiling sources, or loading local `.asn` files.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceLoadedResponse {
     pub workspace_id: String,
     pub name: String,
     pub sources: Vec<SourceFileDto>,
+    /// Local disk paths that created this workspace (if opened from local `.asn` files).
+    #[serde(default)]
+    pub source_paths: Vec<String>,
     pub default_rule: EncodingRuleDto,
     pub default_root: String,
-    pub sample_hex: String,
+    /// Graph-ranked top-level entry types (`in_degree == 0` + reachability descending).
+    pub recommended_roots: Vec<String>,
     pub default_profile: String,
     pub modules: Vec<String>,
     pub root_types: Vec<String>,
@@ -434,14 +509,57 @@ pub struct ExportRustResponse {
     pub bytes_written: usize,
 }
 
+/// Response for `read_hex_file` (supports `.hex`, `.txt`, `.bin`, `.per`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHexFileResponse {
+    pub path: String,
+    pub filename: String,
+    pub hex: String,
+    pub byte_len: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint_protocol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint_rule: Option<EncodingRuleDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint_description: Option<String>,
+}
+
 // =========================================================================
 // Request Shapes
 // =========================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct LoadPresetRequest {
-    pub preset_id: String,
+pub struct LoadProtocolRequest {
+    pub protocol_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AddCustomProtocolRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub default_rule: Option<EncodingRuleDto>,
+    #[serde(default)]
+    pub default_root: Option<String>,
+    pub paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteCustomProtocolRequest {
+    pub protocol_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadHexFileRequest {
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -515,24 +633,6 @@ pub struct GenerateRustRequest {
 pub struct ExportRustRequest {
     pub path: String,
     pub content: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct ExampleEntryDto {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-    pub description: String,
-    pub default_rule: EncodingRuleDto,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DefaultPathsResponse {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub examples_dir: Option<String>,
-    pub examples: Vec<ExampleEntryDto>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

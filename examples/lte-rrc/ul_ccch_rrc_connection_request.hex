@@ -1,0 +1,5 @@
+# Protocol: lte-rrc
+# Rule: UPER
+# Root: UL-CCCH-Message
+# Description: LTE RRC UL-CCCH RRCConnectionRequest (s-TMSI, mo-Signalling)
+41 2D EA DB EE F6

@@ -1,0 +1,7 @@
+# Protocol: s1ap
+# Rule: APER
+# Root: S1AP-PDU
+# Description: S1AP S1SetupResponse (MMEname, ServedGUMMEIs, RelativeMMECapacity)
+20 11 00 29 00 00 03 00 3D 40 0E 05 80 4D 4D 45
+2D 54 4F 4B 59 4F 2D 30 31 00 69 00 0B 00 00 00
+F1 10 00 00 00 01 00 01 00 57 40 01 64

@@ -3,6 +3,7 @@ import { useI18n } from "../i18n";
 
 interface RootComboboxProps {
   rootTypes: string[];
+  recommendedRoots?: string[];
   selectedRoot: string;
   disabled?: boolean;
   onChangeRoot: (rootType: string) => void;
@@ -10,6 +11,7 @@ interface RootComboboxProps {
 
 export function RootCombobox({
   rootTypes,
+  recommendedRoots = [],
   selectedRoot,
   disabled = false,
   onChangeRoot,
@@ -42,11 +44,35 @@ export function RootCombobox({
     }
   }, [open]);
 
+  const recommendedSet = useMemo(
+    () => new Set(recommendedRoots),
+    [recommendedRoots],
+  );
+
+  const validRecommended = useMemo(
+    () => recommendedRoots.filter((r) => rootTypes.includes(r)),
+    [recommendedRoots, rootTypes],
+  );
+
+  const remainingTypes = useMemo(
+    () => rootTypes.filter((r) => !recommendedSet.has(r)),
+    [rootTypes, recommendedSet],
+  );
+
   const filteredRoots = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return rootTypes;
-    return rootTypes.filter((rt) => rt.toLowerCase().includes(q));
-  }, [rootTypes, search]);
+    if (!q) return [];
+    const recMatches = validRecommended.filter((rt) =>
+      rt.toLowerCase().includes(q),
+    );
+    const otherMatches = remainingTypes.filter((rt) =>
+      rt.toLowerCase().includes(q),
+    );
+    return [...recMatches, ...otherMatches];
+  }, [validRecommended, remainingTypes, search]);
+
+  const hasSearch = search.trim().length > 0;
+  const isSelectedRecommended = recommendedSet.has(selectedRoot);
 
   return (
     <div className="combobox" ref={rootComboRef}>
@@ -58,6 +84,11 @@ export function RootCombobox({
         title={selectedRoot || t("bar.selectRootTitle")}
       >
         <span className="combobox-value">
+          {isSelectedRecommended && (
+            <span className="root-star-inline" aria-hidden="true">
+              ★{" "}
+            </span>
+          )}
           {selectedRoot || t("bar.noRootTypes")}
         </span>
         <span style={{ opacity: 0.6, fontSize: 9 }}>▾</span>
@@ -78,39 +109,109 @@ export function RootCombobox({
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
                   setOpen(false);
-                } else if (e.key === "Enter" && filteredRoots.length > 0) {
-                  onChangeRoot(filteredRoots[0]);
-                  setOpen(false);
+                } else if (e.key === "Enter") {
+                  const first = hasSearch
+                    ? filteredRoots[0]
+                    : (validRecommended[0] ?? remainingTypes[0]);
+                  if (first) {
+                    onChangeRoot(first);
+                    setOpen(false);
+                  }
                 }
               }}
             />
           </div>
           <div className="combobox-list">
-            {filteredRoots.length === 0 ? (
-              <div className="combobox-empty">{t("bar.noMatchingTypes")}</div>
+            {hasSearch ? (
+              filteredRoots.length === 0 ? (
+                <div className="combobox-empty">{t("bar.noMatchingTypes")}</div>
+              ) : (
+                <>
+                  {filteredRoots.slice(0, 200).map((rt) => (
+                    <button
+                      key={rt}
+                      type="button"
+                      className={`combobox-item ${rt === selectedRoot ? "selected" : ""}`}
+                      onClick={() => {
+                        onChangeRoot(rt);
+                        setOpen(false);
+                      }}
+                    >
+                      <span>
+                        {recommendedSet.has(rt) && (
+                          <span className="root-star-inline" aria-hidden="true">
+                            ★{" "}
+                          </span>
+                        )}
+                        {rt}
+                      </span>
+                      {rt === selectedRoot && <span>✓</span>}
+                    </button>
+                  ))}
+                  {filteredRoots.length > 200 && (
+                    <div className="combobox-empty">
+                      {t("bar.showingFirstRoots", {
+                        shown: 200,
+                        total: filteredRoots.length,
+                      })}
+                    </div>
+                  )}
+                </>
+              )
             ) : (
-              filteredRoots.slice(0, 200).map((rt) => (
-                <button
-                  key={rt}
-                  type="button"
-                  className={`combobox-item ${rt === selectedRoot ? "selected" : ""}`}
-                  onClick={() => {
-                    onChangeRoot(rt);
-                    setOpen(false);
-                  }}
-                >
-                  <span>{rt}</span>
-                  {rt === selectedRoot && <span>✓</span>}
-                </button>
-              ))
-            )}
-            {filteredRoots.length > 200 && (
-              <div className="combobox-empty">
-                {t("bar.showingFirstRoots", {
-                  shown: 200,
-                  total: filteredRoots.length,
-                })}
-              </div>
+              <>
+                {validRecommended.length > 0 && (
+                  <>
+                    <div className="combobox-group-label recommended">
+                      ★ {t("bar.recommendedRootsGroup")} ({validRecommended.length})
+                    </div>
+                    {validRecommended.map((rt) => (
+                      <button
+                        key={`rec-${rt}`}
+                        type="button"
+                        className={`combobox-item is-recommended ${rt === selectedRoot ? "selected" : ""}`}
+                        onClick={() => {
+                          onChangeRoot(rt);
+                          setOpen(false);
+                        }}
+                      >
+                        <span>{rt}</span>
+                        {rt === selectedRoot && <span>✓</span>}
+                      </button>
+                    ))}
+                  </>
+                )}
+
+                {remainingTypes.length > 0 && (
+                  <>
+                    <div className="combobox-group-label">
+                      {t("bar.allExportedTypesGroup")} ({remainingTypes.length})
+                    </div>
+                    {remainingTypes.slice(0, 200).map((rt) => (
+                      <button
+                        key={rt}
+                        type="button"
+                        className={`combobox-item ${rt === selectedRoot ? "selected" : ""}`}
+                        onClick={() => {
+                          onChangeRoot(rt);
+                          setOpen(false);
+                        }}
+                      >
+                        <span>{rt}</span>
+                        {rt === selectedRoot && <span>✓</span>}
+                      </button>
+                    ))}
+                    {remainingTypes.length > 200 && (
+                      <div className="combobox-empty">
+                        {t("bar.showingFirstRoots", {
+                          shown: 200,
+                          total: remainingTypes.length,
+                        })}
+                      </div>
+                    )}
+                  </>
+                )}
+              </>
             )}
           </div>
         </div>

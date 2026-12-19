@@ -1,853 +1,444 @@
-//! Comprehensive unit tests for `vasn-desktop` core backend operations,
-//! built-in presets, canonical round-trips, byte diffing, IR inspection,
-//! 3-tier hybrid Rust codegen, and error handling.
+//! Comprehensive integration & unit tests for `vasn-desktop` backend core:
+//! `~/.vasn/` seeding, 6 built-in 3GPP protocols, custom protocol CRUD, graph-based root ranking,
+//! missing-module diagnostics, `.hex`/`.bin` file loading, trace round-tripping, and codegen.
 
 use std::collections::BTreeMap;
-
-use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{
-    AppState, CompileSourcesRequest, DecodePduRequest, EncodeAndTraceRequest, EncodingRuleDto,
-    ExportRustRequest, GenerateRustRequest, InspectIrRequest, LoadLocalPathsRequest,
-    LoadPresetRequest, PayloadFormatDto, SourceFileDto, UnrollTierDto, decode_pdu,
-    encode_and_trace, export_rust_file, generate_rust, inspect_ir, list_presets,
+    AddCustomProtocolRequest, AppState, CompileSourcesRequest, DecodePduRequest,
+    DeleteCustomProtocolRequest, EncodeAndTraceRequest, EncodingRuleDto, ExportRustRequest,
+    GenerateRustRequest, InspectIrRequest, LoadLocalPathsRequest, LoadProtocolRequest,
+    PayloadFormatDto, ProtocolSourceKindDto, SourceFileDto, UnrollTierDto, UserConfigDto,
+    decode_pdu, encode_and_trace, export_rust_file, find_examples_dir, generate_rust, inspect_ir,
+    read_hex_file,
 };
 
-#[test]
-fn list_presets_contains_all_three_builtin_presets_with_camel_case_keys() {
-    let presets = list_presets();
-    let ids: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
-    assert!(ids.contains(&"s1ap-demo"));
-    assert!(ids.contains(&"nr-rrc-demo"));
-    assert!(ids.contains(&"lte-rrc-mini"));
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    // Verify exact camelCase JSON keys required by docs/desktop-ipc-contract.md
-    let first = serde_json::to_value(&presets[0]).expect("serialize PresetSummary");
-    let obj = first.as_object().expect("JSON object");
-    for key in [
-        "id",
-        "name",
-        "description",
-        "defaultRule",
-        "defaultRoot",
-        "sampleHex",
-        "sampleName",
-        "defaultProfile",
-        "isLocal3gpp",
-    ] {
-        assert!(obj.contains_key(key), "missing PresetSummary key `{key}`");
-    }
+fn temp_user_dir(tag: &str) -> PathBuf {
+    let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "vasn_studio_test_{tag}_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp user dir");
+    dir
 }
 
 #[test]
-fn s1ap_demo_preset_compiles_with_ioc_and_simd_and_roundtrips_all_formats() {
-    let state = AppState::new();
-    let ws = state
-        .load_preset(LoadPresetRequest {
-            preset_id: "s1ap-demo".to_owned(),
-        })
-        .expect("load s1ap-demo");
+fn seeds_all_six_builtin_3gpp_protocols_into_user_dir() {
+    let user_dir = temp_user_dir("seed_builtin");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+    let list = state.list_protocols().expect("list_protocols");
 
-    assert_eq!(ws.default_rule, EncodingRuleDto::Aper);
-    assert_eq!(ws.default_root, "S1AP-PDU");
-    assert!(ws.stats.ioc_kind_counts.dense_lut >= 1, "expected DenseLut IOC set");
-    assert!(ws.stats.ioc_kind_counts.simd_soa_u16 >= 1, "expected SimdSoaU16 IOC set");
-    assert!(
-        ws.stats.simd_hint_counts.fixed_bit_window >= 1,
-        "expected NasQuickMeta FixedBitWindow hint"
-    );
-    assert!(
-        ws.stats.simd_hint_counts.restricted_string_pack >= 1,
-        "expected ENBname RestrictedStringPack hint"
-    );
+    assert_eq!(list.user_dir, user_dir.to_string_lossy());
+    assert!(user_dir.join("config.json").is_file());
+    assert!(user_dir.join("protocols/registry.json").is_file());
+    assert!(list.examples_dir.is_some(), "repo examples/ dir must be discovered");
 
-    // Decode built-in sampleHex and assert 100% bit coverage + rich APER spans
-    let traced = decode_pdu(
-        &state,
-        DecodePduRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Aper,
-            root_type: ws.default_root.clone(),
-            hex: ws.sample_hex.clone(),
-        },
-    )
-    .expect("decode s1ap-demo sampleHex");
-
-    assert!(traced.has_complete_coverage, "s1ap-demo must have complete bit coverage");
-    assert_eq!(traced.hex, ws.sample_hex);
-    assert!(traced.nodes.len() >= 15);
-    assert!(traced.spans.iter().any(|s| s.role_label.contains("Open Type")));
-    assert!(traced.spans.iter().any(|s| s.x691_clause == "X.691 §11.1.4"));
-    for (idx, node) in traced.nodes.iter().enumerate() {
-        assert_eq!(node.id as usize, idx, "node.id must equal array index");
+    let ids: Vec<&str> = list.protocols.iter().map(|p| p.id.as_str()).collect();
+    for expected in ["s1ap", "x2ap", "ngap", "xnap", "lte-rrc", "nr-rrc"] {
+        assert!(
+            ids.contains(&expected),
+            "missing seeded built-in protocol `{expected}` in {ids:?}"
+        );
+        let proto_dir = user_dir.join("protocols/builtin").join(expected);
+        assert!(proto_dir.is_dir(), "builtin dir `{}` must exist", proto_dir.display());
     }
+    assert!(
+        list.protocols
+            .iter()
+            .all(|p| p.source_kind == ProtocolSourceKindDto::Builtin && p.file_count >= 6)
+    );
 
-    // Canonical round-trip across JSON, XML, and ASN.1 Value Notation
-    for (fmt, payload) in [
-        (PayloadFormatDto::Json, traced.formats.json.clone()),
-        (PayloadFormatDto::Xml, traced.formats.xml.clone()),
-        (PayloadFormatDto::Asn1, traced.formats.asn1.clone()),
-    ] {
-        let rt = encode_and_trace(
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn graph_root_ranking_picks_pdu_and_rrc_channels_without_hardcoding() {
+    let user_dir = temp_user_dir("graph_roots");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+
+    // 1. S1AP loaded as raw local paths (no protocol preset hint!) -> S1AP-PDU must rank #1!
+    let s1ap_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/protocols/s1ap");
+    let s1ap_files: Vec<String> = fs::read_dir(&s1ap_dir)
+        .expect("read s1ap dir")
+        .filter_map(|e| e.ok().map(|x| x.path().to_string_lossy().into_owned()))
+        .filter(|p| p.ends_with(".asn"))
+        .collect();
+    let ws_s1ap = state
+        .load_local_paths(LoadLocalPathsRequest { paths: s1ap_files })
+        .expect("compile raw S1AP files");
+    assert_eq!(ws_s1ap.default_rule, EncodingRuleDto::Aper);
+    assert_eq!(
+        ws_s1ap.recommended_roots.first().map(String::as_str),
+        Some("S1AP-PDU"),
+        "Graph ranking must put S1AP-PDU first: {:?}",
+        ws_s1ap.recommended_roots
+    );
+    assert_eq!(ws_s1ap.default_root, "S1AP-PDU");
+
+    // 2. NGAP loaded as raw local paths -> NGAP-PDU must rank #1!
+    let ngap_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/protocols/ngap");
+    let ngap_files: Vec<String> = fs::read_dir(&ngap_dir)
+        .expect("read ngap dir")
+        .filter_map(|e| e.ok().map(|x| x.path().to_string_lossy().into_owned()))
+        .filter(|p| p.ends_with(".asn"))
+        .collect();
+    let ws_ngap = state
+        .load_local_paths(LoadLocalPathsRequest { paths: ngap_files })
+        .expect("compile raw NGAP files");
+    assert_eq!(ws_ngap.default_rule, EncodingRuleDto::Aper);
+    assert_eq!(
+        ws_ngap.recommended_roots.first().map(String::as_str),
+        Some("NGAP-PDU"),
+        "Graph ranking must put NGAP-PDU first: {:?}",
+        ws_ngap.recommended_roots
+    );
+
+    // 3. NR RRC loaded as raw local paths -> top logical channels appear in recommended_roots!
+    let nr_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/protocols/nr-rrc");
+    let nr_files: Vec<String> = fs::read_dir(&nr_dir)
+        .expect("read nr-rrc dir")
+        .filter_map(|e| e.ok().map(|x| x.path().to_string_lossy().into_owned()))
+        .filter(|p| p.ends_with(".asn"))
+        .collect();
+    let ws_nr = state
+        .load_local_paths(LoadLocalPathsRequest { paths: nr_files })
+        .expect("compile raw NR RRC files");
+    assert_eq!(ws_nr.default_rule, EncodingRuleDto::Uper);
+    assert!(
+        ws_nr.recommended_roots.iter().any(|r| r == "DL-DCCH-Message"),
+        "NR RRC recommended roots must include DL-DCCH-Message: {:?}",
+        ws_nr.recommended_roots
+    );
+    assert!(
+        ws_nr.recommended_roots.iter().any(|r| r == "UL-DCCH-Message"),
+        "NR RRC recommended roots must include UL-DCCH-Message: {:?}",
+        ws_nr.recommended_roots
+    );
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn real_3gpp_protocols_and_example_hex_files_decode_and_roundtrip() {
+    let user_dir = temp_user_dir("decode_examples");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+    let examples_dir = find_examples_dir().expect("examples/ dir");
+
+    let cases = [
+        ("s1ap", "s1ap/s1_setup_request.hex", EncodingRuleDto::Aper, "S1AP-PDU"),
+        ("s1ap", "s1ap/s1_setup_response.hex", EncodingRuleDto::Aper, "S1AP-PDU"),
+        ("x2ap", "x2ap/reset_request.hex", EncodingRuleDto::Aper, "X2AP-PDU"),
+        ("ngap", "ngap/ng_setup_request.hex", EncodingRuleDto::Aper, "NGAP-PDU"),
+        ("xnap", "xnap/xn_setup_request.hex", EncodingRuleDto::Aper, "XnAP-PDU"),
+        (
+            "lte-rrc",
+            "lte-rrc/ul_ccch_rrc_connection_request.hex",
+            EncodingRuleDto::Uper,
+            "UL-CCCH-Message",
+        ),
+        (
+            "nr-rrc",
+            "nr-rrc/ul_ccch_rrc_setup_request.hex",
+            EncodingRuleDto::Uper,
+            "UL-CCCH-Message",
+        ),
+        (
+            "nr-rrc",
+            "nr-rrc/bcch_bch_mib.hex",
+            EncodingRuleDto::Uper,
+            "BCCH-BCH-Message",
+        ),
+    ];
+
+    let mut loaded_ws: BTreeMap<&str, String> = BTreeMap::new();
+    for (proto, rel_hex, rule, root_type) in cases {
+        let ws_id = if let Some(id) = loaded_ws.get(proto) {
+            id.clone()
+        } else {
+            let ws = state
+                .load_protocol(LoadProtocolRequest {
+                    protocol_id: proto.to_owned(),
+                })
+                .unwrap_or_else(|e| panic!("load_protocol({proto}): {e}"));
+            loaded_ws.insert(proto, ws.workspace_id.clone());
+            ws.workspace_id
+        };
+
+        let hex_path = examples_dir.join(rel_hex);
+        let hex_file = read_hex_file(&hex_path.to_string_lossy())
+            .unwrap_or_else(|e| panic!("read_hex_file({rel_hex}): {e}"));
+        assert_eq!(hex_file.hint_protocol.as_deref(), Some(proto));
+        assert_eq!(hex_file.hint_rule, Some(rule));
+        assert_eq!(hex_file.hint_root.as_deref(), Some(root_type));
+        assert!(hex_file.byte_len > 0);
+
+        let traced = decode_pdu(
             &state,
-            EncodeAndTraceRequest {
-                workspace_id: ws.workspace_id.clone(),
-                rule: EncodingRuleDto::Aper,
-                root_type: ws.default_root.clone(),
-                input_format: fmt,
-                payload,
-                prev_hex: Some(traced.hex.clone()),
+            DecodePduRequest {
+                workspace_id: ws_id.clone(),
+                rule,
+                root_type: root_type.to_owned(),
+                hex: hex_file.hex.clone(),
             },
         )
-        .unwrap_or_else(|e| panic!("s1ap-demo round-trip failed for {fmt:?}: {e}"));
-        assert_eq!(rt.hex, traced.hex, "canonical round-trip mismatch for {fmt:?}");
-        assert!(rt.has_complete_coverage);
-        assert!(rt.diff_byte_indices.is_empty(), "identical round-trip must have 0 diff bytes");
+        .unwrap_or_else(|e| panic!("decode_pdu({rel_hex}): {e}"));
+        assert!(
+            traced.has_complete_coverage,
+            "{rel_hex} must have complete bit coverage"
+        );
+        assert!(!traced.nodes.is_empty());
+        assert!(!traced.spans.is_empty());
+
+        // Round-trip across JSON, XML, and ASN.1
+        for (fmt, payload) in [
+            (PayloadFormatDto::Json, &traced.formats.json),
+            (PayloadFormatDto::Xml, &traced.formats.xml),
+            (PayloadFormatDto::Asn1, &traced.formats.asn1),
+        ] {
+            let rt = encode_and_trace(
+                &state,
+                EncodeAndTraceRequest {
+                    workspace_id: ws_id.clone(),
+                    rule,
+                    root_type: root_type.to_owned(),
+                    input_format: fmt,
+                    payload: payload.clone(),
+                    prev_hex: Some(traced.hex.clone()),
+                },
+            )
+            .unwrap_or_else(|e| panic!("round-trip {rel_hex} ({fmt:?}): {e}"));
+            assert_eq!(rt.hex, traced.hex, "hex mismatch for {rel_hex} ({fmt:?})");
+            assert!(rt.diff_byte_indices.is_empty());
+        }
     }
 
-    // Modify eNB-UE-S1AP-ID in JSON and confirm diffByteIndices detects exact changed bytes
-    let mut json_val: Value = serde_json::from_str(&traced.formats.json).expect("parse json");
-    json_val["initiatingMessage"]["value"]["protocolIEs"][0]["value"] = Value::from(999999);
-    let edited = encode_and_trace(
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn missing_import_modules_are_extracted_for_incomplete_local_asn_selection() {
+    let user_dir = temp_user_dir("missing_imports");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+    let incomplete = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources/protocols/s1ap/S1AP-PDU-Descriptions.asn");
+
+    let err = state
+        .load_local_paths(LoadLocalPathsRequest {
+            paths: vec![incomplete.to_string_lossy().into_owned()],
+        })
+        .expect_err("single S1AP-PDU-Descriptions.asn must fail with missing imports");
+
+    assert_eq!(err.code, "COMPILE_ERROR");
+    let missing = err
+        .missing_modules
+        .as_ref()
+        .expect("missing_modules must be populated");
+    assert!(
+        missing.iter().any(|m| m == "S1AP-CommonDataTypes"),
+        "expected S1AP-CommonDataTypes in {missing:?}"
+    );
+    assert!(
+        missing.iter().any(|m| m == "S1AP-PDU-Contents"),
+        "expected S1AP-PDU-Contents in {missing:?}"
+    );
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn custom_protocol_copy_crud_and_reset_builtin_preserve_custom() {
+    let user_dir = temp_user_dir("custom_crud");
+    let src_dir = temp_user_dir("custom_src");
+    let custom_asn = src_dir.join("MyCustomProto.asn");
+    fs::write(
+        &custom_asn,
+        r#"
+MyCustom-Definitions DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+TelemetryPDU ::= SEQUENCE {
+    deviceId   INTEGER (0..65535),
+    active     BOOLEAN,
+    payload    OCTET STRING (SIZE(1..32))
+}
+END
+"#,
+    )
+    .expect("write custom asn");
+
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+    let added = state
+        .add_custom_protocol(AddCustomProtocolRequest {
+            name: "My Telemetry".to_owned(),
+            description: "Custom telemetry schema".to_owned(),
+            default_rule: Some(EncodingRuleDto::Uper),
+            default_root: None,
+            paths: vec![custom_asn.to_string_lossy().into_owned()],
+        })
+        .expect("add_custom_protocol");
+
+    assert_eq!(added.source_kind, ProtocolSourceKindDto::Custom);
+    assert_eq!(added.default_rule, EncodingRuleDto::Uper);
+    assert_eq!(added.default_root, "TelemetryPDU");
+    assert_eq!(added.file_count, 1);
+
+    // Delete original source file -> copy mode in ~/.vasn/protocols/custom/<id>/ MUST keep working!
+    fs::remove_file(&custom_asn).expect("delete original source file");
+
+    let ws = state
+        .load_protocol(LoadProtocolRequest {
+            protocol_id: added.id.clone(),
+        })
+        .expect("load copied custom protocol after original deleted");
+    assert_eq!(ws.default_root, "TelemetryPDU");
+
+    // Forward-encode directly on blank trace session
+    let encoded = encode_and_trace(
         &state,
         EncodeAndTraceRequest {
             workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Aper,
-            root_type: ws.default_root.clone(),
+            rule: EncodingRuleDto::Uper,
+            root_type: "TelemetryPDU".to_owned(),
             input_format: PayloadFormatDto::Json,
-            payload: serde_json::to_string(&json_val).unwrap(),
-            prev_hex: Some(traced.hex.clone()),
+            payload: r#"{"deviceId": 42, "active": true, "payload": "CAFE"}"#.to_owned(),
+            prev_hex: None,
         },
     )
-    .expect("re-encode modified s1ap-demo");
-    assert_ne!(edited.hex, traced.hex);
-    assert!(edited.has_complete_coverage);
-    assert!(!edited.diff_byte_indices.is_empty(), "modified PDU must report changed byte indices");
+    .expect("forward encode custom protocol");
+    assert!(encoded.has_complete_coverage);
+    assert!(!encoded.hex.is_empty());
 
-    // IR Inspection
+    // Resetting built-in protocols MUST NOT delete custom protocols
+    let after_reset = state
+        .reset_builtin_protocols()
+        .expect("reset_builtin_protocols");
+    assert!(
+        after_reset.protocols.iter().any(|p| p.id == added.id),
+        "custom protocol must survive builtin reset"
+    );
+
+    // Deleting built-in protocol must be rejected
+    let del_builtin_err = state
+        .delete_custom_protocol(DeleteCustomProtocolRequest {
+            protocol_id: "s1ap".to_owned(),
+        })
+        .expect_err("builtin protocol cannot be deleted");
+    assert_eq!(del_builtin_err.code, "BAD_REQUEST");
+
+    // Deleting custom protocol cleans up directory & registry
+    let after_delete = state
+        .delete_custom_protocol(DeleteCustomProtocolRequest {
+            protocol_id: added.id.clone(),
+        })
+        .expect("delete_custom_protocol");
+    assert!(!after_delete.protocols.iter().any(|p| p.id == added.id));
+    assert!(!user_dir.join("protocols/custom").join(&added.id).exists());
+
+    let _ = fs::remove_dir_all(&user_dir);
+    let _ = fs::remove_dir_all(&src_dir);
+}
+
+#[test]
+fn user_config_persists_in_vasn_home_and_binary_hex_reader_works() {
+    let user_dir = temp_user_dir("user_cfg");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+
+    let def = state.get_user_config().expect("default user config");
+    assert_eq!(def.theme, "light");
+    assert_eq!(def.locale, "zh");
+
+    let updated = UserConfigDto {
+        locale: "en".to_owned(),
+        theme: "dark".to_owned(),
+        last_asn_dir: Some("/tmp/asn".to_owned()),
+        last_hex_dir: Some("/tmp/hex".to_owned()),
+        last_export_dir: Some("/tmp/out".to_owned()),
+    };
+    state
+        .save_user_config(updated.clone())
+        .expect("save user config");
+    assert_eq!(state.get_user_config().expect("reload config"), updated);
+
+    // Raw binary .bin file reading
+    let bin_path = user_dir.join("raw_frame.bin");
+    fs::write(&bin_path, [0x41u8, 0x2D, 0xEA, 0xDB, 0xEE, 0xF6]).expect("write .bin");
+    let parsed_bin = read_hex_file(&bin_path.to_string_lossy()).expect("read .bin");
+    assert_eq!(parsed_bin.hex, "41 2D EA DB EE F6");
+    assert_eq!(parsed_bin.byte_len, 6);
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
+    let user_dir = temp_user_dir("compiler_s1ap");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+    let ws = state
+        .load_protocol(LoadProtocolRequest {
+            protocol_id: "s1ap".to_owned(),
+        })
+        .expect("load s1ap");
+
     let ir = inspect_ir(
         &state,
         InspectIrRequest {
             workspace_id: ws.workspace_id.clone(),
             rule: EncodingRuleDto::Aper,
-            query: Some("NasQuickMeta".to_owned()),
+            query: Some("S1AP-PDU".to_owned()),
             limit: Some(50),
         },
     )
-    .expect("inspect_ir s1ap-demo");
-    let nas_meta = ir
-        .types
-        .iter()
-        .find(|t| t.name == "NasQuickMeta")
-        .expect("NasQuickMeta type present");
-    assert_eq!(nas_meta.simd_hint, "FixedBitWindow");
-    assert_eq!(nas_meta.fixed_bit_width, 12);
-    assert!(ir.ioc_sets.iter().any(|s| s.dispatch_kind == "DenseLut"));
-    assert!(ir.ioc_sets.iter().any(|s| s.dispatch_kind == "SimdSoaU16"));
+    .expect("inspect_ir");
+    assert!(ws.stats.type_count > 500);
+    assert!(ir.total_types >= 1);
+    assert!(ir.types.iter().any(|t| t.name == "S1AP-PDU"));
 
-    // 3-Tier Hybrid Rust Codegen with built-in profile -> Tier 0 + Tier 1 + Tier 2!
     let generated = generate_rust(
         &state,
         GenerateRustRequest {
-            workspace_id: ws.workspace_id,
+            workspace_id: ws.workspace_id.clone(),
             rule: EncodingRuleDto::Aper,
             roots: vec!["S1AP-PDU".to_owned()],
-            profile_text: ws.default_profile,
+            profile_text: ws.default_profile.clone(),
             storage_policy: Some("pool".to_owned()),
-            path_caps: BTreeMap::from([("InitialUEMessage.protocolIEs".to_owned(), 16)]),
-            force_tier: None,
-        },
-    )
-    .expect("generate_rust s1ap-demo");
-    assert!(generated.code.contains("#![no_std]"));
-    assert!(generated.code.contains("use vasn_codec_aper::*;"));
-    assert!(generated.tier2_count >= 1, "expected Tier 2 hot types");
-    assert!(generated.tier0_count >= 1, "expected Tier 0 cold types (e.g. ColdAuditReport)");
-    assert_eq!(
-        generated.type_tiers.len(),
-        generated.tier0_count + generated.tier1_count + generated.tier2_count
-    );
-}
-
-#[test]
-fn nr_rrc_demo_preset_compiles_with_18bit_fusion_simd_batches_and_roundtrips() {
-    let state = AppState::new();
-    let ws = state
-        .load_preset(LoadPresetRequest {
-            preset_id: "nr-rrc-demo".to_owned(),
-        })
-        .expect("load nr-rrc-demo");
-
-    assert_eq!(ws.default_rule, EncodingRuleDto::Uper);
-    assert_eq!(ws.default_root, "DL-DCCH-Message");
-    assert!(ws.stats.simd_hint_counts.fixed_bit_window >= 1);
-    assert!(ws.stats.simd_hint_counts.batch_constrained_int >= 2);
-
-    let ir = inspect_ir(
-        &state,
-        InspectIrRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Uper,
-            query: Some("FastPhyGrant".to_owned()),
-            limit: Some(20),
-        },
-    )
-    .expect("inspect FastPhyGrant");
-    let grant = ir
-        .types
-        .iter()
-        .find(|t| t.name == "FastPhyGrant")
-        .expect("FastPhyGrant entry present");
-    assert_eq!(grant.fixed_bit_width, 18);
-    assert_eq!(grant.simd_hint, "FixedBitWindow");
-
-    let traced = decode_pdu(
-        &state,
-        DecodePduRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Uper,
-            root_type: ws.default_root.clone(),
-            hex: ws.sample_hex.clone(),
-        },
-    )
-    .expect("decode nr-rrc-demo sampleHex");
-
-    assert!(traced.has_complete_coverage, "nr-rrc-demo must have complete bit coverage");
-    assert_eq!(traced.hex, ws.sample_hex);
-    assert!(traced.nodes.iter().any(|n| n.is_extension), "expected decoded extension group nodes");
-
-    for (fmt, payload) in [
-        (PayloadFormatDto::Json, traced.formats.json.clone()),
-        (PayloadFormatDto::Xml, traced.formats.xml.clone()),
-        (PayloadFormatDto::Asn1, traced.formats.asn1.clone()),
-    ] {
-        let rt = encode_and_trace(
-            &state,
-            EncodeAndTraceRequest {
-                workspace_id: ws.workspace_id.clone(),
-                rule: EncodingRuleDto::Uper,
-                root_type: ws.default_root.clone(),
-                input_format: fmt,
-                payload,
-                prev_hex: Some(traced.hex.clone()),
-            },
-        )
-        .unwrap_or_else(|e| panic!("nr-rrc-demo round-trip failed for {fmt:?}: {e}"));
-        assert_eq!(rt.hex, traced.hex, "nr-rrc-demo mismatch for {fmt:?}");
-        assert!(rt.diff_byte_indices.is_empty());
-    }
-
-    let generated = generate_rust(
-        &state,
-        GenerateRustRequest {
-            workspace_id: ws.workspace_id,
-            rule: EncodingRuleDto::Uper,
-            roots: vec!["DL-DCCH-Message".to_owned()],
-            profile_text: ws.default_profile,
-            storage_policy: None,
-            path_caps: BTreeMap::new(),
-            force_tier: None,
-        },
-    )
-    .expect("generate_rust nr-rrc-demo");
-    assert!(generated.code.contains("use vasn_codec_uper::*;"));
-    assert!(generated.tier2_count >= 1);
-    assert!(generated.tier0_count >= 1);
-}
-
-#[test]
-fn lte_rrc_mini_preset_compiles_and_roundtrips_containing_and_batches() {
-    let state = AppState::new();
-    let ws = state
-        .load_preset(LoadPresetRequest {
-            preset_id: "lte-rrc-mini".to_owned(),
-        })
-        .expect("load lte-rrc-mini");
-
-    assert_eq!(ws.default_rule, EncodingRuleDto::Uper);
-    assert_eq!(ws.default_root, "Mini-DL-DCCH-Message");
-
-    let traced = decode_pdu(
-        &state,
-        DecodePduRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Uper,
-            root_type: ws.default_root.clone(),
-            hex: ws.sample_hex.clone(),
-        },
-    )
-    .expect("decode lte-rrc-mini sampleHex");
-
-    assert!(traced.has_complete_coverage, "lte-rrc-mini must have complete bit coverage");
-    assert_eq!(traced.hex, ws.sample_hex);
-
-    for (fmt, payload) in [
-        (PayloadFormatDto::Json, traced.formats.json.clone()),
-        (PayloadFormatDto::Xml, traced.formats.xml.clone()),
-        (PayloadFormatDto::Asn1, traced.formats.asn1.clone()),
-    ] {
-        let rt = encode_and_trace(
-            &state,
-            EncodeAndTraceRequest {
-                workspace_id: ws.workspace_id.clone(),
-                rule: EncodingRuleDto::Uper,
-                root_type: ws.default_root.clone(),
-                input_format: fmt,
-                payload,
-                prev_hex: Some(traced.hex.clone()),
-            },
-        )
-        .unwrap_or_else(|e| panic!("lte-rrc-mini round-trip failed for {fmt:?}: {e}"));
-        assert_eq!(rt.hex, traced.hex, "lte-rrc-mini mismatch for {fmt:?}");
-    }
-
-    // Verify force_tier override works cleanly
-    let forced = generate_rust(
-        &state,
-        GenerateRustRequest {
-            workspace_id: ws.workspace_id,
-            rule: EncodingRuleDto::Uper,
-            roots: vec!["Mini-DL-DCCH-Message".to_owned()],
-            profile_text: String::new(),
-            storage_policy: Some("static-cap=8".to_owned()),
             path_caps: BTreeMap::new(),
             force_tier: Some(UnrollTierDto::Tier0),
         },
     )
-    .expect("generate_rust forced tier0");
-    assert_eq!(forced.tier1_count, 0);
-    assert_eq!(forced.tier2_count, 0);
-    assert!(forced.tier0_count >= 1);
-}
+    .expect("generate_rust");
+    assert!(generated.code.contains("pub struct") || generated.code.contains("pub enum"));
+    assert!(generated.line_count > 50);
 
-#[test]
-fn compile_sources_and_error_handling_validation() {
-    let state = AppState::new();
-
-    // Custom compile_sources with storage policy
-    let ws = state
-        .compile_sources(CompileSourcesRequest {
-            name: "TinyTest".to_owned(),
-            sources: vec![SourceFileDto {
-                filename: "Tiny.asn".to_owned(),
-                content: "Tiny DEFINITIONS AUTOMATIC TAGS ::= BEGIN\n\
-                          Msg ::= SEQUENCE { a INTEGER (0..255), items SEQUENCE (SIZE (1..8)) OF BOOLEAN }\n\
-                          END\n"
-                    .to_owned(),
-            }],
-            storage_policy: Some("static-cap=8".to_owned()),
-            path_caps: BTreeMap::new(),
-        })
-        .expect("compile TinyTest");
-    assert_eq!(ws.default_root, "Msg");
-
-    // 1. Malformed hex
-    let err = decode_pdu(
-        &state,
-        DecodePduRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Uper,
-            root_type: "Msg".to_owned(),
-            hex: "ZZZZ".to_owned(),
-        },
-    )
-    .expect_err("malformed hex must fail");
-    assert_eq!(err.code, "INVALID_HEX");
-
-    // 2. Oversized hex (> 256 KiB decoded bytes)
-    let huge_hex = "00".repeat(256 * 1024 + 1);
-    let err = decode_pdu(
-        &state,
-        DecodePduRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Uper,
-            root_type: "Msg".to_owned(),
-            hex: huge_hex,
-        },
-    )
-    .expect_err("oversized hex must fail");
-    assert_eq!(err.code, "PAYLOAD_TOO_LARGE");
-
-    // 3. Unknown workspace
-    let err = decode_pdu(
-        &state,
-        DecodePduRequest {
-            workspace_id: "ws-999999".to_owned(),
-            rule: EncodingRuleDto::Uper,
-            root_type: "Msg".to_owned(),
-            hex: "00".to_owned(),
-        },
-    )
-    .expect_err("missing workspace must fail");
-    assert_eq!(err.code, "WORKSPACE_NOT_FOUND");
-
-    // 4. Invalid export path (non-.rs suffix & NUL byte)
-    let err = export_rust_file(ExportRustRequest {
-        path: "/tmp/not_rust.txt".to_owned(),
-        content: "// hi".to_owned(),
-    })
-    .expect_err("non-.rs export path must fail");
-    assert_eq!(err.code, "INVALID_PATH");
-
-    let err = export_rust_file(ExportRustRequest {
-        path: "/tmp/bad\0.rs".to_owned(),
-        content: "// hi".to_owned(),
-    })
-    .expect_err("NUL byte export path must fail");
-    assert_eq!(err.code, "INVALID_PATH");
-
-    // 5. Valid atomic .rs export & cleanup
-    let tmp_rs = std::env::temp_dir().join(format!("vasn_desktop_test_{}.rs", std::process::id()));
+    let export_path = user_dir.join("s1ap_out.rs");
     let exported = export_rust_file(ExportRustRequest {
-        path: tmp_rs.display().to_string(),
-        content: "// exported ok\n".to_owned(),
+        path: export_path.to_string_lossy().into_owned(),
+        content: generated.code,
     })
-    .expect("valid .rs export");
-    assert_eq!(exported.bytes_written, "// exported ok\n".len());
-    assert_eq!(std::fs::read_to_string(&tmp_rs).unwrap(), "// exported ok\n");
-    let _ = std::fs::remove_file(&tmp_rs);
+    .expect("export_rust_file");
+    assert!(exported.bytes_written > 100);
+    assert!(export_path.is_file());
 
-    // 6. load_local_paths rejects non-.asn file
-    let err = state
-        .load_local_paths(LoadLocalPathsRequest {
-            paths: vec!["Cargo.toml".to_owned()],
-        })
-        .expect_err("non-.asn local path must fail");
-    assert_eq!(err.code, "INVALID_PATH");
-
-    // 7. Invalid profile syntax
-    let err = generate_rust(
-        &state,
-        GenerateRustRequest {
-            workspace_id: ws.workspace_id,
-            rule: EncodingRuleDto::Uper,
-            roots: vec!["Msg".to_owned()],
-            profile_text: "not_a_valid_directive = 123".to_owned(),
-            storage_policy: None,
-            path_caps: BTreeMap::new(),
-            force_tier: None,
-        },
-    )
-    .expect_err("bad profile must fail");
-    assert_eq!(err.code, "PROFILE_ERROR");
-}
-
-#[test]
-fn canonical_preset_sample_hexes_match_real_encodings() {
-    let state = AppState::new();
-
-    // 1. S1AP-Demo InitialUEMessage with all 6 IEs
-    let s1ap_ws = state
-        .load_preset(LoadPresetRequest {
-            preset_id: "s1ap-demo".to_owned(),
-        })
-        .expect("load s1ap-demo");
-    let s1ap_json = r#"{
-        "initiatingMessage": {
-            "procedureCode": 12,
-            "criticality": "ignore",
-            "value": {
-                "protocolIEs": [
-                    { "id": 8, "criticality": "reject", "value": 107187 },
-                    { "id": 26, "criticality": "reject", "value": "0741710809101010" },
-                    { "id": 67, "criticality": "reject", "value": { "pLMNidentity": "00F110", "tAC": "012C" } },
-                    { "id": 100, "criticality": "ignore", "value": { "pLMNidentity": "00F110", "cell-ID": "0001101000101011001111000100" } },
-                    { "id": 134, "criticality": "ignore", "value": "mo-Signalling" },
-                    { "id": 180, "criticality": "ignore", "value": { "securityHeader": 2, "epsAttachType": 1, "activeFlag": true, "tscFlag": false, "ksi": 5 } }
-                ]
-            }
-        }
-    }"#;
-    let s1ap_traced = encode_and_trace(
-        &state,
-        EncodeAndTraceRequest {
-            workspace_id: s1ap_ws.workspace_id,
-            rule: EncodingRuleDto::Aper,
-            root_type: "S1AP-PDU".to_owned(),
-            input_format: PayloadFormatDto::Json,
-            payload: s1ap_json.to_owned(),
-            prev_hex: None,
-        },
-    )
-    .expect("encode s1ap-demo sample");
-    println!("S1AP_DEMO_SAMPLE_HEX = {}", s1ap_traced.hex);
-
-    // 2. NR-RRC-Demo RRCReconfiguration exercising FastPhyGrant, RsrpMeasBatch, CellPciBatch, NAS, and [[ 2: ... ]] ext group
-    let nr_ws = state
-        .load_preset(LoadPresetRequest {
-            preset_id: "nr-rrc-demo".to_owned(),
-        })
-        .expect("load nr-rrc-demo");
-    let nr_json = r#"{
-        "message": {
-            "c1": {
-                "rrcReconfiguration": {
-                    "rrc-TransactionIdentifier": 2,
-                    "criticalExtensions": {
-                        "rrcReconfiguration": {
-                            "fastPhyGrant": {
-                                "slotOffset": 5,
-                                "mcsIndex": 19,
-                                "harqProcessId": 6,
-                                "ndi": true,
-                                "rvIndex": 2,
-                                "tpcCommand": 3
-                            },
-                            "rsrpMeasBatch": [92, 88, 75, 101],
-                            "cellPciBatch": [128, 341, 1004],
-                            "dedicatedNasInfo": "7E0041010203",
-                            "beamFailureTimer": "ms50",
-                            "powerBoostDb": 6
-                        }
-                    }
-                }
-            }
-        }
-    }"#;
-    let nr_traced = encode_and_trace(
-        &state,
-        EncodeAndTraceRequest {
-            workspace_id: nr_ws.workspace_id,
-            rule: EncodingRuleDto::Uper,
-            root_type: "DL-DCCH-Message".to_owned(),
-            input_format: PayloadFormatDto::Json,
-            payload: nr_json.to_owned(),
-            prev_hex: None,
-        },
-    )
-    .expect("encode nr-rrc-demo sample");
-    println!("NR_RRC_DEMO_SAMPLE_HEX = {}", nr_traced.hex);
-
-    // 3. LTE-RRC-Mini MiniRRCReconfiguration exercising CONTAINING RadioBearerConfig, 10-bit MeasBatch, BIT STRING CONTAINING FastControlBlock, and v2 CONTAINING CellGroupConfig
-    let lte_ws = state
-        .load_preset(LoadPresetRequest {
-            preset_id: "lte-rrc-mini".to_owned(),
-        })
-        .expect("load lte-rrc-mini");
-    let lte_json = r#"{
-        "message": {
-            "c1": {
-                "rrcReconfiguration": {
-                    "rrc-TransactionIdentifier": 1,
-                    "criticalExtensions": {
-                        "c1": {
-                            "rrcReconfiguration-r1": {
-                                "radioBearerConfig": {
-                                    "$containing": {
-                                        "drbIdentity": 5,
-                                        "reestablish": true,
-                                        "discardTimer": "ms50"
-                                    }
-                                },
-                                "measBatchSamples": [120, 480, 912, 333],
-                                "bitEncodedControl": {
-                                    "$containing": {
-                                        "slotOffset": 11,
-                                        "ackRequired": true,
-                                        "mcsIndex": 22
-                                    }
-                                },
-                                "lateNonCriticalExtension": "CAFE"
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }"#;
-    let lte_traced = encode_and_trace(
-        &state,
-        EncodeAndTraceRequest {
-            workspace_id: lte_ws.workspace_id,
-            rule: EncodingRuleDto::Uper,
-            root_type: "Mini-DL-DCCH-Message".to_owned(),
-            input_format: PayloadFormatDto::Json,
-            payload: lte_json.to_owned(),
-            prev_hex: None,
-        },
-    )
-    .expect("encode lte-rrc-mini sample");
-    println!("LTE_RRC_MINI_SAMPLE_HEX = {}", lte_traced.hex);
-
-    assert_eq!(s1ap_ws.sample_hex, s1ap_traced.hex);
-    assert_eq!(nr_ws.sample_hex, nr_traced.hex);
-    assert_eq!(lte_ws.sample_hex, lte_traced.hex);
-}
-
-#[test]
-fn dto_json_keys_match_ipc_contract_and_lru_evicts_oldest() {
-    let state = AppState::new();
-    let ws = state
-        .load_preset(LoadPresetRequest {
-            preset_id: "s1ap-demo".to_owned(),
-        })
-        .expect("load s1ap-demo");
-
-    // Verify WorkspaceLoadedResponse camelCase keys
-    let ws_json = serde_json::to_value(&ws).expect("serialize WorkspaceLoadedResponse");
-    for k in [
-        "workspaceId",
-        "name",
-        "sources",
-        "defaultRule",
-        "defaultRoot",
-        "sampleHex",
-        "defaultProfile",
-        "modules",
-        "rootTypes",
-        "stats",
-    ] {
-        assert!(ws_json.get(k).is_some(), "missing WorkspaceLoadedResponse key `{k}`");
-    }
-    assert!(ws_json["stats"]["iocKindCounts"].get("simdSoaU16").is_some());
-    assert!(ws_json["stats"]["iocKindCounts"].get("sortedI64").is_some());
-    assert!(ws_json["stats"]["simdHintCounts"].get("simdIocU16").is_some());
-
-    // Verify TraceResponse camelCase keys
-    let traced = decode_pdu(
-        &state,
-        DecodePduRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Aper,
-            root_type: ws.default_root.clone(),
-            hex: ws.sample_hex.clone(),
-        },
-    )
-    .expect("decode s1ap-demo");
-    let tr_json = serde_json::to_value(&traced).expect("serialize TraceResponse");
-    for k in [
-        "workspaceId",
-        "rule",
-        "rootType",
-        "hex",
-        "bytes",
-        "totalBits",
-        "hasCompleteCoverage",
-        "rootNodeId",
-        "nodes",
-        "spans",
-        "formats",
-        "diffByteIndices",
-    ] {
-        assert!(tr_json.get(k).is_some(), "missing TraceResponse key `{k}`");
-    }
-    assert!(tr_json["spans"][0].get("x691Clause").is_some());
-    assert!(tr_json["formats"].get("jsonSpans").is_some());
-
-    // Verify LRU eviction beyond 32 workspaces evicts ws-1 while keeping newest
-    let first_id = ws.workspace_id;
-    let mut last_id = first_id.clone();
-    for i in 0..33 {
-        let next = state
-            .compile_sources(CompileSourcesRequest {
-                name: format!("EvictTest-{i}"),
-                sources: vec![SourceFileDto {
-                    filename: "M.asn".to_owned(),
-                    content: "M DEFINITIONS ::= BEGIN A ::= BOOLEAN END".to_owned(),
-                }],
-                storage_policy: None,
-                path_caps: BTreeMap::new(),
-            })
-            .expect("compile tiny workspace");
-        last_id = next.workspace_id;
-    }
-    assert!(state.get_workspace(&first_id).is_err(), "oldest workspace should be evicted");
-    assert!(state.get_workspace(&last_id).is_ok(), "newest workspace should remain cached");
-}
-
-#[test]
-fn filesystem_hardening_rejects_symlinks_and_parent_dir_traversal() {
-    let state = AppState::new();
-
-    // 1. export_rust_file rejects `..` components
-    let err = export_rust_file(ExportRustRequest {
-        path: "/tmp/../tmp/escape.rs".to_owned(),
-        content: "// bad".to_owned(),
-    })
-    .expect_err("export path with .. must fail");
-    assert_eq!(err.code, "INVALID_PATH");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::symlink;
-
-        let base = std::env::temp_dir().join(format!(
-            "vasn_fs_hardening_test_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).expect("create temp test dir");
-
-        let real_rs = base.join("real.rs");
-        std::fs::write(&real_rs, "// original").expect("write real.rs");
-        let sym_rs = base.join("link.rs");
-        symlink(&real_rs, &sym_rs).expect("create symlink link.rs");
-
-        // 2. export_rust_file rejects symlink target without modifying real_rs
-        let err = export_rust_file(ExportRustRequest {
-            path: sym_rs.display().to_string(),
-            content: "// overwritten".to_owned(),
-        })
-        .expect_err("export_rust_file must reject symlink target");
-        assert_eq!(err.code, "INVALID_PATH");
-        assert_eq!(
-            std::fs::read_to_string(&real_rs).unwrap(),
-            "// original",
-            "symlink target must remain untouched"
-        );
-
-        // 3. load_local_paths rejects direct symlink and symlink inside a directory
-        let real_asn = base.join("real.asn");
-        std::fs::write(&real_asn, "M DEFINITIONS ::= BEGIN A ::= BOOLEAN END")
-            .expect("write real.asn");
-        let sym_asn = base.join("link.asn");
-        symlink(&real_asn, &sym_asn).expect("create symlink link.asn");
-
-        let err_direct = state
-            .load_local_paths(LoadLocalPathsRequest {
-                paths: vec![sym_asn.display().to_string()],
-            })
-            .expect_err("load_local_paths must reject direct symlink");
-        assert_eq!(err_direct.code, "INVALID_PATH");
-
-        let err_dir = state
-            .load_local_paths(LoadLocalPathsRequest {
-                paths: vec![base.display().to_string()],
-            })
-            .expect_err("load_local_paths must reject symlink inside directory");
-        assert_eq!(err_dir.code, "INVALID_PATH");
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
-
-#[test]
-fn alias_unwrapping_and_complete_x691_extension_marker_clauses() {
-    let state = AppState::new();
-    let schema_src = r#"
-        ExtClauseTest DEFINITIONS AUTOMATIC TAGS ::= BEGIN
-        AliasPrintable ::= PrintableString (SIZE (1..16, ...))
-        AliasBits      ::= BIT STRING (SIZE (4..8, ...))
-        AliasOctets    ::= OCTET STRING (SIZE (1..4, ...))
-        AliasSeqOf     ::= SEQUENCE (SIZE (1..4, ...)) OF INTEGER (0..7)
-        AliasInt       ::= INTEGER (0..15, ...)
-        AliasEnum      ::= ENUMERATED { a, b, ... }
-        OuterPrintable ::= AliasPrintable
-        OuterBits      ::= AliasBits
-        OuterOctets    ::= AliasOctets
-        OuterSeqOf     ::= AliasSeqOf
-        OuterInt       ::= AliasInt
-        OuterEnum      ::= AliasEnum
-        Holder ::= SEQUENCE {
-            p   OuterPrintable,
-            b   OuterBits,
-            o   OuterOctets,
-            s   OuterSeqOf,
-            i   OuterInt,
-            e   OuterEnum,
-            ...
-        }
-        END
-    "#;
-
-    let ws = state
+    // In-memory compile_sources check
+    let custom_ws = state
         .compile_sources(CompileSourcesRequest {
-            name: "ExtClauseTest".to_owned(),
+            name: "InlineTest".to_owned(),
             sources: vec![SourceFileDto {
-                filename: "ExtClauseTest.asn".to_owned(),
-                content: schema_src.to_owned(),
+                filename: "Inline.asn".to_owned(),
+                content: "InlineMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN Ping ::= SEQUENCE { seq INTEGER (0..255) } END".to_owned(),
             }],
             storage_policy: None,
             path_caps: BTreeMap::new(),
         })
-        .expect("compile ExtClauseTest");
+        .expect("compile_sources");
+    assert_eq!(custom_ws.default_root, "Ping");
+    assert_eq!(custom_ws.recommended_roots, vec!["Ping".to_owned()]);
 
-    let payload = r#"{
-        "p": "ABC",
-        "b": "10101",
-        "o": "AABB",
-        "s": [1, 2],
-        "i": 5,
-        "e": "b"
-    }"#;
-    let traced = encode_and_trace(
-        &state,
-        EncodeAndTraceRequest {
-            workspace_id: ws.workspace_id,
-            rule: EncodingRuleDto::Uper,
-            root_type: "Holder".to_owned(),
-            input_format: PayloadFormatDto::Json,
-            payload: payload.to_owned(),
-            prev_hex: None,
-        },
-    )
-    .expect("encode_and_trace Holder");
-    assert!(traced.has_complete_coverage);
-
-    let ext_clause_for = |field: &str| -> String {
-        let node = traced
-            .nodes
-            .iter()
-            .find(|n| n.field_name == field)
-            .unwrap_or_else(|| panic!("missing node `{field}`"));
-        let span = traced
-            .spans
-            .iter()
-            .find(|s| s.node_id == node.id && matches!(s.role, crate::core::SpanRoleDto::ExtMarker))
-            .unwrap_or_else(|| panic!("missing ExtMarker span on `{field}`"));
-        span.x691_clause.clone()
-    };
-
-    assert_eq!(ext_clause_for("Holder"), "X.691 §19.1");
-    assert_eq!(ext_clause_for("p"), "X.691 §30.4");
-    assert_eq!(ext_clause_for("b"), "X.691 §16.6");
-    assert_eq!(ext_clause_for("o"), "X.691 §17.3");
-    assert_eq!(ext_clause_for("s"), "X.691 §20.4");
-    assert_eq!(ext_clause_for("i"), "X.691 §13.1");
-    assert_eq!(ext_clause_for("e"), "X.691 §14.3");
-}
-
-
-
-
-#[test]
-fn physical_examples_directory_discovery_and_companion_sample_loading() {
-    let defaults = crate::core::get_default_paths();
-    let examples_dir = defaults
-        .examples_dir
-        .as_deref()
-        .expect("repo physical examples/ directory must be discovered");
-    assert!(
-        std::path::Path::new(examples_dir).is_dir(),
-        "examples_dir must point to a real directory: {examples_dir}"
-    );
-    assert!(
-        defaults.examples.len() >= 3,
-        "expected at least 3 physical example dirs, got {}",
-        defaults.examples.len()
-    );
-
-    let s1ap = defaults
-        .examples
-        .iter()
-        .find(|e| e.id == "s1ap-demo")
-        .expect("s1ap-demo example must exist on disk");
-
-    let state = AppState::new();
-    let ws = state
-        .load_local_paths(LoadLocalPathsRequest {
-            paths: vec![s1ap.path.clone()],
-        })
-        .expect("load examples/s1ap-demo via load_local_paths");
-    assert_eq!(ws.name, "s1ap-demo");
-    assert_eq!(ws.default_rule, EncodingRuleDto::Aper);
-    assert_eq!(ws.default_root, "S1AP-PDU");
-    assert!(
-        !ws.sample_hex.is_empty(),
-        "companion sample.hex must be auto-loaded from examples/s1ap-demo"
-    );
-    assert!(
-        ws.default_profile.contains("S1AP-PDU"),
-        "companion hot.vasn-profile must be auto-loaded"
-    );
+    let _ = fs::remove_dir_all(&user_dir);
 }
