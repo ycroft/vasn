@@ -86,12 +86,10 @@ export function TraceTab({
   const [tabError, setTabError] = useState<VasnApiError | null>(null);
   const [encodeError, setEncodeError] = useState<VasnApiError | null>(null);
 
-  // Per-tab panel visibility & tree commands (strictly local to this tab!)
+  // Per-tab panel visibility (strictly local to this tab!)
   const [showTreePane, setShowTreePane] = useState(true);
   const [showPayloadPane, setShowPayloadPane] = useState(true);
   const [showInspectorDock, setShowInspectorDock] = useState(true);
-  const [expandAllSeq, setExpandAllSeq] = useState(0);
-  const [collapseAllSeq, setCollapseAllSeq] = useState(0);
   const [clearSelectionSeq, setClearSelectionSeq] = useState(0);
   const [selectionSummary, setSelectionSummary] =
     useState<SelectionSummary | null>(null);
@@ -473,28 +471,16 @@ export function TraceTab({
       >
         <div className="tb-group">
           <span className="ws-label">{t("bar.rule")}</span>
-          <div
-            className="segmented"
-            role="group"
+          <select
+            className="ui-select rule-select mono"
             aria-label={t("bar.ruleAria")}
+            value={rule}
+            disabled={busy}
+            onChange={(e) => handleChangeRule(e.target.value as EncodingRule)}
           >
-            <button
-              type="button"
-              className={`mono ${rule === "aper" ? "active" : ""}`}
-              onClick={() => handleChangeRule("aper")}
-              disabled={busy}
-            >
-              APER
-            </button>
-            <button
-              type="button"
-              className={`mono ${rule === "uper" ? "active" : ""}`}
-              onClick={() => handleChangeRule("uper")}
-              disabled={busy}
-            >
-              UPER
-            </button>
-          </div>
+            <option value="aper">APER</option>
+            <option value="uper">UPER</option>
+          </select>
 
           <span className="ws-label">{t("bar.root")}</span>
           <RootCombobox
@@ -540,24 +526,6 @@ export function TraceTab({
         <span className="tb-sep" aria-hidden="true" />
 
         <div className="tb-group">
-          <button
-            type="button"
-            className="ui-btn"
-            onClick={() => setExpandAllSeq((s) => s + 1)}
-            disabled={!trace}
-            title={t("tree.expandTitle")}
-          >
-            {t("tree.expand")}
-          </button>
-          <button
-            type="button"
-            className="ui-btn"
-            onClick={() => setCollapseAllSeq((s) => s + 1)}
-            disabled={!trace}
-            title={t("tree.collapseTitle")}
-          >
-            {t("tree.collapse")}
-          </button>
           <button
             type="button"
             className="ui-btn"
@@ -737,8 +705,8 @@ export function TraceTab({
         showTreePane={showTreePane}
         showPayloadPane={showPayloadPane}
         showInspectorDock={showInspectorDock}
-        expandAllSeq={expandAllSeq}
-        collapseAllSeq={collapseAllSeq}
+        expandAllSeq={0}
+        collapseAllSeq={0}
         clearSelectionSeq={clearSelectionSeq}
         copyPayloadSeq={0}
         resetLayoutSeq={resetLayoutSeq}

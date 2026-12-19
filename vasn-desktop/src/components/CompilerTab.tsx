@@ -108,26 +108,15 @@ export function CompilerTab({
       >
         <div className="tb-group">
           <span className="ws-label">{t("bar.rule")}</span>
-          <div
-            className="segmented"
-            role="group"
+          <select
+            className="ui-select rule-select mono"
             aria-label={t("bar.ruleAria")}
+            value={rule}
+            onChange={(e) => setRule(e.target.value as EncodingRule)}
           >
-            <button
-              type="button"
-              className={`mono ${rule === "aper" ? "active" : ""}`}
-              onClick={() => setRule("aper")}
-            >
-              APER
-            </button>
-            <button
-              type="button"
-              className={`mono ${rule === "uper" ? "active" : ""}`}
-              onClick={() => setRule("uper")}
-            >
-              UPER
-            </button>
-          </div>
+            <option value="aper">APER</option>
+            <option value="uper">UPER</option>
+          </select>
 
           <span className="ws-label">{t("bar.root")}</span>
           <RootCombobox
@@ -136,6 +125,19 @@ export function CompilerTab({
             selectedRoot={selectedRoot}
             onChangeRoot={setSelectedRoot}
           />
+        </div>
+
+        <span className="tb-sep" aria-hidden="true" />
+
+        <div className="tb-group">
+          <button
+            type="button"
+            className="ui-btn"
+            onClick={() => onOpenInTraceTab(workspace)}
+            title={t("tabs.openInTraceTitle")}
+          >
+            {t("tabs.openInTrace")}
+          </button>
         </div>
 
         <span className="tb-sep" aria-hidden="true" />
@@ -163,14 +165,6 @@ export function CompilerTab({
             title={`${t("menu.toolsGenerateRust")} (Ctrl+G)`}
           >
             {t("compiler.generateRust")}
-          </button>
-          <button
-            type="button"
-            className="ui-btn"
-            onClick={() => onOpenInTraceTab(workspace)}
-            title={t("tabs.openInTraceTitle")}
-          >
-            {t("tabs.openInTrace")}
           </button>
         </div>
 
