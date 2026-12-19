@@ -28,3 +28,9 @@ vasn-tracer = { path = "../../tracer/vasn-tracer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+
+[features]
+# Embed `../dist` (`frontendDist`) into the binary via Tauri's custom protocol so
+# standalone builds do not require the Vite dev server on `http://127.0.0.1:1420`.
+custom-protocol = ["tauri/custom-protocol"]
+

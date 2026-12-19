@@ -115,11 +115,12 @@ npm run build   # TypeScript check + production bundle -> vasn-desktop/dist/
 
 Then launch using either mode:
 
-- **Option A — Native Tauri v2 Desktop App**
+- **Option A — Native Tauri v2 Desktop App (Standalone Embedded Frontend)**
   ```bash
   cd src-tauri
-  cargo run --release --bin vasn-desktop
+  cargo run --release --features custom-protocol --bin vasn-desktop
   ```
+  *(Without `--features custom-protocol`, Tauri runs in dev mode and connects to the Vite dev server at `http://127.0.0.1:1420` started via `npm run dev` in `vasn-desktop/`.)*
 - **Option B — Local Loopback Web Bridge (Browser Mode)**
   ```bash
   cd src-tauri
