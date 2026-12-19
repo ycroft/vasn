@@ -57,14 +57,6 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
             <table className="shortcuts-table">
               <tbody>
                 <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>T</kbd></td>
-                  <td>{t("menu.newTraceTab")}</td>
-                </tr>
-                <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></td>
-                  <td>{t("menu.newCompilerTab")}</td>
-                </tr>
-                <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>N</kbd></td>
                   <td>{t("menu.newBlankTab")}</td>
                 </tr>
@@ -75,6 +67,10 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>O</kbd></td>
                   <td>{t("menu.openFilesTrace")}</td>
+                </tr>
+                <tr>
+                  <td><kbd>Ctrl</kbd>+<kbd>S</kbd></td>
+                  <td>{t("trace.saveHexFile")}</td>
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>,</kbd></td>

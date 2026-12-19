@@ -278,8 +278,10 @@ pub struct ProtocolEntryDto {
 pub struct ProtocolListResponse {
     pub user_dir: String,
     pub protocols_dir: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub examples_dir: Option<String>,
+    /// Active signaling streams directory (defaults to `~/.vasn/streams`, customizable in config).
+    pub streams_dir: String,
+    /// Default built-in signaling streams directory (`~/.vasn/streams`).
+    pub default_streams_dir: String,
     pub protocols: Vec<ProtocolEntryDto>,
 }
 
@@ -289,6 +291,8 @@ pub struct ProtocolListResponse {
 pub struct UserConfigDto {
     pub locale: String,
     pub theme: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_asn_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +306,7 @@ impl Default for UserConfigDto {
         Self {
             locale: "zh".to_owned(),
             theme: "light".to_owned(),
+            streams_dir: None,
             last_asn_dir: None,
             last_hex_dir: None,
             last_export_dir: None,
@@ -527,6 +532,15 @@ pub struct ReadHexFileResponse {
     pub hint_description: Option<String>,
 }
 
+/// Response for `save_hex_file`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveHexFileResponse {
+    pub saved_path: String,
+    pub bytes_written: usize,
+    pub hex_byte_len: usize,
+}
+
 // =========================================================================
 // Request Shapes
 // =========================================================================
@@ -560,6 +574,21 @@ pub struct DeleteCustomProtocolRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ReadHexFileRequest {
     pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveHexFileRequest {
+    pub path: String,
+    pub hex: String,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub rule: Option<EncodingRuleDto>,
+    #[serde(default)]
+    pub root_type: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

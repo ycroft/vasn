@@ -22,12 +22,14 @@ interface SettingsModalProps {
   initialSection?: SettingsSectionId;
   userDir: string | null;
   protocolsDir: string | null;
-  examplesDir: string | null;
+  streamsDir: string | null;
+  defaultStreamsDir: string | null;
   protocols: ProtocolEntryDto[];
   lastAsnDir: string | null;
   theme: ThemeMode;
   onClose: () => void;
   onSetTheme: (theme: ThemeMode) => void;
+  onUpdateStreamsDir: (nextDir: string | null) => Promise<void>;
   onProtocolsChanged: () => Promise<void>;
   onRememberAsnDir: (dir: string | null | undefined) => void;
 }
@@ -77,12 +79,14 @@ export function SettingsModal({
   initialSection = "appearance",
   userDir,
   protocolsDir,
-  examplesDir,
+  streamsDir,
+  defaultStreamsDir,
   protocols,
   lastAsnDir,
   theme,
   onClose,
   onSetTheme,
+  onUpdateStreamsDir,
   onProtocolsChanged,
   onRememberAsnDir,
 }: SettingsModalProps) {
@@ -117,6 +121,11 @@ export function SettingsModal({
     | null
   >(null);
 
+  // Custom streams dir draft
+  const [streamsDraft, setStreamsDraft] = useState<string>(
+    streamsDir || defaultStreamsDir || "",
+  );
+
   // Custom protocol form state
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
@@ -135,10 +144,11 @@ export function SettingsModal({
       setActiveSection(initialSection);
       setMaximized(false);
       setRect(computeCenteredRect());
+      setStreamsDraft(streamsDir || defaultStreamsDir || "");
       setError(null);
       setNotice(null);
     }
-  }, [open, initialSection]);
+  }, [open, initialSection, streamsDir, defaultStreamsDir]);
 
   // Close on Escape & clamp on viewport resize
   useEffect(() => {
@@ -772,28 +782,94 @@ export function SettingsModal({
                             : t("common.copy")}
                         </button>
                       </div>
+                    </div>
+                  </div>
 
-                      {examplesDir && (
-                        <div className="settings-path-row">
-                          <span className="settings-kv-label">
-                            {t("welcome.hexSamplesLabel")}
-                          </span>
-                          <code className="settings-kv-code" title={examplesDir}>
-                            {examplesDir}
-                          </code>
-                          <button
-                            type="button"
-                            className="ui-btn xs"
-                            onClick={() =>
-                              void handleCopyText("examplesDir", examplesDir)
-                            }
-                          >
-                            {copiedKey === "examplesDir"
-                              ? t("common.copied")
-                              : t("common.copy")}
-                          </button>
-                        </div>
+                  {/* Configurable Signaling Streams Directory (~/.vasn/streams) */}
+                  <div className="settings-section">
+                    <div className="settings-section-head">
+                      <h3>{t("settings.streamsHeading")}</h3>
+                      <span className="settings-hint-inline">
+                        {t("settings.streamsDefaultHint")}
+                      </span>
+                    </div>
+                    <div className="settings-streams-edit">
+                      <input
+                        type="text"
+                        className="ui-input mono"
+                        value={streamsDraft}
+                        placeholder={defaultStreamsDir || "~/.vasn/streams"}
+                        onChange={(e) => setStreamsDraft(e.target.value)}
+                      />
+                      {isTauriRuntime() && (
+                        <button
+                          type="button"
+                          className="ui-btn xs"
+                          disabled={busy}
+                          onClick={() => {
+                            void (async () => {
+                              try {
+                                const picked = await vasnApi.pickDirectory({
+                                  defaultDir: streamsDraft || streamsDir || undefined,
+                                });
+                                if (picked.paths[0]) {
+                                  setStreamsDraft(picked.paths[0]);
+                                }
+                              } catch (err) {
+                                setError(parseApiError(err, "DIALOG_ERROR"));
+                              }
+                            })();
+                          }}
+                        >
+                          {t("settings.browseBtn")}
+                        </button>
                       )}
+                      <button
+                        type="button"
+                        className="ui-btn xs primary"
+                        disabled={busy || !streamsDraft.trim()}
+                        onClick={() => {
+                          void (async () => {
+                            setBusy(true);
+                            setError(null);
+                            try {
+                              const cleaned = streamsDraft.trim();
+                              const isDefault =
+                                defaultStreamsDir && cleaned === defaultStreamsDir;
+                              await onUpdateStreamsDir(isDefault ? null : cleaned);
+                              setNotice(t("settings.streamsSavedNotice"));
+                            } catch (err) {
+                              setError(parseApiError(err, "CONFIG_ERROR"));
+                            } finally {
+                              setBusy(false);
+                            }
+                          })();
+                        }}
+                      >
+                        {t("settings.saveDirBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn xs"
+                        disabled={busy}
+                        onClick={() => {
+                          void (async () => {
+                            setBusy(true);
+                            setError(null);
+                            try {
+                              setStreamsDraft(defaultStreamsDir || "~/.vasn/streams");
+                              await onUpdateStreamsDir(null);
+                              setNotice(t("settings.streamsResetNotice"));
+                            } catch (err) {
+                              setError(parseApiError(err, "CONFIG_ERROR"));
+                            } finally {
+                              setBusy(false);
+                            }
+                          })();
+                        }}
+                      >
+                        {t("common.reset")}
+                      </button>
                     </div>
                     <div className="settings-storage-note">
                       {t("settings.storageLayoutNote")}

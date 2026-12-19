@@ -11,9 +11,9 @@ use crate::core::{
     AddCustomProtocolRequest, AppState, CompileSourcesRequest, DecodePduRequest,
     DeleteCustomProtocolRequest, EncodeAndTraceRequest, EncodingRuleDto, ExportRustRequest,
     GenerateRustRequest, InspectIrRequest, LoadLocalPathsRequest, LoadProtocolRequest,
-    PayloadFormatDto, ProtocolSourceKindDto, SourceFileDto, UnrollTierDto, UserConfigDto,
-    decode_pdu, encode_and_trace, export_rust_file, find_examples_dir, generate_rust, inspect_ir,
-    read_hex_file,
+    PayloadFormatDto, ProtocolSourceKindDto, SaveHexFileRequest, SourceFileDto, UnrollTierDto,
+    UserConfigDto, decode_pdu, encode_and_trace, export_rust_file, generate_rust, inspect_ir,
+    read_hex_file, save_hex_file,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -39,7 +39,11 @@ fn seeds_all_six_builtin_3gpp_protocols_into_user_dir() {
     assert_eq!(list.user_dir, user_dir.to_string_lossy());
     assert!(user_dir.join("config.json").is_file());
     assert!(user_dir.join("protocols/registry.json").is_file());
-    assert!(list.examples_dir.is_some(), "repo examples/ dir must be discovered");
+    assert_eq!(
+        list.streams_dir,
+        user_dir.join("streams").to_string_lossy()
+    );
+    assert_eq!(list.default_streams_dir, list.streams_dir);
 
     let ids: Vec<&str> = list.protocols.iter().map(|p| p.id.as_str()).collect();
     for expected in ["s1ap", "x2ap", "ngap", "xnap", "lte-rrc", "nr-rrc"] {
@@ -49,6 +53,8 @@ fn seeds_all_six_builtin_3gpp_protocols_into_user_dir() {
         );
         let proto_dir = user_dir.join("protocols/builtin").join(expected);
         assert!(proto_dir.is_dir(), "builtin dir `{}` must exist", proto_dir.display());
+        let stream_dir = user_dir.join("streams").join(expected);
+        assert!(stream_dir.is_dir(), "seeded streams dir `{}` must exist", stream_dir.display());
     }
     assert!(
         list.protocols
@@ -127,10 +133,11 @@ fn graph_root_ranking_picks_pdu_and_rrc_channels_without_hardcoding() {
 }
 
 #[test]
-fn real_3gpp_protocols_and_example_hex_files_decode_and_roundtrip() {
-    let user_dir = temp_user_dir("decode_examples");
+fn real_3gpp_protocols_and_seeded_streams_decode_and_roundtrip() {
+    let user_dir = temp_user_dir("decode_streams");
     let state = AppState::with_user_dir(user_dir.clone(), None);
-    let examples_dir = find_examples_dir().expect("examples/ dir");
+    let list = state.list_protocols().expect("seed protocols and streams");
+    let streams_dir = PathBuf::from(&list.streams_dir);
 
     let cases = [
         ("s1ap", "s1ap/s1_setup_request.hex", EncodingRuleDto::Aper, "S1AP-PDU"),
@@ -172,7 +179,7 @@ fn real_3gpp_protocols_and_example_hex_files_decode_and_roundtrip() {
             ws.workspace_id
         };
 
-        let hex_path = examples_dir.join(rel_hex);
+        let hex_path = streams_dir.join(rel_hex);
         let hex_file = read_hex_file(&hex_path.to_string_lossy())
             .unwrap_or_else(|e| panic!("read_hex_file({rel_hex}): {e}"));
         assert_eq!(hex_file.hint_protocol.as_deref(), Some(proto));
@@ -354,9 +361,11 @@ fn user_config_persists_in_vasn_home_and_binary_hex_reader_works() {
     assert_eq!(def.theme, "light");
     assert_eq!(def.locale, "zh");
 
+    let custom_streams = user_dir.join("my_custom_streams");
     let updated = UserConfigDto {
         locale: "en".to_owned(),
         theme: "dark".to_owned(),
+        streams_dir: Some(custom_streams.to_string_lossy().into_owned()),
         last_asn_dir: Some("/tmp/asn".to_owned()),
         last_hex_dir: Some("/tmp/hex".to_owned()),
         last_export_dir: Some("/tmp/out".to_owned()),
@@ -365,6 +374,29 @@ fn user_config_persists_in_vasn_home_and_binary_hex_reader_works() {
         .save_user_config(updated.clone())
         .expect("save user config");
     assert_eq!(state.get_user_config().expect("reload config"), updated);
+    assert_eq!(
+        state.effective_streams_dir(),
+        custom_streams,
+        "effective_streams_dir must honor custom streams_dir override"
+    );
+
+    // Save stream as .hex into custom streams dir & read back with metadata intact
+    let saved_hex_path = custom_streams.join("my_s1ap_test.hex");
+    let saved = save_hex_file(SaveHexFileRequest {
+        path: saved_hex_path.to_string_lossy().into_owned(),
+        hex: "0011001f000003".to_owned(),
+        protocol: Some("S1AP".to_owned()),
+        rule: Some(EncodingRuleDto::Aper),
+        root_type: Some("S1AP-PDU".to_owned()),
+        description: Some("User saved frame".to_owned()),
+    })
+    .expect("save_hex_file");
+    assert_eq!(saved.hex_byte_len, 7);
+    let reloaded = read_hex_file(&saved.saved_path).expect("read saved hex");
+    assert_eq!(reloaded.hex, "00 11 00 1F 00 00 03");
+    assert_eq!(reloaded.hint_protocol.as_deref(), Some("S1AP"));
+    assert_eq!(reloaded.hint_rule, Some(EncodingRuleDto::Aper));
+    assert_eq!(reloaded.hint_root.as_deref(), Some("S1AP-PDU"));
 
     // Raw binary .bin file reading
     let bin_path = user_dir.join("raw_frame.bin");

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseBrowserHexFile } from "./hexFile";
+import { formatHexFileContent, parseBrowserHexFile } from "./hexFile";
 
 describe("parseBrowserHexFile", () => {
   it("parses .hex text with # metadata headers and whitespace into clean uppercase hex", async () => {
@@ -40,4 +40,30 @@ describe("parseBrowserHexFile", () => {
     const bad = new File(["00 11 F"], "broken.hex", { type: "text/plain" });
     await expect(parseBrowserHexFile(bad)).rejects.toThrow(/Odd number/i);
   });
+
+  it("round-trips formatHexFileContent back through parseBrowserHexFile cleanly", async () => {
+    const formatted = formatHexFileContent({
+      hex: "00110020 00000100 3b000800 00f11000 000001aa bbcc",
+      protocol: "s1ap",
+      rule: "aper",
+      rootType: "S1AP-PDU",
+      description: "Saved from Trace Tab",
+    });
+
+    expect(formatted).toContain("# Protocol: s1ap");
+    expect(formatted).toContain("# Rule: APER");
+    expect(formatted).toContain("# Root: S1AP-PDU");
+    expect(formatted).toContain("# Description: Saved from Trace Tab");
+
+    const file = new File([formatted], "saved_s1ap.hex", { type: "text/plain" });
+    const parsed = await parseBrowserHexFile(file);
+    expect(parsed.byteLen).toBe(22);
+    expect(parsed.hex).toBe(
+      "00 11 00 20 00 00 01 00 3B 00 08 00 00 F1 10 00 00 00 01 AA BB CC",
+    );
+    expect(parsed.hintProtocol).toBe("s1ap");
+    expect(parsed.hintRule).toBe("aper");
+    expect(parsed.hintRoot).toBe("S1AP-PDU");
+  });
 });
+

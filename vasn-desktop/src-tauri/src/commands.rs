@@ -11,7 +11,8 @@ use crate::core::{
     ExportRustResponse, GenerateRustRequest, GenerateRustResponse, InspectIrRequest,
     IrInspectResponse, LoadLocalPathsRequest, LoadProtocolRequest, PickDialogRequest,
     PickDialogResponse, ProtocolEntryDto, ProtocolListResponse, ReadHexFileRequest,
-    ReadHexFileResponse, TraceResponse, UserConfigDto, WorkspaceLoadedResponse,
+    ReadHexFileResponse, SaveHexFileRequest, SaveHexFileResponse, TraceResponse, UserConfigDto,
+    WorkspaceLoadedResponse,
 };
 
 #[tauri::command]
@@ -83,6 +84,11 @@ pub fn read_hex_file(req: ReadHexFileRequest) -> ApiResult<ReadHexFileResponse> 
 }
 
 #[tauri::command]
+pub fn save_hex_file(req: SaveHexFileRequest) -> ApiResult<SaveHexFileResponse> {
+    core::save_hex_file(req)
+}
+
+#[tauri::command]
 pub fn decode_pdu(state: State<'_, AppState>, req: DecodePduRequest) -> ApiResult<TraceResponse> {
     core::decode_pdu(&state, req)
 }
@@ -116,7 +122,10 @@ pub fn export_rust_file(req: ExportRustRequest) -> ApiResult<ExportRustResponse>
     core::export_rust_file(req)
 }
 
-fn resolve_initial_dialog_dir(requested: Option<&str>, prefer_examples: bool) -> Option<PathBuf> {
+fn resolve_initial_dialog_dir(
+    requested: Option<&str>,
+    fallback_dir: Option<PathBuf>,
+) -> Option<PathBuf> {
     if let Some(raw) = requested {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && !trimmed.contains('\0') {
@@ -131,11 +140,10 @@ fn resolve_initial_dialog_dir(requested: Option<&str>, prefer_examples: bool) ->
             }
         }
     }
-    if prefer_examples
-        && let Some(ex) = core::find_examples_dir()
-        && ex.is_dir()
+    if let Some(fb) = fallback_dir
+        && fb.is_dir()
     {
-        return Some(ex);
+        return Some(fb);
     }
     let builtin_dir = core::resolve_user_dir().join("protocols").join("builtin");
     if builtin_dir.is_dir() {
@@ -149,7 +157,7 @@ pub async fn pick_asn_files(
     app: AppHandle,
     req: PickDialogRequest,
 ) -> ApiResult<PickDialogResponse> {
-    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), false);
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), None);
     tauri::async_runtime::spawn_blocking(move || {
         let mut builder = app
             .dialog()
@@ -181,15 +189,17 @@ pub async fn pick_asn_files(
 #[tauri::command]
 pub async fn pick_hex_file(
     app: AppHandle,
+    state: State<'_, AppState>,
     req: PickDialogRequest,
 ) -> ApiResult<PickDialogResponse> {
-    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), true);
+    let streams_dir = state.effective_streams_dir();
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), Some(streams_dir));
     tauri::async_runtime::spawn_blocking(move || {
         let mut builder = app
             .dialog()
             .file()
-            .set_title("Open Signaling Payload (.hex / .txt / .bin)")
-            .add_filter("Signaling Payload", &["hex", "txt", "bin", "per"]);
+            .set_title("Open Signaling Stream (.hex / .txt / .bin)")
+            .add_filter("Signaling Stream", &["hex", "txt", "bin", "per"]);
         if let Some(dir) = initial_dir {
             builder = builder.set_directory(dir);
         }
@@ -209,11 +219,79 @@ pub async fn pick_hex_file(
 }
 
 #[tauri::command]
+pub async fn pick_save_hex_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: PickDialogRequest,
+) -> ApiResult<PickDialogResponse> {
+    let streams_dir = state.effective_streams_dir();
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), Some(streams_dir));
+    let default_name = req
+        .default_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "signaling_stream.hex".to_owned());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app
+            .dialog()
+            .file()
+            .set_title("Save Signaling Stream As (.hex)")
+            .set_file_name(&default_name)
+            .add_filter("Hex Signaling Stream", &["hex", "txt"]);
+        if let Some(dir) = initial_dir {
+            builder = builder.set_directory(dir);
+        }
+        let picked = builder.blocking_save_file();
+        let mut paths = Vec::new();
+        let mut parent_dir = None;
+        if let Some(fp) = picked
+            && let Ok(pb) = fp.into_path()
+        {
+            parent_dir = pb.parent().map(|p| p.to_string_lossy().into_owned());
+            paths.push(pb.to_string_lossy().into_owned());
+        }
+        PickDialogResponse { paths, parent_dir }
+    })
+    .await
+    .map_err(|e| ApiError::with_detail("DIALOG_ERROR", "save stream dialog task failed", e.to_string()))
+}
+
+#[tauri::command]
+pub async fn pick_directory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    req: PickDialogRequest,
+) -> ApiResult<PickDialogResponse> {
+    let streams_dir = state.effective_streams_dir();
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), Some(streams_dir));
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut builder = app
+            .dialog()
+            .file()
+            .set_title("Select Signaling Streams Directory");
+        if let Some(dir) = initial_dir {
+            builder = builder.set_directory(dir);
+        }
+        let picked = builder.blocking_pick_folder();
+        let mut paths = Vec::new();
+        let mut parent_dir = None;
+        if let Some(fp) = picked
+            && let Ok(pb) = fp.into_path()
+        {
+            parent_dir = Some(pb.to_string_lossy().into_owned());
+            paths.push(pb.to_string_lossy().into_owned());
+        }
+        PickDialogResponse { paths, parent_dir }
+    })
+    .await
+    .map_err(|e| ApiError::with_detail("DIALOG_ERROR", "directory picker failed", e.to_string()))
+}
+
+#[tauri::command]
 pub async fn pick_export_rust_path(
     app: AppHandle,
     req: PickDialogRequest,
 ) -> ApiResult<PickDialogResponse> {
-    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), false);
+    let initial_dir = resolve_initial_dialog_dir(req.default_dir.as_deref(), None);
     let default_name = req
         .default_name
         .filter(|s| !s.trim().is_empty())

@@ -8,13 +8,11 @@ import {
 import type {
   EncodingRule,
   PayloadFormat,
-  ProtocolEntryDto,
   TraceResponse,
   WorkspaceLoadedResponse,
 } from "../api/types";
-import { parseBrowserHexFile } from "../engine/hexFile";
+import { formatHexFileContent, parseBrowserHexFile } from "../engine/hexFile";
 import { useI18n } from "../i18n";
-import { ProtocolPickerButton } from "./ProtocolPickerButton";
 import { RootCombobox } from "./RootCombobox";
 import type { SelectionSummary } from "./StatusBar";
 import { formatHexPairs, TraceWorkspace } from "./TraceWorkspace";
@@ -35,55 +33,53 @@ export interface TabStatusReport {
 interface TraceTabProps {
   tabId: string;
   isActive: boolean;
-  initialWorkspace: WorkspaceLoadedResponse | null;
-  protocols: ProtocolEntryDto[];
+  initialWorkspace: WorkspaceLoadedResponse;
   lastHexDir: string | null;
-  examplesDir: string | null;
+  streamsDir: string | null;
   resetLayoutSeq: number;
-  onTitleChange: (tabId: string, title: string) => void;
-  onPickFilesForTab: (tabId: string) => Promise<WorkspaceLoadedResponse | null>;
-  onLoadProtocolForTab: (protocolId: string) => Promise<WorkspaceLoadedResponse | null>;
   onRememberHexDir: (dir: string | null | undefined) => void;
-  onOpenSettings: () => void;
   onOpenInCompilerTab: (ws: WorkspaceLoadedResponse) => void;
   onStatusReport: (tabId: string, status: TabStatusReport) => void;
+}
+
+function suggestStreamFilename(
+  workspaceName: string,
+  rootType: string,
+): string {
+  const slug = `${workspaceName}_${rootType || "pdu"}`
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 48);
+  return `${slug || "signaling_stream"}.hex`;
 }
 
 export function TraceTab({
   tabId,
   isActive,
   initialWorkspace,
-  protocols,
   lastHexDir,
-  examplesDir,
+  streamsDir,
   resetLayoutSeq,
-  onTitleChange,
-  onPickFilesForTab,
-  onLoadProtocolForTab,
   onRememberHexDir,
-  onOpenSettings,
   onOpenInCompilerTab,
   onStatusReport,
 }: TraceTabProps) {
   const { t } = useI18n();
-  const [workspace, setWorkspace] = useState<WorkspaceLoadedResponse | null>(
-    initialWorkspace,
-  );
-  const [rule, setRule] = useState<EncodingRule>(
-    initialWorkspace?.defaultRule ?? "aper",
-  );
+  const workspace = initialWorkspace;
+  const [rule, setRule] = useState<EncodingRule>(workspace.defaultRule);
   const [selectedRoot, setSelectedRoot] = useState<string>(
-    initialWorkspace?.defaultRoot ||
-      initialWorkspace?.recommendedRoots[0] ||
-      initialWorkspace?.rootTypes[0] ||
+    workspace.defaultRoot ||
+      workspace.recommendedRoots[0] ||
+      workspace.rootTypes[0] ||
       "",
   );
-  // Always starts blank — never prefill or auto-decode toy sample hex!
+  // Always starts blank — never prefill or auto-decode sample hex!
   const [hexInput, setHexInput] = useState<string>("");
   const [hexFileName, setHexFileName] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [trace, setTrace] = useState<TraceResponse | null>(null);
 
-  const [loadingWs, setLoadingWs] = useState(false);
   const [decoding, setDecoding] = useState(false);
   const [encoding, setEncoding] = useState(false);
   const [tabError, setTabError] = useState<VasnApiError | null>(null);
@@ -111,6 +107,13 @@ export function TraceTab({
       setShowInspectorDock(true);
     }
   }, [resetLayoutSeq]);
+
+  const showTimedSaveNotice = useCallback((msg: string) => {
+    setSaveNotice(msg);
+    setTimeout(() => {
+      setSaveNotice((cur) => (cur === msg ? null : cur));
+    }, 3200);
+  }, []);
 
   const runDecode = useCallback(
     async (
@@ -146,69 +149,29 @@ export function TraceTab({
     [],
   );
 
-  const applyWorkspace = useCallback(
-    (ws: WorkspaceLoadedResponse) => {
-      setWorkspace(ws);
-      setRule(ws.defaultRule);
-      const nextRoot =
-        ws.defaultRoot || ws.recommendedRoots[0] || ws.rootTypes[0] || "";
-      setSelectedRoot(nextRoot);
-      setHexInput("");
-      setHexFileName(null);
-      setTrace(null);
-      setTabError(null);
-      setEncodeError(null);
-      onTitleChange(tabId, ws.name);
-    },
-    [tabId, onTitleChange],
-  );
-
-  const handleLoadFiles = useCallback(async () => {
-    setLoadingWs(true);
-    try {
-      const ws = await onPickFilesForTab(tabId);
-      if (ws) applyWorkspace(ws);
-    } finally {
-      setLoadingWs(false);
-    }
-  }, [tabId, onPickFilesForTab, applyWorkspace]);
-
-  const handleSelectProtocol = useCallback(
-    async (protocolId: string) => {
-      setLoadingWs(true);
-      try {
-        const ws = await onLoadProtocolForTab(protocolId);
-        if (ws) applyWorkspace(ws);
-      } finally {
-        setLoadingWs(false);
-      }
-    },
-    [onLoadProtocolForTab, applyWorkspace],
-  );
-
   const handleChangeRule = useCallback(
     (nextRule: EncodingRule) => {
       setRule(nextRule);
-      if (workspace && selectedRoot && hexInput.trim()) {
+      if (selectedRoot && hexInput.trim()) {
         void runDecode(workspace.workspaceId, nextRule, selectedRoot, hexInput);
       }
     },
-    [workspace, selectedRoot, hexInput, runDecode],
+    [workspace.workspaceId, selectedRoot, hexInput, runDecode],
   );
 
   const handleChangeRoot = useCallback(
     (nextRoot: string) => {
       setSelectedRoot(nextRoot);
-      if (workspace && nextRoot && hexInput.trim()) {
+      if (nextRoot && hexInput.trim()) {
         void runDecode(workspace.workspaceId, rule, nextRoot, hexInput);
       }
     },
-    [workspace, rule, hexInput, runDecode],
+    [workspace.workspaceId, rule, hexInput, runDecode],
   );
 
   const handleDecodeHex = useCallback(
     async (overrideHex?: string) => {
-      if (!workspace || !selectedRoot) return;
+      if (!selectedRoot) return;
       await runDecode(
         workspace.workspaceId,
         rule,
@@ -216,7 +179,7 @@ export function TraceTab({
         overrideHex ?? hexInput,
       );
     },
-    [workspace, rule, selectedRoot, hexInput, runDecode],
+    [workspace.workspaceId, rule, selectedRoot, hexInput, runDecode],
   );
 
   const applyLoadedHexFile = useCallback(
@@ -226,7 +189,6 @@ export function TraceTab({
       hintRule?: EncodingRule | null,
       hintRoot?: string | null,
     ) => {
-      if (!workspace) return;
       const formatted = formatHexPairs(hex);
       const nextRule = hintRule ?? rule;
       const nextRoot =
@@ -241,13 +203,11 @@ export function TraceTab({
         await runDecode(workspace.workspaceId, nextRule, nextRoot, formatted);
       }
     },
-    [workspace, rule, selectedRoot, runDecode],
+    [workspace.workspaceId, workspace.rootTypes, rule, selectedRoot, runDecode],
   );
 
   const handleOpenHexFile = useCallback(async () => {
-    if (!workspace) return;
     if (!isTauriRuntime()) {
-      // Browser HTTP mode: native file chooser via hidden <input type="file">
       if (hexFileInputRef.current) {
         hexFileInputRef.current.value = "";
         hexFileInputRef.current.click();
@@ -255,7 +215,7 @@ export function TraceTab({
       return;
     }
     try {
-      const defaultDir = lastHexDir || examplesDir || undefined;
+      const defaultDir = lastHexDir || streamsDir || undefined;
       const picked = await vasnApi.pickHexFile({ defaultDir });
       if (picked.paths.length === 0) return;
       if (picked.parentDir) {
@@ -271,12 +231,74 @@ export function TraceTab({
     } catch (err) {
       setTabError(parseApiError(err, "HEX_FILE_ERROR"));
     }
+  }, [lastHexDir, streamsDir, onRememberHexDir, applyLoadedHexFile]);
+
+  const handleSaveHexFile = useCallback(async () => {
+    if (!hexInput.trim()) return;
+    const defaultName =
+      hexFileName || suggestStreamFilename(workspace.name, selectedRoot);
+    setTabError(null);
+
+    if (!isTauriRuntime()) {
+      try {
+        const content = formatHexFileContent({
+          hex: hexInput,
+          protocol: workspace.name,
+          rule,
+          rootType: selectedRoot,
+        });
+        const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = defaultName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        setHexFileName(defaultName);
+        showTimedSaveNotice(t("trace.savedStreamNotice", { name: defaultName }));
+      } catch (err) {
+        setTabError(parseApiError(err, "SAVE_HEX_ERROR"));
+      }
+      return;
+    }
+
+    try {
+      const defaultDir = streamsDir || lastHexDir || undefined;
+      const picked = await vasnApi.pickSaveHexPath({
+        defaultDir,
+        defaultName,
+      });
+      if (picked.paths.length === 0) return;
+      const saved = await vasnApi.saveHexFile({
+        path: picked.paths[0],
+        hex: hexInput,
+        protocol: workspace.name,
+        rule,
+        rootType: selectedRoot,
+      });
+      if (picked.parentDir) {
+        onRememberHexDir(picked.parentDir);
+      }
+      const baseName =
+        saved.savedPath.replace(/\\/g, "/").split("/").pop() || defaultName;
+      setHexFileName(baseName);
+      showTimedSaveNotice(t("trace.savedStreamNotice", { name: baseName }));
+    } catch (err) {
+      setTabError(parseApiError(err, "SAVE_HEX_ERROR"));
+    }
   }, [
-    workspace,
+    hexInput,
+    hexFileName,
+    workspace.name,
+    selectedRoot,
+    rule,
+    streamsDir,
     lastHexDir,
-    examplesDir,
     onRememberHexDir,
-    applyLoadedHexFile,
+    showTimedSaveNotice,
+    t,
   ]);
 
   const handleBrowserHexFileChange = useCallback(
@@ -300,7 +322,7 @@ export function TraceTab({
 
   const handleReEncode = useCallback(
     async (inputFormat: PayloadFormat, payload: string) => {
-      if (!workspace || !selectedRoot) return;
+      if (!selectedRoot) return;
       setEncoding(true);
       setEncodeError(null);
       setTabError(null);
@@ -322,7 +344,7 @@ export function TraceTab({
         setEncoding(false);
       }
     },
-    [workspace, rule, selectedRoot, trace?.hex],
+    [workspace.workspaceId, rule, selectedRoot, trace?.hex],
   );
 
   const handleClearSelection = useCallback(() => {
@@ -333,14 +355,18 @@ export function TraceTab({
     setShowInspectorDock((v) => !v);
   }, []);
 
-  // Tab-local keyboard shortcuts (only active when this tab is focused!)
   useEffect(() => {
     if (!isActive) return;
     function onKeyDown(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
-      if (e.key === "F5" && workspace) {
+      if (e.key === "F5") {
         e.preventDefault();
         void handleDecodeHex();
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
+        if (hexInput.trim()) {
+          e.preventDefault();
+          void handleSaveHexFile();
+        }
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === "j") {
         e.preventDefault();
         setShowInspectorDock((v) => !v);
@@ -351,10 +377,9 @@ export function TraceTab({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isActive, workspace, handleDecodeHex]);
+  }, [isActive, hexInput, handleDecodeHex, handleSaveHexFile]);
 
-  // Report live status to bottom StatusBar when active
-  const busy = loadingWs || decoding || encoding;
+  const busy = decoding || encoding;
   useEffect(() => {
     if (!isActive) return;
     onStatusReport(tabId, {
@@ -395,237 +420,211 @@ export function TraceTab({
         onChange={(e) => void handleBrowserHexFileChange(e)}
       />
 
-      {/* Tab-Internal Trace Toolbar (Belongs strictly inside this Trace Tab!) */}
+      {/* Focused Trace Tab Toolbar (Strictly current-tab decode & view controls — no schema/file switcher!) */}
       <div
         className="tab-toolbar"
         role="toolbar"
         aria-label={t("tabs.traceToolbarAria")}
       >
         <div className="tb-group">
-          <ProtocolPickerButton
-            protocols={protocols}
+          <span className="ws-label">{t("bar.rule")}</span>
+          <div
+            className="segmented"
+            role="group"
+            aria-label={t("bar.ruleAria")}
+          >
+            <button
+              type="button"
+              className={`mono ${rule === "aper" ? "active" : ""}`}
+              onClick={() => handleChangeRule("aper")}
+              disabled={busy}
+            >
+              APER
+            </button>
+            <button
+              type="button"
+              className={`mono ${rule === "uper" ? "active" : ""}`}
+              onClick={() => handleChangeRule("uper")}
+              disabled={busy}
+            >
+              UPER
+            </button>
+          </div>
+
+          <span className="ws-label">{t("bar.root")}</span>
+          <RootCombobox
+            rootTypes={workspace.rootTypes}
+            recommendedRoots={workspace.recommendedRoots}
+            selectedRoot={selectedRoot}
             disabled={busy}
-            onSelectProtocol={(id) => void handleSelectProtocol(id)}
-            onOpenSettings={onOpenSettings}
+            onChangeRoot={handleChangeRoot}
           />
+        </div>
+
+        <span className="tb-sep" aria-hidden="true" />
+
+        <div className="tb-group">
           <button
             type="button"
             className="ui-btn"
-            onClick={() => void handleLoadFiles()}
-            disabled={busy}
-            title={t("welcome.multiSelectTip")}
+            onClick={() => setExpandAllSeq((s) => s + 1)}
+            disabled={!trace}
+            title={t("tree.expandTitle")}
           >
-            {t("bar.openFiles")}
+            {t("tree.expand")}
+          </button>
+          <button
+            type="button"
+            className="ui-btn"
+            onClick={() => setCollapseAllSeq((s) => s + 1)}
+            disabled={!trace}
+            title={t("tree.collapseTitle")}
+          >
+            {t("tree.collapse")}
+          </button>
+          <button
+            type="button"
+            className="ui-btn"
+            onClick={() => onOpenInCompilerTab(workspace)}
+            title={t("tabs.openInCompilerTitle")}
+          >
+            {t("tabs.openInCompiler")}
           </button>
         </div>
-
-        {workspace && (
-          <>
-            <span className="tb-sep" aria-hidden="true" />
-
-            <div className="tb-group">
-              <span className="ws-label">{t("bar.rule")}</span>
-              <div
-                className="segmented"
-                role="group"
-                aria-label={t("bar.ruleAria")}
-              >
-                <button
-                  type="button"
-                  className={`mono ${rule === "aper" ? "active" : ""}`}
-                  onClick={() => handleChangeRule("aper")}
-                  disabled={busy}
-                >
-                  APER
-                </button>
-                <button
-                  type="button"
-                  className={`mono ${rule === "uper" ? "active" : ""}`}
-                  onClick={() => handleChangeRule("uper")}
-                  disabled={busy}
-                >
-                  UPER
-                </button>
-              </div>
-
-              <span className="ws-label">{t("bar.root")}</span>
-              <RootCombobox
-                rootTypes={workspace.rootTypes}
-                recommendedRoots={workspace.recommendedRoots}
-                selectedRoot={selectedRoot}
-                disabled={busy}
-                onChangeRoot={handleChangeRoot}
-              />
-            </div>
-
-            <span className="tb-sep" aria-hidden="true" />
-
-            <div className="tb-group">
-              <button
-                type="button"
-                className="ui-btn"
-                onClick={() => setExpandAllSeq((s) => s + 1)}
-                disabled={!trace}
-                title={t("tree.expandTitle")}
-              >
-                {t("tree.expand")}
-              </button>
-              <button
-                type="button"
-                className="ui-btn"
-                onClick={() => setCollapseAllSeq((s) => s + 1)}
-                disabled={!trace}
-                title={t("tree.collapseTitle")}
-              >
-                {t("tree.collapse")}
-              </button>
-              <button
-                type="button"
-                className="ui-btn"
-                onClick={() => onOpenInCompilerTab(workspace)}
-                title={t("tabs.openInCompilerTitle")}
-              >
-                {t("tabs.openInCompiler")}
-              </button>
-            </div>
-          </>
-        )}
 
         <div className="ws-spacer" />
 
         {busy && <span className="spinner" aria-label={t("common.loading")} />}
 
-        {workspace && (
-          <div
-            className="tb-panel-toggles"
-            role="group"
-            aria-label={t("toolbar.panelTogglesAria")}
+        <div
+          className="tb-panel-toggles"
+          role="group"
+          aria-label={t("toolbar.panelTogglesAria")}
+        >
+          <button
+            type="button"
+            className={`tb-toggle-btn ${showTreePane ? "active" : ""}`}
+            onClick={() => setShowTreePane((v) => !v)}
+            title={t("menu.viewTreePane")}
+            aria-pressed={showTreePane}
           >
-            <button
-              type="button"
-              className={`tb-toggle-btn ${showTreePane ? "active" : ""}`}
-              onClick={() => setShowTreePane((v) => !v)}
-              title={t("menu.viewTreePane")}
-              aria-pressed={showTreePane}
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
             >
-              <svg
+              <rect
+                x="1.5"
+                y="2"
                 width="13"
-                height="13"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <rect
-                  x="1.5"
-                  y="2"
-                  width="13"
-                  height="12"
-                  rx="1.5"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                />
-                <rect
-                  x="2"
-                  y="2.5"
-                  width="4.5"
-                  height="11"
-                  fill="currentColor"
-                  fillOpacity={showTreePane ? "0.3" : "0.08"}
-                />
-                <line
-                  x1="6.5"
-                  y1="2"
-                  x2="6.5"
-                  y2="14"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className={`tb-toggle-btn ${showInspectorDock ? "active" : ""}`}
-              onClick={() => setShowInspectorDock((v) => !v)}
-              title={`${t("menu.viewInspectorDock")} (Ctrl+J)`}
-              aria-pressed={showInspectorDock}
+                height="12"
+                rx="1.5"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+              <rect
+                x="2"
+                y="2.5"
+                width="4.5"
+                height="11"
+                fill="currentColor"
+                fillOpacity={showTreePane ? "0.3" : "0.08"}
+              />
+              <line
+                x1="6.5"
+                y1="2"
+                x2="6.5"
+                y2="14"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`tb-toggle-btn ${showInspectorDock ? "active" : ""}`}
+            onClick={() => setShowInspectorDock((v) => !v)}
+            title={`${t("menu.viewInspectorDock")} (Ctrl+J)`}
+            aria-pressed={showInspectorDock}
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
             >
-              <svg
+              <rect
+                x="1.5"
+                y="2"
                 width="13"
-                height="13"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <rect
-                  x="1.5"
-                  y="2"
-                  width="13"
-                  height="12"
-                  rx="1.5"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                />
-                <rect
-                  x="2"
-                  y="9.5"
-                  width="12"
-                  height="4"
-                  fill="currentColor"
-                  fillOpacity={showInspectorDock ? "0.3" : "0.08"}
-                />
-                <line
-                  x1="1.5"
-                  y1="9.5"
-                  x2="14.5"
-                  y2="9.5"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className={`tb-toggle-btn ${showPayloadPane ? "active" : ""}`}
-              onClick={() => setShowPayloadPane((v) => !v)}
-              title={t("menu.viewPayloadPane")}
-              aria-pressed={showPayloadPane}
+                height="12"
+                rx="1.5"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+              <rect
+                x="2"
+                y="9.5"
+                width="12"
+                height="4"
+                fill="currentColor"
+                fillOpacity={showInspectorDock ? "0.3" : "0.08"}
+              />
+              <line
+                x1="1.5"
+                y1="9.5"
+                x2="14.5"
+                y2="9.5"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className={`tb-toggle-btn ${showPayloadPane ? "active" : ""}`}
+            onClick={() => setShowPayloadPane((v) => !v)}
+            title={t("menu.viewPayloadPane")}
+            aria-pressed={showPayloadPane}
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
             >
-              <svg
+              <rect
+                x="1.5"
+                y="2"
                 width="13"
-                height="13"
-                viewBox="0 0 16 16"
-                fill="none"
-                aria-hidden="true"
-              >
-                <rect
-                  x="1.5"
-                  y="2"
-                  width="13"
-                  height="12"
-                  rx="1.5"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                />
-                <rect
-                  x="9.5"
-                  y="2.5"
-                  width="4.5"
-                  height="11"
-                  fill="currentColor"
-                  fillOpacity={showPayloadPane ? "0.3" : "0.08"}
-                />
-                <line
-                  x1="9.5"
-                  y1="2"
-                  x2="9.5"
-                  y2="14"
-                  stroke="currentColor"
-                  strokeWidth="1.3"
-                />
-              </svg>
-            </button>
-          </div>
-        )}
+                height="12"
+                rx="1.5"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+              <rect
+                x="9.5"
+                y="2.5"
+                width="4.5"
+                height="11"
+                fill="currentColor"
+                fillOpacity={showPayloadPane ? "0.3" : "0.08"}
+              />
+              <line
+                x1="9.5"
+                y1="2"
+                x2="9.5"
+                y2="14"
+                stroke="currentColor"
+                strokeWidth="1.3"
+              />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {tabError && (
@@ -650,63 +649,34 @@ export function TraceTab({
         </div>
       )}
 
-      {!workspace ? (
-        <div className="empty-state">
-          <div className="empty-state-title">{t("tabs.emptyTraceTitle")}</div>
-          <div>{t("tabs.emptyTraceHint")}</div>
-          <div
-            style={{
-              display: "flex",
-              gap: 8,
-              marginTop: 8,
-              flexWrap: "wrap",
-              justifyContent: "center",
-            }}
-          >
-            <ProtocolPickerButton
-              protocols={protocols}
-              disabled={busy}
-              onSelectProtocol={(id) => void handleSelectProtocol(id)}
-              onOpenSettings={onOpenSettings}
-            />
-            <button
-              type="button"
-              className="ui-btn primary"
-              onClick={() => void handleLoadFiles()}
-              disabled={busy}
-            >
-              {t("welcome.openFiles")}
-            </button>
-          </div>
-        </div>
-      ) : (
-        <TraceWorkspace
-          hexInput={hexInput}
-          hexFileName={hexFileName}
-          trace={trace}
-          decoding={decoding}
-          encoding={encoding}
-          encodeError={encodeError}
-          showTreePane={showTreePane}
-          showPayloadPane={showPayloadPane}
-          showInspectorDock={showInspectorDock}
-          expandAllSeq={expandAllSeq}
-          collapseAllSeq={collapseAllSeq}
-          clearSelectionSeq={clearSelectionSeq}
-          copyPayloadSeq={0}
-          resetLayoutSeq={resetLayoutSeq}
-          onChangeHexInput={(v) => {
-            setHexInput(v);
-            if (!v.trim()) setHexFileName(null);
-          }}
-          onDecodeHex={handleDecodeHex}
-          onOpenHexFile={() => void handleOpenHexFile()}
-          onReEncode={handleReEncode}
-          onDismissEncodeError={() => setEncodeError(null)}
-          onCollapseInspectorDock={() => setShowInspectorDock(false)}
-          onSelectionSummaryChange={setSelectionSummary}
-        />
-      )}
+      <TraceWorkspace
+        hexInput={hexInput}
+        hexFileName={hexFileName}
+        saveNotice={saveNotice}
+        trace={trace}
+        decoding={decoding}
+        encoding={encoding}
+        encodeError={encodeError}
+        showTreePane={showTreePane}
+        showPayloadPane={showPayloadPane}
+        showInspectorDock={showInspectorDock}
+        expandAllSeq={expandAllSeq}
+        collapseAllSeq={collapseAllSeq}
+        clearSelectionSeq={clearSelectionSeq}
+        copyPayloadSeq={0}
+        resetLayoutSeq={resetLayoutSeq}
+        onChangeHexInput={(v) => {
+          setHexInput(v);
+          if (!v.trim()) setHexFileName(null);
+        }}
+        onDecodeHex={handleDecodeHex}
+        onOpenHexFile={() => void handleOpenHexFile()}
+        onSaveHexFile={() => void handleSaveHexFile()}
+        onReEncode={handleReEncode}
+        onDismissEncodeError={() => setEncodeError(null)}
+        onCollapseInspectorDock={() => setShowInspectorDock(false)}
+        onSelectionSummaryChange={setSelectionSummary}
+      />
     </div>
   );
 }

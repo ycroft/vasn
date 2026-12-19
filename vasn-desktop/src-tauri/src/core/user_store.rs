@@ -11,8 +11,8 @@ use vasn_compiler::CompilerConfig;
 
 use crate::core::dto::{
     AddCustomProtocolRequest, ApiError, ApiResult, EncodingRuleDto, ProtocolEntryDto,
-    ProtocolListResponse, ProtocolSourceKindDto, ReadHexFileResponse, SourceFileDto,
-    UserConfigDto,
+    ProtocolListResponse, ProtocolSourceKindDto, ReadHexFileResponse, SaveHexFileRequest,
+    SaveHexFileResponse, SourceFileDto, UserConfigDto,
 };
 use crate::core::workspace::{
     MAX_LOCAL_FILES, MAX_LOCAL_TOTAL_BYTES, collect_modules, collect_root_types,
@@ -107,11 +107,12 @@ struct CustomProtocolRecord {
     files: Vec<String>,
 }
 
-/// Manages `~/.vasn/` seeding, protocol registry persistence, and user config.
+/// Manages `~/.vasn/` seeding (protocols + streams), registry persistence, and user config.
 #[derive(Clone, Debug)]
 pub struct UserStore {
     user_dir: PathBuf,
     bundled_protocols_dir: Option<PathBuf>,
+    bundled_streams_dir: Option<PathBuf>,
     initialized: bool,
 }
 
@@ -130,9 +131,11 @@ impl UserStore {
     /// Creates a [`UserStore`] rooted at an explicit directory (used by isolated tests).
     pub fn new_with_dirs(user_dir: PathBuf, resource_dir: Option<PathBuf>) -> Self {
         let bundled_protocols_dir = resolve_bundled_protocols_dir(resource_dir.as_deref());
+        let bundled_streams_dir = resolve_bundled_streams_dir(resource_dir.as_deref());
         Self {
             user_dir,
             bundled_protocols_dir,
+            bundled_streams_dir,
             initialized: false,
         }
     }
@@ -141,6 +144,9 @@ impl UserStore {
     pub fn set_resource_dir(&mut self, resource_dir: Option<PathBuf>) {
         if let Some(found) = resolve_bundled_protocols_dir(resource_dir.as_deref()) {
             self.bundled_protocols_dir = Some(found);
+        }
+        if let Some(found) = resolve_bundled_streams_dir(resource_dir.as_deref()) {
+            self.bundled_streams_dir = Some(found);
         }
         self.initialized = false;
     }
@@ -161,6 +167,21 @@ impl UserStore {
         self.protocols_dir().join("custom")
     }
 
+    pub fn default_streams_dir(&self) -> PathBuf {
+        self.user_dir.join("streams")
+    }
+
+    /// Returns the active signaling streams directory (user override from `config.json`, or `~/.vasn/streams`).
+    pub fn effective_streams_dir(&self) -> PathBuf {
+        if let Ok(raw) = fs::read_to_string(self.config_path())
+            && let Ok(cfg) = serde_json::from_str::<UserConfigDto>(&raw)
+            && let Some(custom) = cfg.streams_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(custom);
+        }
+        self.default_streams_dir()
+    }
+
     fn registry_path(&self) -> PathBuf {
         self.protocols_dir().join("registry.json")
     }
@@ -169,10 +190,10 @@ impl UserStore {
         self.user_dir.join("config.json")
     }
 
-    /// Ensures `~/.vasn/`, `config.json`, `protocols/builtin/`, and `protocols/custom/` exist
-    /// and seeds any missing or outdated built-in 3GPP protocol modules without touching `custom/`.
+    /// Ensures `~/.vasn/`, `config.json`, `protocols/builtin/`, `protocols/custom/`, and `streams/`
+    /// exist and seeds bundled 3GPP protocol modules & signaling `.hex` streams without overwriting user files.
     pub fn ensure_initialized(&mut self) -> ApiResult<()> {
-        if self.initialized && self.registry_path().is_file() {
+        if self.initialized && self.registry_path().is_file() && self.default_streams_dir().is_dir() {
             return Ok(());
         }
 
@@ -196,19 +217,29 @@ impl UserStore {
                 e.to_string(),
             )
         })?;
+        fs::create_dir_all(self.default_streams_dir()).map_err(|e| {
+            ApiError::with_detail(
+                "IO_ERROR",
+                format!(
+                    "failed to initialize user streams directory `{}`",
+                    self.default_streams_dir().display()
+                ),
+                e.to_string(),
+            )
+        })?;
 
         if !self.config_path().exists() {
             let _ = write_json_file(&self.config_path(), &UserConfigDto::default());
         }
 
         let mut reg = self.load_registry_file();
-        let needs_seed = reg.builtin_seed_version < BUILTIN_SEED_VERSION
+        let needs_proto_seed = reg.builtin_seed_version < BUILTIN_SEED_VERSION
             || BUILTIN_PROTOCOLS.iter().any(|spec| {
                 let target = self.builtin_dir().join(spec.id);
                 list_asn_files_in_dir(&target).is_empty()
             });
 
-        if needs_seed {
+        if needs_proto_seed {
             self.seed_builtin_files(false)?;
             reg.builtin_seed_version = BUILTIN_SEED_VERSION;
             write_json_file(&self.registry_path(), &reg)?;
@@ -216,6 +247,9 @@ impl UserStore {
             reg.builtin_seed_version = BUILTIN_SEED_VERSION;
             write_json_file(&self.registry_path(), &reg)?;
         }
+
+        // Seed bundled pre-stored 3GPP signaling .hex streams into ~/.vasn/streams/ when absent
+        self.seed_builtin_streams(false)?;
 
         self.initialized = true;
         Ok(())
@@ -262,6 +296,44 @@ impl UserStore {
         Ok(())
     }
 
+    fn seed_builtin_streams(&self, force_overwrite: bool) -> ApiResult<()> {
+        let Some(src_root) = self.bundled_streams_dir.as_ref() else {
+            return Ok(());
+        };
+        for spec in BUILTIN_PROTOCOLS {
+            let src_dir = src_root.join(spec.id);
+            if !src_dir.is_dir() {
+                continue;
+            }
+            let dst_dir = self.default_streams_dir().join(spec.id);
+            fs::create_dir_all(&dst_dir).map_err(|e| {
+                ApiError::with_detail(
+                    "IO_ERROR",
+                    format!("failed to create `{}`", dst_dir.display()),
+                    e.to_string(),
+                )
+            })?;
+            for src_file in list_hex_files_in_dir(&src_dir) {
+                if let Some(name) = src_file.file_name() {
+                    let dst_file = dst_dir.join(name);
+                    if force_overwrite || !dst_file.is_file() {
+                        fs::copy(&src_file, &dst_file).map_err(|e| {
+                            ApiError::with_detail(
+                                "IO_ERROR",
+                                format!(
+                                    "failed to seed bundled stream file `{}`",
+                                    dst_file.display()
+                                ),
+                                e.to_string(),
+                            )
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn load_registry_file(&self) -> ProtocolRegistryFile {
         let path = self.registry_path();
         let Ok(raw) = fs::read_to_string(&path) else {
@@ -270,11 +342,12 @@ impl UserStore {
         serde_json::from_str(&raw).unwrap_or_default()
     }
 
-    /// Re-copies all 6 built-in 3GPP protocols from bundled resources without touching `custom/`.
+    /// Re-copies all 6 built-in 3GPP protocols & missing pre-stored streams without touching `custom/` or user streams.
     pub fn reset_builtin_protocols(&mut self) -> ApiResult<ProtocolListResponse> {
         self.initialized = false;
         self.ensure_initialized()?;
         self.seed_builtin_files(true)?;
+        self.seed_builtin_streams(false)?;
         let mut reg = self.load_registry_file();
         reg.builtin_seed_version = BUILTIN_SEED_VERSION;
         write_json_file(&self.registry_path(), &reg)?;
@@ -336,7 +409,8 @@ impl UserStore {
         Ok(ProtocolListResponse {
             user_dir: self.user_dir.to_string_lossy().into_owned(),
             protocols_dir: self.protocols_dir().to_string_lossy().into_owned(),
-            examples_dir: find_examples_dir().map(|p| p.to_string_lossy().into_owned()),
+            streams_dir: self.effective_streams_dir().to_string_lossy().into_owned(),
+            default_streams_dir: self.default_streams_dir().to_string_lossy().into_owned(),
             protocols,
         })
     }
@@ -859,8 +933,106 @@ pub fn resolve_bundled_protocols_dir(resource_dir: Option<&Path>) -> Option<Path
     None
 }
 
-/// Resolves the repository `examples/` directory (containing real 3GPP `.hex` files) when present.
-pub fn find_examples_dir() -> Option<PathBuf> {
+/// Saves a signaling hex payload as a clean `.hex` file with `# Protocol / Rule / Root` header metadata.
+pub fn save_hex_file(req: SaveHexFileRequest) -> ApiResult<SaveHexFileResponse> {
+    let raw_path = req.path.trim();
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return Err(ApiError::new("INVALID_PATH", "output path is invalid"));
+    }
+    let path = Path::new(raw_path);
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ApiError::new(
+            "INVALID_PATH",
+            format!("refusing to overwrite symlink: `{raw_path}`"),
+        ));
+    }
+
+    let digits: String = req
+        .hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if digits.is_empty() {
+        return Err(ApiError::new(
+            "INVALID_HEX",
+            "cannot save empty hexadecimal stream",
+        ));
+    }
+    if digits.len() % 2 != 0 {
+        return Err(ApiError::new(
+            "INVALID_HEX",
+            format!("odd number of hexadecimal digits ({})", digits.len()),
+        ));
+    }
+
+    let hex_byte_len = digits.len() / 2;
+    let mut out = String::new();
+    if let Some(proto) = req.protocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("# Protocol: {proto}\n"));
+    }
+    if let Some(rule) = req.rule {
+        let label = match rule {
+            EncodingRuleDto::Aper => "APER",
+            EncodingRuleDto::Uper => "UPER",
+        };
+        out.push_str(&format!("# Rule: {label}\n"));
+    }
+    if let Some(root) = req.root_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("# Root: {root}\n"));
+    }
+    if let Some(desc) = req.description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("# Description: {desc}\n"));
+    }
+
+    let pairs: Vec<String> = digits
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|c| format!("{}{}", c[0] as char, c[1] as char))
+        .collect();
+    for line_chunk in pairs.chunks(16) {
+        out.push_str(&line_chunk.join(" "));
+        out.push('\n');
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            ApiError::with_detail(
+                "IO_ERROR",
+                format!("failed to create directory `{}`", parent.display()),
+                e.to_string(),
+            )
+        })?;
+    }
+    fs::write(path, &out).map_err(|e| {
+        ApiError::with_detail(
+            "IO_ERROR",
+            format!("failed to save hex stream `{}`", path.display()),
+            e.to_string(),
+        )
+    })?;
+
+    Ok(SaveHexFileResponse {
+        saved_path: path.to_string_lossy().into_owned(),
+        bytes_written: out.len(),
+        hex_byte_len,
+    })
+}
+
+/// Resolves the bundled 3GPP signaling streams directory across both installed Tauri bundles and dev checkouts.
+pub fn resolve_bundled_streams_dir(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(res) = resource_dir {
+        for cand in [res.join("resources").join("streams"), res.join("streams")] {
+            if is_valid_protocols_root(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+
     let mut seeds = Vec::new();
     if let Ok(cwd) = env::current_dir() {
         seeds.push(cwd);
@@ -875,11 +1047,15 @@ pub fn find_examples_dir() -> Option<PathBuf> {
     for seed in seeds {
         let mut cur = seed.as_path();
         for _ in 0..8 {
-            let cand = cur.join("examples");
-            if cand.is_dir()
-                && (cand.join("s1ap").is_dir() || cand.join("ngap").is_dir() || cand.join("README.md").is_file())
-            {
-                return Some(cand);
+            for rel in [
+                "resources/streams",
+                "src-tauri/resources/streams",
+                "vasn-desktop/src-tauri/resources/streams",
+            ] {
+                let cand = cur.join(rel);
+                if is_valid_protocols_root(&cand) {
+                    return Some(cand);
+                }
             }
             match cur.parent() {
                 Some(parent) => cur = parent,
@@ -892,6 +1068,36 @@ pub fn find_examples_dir() -> Option<PathBuf> {
 
 fn is_valid_protocols_root(dir: &Path) -> bool {
     dir.is_dir() && dir.join("s1ap").is_dir() && dir.join("nr-rrc").is_dir()
+}
+
+fn list_hex_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let is_hex = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("hex")
+                    || ext.eq_ignore_ascii_case("txt")
+                    || ext.eq_ignore_ascii_case("bin")
+                    || ext.eq_ignore_ascii_case("per")
+            });
+        if !is_hex {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
 }
 
 fn list_asn_files_in_dir(dir: &Path) -> Vec<PathBuf> {

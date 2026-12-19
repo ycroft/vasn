@@ -20,6 +20,8 @@ import type {
   ProtocolListResponse,
   ReadHexFileRequest,
   ReadHexFileResponse,
+  SaveHexFileRequest,
+  SaveHexFileResponse,
   TraceResponse,
   UserConfigDto,
   WorkspaceLoadedResponse,
@@ -345,6 +347,13 @@ export const vasnApi = {
     );
   },
 
+  saveHexFile(req: SaveHexFileRequest): Promise<SaveHexFileResponse> {
+    return callCommand<SaveHexFileRequest, SaveHexFileResponse>(
+      "save_hex_file",
+      req,
+    );
+  },
+
   decodePdu(req: DecodePduRequest): Promise<TraceResponse> {
     return callCommand<DecodePduRequest, TraceResponse>("decode_pdu", req);
   },
@@ -384,6 +393,20 @@ export const vasnApi = {
   pickHexFile(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
     return callCommand<PickDialogRequest, PickDialogResponse>(
       "pick_hex_file",
+      req,
+    );
+  },
+
+  pickSaveHexPath(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
+    return callCommand<PickDialogRequest, PickDialogResponse>(
+      "pick_save_hex_path",
+      req,
+    );
+  },
+
+  pickDirectory(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
+    return callCommand<PickDialogRequest, PickDialogResponse>(
+      "pick_directory",
       req,
     );
   },

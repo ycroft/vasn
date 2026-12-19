@@ -33,6 +33,7 @@ pub fn run() {
             commands::compile_sources,
             commands::load_local_paths,
             commands::read_hex_file,
+            commands::save_hex_file,
             commands::decode_pdu,
             commands::encode_and_trace,
             commands::inspect_ir,
@@ -40,6 +41,8 @@ pub fn run() {
             commands::export_rust_file,
             commands::pick_asn_files,
             commands::pick_hex_file,
+            commands::pick_save_hex_path,
+            commands::pick_directory,
             commands::pick_export_rust_path,
         ])
         .run(tauri::generate_context!())

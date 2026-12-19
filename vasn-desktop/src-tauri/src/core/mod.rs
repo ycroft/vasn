@@ -9,7 +9,7 @@ pub mod workspace;
 pub use compiler::{export_rust_file, generate_rust, inspect_ir};
 pub use dto::*;
 pub use trace::{decode_pdu, encode_and_trace};
-pub use user_store::{find_examples_dir, read_hex_file, resolve_user_dir};
+pub use user_store::{read_hex_file, resolve_user_dir, save_hex_file};
 pub use workspace::AppState;
 
 #[cfg(test)]

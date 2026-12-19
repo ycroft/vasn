@@ -97,3 +97,41 @@ export async function parseBrowserHexFile(file: File): Promise<ParsedHexFile> {
     hintDescription,
   };
 }
+
+/**
+ * Formats a hex stream with clean `# Protocol / Rule / Root` header comments and 16-byte lines,
+ * matching the Rust backend `core::save_hex_file` format.
+ */
+export function formatHexFileContent(options: {
+  hex: string;
+  protocol?: string;
+  rule?: EncodingRule;
+  rootType?: string;
+  description?: string;
+}): string {
+  const digits = options.hex.replace(/[^0-9a-fA-F]/g, "").toUpperCase();
+  if (!digits || digits.length % 2 !== 0) {
+    throw new Error("Invalid or empty hexadecimal stream");
+  }
+  const lines: string[] = [];
+  if (options.protocol?.trim()) {
+    lines.push(`# Protocol: ${options.protocol.trim()}`);
+  }
+  if (options.rule) {
+    lines.push(`# Rule: ${options.rule.toUpperCase()}`);
+  }
+  if (options.rootType?.trim()) {
+    lines.push(`# Root: ${options.rootType.trim()}`);
+  }
+  if (options.description?.trim()) {
+    lines.push(`# Description: ${options.description.trim()}`);
+  }
+  const pairs: string[] = [];
+  for (let i = 0; i < digits.length; i += 2) {
+    pairs.push(digits.slice(i, i + 2));
+  }
+  for (let i = 0; i < pairs.length; i += 16) {
+    lines.push(pairs.slice(i, i + 16).join(" "));
+  }
+  return `${lines.join("\n")}\n`;
+}

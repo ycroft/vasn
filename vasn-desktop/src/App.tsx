@@ -117,10 +117,12 @@ function AppContent() {
     Record<string, TabStatusReport>
   >({});
 
-  // ~/.vasn/ protocol store & persisted directories
+  // ~/.vasn/ protocol & streams store + persisted directories
   const [userDir, setUserDir] = useState<string | null>(null);
   const [protocolsDir, setProtocolsDir] = useState<string | null>(null);
-  const [examplesDir, setExamplesDir] = useState<string | null>(null);
+  const [streamsDir, setStreamsDir] = useState<string | null>(null);
+  const [defaultStreamsDir, setDefaultStreamsDir] = useState<string | null>(null);
+  const [customStreamsDir, setCustomStreamsDir] = useState<string | null>(null);
   const [protocols, setProtocols] = useState<ProtocolEntryDto[]>([]);
 
   const [lastAsnDir, setLastAsnDir] = useState<string | null>(() =>
@@ -159,10 +161,12 @@ function AppContent() {
   const configLoadedRef = useRef(false);
 
   const persistUserConfig = useCallback(
-    (patch: Partial<UserConfigDto>) => {
+    async (patch: Partial<UserConfigDto>) => {
       const payload: UserConfigDto = {
         locale: patch.locale ?? locale,
         theme: patch.theme ?? theme,
+        streamsDir:
+          patch.streamsDir !== undefined ? patch.streamsDir : customStreamsDir,
         lastAsnDir:
           patch.lastAsnDir !== undefined ? patch.lastAsnDir : lastAsnDir,
         lastHexDir:
@@ -170,11 +174,9 @@ function AppContent() {
         lastExportDir:
           patch.lastExportDir !== undefined ? patch.lastExportDir : lastAsnDir,
       };
-      void vasnApi.saveUserConfig(payload).catch(() => {
-        // Ignore if bridge not ready
-      });
+      await vasnApi.saveUserConfig(payload);
     },
-    [locale, theme, lastAsnDir, lastHexDir],
+    [locale, theme, customStreamsDir, lastAsnDir, lastHexDir],
   );
 
   // Sync theme attribute on <html>
@@ -186,14 +188,14 @@ function AppContent() {
       // ignore
     }
     if (configLoadedRef.current) {
-      persistUserConfig({ theme });
+      void persistUserConfig({ theme }).catch(() => {});
     }
   }, [theme, persistUserConfig]);
 
   // Sync locale changes back to ~/.vasn/config.json
   useEffect(() => {
     if (configLoadedRef.current) {
-      persistUserConfig({ locale });
+      void persistUserConfig({ locale }).catch(() => {});
     }
   }, [locale, persistUserConfig]);
 
@@ -202,14 +204,15 @@ function AppContent() {
       const info = await vasnApi.listProtocols();
       setUserDir(info.userDir);
       setProtocolsDir(info.protocolsDir);
-      setExamplesDir(info.examplesDir ?? null);
+      setStreamsDir(info.streamsDir);
+      setDefaultStreamsDir(info.defaultStreamsDir);
       setProtocols(info.protocols);
     } catch {
       // ignore on transient disconnect
     }
   }, []);
 
-  // Load ~/.vasn/ protocols & persisted user config on startup (never auto-load a demo!)
+  // Load ~/.vasn/ protocols, streams dir & persisted user config on startup
   useEffect(() => {
     let cancelled = false;
     async function initStore() {
@@ -223,6 +226,7 @@ function AppContent() {
         if (cfg.locale === "zh" || cfg.locale === "en") {
           setLocale(cfg.locale);
         }
+        setCustomStreamsDir(cfg.streamsDir ?? null);
         if (cfg.lastAsnDir) {
           setLastAsnDir(cfg.lastAsnDir);
         }
@@ -243,6 +247,17 @@ function AppContent() {
     };
   }, [refreshProtocols, setLocale]);
 
+  const handleUpdateStreamsDir = useCallback(
+    async (nextDir: string | null) => {
+      const cleaned = nextDir?.trim() || null;
+      setCustomStreamsDir(cleaned);
+      setStreamsDir(cleaned || defaultStreamsDir);
+      await persistUserConfig({ streamsDir: cleaned });
+      await refreshProtocols();
+    },
+    [defaultStreamsDir, persistUserConfig, refreshProtocols],
+  );
+
   const rememberAsnDir = useCallback(
     (dir: string | null | undefined) => {
       const clean = dir?.trim();
@@ -254,7 +269,7 @@ function AppContent() {
         // ignore
       }
       if (configLoadedRef.current) {
-        persistUserConfig({ lastAsnDir: clean, lastExportDir: clean });
+        void persistUserConfig({ lastAsnDir: clean, lastExportDir: clean }).catch(() => {});
       }
     },
     [persistUserConfig],
@@ -271,7 +286,7 @@ function AppContent() {
         // ignore
       }
       if (configLoadedRef.current) {
-        persistUserConfig({ lastHexDir: clean });
+        void persistUserConfig({ lastHexDir: clean }).catch(() => {});
       }
     },
     [persistUserConfig],
@@ -347,14 +362,6 @@ function AppContent() {
 
   const handleNewBlankTab = useCallback(() => {
     openOrUpgradeTab("blank", null);
-  }, [openOrUpgradeTab]);
-
-  const handleNewTraceTab = useCallback(() => {
-    openOrUpgradeTab("trace", null);
-  }, [openOrUpgradeTab]);
-
-  const handleNewCompilerTab = useCallback(() => {
-    openOrUpgradeTab("compiler", null);
   }, [openOrUpgradeTab]);
 
   const handleCloseTab = useCallback(
@@ -445,7 +452,9 @@ function AppContent() {
         replaceTabId?: string | null;
       },
     ): Promise<WorkspaceLoadedResponse | null> => {
-      const deduped = Array.from(new Set(paths.map((p) => p.trim()).filter(Boolean)));
+      const deduped = Array.from(
+        new Set(paths.map((p) => p.trim()).filter(Boolean)),
+      );
       if (deduped.length === 0) return null;
       setGlobalLoading(true);
       setGlobalError(null);
@@ -508,37 +517,6 @@ function AppContent() {
       }
     },
     [lastAsnDir, loadWorkspaceFromPaths, openOrUpgradeTab],
-  );
-
-  // In-tab .asn file picker (reloads schema directly inside the existing TraceTab / CompilerTab)
-  const pickFilesIntoExistingTab = useCallback(
-    async (
-      tabId: string,
-      kind: TargetTabKind,
-    ): Promise<WorkspaceLoadedResponse | null> => {
-      if (!isTauriRuntime()) {
-        setManualModal({
-          open: true,
-          targetKind: kind,
-          replaceTabId: tabId,
-        });
-        return null;
-      }
-      try {
-        const defaultDir = lastAsnDir || undefined;
-        const picked = await vasnApi.pickAsnFiles({ defaultDir });
-        if (picked.paths.length === 0) return null;
-        return await loadWorkspaceFromPaths(picked.paths, {
-          parentDir: picked.parentDir,
-          targetKind: kind,
-          replaceTabId: tabId,
-        });
-      } catch (err) {
-        setGlobalError(parseApiError(err, "DIALOG_ERROR"));
-        return null;
-      }
-    },
-    [lastAsnDir, loadWorkspaceFromPaths],
   );
 
   // Missing-module recovery: append additional .asn files to the previously attempted set!
@@ -651,16 +629,6 @@ function AppContent() {
         openSettings("appearance");
         return;
       }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === "t") {
-        e.preventDefault();
-        handleNewTraceTab();
-        return;
-      }
-      if (mod && e.shiftKey && e.key.toLowerCase() === "t") {
-        e.preventDefault();
-        handleNewCompilerTab();
-        return;
-      }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
         handleNewBlankTab();
@@ -682,8 +650,6 @@ function AppContent() {
   }, [
     activeTabId,
     activeBlankId,
-    handleNewTraceTab,
-    handleNewCompilerTab,
     handleNewBlankTab,
     handleCloseTab,
     openFilesIntoTab,
@@ -697,13 +663,9 @@ function AppContent() {
     <div className="app-shell">
       {/* Row 1: Pure Global Menu Bar (File / View / Help) */}
       <MenuBar
-        protocols={protocols}
-        recentWorkspaces={recentWorkspaces}
         tabCount={tabs.length}
         theme={theme}
         loading={globalLoading}
-        onNewTraceTab={handleNewTraceTab}
-        onNewCompilerTab={handleNewCompilerTab}
         onNewBlankTab={handleNewBlankTab}
         onOpenFilesIntoTab={(kind) =>
           void openFilesIntoTab(kind, activeBlankId)
@@ -715,13 +677,6 @@ function AppContent() {
             replaceTabId: activeBlankId,
           })
         }
-        onOpenProtocol={(proto, kind) =>
-          void handleOpenProtocol(proto, kind, activeBlankId)
-        }
-        onOpenRecent={(entry, kind) =>
-          void handleOpenRecent(entry, kind, activeBlankId)
-        }
-        onClearRecent={handleClearRecent}
         onOpenSettings={() => openSettings("appearance")}
         onCloseCurrentTab={() => handleCloseTab(activeTabId)}
         onCloseAllTabs={handleCloseAllTabs}
@@ -731,15 +686,13 @@ function AppContent() {
         onOpenAbout={() => setActiveDialog("about")}
       />
 
-      {/* Row 2: Classic Document Tab Bar */}
+      {/* Row 2: Classic Document Tab Bar (+ opens a fresh Blank Tab directly) */}
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
         onSelectTab={setActiveTabId}
         onCloseTab={handleCloseTab}
         onNewBlankTab={handleNewBlankTab}
-        onNewTraceTab={handleNewTraceTab}
-        onNewCompilerTab={handleNewCompilerTab}
       />
 
       {globalError && (
@@ -799,17 +752,14 @@ function AppContent() {
               role="tabpanel"
               aria-hidden={!isActive}
             >
-              {tab.kind === "blank" ? (
+              {tab.kind === "blank" || !tab.initialWorkspace ? (
                 <WelcomeScreen
                   userDir={userDir}
-                  examplesDir={examplesDir}
+                  streamsDir={streamsDir}
                   protocols={protocols}
                   recentWorkspaces={recentWorkspaces}
                   loading={globalLoading}
                   onOpenFiles={(kind) => void openFilesIntoTab(kind, tab.id)}
-                  onCreateEmptyTab={(kind) =>
-                    openOrUpgradeTab(kind, null, tab.id)
-                  }
                   onOpenProtocol={(proto, kind) =>
                     void handleOpenProtocol(proto, kind, tab.id)
                   }
@@ -824,17 +774,10 @@ function AppContent() {
                   tabId={tab.id}
                   isActive={isActive}
                   initialWorkspace={tab.initialWorkspace}
-                  protocols={protocols}
                   lastHexDir={lastHexDir}
-                  examplesDir={examplesDir}
+                  streamsDir={streamsDir}
                   resetLayoutSeq={resetLayoutSeq}
-                  onTitleChange={handleTitleChange}
-                  onPickFilesForTab={(id) =>
-                    pickFilesIntoExistingTab(id, "trace")
-                  }
-                  onLoadProtocolForTab={loadProtocolWorkspace}
                   onRememberHexDir={rememberHexDir}
-                  onOpenSettings={() => openSettings("custom")}
                   onOpenInCompilerTab={(ws) =>
                     openOrUpgradeTab("compiler", ws)
                   }
@@ -845,15 +788,9 @@ function AppContent() {
                   tabId={tab.id}
                   isActive={isActive}
                   initialWorkspace={tab.initialWorkspace}
-                  protocols={protocols}
                   defaultExportDir={lastAsnDir}
                   resetLayoutSeq={resetLayoutSeq}
                   onTitleChange={handleTitleChange}
-                  onPickFilesForTab={(id) =>
-                    pickFilesIntoExistingTab(id, "compiler")
-                  }
-                  onLoadProtocolForTab={loadProtocolWorkspace}
-                  onOpenSettings={() => openSettings("custom")}
                   onRememberDir={rememberAsnDir}
                   onOpenInTraceTab={(ws) => openOrUpgradeTab("trace", ws)}
                   onStatusReport={handleStatusReport}
@@ -904,12 +841,14 @@ function AppContent() {
         initialSection={settingsModal.section}
         userDir={userDir}
         protocolsDir={protocolsDir}
-        examplesDir={examplesDir}
+        streamsDir={streamsDir}
+        defaultStreamsDir={defaultStreamsDir}
         protocols={protocols}
         lastAsnDir={lastAsnDir}
         theme={theme}
         onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
         onSetTheme={setTheme}
+        onUpdateStreamsDir={handleUpdateStreamsDir}
         onProtocolsChanged={refreshProtocols}
         onRememberAsnDir={rememberAsnDir}
       />

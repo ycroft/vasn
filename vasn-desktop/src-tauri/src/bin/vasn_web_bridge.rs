@@ -569,6 +569,16 @@ fn dispatch_api_command<W: Write>(
                 core::read_hex_file(&req.path)
             })
         }
+        "save_hex_file" => {
+            if !ctx.allow_local_fs {
+                let err = ApiError::new(
+                    "LOCAL_FS_DISABLED",
+                    "Local filesystem endpoints are disabled in HTTP bridge mode unless --allow-local-fs is passed",
+                );
+                return write_api_error(writer, &err, allowed_origin);
+            }
+            handle_json_cmd(writer, body, allowed_origin, core::save_hex_file)
+        }
         "compile_sources" => {
             handle_json_cmd(writer, body, allowed_origin, |req: CompileSourcesRequest| {
                 ctx.state.compile_sources(req)

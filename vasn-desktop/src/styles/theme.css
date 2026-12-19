@@ -4516,3 +4516,29 @@ body.resizing-row * {
   height: 10px;
   cursor: nesw-resize;
 }
+
+.hex-save-pill {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: color-mix(in srgb, var(--ok) 12%, var(--bg-surface));
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--border));
+  flex-shrink: 0;
+}
+
+.settings-streams-edit {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-streams-edit .ui-input {
+  flex: 1;
+  min-width: 0;
+}
+

@@ -36,7 +36,8 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "resources/protocols/**/*"
+      "resources/protocols/**/*",
+      "resources/streams/**/*"
     ]
   }
 }

@@ -5,12 +5,11 @@ import type { SettingsSectionId } from "./SettingsModal";
 
 interface WelcomeScreenProps {
   userDir: string | null;
-  examplesDir: string | null;
+  streamsDir: string | null;
   protocols: ProtocolEntryDto[];
   recentWorkspaces: RecentWorkspaceEntry[];
   loading: boolean;
   onOpenFiles: (kind: TargetTabKind) => void;
-  onCreateEmptyTab: (kind: TargetTabKind) => void;
   onOpenProtocol: (protocol: ProtocolEntryDto, kind: TargetTabKind) => void;
   onOpenRecent: (entry: RecentWorkspaceEntry, kind: TargetTabKind) => void;
   onClearRecent: () => void;
@@ -19,12 +18,11 @@ interface WelcomeScreenProps {
 
 export function WelcomeScreen({
   userDir,
-  examplesDir,
+  streamsDir,
   protocols,
   recentWorkspaces,
   loading,
   onOpenFiles,
-  onCreateEmptyTab,
   onOpenProtocol,
   onOpenRecent,
   onClearRecent,
@@ -61,7 +59,7 @@ export function WelcomeScreen({
           </button>
         </div>
 
-        {/* Dual-track Tab Launchers: Trace Tab vs Compiler Tab */}
+        {/* Dual-track Local .asn Launchers: Trace Tab vs Compiler Tab */}
         <div className="welcome-launch-grid">
           <div className="welcome-launch-box kind-trace">
             <div className="welcome-launch-head">
@@ -81,14 +79,6 @@ export function WelcomeScreen({
                 disabled={loading}
               >
                 {t("welcome.openFiles")}
-              </button>
-              <button
-                type="button"
-                className="ui-btn"
-                onClick={() => onCreateEmptyTab("trace")}
-                disabled={loading}
-              >
-                {t("tabs.emptyTabBtn")}
               </button>
             </div>
           </div>
@@ -111,14 +101,6 @@ export function WelcomeScreen({
                 disabled={loading}
               >
                 {t("welcome.openFiles")}
-              </button>
-              <button
-                type="button"
-                className="ui-btn"
-                onClick={() => onCreateEmptyTab("compiler")}
-                disabled={loading}
-              >
-                {t("tabs.emptyTabBtn")}
               </button>
             </div>
           </div>
@@ -281,26 +263,27 @@ export function WelcomeScreen({
           </section>
         </div>
 
-        {/* Full-Width Compact 1-2 Line Footer Bar: User Data Directory & .hex Samples */}
+        {/* Full-Width Compact 2-Line Footer Bar: User Data Directory & Pre-stored Streams */}
         <footer className="welcome-footer-strip">
           <div className="welcome-footer-paths">
             <span className="welcome-footer-item" title={userDir || "~/.vasn"}>
               <span className="welcome-dir-label">{t("settings.userDirLabel")}</span>
               <code className="welcome-dir-path">{userDir || "~/.vasn"}</code>
             </span>
-            {examplesDir && (
-              <>
-                <span className="welcome-footer-sep" aria-hidden="true">|</span>
-                <span className="welcome-footer-item" title={examplesDir}>
-                  <span className="welcome-dir-label">
-                    {t("welcome.hexSamplesLabel")}
-                  </span>
-                  <code className="welcome-dir-path">{examplesDir}</code>
-                </span>
-              </>
-            )}
+            <span className="welcome-footer-sep" aria-hidden="true">|</span>
+            <span
+              className="welcome-footer-item"
+              title={streamsDir || "~/.vasn/streams"}
+            >
+              <span className="welcome-dir-label">
+                {t("settings.streamsDirLabel")}
+              </span>
+              <code className="welcome-dir-path">
+                {streamsDir || "~/.vasn/streams"}
+              </code>
+            </span>
           </div>
-          <div className="welcome-footer-note">{t("welcome.hexSamplesNote")}</div>
+          <div className="welcome-footer-note">{t("welcome.streamsNote")}</div>
         </footer>
       </div>
     </div>

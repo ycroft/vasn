@@ -25,6 +25,7 @@ const TRACE_DEFAULT_RATIOS = [0.25, 0.52, 0.23] as const;
 interface TraceWorkspaceProps {
   hexInput: string;
   hexFileName?: string | null;
+  saveNotice?: string | null;
   trace: TraceResponse | null;
   decoding: boolean;
   encoding: boolean;
@@ -40,6 +41,7 @@ interface TraceWorkspaceProps {
   onChangeHexInput: (hex: string) => void;
   onDecodeHex: (hex?: string) => Promise<void>;
   onOpenHexFile: () => void;
+  onSaveHexFile: () => void;
   onReEncode: (format: PayloadFormat, payload: string) => Promise<void>;
   onDismissEncodeError: () => void;
   onCollapseInspectorDock: () => void;
@@ -59,6 +61,7 @@ export function formatHexPairs(raw: string): string {
 export function TraceWorkspace({
   hexInput,
   hexFileName,
+  saveNotice,
   trace,
   decoding,
   encoding,
@@ -74,6 +77,7 @@ export function TraceWorkspace({
   onChangeHexInput,
   onDecodeHex,
   onOpenHexFile,
+  onSaveHexFile,
   onReEncode,
   onDismissEncodeError,
   onCollapseInspectorDock,
@@ -325,7 +329,7 @@ export function TraceWorkspace({
 
   return (
     <div className="trace-workspace">
-      {/* Compact Wireshark-style PDU Hex Input Strip with Open .hex File */}
+      {/* Compact Wireshark-style PDU Hex Input Strip with Open & Save Stream As */}
       <div className="hex-strip">
         <span className="hex-strip-label">{t("trace.pduHex")}</span>
         <textarea
@@ -347,6 +351,11 @@ export function TraceWorkspace({
             {hexFileName}
           </span>
         )}
+        {saveNotice && (
+          <span className="hex-save-pill" role="status" title={saveNotice}>
+            ✓ {saveNotice}
+          </span>
+        )}
         <button
           type="button"
           className="ui-btn"
@@ -355,6 +364,15 @@ export function TraceWorkspace({
           title={t("trace.openHexFileTitle")}
         >
           {t("trace.openHexFile")}
+        </button>
+        <button
+          type="button"
+          className="ui-btn"
+          onClick={onSaveHexFile}
+          disabled={decoding || hexInput.trim().length === 0}
+          title={t("trace.saveHexFileTitle")}
+        >
+          {t("trace.saveHexFile")}
         </button>
         <button
           type="button"

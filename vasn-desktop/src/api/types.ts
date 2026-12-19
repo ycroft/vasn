@@ -57,13 +57,15 @@ export interface ProtocolEntryDto {
 export interface ProtocolListResponse {
   userDir: string;
   protocolsDir: string;
-  examplesDir?: string | null;
+  streamsDir: string;
+  defaultStreamsDir: string;
   protocols: ProtocolEntryDto[];
 }
 
 export interface UserConfigDto {
   locale: "zh" | "en";
   theme: "light" | "dark";
+  streamsDir?: string | null;
   lastAsnDir?: string | null;
   lastHexDir?: string | null;
   lastExportDir?: string | null;
@@ -225,6 +227,12 @@ export interface ReadHexFileResponse {
   hintDescription?: string | null;
 }
 
+export interface SaveHexFileResponse {
+  savedPath: string;
+  bytesWritten: number;
+  hexByteLen: number;
+}
+
 // Request Shapes
 
 export interface LoadProtocolRequest {
@@ -245,6 +253,15 @@ export interface DeleteCustomProtocolRequest {
 
 export interface ReadHexFileRequest {
   path: string;
+}
+
+export interface SaveHexFileRequest {
+  path: string;
+  hex: string;
+  protocol?: string | null;
+  rule?: EncodingRule | null;
+  rootType?: string | null;
+  description?: string | null;
 }
 
 export interface CompileSourcesRequest {

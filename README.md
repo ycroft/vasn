@@ -102,7 +102,7 @@ cargo run --release -p vasn-tracer-cli -- encode --help
 
 ### 4. VASN Studio Desktop Workbench (`vasn-desktop`)
 
-VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust, ships with 6 built-in **3GPP Rel-17 (V17.5.0)** protocols (**S1AP**, **X2AP**, **NGAP**, **XnAP**, **LTE RRC**, **NR RRC**) automatically seeded into `~/.vasn/protocols/builtin/` (`%USERPROFILE%\.vasn\` on Windows), supports saving custom `.asn` protocols in Settings, multi-tab Trace/Compiler workbenches, graph-ranked top-level `ROOT` selection, `.hex`/`.bin` signaling file decoding (with Wireshark-verified samples in [`examples/`](examples/README.md)), Light/Dark themes (Light by default), and EN/中文 UI switching.
+VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust, ships with 6 built-in **3GPP Rel-17 (V17.5.0)** protocols (**S1AP**, **X2AP**, **NGAP**, **XnAP**, **LTE RRC**, **NR RRC**) automatically seeded into `~/.vasn/protocols/builtin/` (`%USERPROFILE%\.vasn\` on Windows) plus Wireshark-verified 3GPP signaling streams seeded into `~/.vasn/streams/`, supports saving custom `.asn` protocols and `.hex` signaling streams, multi-tab Trace/Compiler workbenches, graph-ranked top-level `ROOT` selection, Light/Dark themes (Light by default), and EN/中文 UI switching.
 
 **One-click local launch scripts** (automatically install frontend dependencies if needed, build `dist/`, and start the app):
 

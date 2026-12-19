@@ -1,24 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import type { ProtocolEntryDto, RecentWorkspaceEntry } from "../api/types";
 import { useI18n } from "../i18n";
 import type { TargetTabKind } from "./ManualPathModal";
 
 export type ThemeMode = "dark" | "light";
 
 export interface MenuBarProps {
-  protocols: ProtocolEntryDto[];
-  recentWorkspaces: RecentWorkspaceEntry[];
   tabCount: number;
   theme: ThemeMode;
   loading: boolean;
-  onNewTraceTab: () => void;
-  onNewCompilerTab: () => void;
   onNewBlankTab: () => void;
   onOpenFilesIntoTab: (kind: TargetTabKind) => void;
   onOpenManualPaths: (kind: TargetTabKind) => void;
-  onOpenProtocol: (protocol: ProtocolEntryDto, kind: TargetTabKind) => void;
-  onOpenRecent: (entry: RecentWorkspaceEntry, kind: TargetTabKind) => void;
-  onClearRecent: () => void;
   onOpenSettings: () => void;
   onCloseCurrentTab: () => void;
   onCloseAllTabs: () => void;
@@ -32,23 +24,16 @@ type MenuId = "file" | "view" | "help";
 
 /**
  * Pure Global Desktop Menu Bar (File / View / Help):
- * Strictly application-level actions (tab lifecycle, opening .asn files,
- * built-in/custom protocols, settings, global theme/language/layout reset, help).
+ * Strictly application-level actions (new tab, explicit Open .asn File(s) → Trace/Compiler,
+ * settings, global appearance/layout reset, help). Zero arbitrary protocol auto-open entries.
  */
 export function MenuBar({
-  protocols,
-  recentWorkspaces,
   tabCount,
   theme,
   loading,
-  onNewTraceTab,
-  onNewCompilerTab,
   onNewBlankTab,
   onOpenFilesIntoTab,
   onOpenManualPaths,
-  onOpenProtocol,
-  onOpenRecent,
-  onClearRecent,
   onOpenSettings,
   onCloseCurrentTab,
   onCloseAllTabs,
@@ -135,31 +120,6 @@ export function MenuBar({
         {renderTrigger("file", t("menu.file"))}
         {openMenu === "file" && (
           <div className="menu-dropdown" role="menu">
-            <div className="menu-section-label">{t("menu.newTabSection")}</div>
-            <button
-              type="button"
-              role="menuitem"
-              className="menu-entry"
-              onClick={() => runAndClose(onNewTraceTab)}
-            >
-              <span className="doc-tab-kind-dot kind-trace">
-                {t("tabs.badgeTrace")}
-              </span>
-              <span className="menu-label">{t("menu.newTraceTab")}</span>
-              <span className="menu-shortcut">Ctrl+T</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              className="menu-entry"
-              onClick={() => runAndClose(onNewCompilerTab)}
-            >
-              <span className="doc-tab-kind-dot kind-compiler">
-                {t("tabs.badgeCompiler")}
-              </span>
-              <span className="menu-label">{t("menu.newCompilerTab")}</span>
-              <span className="menu-shortcut">Ctrl+Shift+T</span>
-            </button>
             <button
               type="button"
               role="menuitem"
@@ -180,7 +140,9 @@ export function MenuBar({
               disabled={loading}
               onClick={() => runAndClose(() => onOpenFilesIntoTab("trace"))}
             >
-              <span className="menu-check" />
+              <span className="doc-tab-kind-dot kind-trace">
+                {t("tabs.badgeTrace")}
+              </span>
               <span className="menu-label">{t("menu.openFilesTrace")}</span>
               <span className="menu-shortcut">Ctrl+O</span>
             </button>
@@ -191,7 +153,9 @@ export function MenuBar({
               disabled={loading}
               onClick={() => runAndClose(() => onOpenFilesIntoTab("compiler"))}
             >
-              <span className="menu-check" />
+              <span className="doc-tab-kind-dot kind-compiler">
+                {t("tabs.badgeCompiler")}
+              </span>
               <span className="menu-label">{t("menu.openFilesCompiler")}</span>
             </button>
             <button
@@ -204,68 +168,6 @@ export function MenuBar({
               <span className="menu-check" />
               <span className="menu-label">{t("menu.fileOpenManual")}</span>
             </button>
-
-            {protocols.length > 0 && (
-              <>
-                <div className="menu-sep" />
-                <div className="menu-section-label">
-                  {t("protocols.libraryTitle")}
-                </div>
-                {protocols.slice(0, 10).map((proto) => (
-                  <button
-                    key={proto.id}
-                    type="button"
-                    role="menuitem"
-                    className="menu-entry"
-                    disabled={loading}
-                    onClick={() =>
-                      runAndClose(() => onOpenProtocol(proto, "trace"))
-                    }
-                  >
-                    <span className="menu-check" />
-                    <span className="menu-label">{proto.name}</span>
-                    <span className="menu-shortcut">
-                      {proto.defaultRule.toUpperCase()}
-                    </span>
-                  </button>
-                ))}
-              </>
-            )}
-
-            {recentWorkspaces.length > 0 && (
-              <>
-                <div className="menu-sep" />
-                <div className="menu-section-label">{t("menu.fileRecent")}</div>
-                {recentWorkspaces.slice(0, 5).map((entry) => (
-                  <button
-                    key={`${entry.name}:${entry.protocolId ?? entry.paths.join("|")}`}
-                    type="button"
-                    role="menuitem"
-                    className="menu-entry"
-                    disabled={loading}
-                    onClick={() =>
-                      runAndClose(() => onOpenRecent(entry, "trace"))
-                    }
-                    title={entry.paths.join("\n") || entry.parentDir}
-                  >
-                    <span className="menu-check" />
-                    <span className="menu-label">{entry.name}</span>
-                    <span className="menu-shortcut">
-                      {entry.rule.toUpperCase()}
-                    </span>
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="menu-entry"
-                  onClick={() => runAndClose(onClearRecent)}
-                >
-                  <span className="menu-check" />
-                  <span className="menu-label">{t("welcome.clearRecent")}</span>
-                </button>
-              </>
-            )}
 
             <div className="menu-sep" />
             <button

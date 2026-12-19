@@ -135,6 +135,15 @@ impl AppState {
         store.save_user_config(cfg)
     }
 
+    /// Returns the active signaling streams directory (user override or `~/.vasn/streams`).
+    pub fn effective_streams_dir(&self) -> PathBuf {
+        if let Ok(mut store) = self.user_store.lock() {
+            let _ = store.ensure_initialized();
+            return store.effective_streams_dir();
+        }
+        crate::core::resolve_user_dir().join("streams")
+    }
+
     /// Looks up a workspace by ID and updates its LRU recency.
     pub fn get_workspace(&self, workspace_id: &str) -> ApiResult<WorkspaceHandle> {
         let mut reg = self.registry.lock().map_err(|_| {
