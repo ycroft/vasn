@@ -1,0 +1,47 @@
+-- Self-authored, zero-copyright simplified S1AP Containers (X.681/X.682/X.683).
+
+S1AP-Demo-Containers {
+    iso (1) identified-organization (3) dod (6) internet (1)
+    private (4) enterprise (1) 55555 vasn (1) desktop-demo (1) s1ap-containers (2)
+}
+
+DEFINITIONS AUTOMATIC TAGS ::=
+
+BEGIN
+
+EXPORTS
+    S1AP-PROTOCOL-IES,
+    ProtocolIE-Container,
+    ProtocolIE-Field;
+
+IMPORTS
+    Criticality,
+    Presence,
+    ProtocolIE-ID,
+    maxProtocolIEs
+FROM S1AP-Demo-Common;
+
+S1AP-PROTOCOL-IES ::= CLASS {
+    &id             ProtocolIE-ID   UNIQUE,
+    &criticality    Criticality,
+    &Value,
+    &presence       Presence
+}
+WITH SYNTAX {
+    ID              &id
+    CRITICALITY     &criticality
+    TYPE            &Value
+    PRESENCE        &presence
+}
+
+ProtocolIE-Container { S1AP-PROTOCOL-IES : IEsSetParam } ::=
+    SEQUENCE (SIZE (0..maxProtocolIEs)) OF
+    ProtocolIE-Field {{ IEsSetParam }}
+
+ProtocolIE-Field { S1AP-PROTOCOL-IES : IEsSetParam } ::= SEQUENCE {
+    id          S1AP-PROTOCOL-IES.&id           ({IEsSetParam}),
+    criticality S1AP-PROTOCOL-IES.&criticality  ({IEsSetParam}{@id}),
+    value       S1AP-PROTOCOL-IES.&Value        ({IEsSetParam}{@id})
+}
+
+END

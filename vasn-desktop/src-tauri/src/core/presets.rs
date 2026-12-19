@@ -3,10 +3,131 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::core::dto::{ApiError, ApiResult, EncodingRuleDto, PresetSummary, SourceFileDto};
+use crate::core::dto::{
+    ApiError, ApiResult, DefaultPathsResponse, EncodingRuleDto, ExampleEntryDto, PresetSummary,
+    SourceFileDto,
+};
 use crate::core::workspace::{
     MAX_LOCAL_FILES, MAX_LOCAL_TOTAL_BYTES, read_regular_file_bounded,
 };
+
+/// Discovers the physical `examples/` directory near the working directory or executable
+/// so file/folder dialogs can open directly in `examples/` on first launch.
+pub fn get_default_paths() -> DefaultPathsResponse {
+    let Some(examples_root) = find_examples_root() else {
+        return DefaultPathsResponse {
+            examples_dir: None,
+            examples: Vec::new(),
+        };
+    };
+
+    let known: [(&str, &str, &str, EncodingRuleDto); 3] = [
+        (
+            "s1ap-demo",
+            "S1AP Demo (APER)",
+            "Multi-module S1AP (CLASS/IOC/FixedBitWindow) + sample.hex",
+            EncodingRuleDto::Aper,
+        ),
+        (
+            "nr-rrc-demo",
+            "5G NR RRC Demo (UPER)",
+            "5G NR RRC UPER schema (BatchConstrainedInt/UnalignedBitCopy) + sample.hex",
+            EncodingRuleDto::Uper,
+        ),
+        (
+            "lte-rrc-mini",
+            "LTE RRC Mini (UPER)",
+            "Compact LTE RRC UPER schema with extensions & bitmaps + sample.hex",
+            EncodingRuleDto::Uper,
+        ),
+    ];
+
+    let mut examples = Vec::new();
+    for (dir_name, display_name, desc, rule) in known {
+        let sub = examples_root.join(dir_name);
+        if sub.is_dir() && dir_has_asn_files(&sub) {
+            examples.push(ExampleEntryDto {
+                id: dir_name.to_owned(),
+                name: display_name.to_owned(),
+                path: sub.to_string_lossy().into_owned(),
+                description: desc.to_owned(),
+                default_rule: rule,
+            });
+        }
+    }
+
+    // Also surface any extra user-added subdirectories in examples/ containing .asn files
+    if let Ok(rd) = fs::read_dir(&examples_root) {
+        let mut extras: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && dir_has_asn_files(p)
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !known.iter().any(|(k, _, _, _)| *k == n))
+            })
+            .collect();
+        extras.sort();
+        for p in extras {
+            let folder = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("example")
+                .to_owned();
+            let rule = if folder.to_ascii_lowercase().contains("rrc") {
+                EncodingRuleDto::Uper
+            } else {
+                EncodingRuleDto::Aper
+            };
+            examples.push(ExampleEntryDto {
+                id: folder.clone(),
+                name: folder,
+                path: p.to_string_lossy().into_owned(),
+                description: "ASN.1 example directory".to_owned(),
+                default_rule: rule,
+            });
+        }
+    }
+
+    DefaultPathsResponse {
+        examples_dir: Some(examples_root.to_string_lossy().into_owned()),
+        examples,
+    }
+}
+
+fn find_examples_root() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        for _ in 0..6 {
+            if let Some(p) = cur {
+                candidates.push(p.join("examples"));
+                cur = p.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..6 {
+            if let Some(p) = cur {
+                candidates.push(p.join("examples"));
+                cur = p.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    candidates.into_iter().find(|cand| {
+        cand.is_dir()
+            && fs::read_dir(cand)
+                .ok()
+                .is_some_and(|rd| rd.flatten().any(|e| dir_has_asn_files(&e.path())))
+    })
+}
 
 /// Full preset bundle returned internally when loading a preset into a workspace.
 #[derive(Clone, Debug)]

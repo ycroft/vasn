@@ -1,5 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { parseApiError, vasnApi, VasnApiError } from "../api/transport";
+import {
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import {
+  isTauriRuntime,
+  parseApiError,
+  vasnApi,
+  VasnApiError,
+} from "../api/transport";
 import type {
   EncodingRule,
   GenerateRustResponse,
@@ -16,17 +28,39 @@ import {
 } from "../i18n";
 import { SplitPane, type SplitPaneItem } from "./SplitPane";
 
-const COMPILER_H_RATIOS = [0.45, 0.55] as const;
-const COMPILER_V_RATIOS = [0.54, 0.46] as const;
+const COMPILER_H_RATIOS = [0.46, 0.54] as const;
+const CONFIG_HEIGHT_STORAGE_KEY = "vasn-compiler-config-height";
+const CONFIG_DEFAULT_HEIGHT = 196;
+const CONFIG_MIN_HEIGHT = 156;
+
+function loadStoredConfigHeight(): number {
+  try {
+    const raw = window.localStorage.getItem(CONFIG_HEIGHT_STORAGE_KEY);
+    if (raw) {
+      const n = Number.parseInt(raw, 10);
+      if (Number.isFinite(n) && n >= CONFIG_MIN_HEIGHT && n <= 520) {
+        return n;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return CONFIG_DEFAULT_HEIGHT;
+}
 
 interface CompilerStudioProps {
   workspace: WorkspaceLoadedResponse | null;
   rule: EncodingRule;
   selectedRoot: string;
+  defaultExportDir?: string | null;
+  showBuildConfig?: boolean;
   recompileSeq?: number;
   generateRustSeq?: number;
   addModuleSeq?: number;
   resetLayoutSeq?: number;
+  tabRequest?: { tab: "ir" | "rust"; seq: number } | null;
+  onToggleBuildConfig?: () => void;
+  onRememberDir?: (dir: string | null | undefined) => void;
   onWorkspaceCompiled: (ws: WorkspaceLoadedResponse) => void;
 }
 
@@ -95,14 +129,26 @@ export function CompilerStudio({
   workspace,
   rule,
   selectedRoot,
+  defaultExportDir = null,
+  showBuildConfig = true,
   recompileSeq = 0,
   generateRustSeq = 0,
   addModuleSeq = 0,
   resetLayoutSeq = 0,
+  tabRequest = null,
+  onToggleBuildConfig,
+  onRememberDir,
   onWorkspaceCompiled,
 }: CompilerStudioProps) {
   const { t } = useI18n();
-  // Left column state: editable ASN.1 modules
+  // Left column state: editable ASN.1 modules + bottom fixed-pixel config drawer
+  const leftColRef = useRef<HTMLElement>(null);
+  const [configHeight, setConfigHeight] = useState<number>(
+    loadStoredConfigHeight,
+  );
+  const [draggingConfigSash, setDraggingConfigSash] = useState(false);
+  const resetSeqRef = useRef(resetLayoutSeq);
+
   const [sources, setSources] = useState<SourceFileDto[]>([]);
   const [activeFileIdx, setActiveFileIdx] = useState(0);
   const [addingModule, setAddingModule] = useState(false);
@@ -291,12 +337,13 @@ export function CompilerStudio({
     }
   }
 
-  async function handleExportRust() {
-    if (!rustResult || !exportPath.trim()) return;
+  async function handleExportRust(overridePath?: string) {
+    const targetPath = (overridePath ?? exportPath).trim();
+    if (!rustResult || !targetPath) return;
     setExportStatus(null);
     try {
       const res = await vasnApi.exportRustFile({
-        path: exportPath.trim(),
+        path: targetPath,
         content: rustResult.code,
       });
       setExportStatus({
@@ -308,6 +355,115 @@ export function CompilerStudio({
       setCompileError(parseApiError(err, "EXPORT_ERROR"));
     }
   }
+
+  async function handleExportButtonClick() {
+    if (!rustResult) return;
+    if (!isTauriRuntime()) {
+      setExportOpen((v) => !v);
+      return;
+    }
+    try {
+      const safeName = `${(selectedRoot || "vasn_codec").replace(/[^A-Za-z0-9_-]/g, "_").toLowerCase()}_${rule}.rs`;
+      const picked = await vasnApi.pickExportRustPath({
+        defaultDir: defaultExportDir || undefined,
+        defaultName: safeName,
+      });
+      if (picked.paths.length > 0) {
+        onRememberDir?.(picked.parentDir);
+        await handleExportRust(picked.paths[0]);
+      }
+    } catch (err) {
+      setCompileError(parseApiError(err, "EXPORT_ERROR"));
+    }
+  }
+
+  // Sync Build menu tab switch requests
+  useEffect(() => {
+    if (tabRequest) {
+      setRightTab(tabRequest.tab);
+    }
+  }, [tabRequest]);
+
+  // Reset bottom config drawer height on View -> Reset Panel Layout
+  useEffect(() => {
+    if (resetLayoutSeq !== resetSeqRef.current) {
+      resetSeqRef.current = resetLayoutSeq;
+      setConfigHeight(CONFIG_DEFAULT_HEIGHT);
+      try {
+        window.localStorage.removeItem(CONFIG_HEIGHT_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+    }
+  }, [resetLayoutSeq]);
+
+  const handleResetConfigHeight = useCallback(() => {
+    setConfigHeight(CONFIG_DEFAULT_HEIGHT);
+    try {
+      window.localStorage.removeItem(CONFIG_HEIGHT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleConfigSashPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || !showBuildConfig) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const target = e.currentTarget;
+      const startY = e.clientY;
+      const startHeight = configHeight;
+      const colHeight = leftColRef.current?.clientHeight ?? 680;
+      const maxHeight = Math.max(220, Math.floor(colHeight * 0.55));
+      let latest = startHeight;
+
+      setDraggingConfigSash(true);
+      document.body.classList.add("resizing-row");
+
+      const onMove = (moveEvent: PointerEvent) => {
+        const deltaUp = startY - moveEvent.clientY;
+        latest = Math.min(
+          maxHeight,
+          Math.max(CONFIG_MIN_HEIGHT, Math.round(startHeight + deltaUp)),
+        );
+        setConfigHeight(latest);
+      };
+
+      const onUp = () => {
+        setDraggingConfigSash(false);
+        document.body.classList.remove("resizing-row");
+        try {
+          window.localStorage.setItem(
+            CONFIG_HEIGHT_STORAGE_KEY,
+            String(latest),
+          );
+        } catch {
+          // ignore
+        }
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        if (target.hasPointerCapture(e.pointerId)) {
+          try {
+            target.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [configHeight, showBuildConfig],
+  );
 
   const activeSource = sources[activeFileIdx] ?? null;
 
@@ -639,42 +795,83 @@ export function CompilerStudio({
               />
             </div>
           </div>
-
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 }}>
-            <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-              {t("compiler.targetSummary", {
-                rule: rule.toUpperCase(),
-                root: selectedRoot || "—",
-              })}
-            </span>
-            <button
-              type="button"
-              className="ui-btn success"
-              onClick={() => void handleGenerateRust()}
-              disabled={!workspace || generatingRust}
-            >
-              {generatingRust
-                ? t("compiler.generatingRust")
-                : t("compiler.generateRust")}
-            </button>
-          </div>
         </div>
   );
 
-  const leftVerticalPanes: SplitPaneItem[] = [
-    { id: "asn-sources", minSize: 160, content: leftTopSourcePane },
-    { id: "compiler-config", minSize: 155, content: leftBottomConfigPane },
-  ];
-
   const leftCol = (
-    <section className="compiler-col" aria-label={t("compiler.leftAria")}>
-      <SplitPane
-        direction="vertical"
-        storageKey="vasn-split-compiler-v-v2"
-        defaultRatios={COMPILER_V_RATIOS}
-        panes={leftVerticalPanes}
-        resetSeq={resetLayoutSeq}
-      />
+    <section
+      ref={leftColRef}
+      className="compiler-col"
+      aria-label={t("compiler.leftAria")}
+    >
+      {/* Top ASN.1 Source Editor takes all remaining height */}
+      {leftTopSourcePane}
+
+      {/* Horizontal drag sash above the Build Config drawer */}
+      {showBuildConfig && (
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="horizontal"
+          aria-label="Resize build configuration drawer"
+          title="Drag up/down to resize · Double-click to reset"
+          className={`split-sash split-sash-vertical ${
+            draggingConfigSash ? "is-dragging" : ""
+          }`}
+          onPointerDown={handleConfigSashPointerDown}
+          onDoubleClick={handleResetConfigHeight}
+          onKeyDown={(e) => {
+            const colHeight = leftColRef.current?.clientHeight ?? 680;
+            const maxH = Math.max(220, Math.floor(colHeight * 0.55));
+            if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setConfigHeight((h) => Math.min(maxH, h + 20));
+            } else if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setConfigHeight((h) => Math.max(CONFIG_MIN_HEIGHT, h - 20));
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              handleResetConfigHeight();
+            }
+          }}
+        />
+      )}
+
+      {/* Bottom Compact Fixed-Pixel Collapsible Build Configuration Drawer */}
+      <div
+        className={`compiler-config-drawer ${showBuildConfig ? "open" : "collapsed"}`}
+        style={showBuildConfig ? { height: configHeight } : undefined}
+      >
+        <div className="compiler-drawer-header">
+          <button
+            type="button"
+            className="compiler-drawer-toggle"
+            onClick={() => onToggleBuildConfig?.()}
+            aria-expanded={showBuildConfig}
+          >
+            <span className="compiler-drawer-caret">
+              {showBuildConfig ? "▾" : "▸"}
+            </span>
+            <span className="pane-title">{t("compiler.configDrawerTitle")}</span>
+          </button>
+          <span className="compiler-drawer-meta mono">
+            {rule.toUpperCase()} · {selectedRoot || "—"}
+          </span>
+          <button
+            type="button"
+            className="ui-btn xs success"
+            onClick={() => void handleGenerateRust()}
+            disabled={!workspace || generatingRust}
+            title={`${t("menu.toolsGenerateRust")} (Ctrl+G)`}
+          >
+            {generatingRust
+              ? t("compiler.generatingRust")
+              : t("compiler.generateRust")}
+          </button>
+        </div>
+
+        {showBuildConfig && leftBottomConfigPane}
+      </div>
     </section>
   );
 
@@ -1040,7 +1237,7 @@ export function CompilerStudio({
               <button
                 type="button"
                 className="ui-btn xs primary"
-                onClick={() => setExportOpen((v) => !v)}
+                onClick={() => void handleExportButtonClick()}
               >
                 {t("compiler.exportRs")}
               </button>

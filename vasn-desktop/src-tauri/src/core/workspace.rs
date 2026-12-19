@@ -308,11 +308,31 @@ impl AppState {
             sources.push(SourceFileDto { filename, content });
         }
 
-        let ws_name = Path::new(&req.paths[0])
+        let first_path = Path::new(&req.paths[0]);
+        let ws_name = first_path
             .file_name()
             .and_then(|s| s.to_str())
-            .map(|s| format!("Local: {s}"))
-            .unwrap_or_else(|| "Local ASN.1 Workspace".to_owned());
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "ASN.1 Workspace".to_owned());
+
+        let base_dir: Option<&Path> = if first_path.is_dir() {
+            Some(first_path)
+        } else {
+            first_path.parent()
+        };
+
+        let sample_hex = base_dir
+            .and_then(|d| read_optional_companion_text(&d.join("sample.hex")))
+            .map(|raw| {
+                raw.lines()
+                    .filter(|line| !line.trim_start().starts_with('#'))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
 
         let cfg = CompilerConfig {
             emit_debug_meta: true,
@@ -323,7 +343,9 @@ impl AppState {
         let root_types = collect_root_types(&schema);
         let default_rule = infer_default_rule(&ws_name, &modules, &root_types);
         let default_root = pick_default_root(&root_types, &schema);
-        let default_profile = build_default_profile(&default_root);
+        let default_profile = base_dir
+            .and_then(|d| read_optional_companion_text(&d.join("hot.vasn-profile")))
+            .unwrap_or_else(|| build_default_profile(&default_root));
 
         self.insert_workspace(NewWorkspaceParams {
             name: ws_name,
@@ -331,10 +353,18 @@ impl AppState {
             schema,
             default_rule,
             default_root,
-            sample_hex: String::new(),
+            sample_hex,
             default_profile,
         })
     }
+}
+
+fn read_optional_companion_text(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    read_regular_file_bounded(path, 64 * 1024).ok()
 }
 
 struct NewWorkspaceParams {
@@ -544,13 +574,31 @@ fn pick_default_root(root_types: &[String], schema: &CompiledSchema) -> String {
 }
 
 fn infer_default_rule(name: &str, modules: &[String], root_types: &[String]) -> EncodingRuleDto {
-    let looks_rrc = name.to_ascii_uppercase().contains("RRC")
+    let upper_name = name.to_ascii_uppercase();
+    let is_aper_ran = ["S1AP", "NGAP", "XNAP", "X2AP", "F1AP", "E1AP", "RANAP"]
+        .iter()
+        .any(|kw| {
+            upper_name.contains(kw)
+                || modules.iter().any(|m| m.to_ascii_uppercase().contains(kw))
+                || root_types
+                    .iter()
+                    .any(|r| r.to_ascii_uppercase().contains(&format!("{kw}-PDU")))
+        });
+    if is_aper_ran {
+        return EncodingRuleDto::Aper;
+    }
+
+    let looks_rrc = upper_name.contains("RRC")
         || modules
             .iter()
             .any(|m| m.to_ascii_uppercase().contains("RRC"))
-        || root_types
-            .iter()
-            .any(|r| r.contains("DCCH") || r.contains("CCCH") || r.contains("RRC"));
+        || root_types.iter().any(|r| {
+            r.contains("DCCH")
+                || r.contains("CCCH")
+                || r.contains("PCCH")
+                || r.contains("BCCH")
+                || r.contains("MCCH")
+        });
     if looks_rrc {
         EncodingRuleDto::Uper
     } else {

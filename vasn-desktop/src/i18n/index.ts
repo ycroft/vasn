@@ -289,6 +289,34 @@ const EN_TRANSLATIONS = {
   "dialog.shortcutReEncode": "Re-encode edited payload into hex",
   "dialog.aboutDesc":
     "Vectorized ASN.1 (ITU-T X.680–X.683 / X.691) bit-level protocol analyzer, bidirectional tracer, and 3-tier hybrid SIMD Rust compiler workbench.",
+
+  // Scheme A Perspective Menus & Empty Cold-Start Welcome Screen
+  "bar.openFiles": "Open File…",
+  "bar.openFolder": "Open Folder…",
+  "bar.noWorkspace": "No Workspace Open",
+  "menu.fileOpenFiles": "Open ASN.1 File(s)…",
+  "menu.fileOpenFolder": "Open ASN.1 Folder…",
+  "menu.fileOpenManual": "Open Local Path Manually…",
+  "menu.fileRecent": "Recent Workspaces",
+  "menu.fileExamples": "Examples (examples/)",
+  "menu.fileCloseWorkspace": "Close Workspace",
+  "menu.trace": "Trace",
+  "menu.build": "Build",
+  "menu.buildAddModule": "New ASN.1 Module…",
+  "menu.viewBuildConfig": "Build Configuration Drawer",
+  "compiler.configDrawerTitle": "Build Configuration & Profile",
+  "welcome.subtitle":
+    "Open an ASN.1 schema file or folder to inspect APER/UPER bitstreams or generate hybrid SIMD Rust codecs.",
+  "welcome.openFiles": "Open ASN.1 File(s)…",
+  "welcome.openFolder": "Open ASN.1 Folder…",
+  "welcome.lastDirLabel": "Last opened location:",
+  "welcome.defaultDirLabel": "Default open directory:",
+  "welcome.recentTitle": "Recent Workspaces",
+  "welcome.clearRecent": "Clear",
+  "welcome.noRecent":
+    "No recent workspaces yet. Opened folders and files will appear here.",
+  "welcome.examplesTitle": "Examples",
+  "welcome.noExamples": "No example directories detected.",
 } as const;
 
 export type TranslationKey = keyof typeof EN_TRANSLATIONS;
@@ -560,6 +588,33 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "dialog.shortcutReEncode": "将编辑后的载荷重编码为十六进制码流",
   "dialog.aboutDesc":
     "向量化 ASN.1（ITU-T X.680–X.683 / X.691）比特级协议分析、双向跟踪与三层混合 SIMD Rust 编译工作台。",
+
+  // Scheme A Perspective Menus & Empty Cold-Start Welcome Screen
+  "bar.openFiles": "打开文件…",
+  "bar.openFolder": "打开目录…",
+  "bar.noWorkspace": "未打开协议工作区",
+  "menu.fileOpenFiles": "打开 ASN.1 文件…",
+  "menu.fileOpenFolder": "打开 ASN.1 目录…",
+  "menu.fileOpenManual": "手动输入本地路径…",
+  "menu.fileRecent": "最近打开",
+  "menu.fileExamples": "内置示例（examples/）",
+  "menu.fileCloseWorkspace": "关闭当前工作区",
+  "menu.trace": "追踪",
+  "menu.build": "编译",
+  "menu.buildAddModule": "新建 ASN.1 模块…",
+  "menu.viewBuildConfig": "编译配置与 Profile 抽屉",
+  "compiler.configDrawerTitle": "编译配置与 Profile",
+  "welcome.subtitle":
+    "打开本地 ASN.1 协议文件或目录，开始 APER/UPER 比特级追踪分析或生成混合 SIMD Rust 编解码器。",
+  "welcome.openFiles": "打开 ASN.1 文件…",
+  "welcome.openFolder": "打开 ASN.1 目录…",
+  "welcome.lastDirLabel": "上次打开位置：",
+  "welcome.defaultDirLabel": "默认打开目录：",
+  "welcome.recentTitle": "最近打开",
+  "welcome.clearRecent": "清空",
+  "welcome.noRecent": "暂无最近打开记录。打开本地协议目录或文件后会显示在这里。",
+  "welcome.examplesTitle": "示例协议",
+  "welcome.noExamples": "未检测到示例目录。",
 };
 
 export const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {

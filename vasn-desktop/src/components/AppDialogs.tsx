@@ -66,7 +66,15 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>O</kbd></td>
-                  <td>{t("menu.fileOpenLocal")}</td>
+                  <td>{t("menu.fileOpenFiles")}</td>
+                </tr>
+                <tr>
+                  <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td>
+                  <td>{t("menu.fileOpenFolder")}</td>
+                </tr>
+                <tr>
+                  <td><kbd>Ctrl</kbd>+<kbd>W</kbd></td>
+                  <td>{t("menu.fileCloseWorkspace")}</td>
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>B</kbd></td>
@@ -74,7 +82,7 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>J</kbd></td>
-                  <td>{t("menu.viewInspectorDock")}</td>
+                  <td>{t("menu.viewInspectorDock")} / {t("menu.viewBuildConfig")}</td>
                 </tr>
                 <tr>
                   <td><kbd>↑</kbd> / <kbd>↓</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td>

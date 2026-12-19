@@ -8,7 +8,7 @@ pub mod workspace;
 
 pub use compiler::{export_rust_file, generate_rust, inspect_ir};
 pub use dto::*;
-pub use presets::list_presets;
+pub use presets::{get_default_paths, list_presets};
 pub use trace::{decode_pdu, encode_and_trace};
 pub use workspace::AppState;
 

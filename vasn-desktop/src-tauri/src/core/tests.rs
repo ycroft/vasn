@@ -809,3 +809,45 @@ fn alias_unwrapping_and_complete_x691_extension_marker_clauses() {
 
 
 
+
+#[test]
+fn physical_examples_directory_discovery_and_companion_sample_loading() {
+    let defaults = crate::core::get_default_paths();
+    let examples_dir = defaults
+        .examples_dir
+        .as_deref()
+        .expect("repo physical examples/ directory must be discovered");
+    assert!(
+        std::path::Path::new(examples_dir).is_dir(),
+        "examples_dir must point to a real directory: {examples_dir}"
+    );
+    assert!(
+        defaults.examples.len() >= 3,
+        "expected at least 3 physical example dirs, got {}",
+        defaults.examples.len()
+    );
+
+    let s1ap = defaults
+        .examples
+        .iter()
+        .find(|e| e.id == "s1ap-demo")
+        .expect("s1ap-demo example must exist on disk");
+
+    let state = AppState::new();
+    let ws = state
+        .load_local_paths(LoadLocalPathsRequest {
+            paths: vec![s1ap.path.clone()],
+        })
+        .expect("load examples/s1ap-demo via load_local_paths");
+    assert_eq!(ws.name, "s1ap-demo");
+    assert_eq!(ws.default_rule, EncodingRuleDto::Aper);
+    assert_eq!(ws.default_root, "S1AP-PDU");
+    assert!(
+        !ws.sample_hex.is_empty(),
+        "companion sample.hex must be auto-loaded from examples/s1ap-demo"
+    );
+    assert!(
+        ws.default_profile.contains("S1AP-PDU"),
+        "companion hot.vasn-profile must be auto-loaded"
+    );
+}

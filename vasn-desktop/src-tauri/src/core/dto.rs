@@ -516,3 +516,38 @@ pub struct ExportRustRequest {
     pub path: String,
     pub content: String,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExampleEntryDto {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub default_rule: EncodingRuleDto,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultPathsResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub examples_dir: Option<String>,
+    pub examples: Vec<ExampleEntryDto>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PickDialogRequest {
+    #[serde(default)]
+    pub default_dir: Option<String>,
+    #[serde(default)]
+    pub default_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PickDialogResponse {
+    pub paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_dir: Option<String>,
+}

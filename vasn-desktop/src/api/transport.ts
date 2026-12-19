@@ -2,6 +2,7 @@ import type {
   ApiError,
   CompileSourcesRequest,
   DecodePduRequest,
+  DefaultPathsResponse,
   EncodeAndTraceRequest,
   ExportRustRequest,
   ExportRustResponse,
@@ -12,6 +13,8 @@ import type {
   IrInspectResponse,
   LoadLocalPathsRequest,
   LoadPresetRequest,
+  PickDialogRequest,
+  PickDialogResponse,
   PresetSummary,
   TraceResponse,
   WorkspaceLoadedResponse,
@@ -256,6 +259,10 @@ export const vasnApi = {
     return callZeroArg<PresetSummary[]>("list_presets");
   },
 
+  getDefaultPaths(): Promise<DefaultPathsResponse> {
+    return callZeroArg<DefaultPathsResponse>("get_default_paths");
+  },
+
   loadPreset(req: LoadPresetRequest): Promise<WorkspaceLoadedResponse> {
     return callCommand<LoadPresetRequest, WorkspaceLoadedResponse>("load_preset", req);
   },
@@ -286,6 +293,18 @@ export const vasnApi = {
 
   exportRustFile(req: ExportRustRequest): Promise<ExportRustResponse> {
     return callCommand<ExportRustRequest, ExportRustResponse>("export_rust_file", req);
+  },
+
+  pickAsnFiles(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
+    return callCommand<PickDialogRequest, PickDialogResponse>("pick_asn_files", req);
+  },
+
+  pickAsnFolder(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
+    return callCommand<PickDialogRequest, PickDialogResponse>("pick_asn_folder", req);
+  },
+
+  pickExportRustPath(req: PickDialogRequest = {}): Promise<PickDialogResponse> {
+    return callCommand<PickDialogRequest, PickDialogResponse>("pick_export_rust_path", req);
   },
 
   async checkHealth(): Promise<HealthResponse> {

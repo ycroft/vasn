@@ -249,3 +249,35 @@ export interface ExportRustRequest {
   path: string;
   content: string;
 }
+
+export interface ExampleEntryDto {
+  id: string;
+  name: string;
+  path: string;
+  description: string;
+  defaultRule: EncodingRule;
+}
+
+export interface DefaultPathsResponse {
+  examplesDir?: string | null;
+  examples: ExampleEntryDto[];
+}
+
+export interface PickDialogRequest {
+  defaultDir?: string | null;
+  defaultName?: string | null;
+}
+
+export interface PickDialogResponse {
+  paths: string[];
+  parentDir?: string | null;
+}
+
+export interface RecentWorkspaceEntry {
+  name: string;
+  paths: string[];
+  parentDir: string;
+  rule: EncodingRule;
+  openedAt: number;
+  presetFallbackId?: string;
+}

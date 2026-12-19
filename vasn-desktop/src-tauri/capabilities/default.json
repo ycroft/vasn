@@ -4,6 +4,7 @@
   "description": "Default VASN Studio desktop capabilities",
   "windows": ["main"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "dialog:default"
   ]
 }

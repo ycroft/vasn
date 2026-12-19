@@ -492,6 +492,7 @@ fn dispatch_api_command<W: Write>(
 ) -> io::Result<()> {
     match cmd {
         "list_presets" => write_json_ok(writer, &core::list_presets(), allowed_origin),
+        "get_default_paths" => write_json_ok(writer, &core::get_default_paths(), allowed_origin),
         "load_preset" => handle_json_cmd(writer, body, allowed_origin, |req: LoadPresetRequest| {
             ctx.state.load_preset(req)
         }),

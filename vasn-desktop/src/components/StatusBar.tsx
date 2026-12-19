@@ -57,11 +57,11 @@ export function StatusBar({
           {runtimeMode.toUpperCase()}
         </span>
         <span className="status-divider" />
-        <span className="status-item mono">
-          {rule.toUpperCase()} · {selectedRoot || "—"}
-        </span>
-        {workspace && (
+        {workspace ? (
           <>
+            <span className="status-item mono">
+              {rule.toUpperCase()} · {selectedRoot || "—"}
+            </span>
             <span className="status-divider" />
             <span className="status-item muted">
               {t("status.schemaStats", {
@@ -70,6 +70,8 @@ export function StatusBar({
               })}
             </span>
           </>
+        ) : (
+          <span className="status-item muted">{t("bar.noWorkspace")}</span>
         )}
       </div>
 
@@ -103,9 +105,9 @@ export function StatusBar({
               </button>
             )}
           </span>
-        ) : (
+        ) : workspace ? (
           <span className="status-item muted">{t("status.ready")}</span>
-        )}
+        ) : null}
       </div>
 
       {/* Right: PDU Telemetry + Dock/Locale/Theme Quick Controls */}
@@ -143,7 +145,7 @@ export function StatusBar({
           </>
         )}
 
-        {mode === "trace" && (
+        {workspace && mode === "trace" && (
           <button
             type="button"
             className={`status-btn ${showInspectorDock ? "active" : ""}`}
