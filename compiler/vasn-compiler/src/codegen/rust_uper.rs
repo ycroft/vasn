@@ -621,10 +621,20 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
     let tier = ctx.plan.tier_of(tid);
     let is_tier0 = tier == UnrollTier::Tier0Table;
     let is_tier2 = tier == UnrollTier::Tier2HotFused;
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let ext_cnt = usize::from(desc.ext_count);
+    let total = root_cnt + ext_cnt;
     let dec_inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
         UnrollTier::Tier1Partial => "#[inline]",
-        UnrollTier::Tier2HotFused => "#[inline(always)]",
+        UnrollTier::Tier2HotFused => {
+            if !ctx.plan.is_recursive(tid) && root_cnt <= 8 && ext_cnt == 0 {
+                "#[inline(always)]"
+            } else {
+                "#[inline]"
+            }
+        }
     };
     let enc_inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
@@ -638,10 +648,6 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
         }
     };
 
-    let start = desc.payload_start as usize;
-    let root_cnt = usize::from(desc.payload_count);
-    let ext_cnt = usize::from(desc.ext_count);
-    let total = root_cnt + ext_cnt;
     let extensible = desc.is_extensible();
     let field_names = &ctx.names.field_names[&tid];
     let ext_items = partition_seq_extensions(ctx.tables, tid);
@@ -1200,10 +1206,19 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
     let has_lt = ctx.plan.has_lifetime(tid);
     let tier = ctx.plan.tier_of(tid);
     let outline_ext = tier == UnrollTier::Tier2HotFused;
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let ext_cnt = usize::from(desc.ext_count);
     let dec_inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
         UnrollTier::Tier1Partial => "#[inline]",
-        UnrollTier::Tier2HotFused => "#[inline(always)]",
+        UnrollTier::Tier2HotFused => {
+            if !ctx.plan.is_recursive(tid) && root_cnt <= 4 && ext_cnt == 0 {
+                "#[inline(always)]"
+            } else {
+                "#[inline]"
+            }
+        }
     };
     let enc_inline_attr = match tier {
         UnrollTier::Tier0Table => "#[inline(never)]",
@@ -1225,9 +1240,6 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
         "fn __decode_ext_cold<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
     };
 
-    let start = desc.payload_start as usize;
-    let root_cnt = usize::from(desc.payload_count);
-    let ext_cnt = usize::from(desc.ext_count);
     let extensible = desc.is_extensible();
     let variants = &ctx.names.choice_variants[&tid];
 
@@ -2138,7 +2150,7 @@ fn emit_decode_uper_int(
                     "{{ if decode_bool({reader})? {{ decode_unconstrained_int_i128({reader})? as {scalar} }} else {{ {lb}i128 as {scalar} }} }}"
                 )
             } else {
-                format!("({lb}i128 as {scalar})")
+                format!("{lb}i128 as {scalar}")
             }
         }
         Some(UperRegime::ConstrainedBitField) => {

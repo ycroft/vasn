@@ -127,8 +127,11 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = CliFormat::Json)]
         format: CliFormat,
         /// Hex-encoded input PDU bytes.
-        #[arg(long)]
-        hex: String,
+        #[arg(long, conflicts_with = "input")]
+        hex: Option<String>,
+        /// Binary input PDU file path.
+        #[arg(long, conflicts_with = "hex")]
+        input: Option<PathBuf>,
     },
     /// Convert a value between VASN-JSON, XER XML, and ASN.1 Value Notation.
     Convert {
@@ -236,10 +239,11 @@ fn run_cli(cli: Cli) -> Result<String, TracerError> {
             root_type,
             format,
             hex,
+            input,
         } => {
             let session = TracerSession::from_dir_or_files(&schemas)?;
             let tid = session.require_type(&root_type)?;
-            let orig_bytes = parse_hex_string(&hex)?;
+            let orig_bytes = read_bytes_arg(hex, input)?;
             let enc_rule: EncodingRule = rule.into();
             let out_fmt: OutputFormat = format.into();
 
@@ -390,5 +394,29 @@ mod tests {
         ]);
         let hex_out = run_cli(enc).expect("encode xml");
         assert_eq!(hex_out, "412DEADBEEF6");
+
+        // Binary file input via `roundtrip --input <FILE>` (avoids OS ARG_MAX on large fragmented PDUs).
+        let bin_path = std::env::temp_dir().join(format!(
+            "vasn_tracer_roundtrip_input_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&bin_path, [0x41u8, 0x2D, 0xEA, 0xDB, 0xEE, 0xF6]).expect("write temp bin");
+        let rt_file = Cli::parse_from([
+            "vasn-tracer",
+            "roundtrip",
+            "--rule",
+            "uper",
+            "--schema",
+            schema_arg,
+            "--type",
+            "UL-CCCH-Message",
+            "--format",
+            "json",
+            "--input",
+            bin_path.to_str().unwrap(),
+        ]);
+        let rt_out = run_cli(rt_file).expect("roundtrip --input");
+        let _ = std::fs::remove_file(&bin_path);
+        assert!(rt_out.starts_with("OK (UPER, 6 bytes,"), "unexpected output: {rt_out}");
     }
 }

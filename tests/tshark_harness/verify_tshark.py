@@ -43,6 +43,9 @@ DLT_USER15 = 162
 # Verified TShark 4.2.2 dissector names usable directly via DLT_USER0 UAT
 VERIFIED_DISSECTORS: dict[str, tuple[str, ...]] = {
     "s1ap": ("s1ap",),
+    "ngap": ("ngap",),
+    "xnap": ("xnap",),
+    "x2ap": ("x2ap",),
     "lte-rrc": (
         "lte-rrc.ul.ccch",
         "lte-rrc.dl.ccch",

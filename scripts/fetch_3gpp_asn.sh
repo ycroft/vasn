@@ -4,6 +4,9 @@
 #
 # Protocols:
 #   - s1ap    (3GPP TS 36.413)
+#   - ngap    (3GPP TS 38.413)
+#   - xnap    (3GPP TS 38.423)
+#   - x2ap    (3GPP TS 36.423)
 #   - lte-rrc (3GPP TS 36.331)
 #   - nr-rrc  (3GPP TS 38.331)
 #
@@ -36,6 +39,30 @@ FILES=(
     "s1ap|S1AP-PDU-Contents.asn"
     "s1ap|S1AP-PDU-Descriptions.asn"
     "s1ap|S1AP-SonTransfer-IEs.asn"
+
+    # NGAP (3GPP TS 38.413)
+    "ngap|NGAP-CommonDataTypes.asn"
+    "ngap|NGAP-Constants.asn"
+    "ngap|NGAP-Containers.asn"
+    "ngap|NGAP-IEs.asn"
+    "ngap|NGAP-PDU-Contents.asn"
+    "ngap|NGAP-PDU-Descriptions.asn"
+
+    # XnAP (3GPP TS 38.423)
+    "xnap|XnAP-CommonDataTypes.asn"
+    "xnap|XnAP-Constants.asn"
+    "xnap|XnAP-Containers.asn"
+    "xnap|XnAP-IEs.asn"
+    "xnap|XnAP-PDU-Contents.asn"
+    "xnap|XnAP-PDU-Descriptions.asn"
+
+    # X2AP (3GPP TS 36.423)
+    "x2ap|X2AP-CommonDataTypes.asn"
+    "x2ap|X2AP-Constants.asn"
+    "x2ap|X2AP-Containers.asn"
+    "x2ap|X2AP-IEs.asn"
+    "x2ap|X2AP-PDU-Contents.asn"
+    "x2ap|X2AP-PDU-Descriptions.asn"
 
     # LTE RRC (3GPP TS 36.331)
     "lte-rrc|EUTRA-RRC-Definitions.asn"
