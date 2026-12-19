@@ -154,21 +154,19 @@ impl From<PayloadFormatDto> for OutputFormat {
     }
 }
 
-/// 3-tier hybrid unrolling tier name (`"tier0"`, `"tier1"`, `"tier2"`).
+/// 2-tier hybrid unrolling tier name (`"table"` or `"unrolled"`).
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum UnrollTierDto {
-    Tier0,
-    Tier1,
-    Tier2,
+    Table,
+    Unrolled,
 }
 
 impl From<UnrollTier> for UnrollTierDto {
     fn from(value: UnrollTier) -> Self {
         match value {
-            UnrollTier::Tier0Table => Self::Tier0,
-            UnrollTier::Tier1Partial => Self::Tier1,
-            UnrollTier::Tier2HotFused => Self::Tier2,
+            UnrollTier::Table => Self::Table,
+            UnrollTier::Unrolled => Self::Unrolled,
         }
     }
 }
@@ -176,9 +174,8 @@ impl From<UnrollTier> for UnrollTierDto {
 impl From<UnrollTierDto> for UnrollTier {
     fn from(value: UnrollTierDto) -> Self {
         match value {
-            UnrollTierDto::Tier0 => Self::Tier0Table,
-            UnrollTierDto::Tier1 => Self::Tier1Partial,
-            UnrollTierDto::Tier2 => Self::Tier2HotFused,
+            UnrollTierDto::Table => Self::Table,
+            UnrollTierDto::Unrolled => Self::Unrolled,
         }
     }
 }
@@ -495,13 +492,16 @@ pub struct IrInspectResponse {
     pub ioc_sets: Vec<IrIocSetDto>,
 }
 
-/// Per-type 3-tier hybrid unrolling assignment summary.
+/// Per-type 2-tier (`Table` / `Unrolled`) + SIMD-first hybrid unrolling assignment summary.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TypeTierDto {
+    pub type_id: u32,
     pub name: String,
     pub kind: String,
     pub tier: UnrollTierDto,
+    pub is_simd: bool,
+    pub is_hot: bool,
     pub simd_hint: String,
 }
 
@@ -516,9 +516,10 @@ pub struct GenerateRustResponse {
     pub total_types: usize,
     pub struct_count: usize,
     pub choice_count: usize,
-    pub tier0_count: usize,
-    pub tier1_count: usize,
-    pub tier2_count: usize,
+    pub table_count: usize,
+    pub unrolled_count: usize,
+    pub simd_unrolled_count: usize,
+    pub hot_unrolled_count: usize,
     pub type_tiers: Vec<TypeTierDto>,
 }
 

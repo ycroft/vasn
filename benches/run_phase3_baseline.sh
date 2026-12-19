@@ -3,8 +3,8 @@
 #
 # Builds release `vasn` runtime crates & generated 3GPP S1AP / LTE RRC / NR RRC / Mini-RRC
 # codecs in an isolated build directory (`/tmp/vasn_bench_build` by default, never colliding
-# with workspace `target/`), measures `.text`/`.rodata` footprints across Tier 0 / Tier 1 /
-# Hybrid / Tier 2, runs release decode/encode microbenchmarks under both `SWAR` and
+# with workspace `target/`), measures `.text`/`.rodata` footprints across Table / SIMD-First /
+# Hybrid / Unrolled, runs release decode/encode microbenchmarks under both `SWAR` and
 # `AVX2+BMI2`, and audits emitted SIMD instructions in `libvasn_simd.rlib` (`x86_64` AVX2+BMI2
 # and `aarch64` NEON).
 #
@@ -96,27 +96,27 @@ LTE_ASN=("$REPO_ROOT"/.specs/3gpp/lte-rrc/*.asn)
 NR_ASN=("$REPO_ROOT"/.specs/3gpp/nr-rrc/*.asn)
 MINI_ASN=("$REPO_ROOT"/tests/fixtures/rrc_mini.asn)
 
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --force-tier tier0 --out "$BUILD_DIR/gen/s1ap_t0.rs"
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --force-tier tier1 --out "$BUILD_DIR/gen/s1ap_t1.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --force-tier table --out "$BUILD_DIR/gen/s1ap_table.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --out "$BUILD_DIR/gen/s1ap_simd.rs"
 "$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU \
     --hot S1AP-PDU --hot S1SetupRequest --hot Global-ENB-ID --hot SupportedTAs-Item \
     --out "$BUILD_DIR/gen/s1ap_hybrid.rs"
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --force-tier tier2 --out "$BUILD_DIR/gen/s1ap_t2.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --force-tier unrolled --out "$BUILD_DIR/gen/s1ap_unrolled.rs"
 
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier tier0 --out "$BUILD_DIR/gen/lte_t0.rs"
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier tier1 --out "$BUILD_DIR/gen/lte_t1.rs"
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier tier2 --out "$BUILD_DIR/gen/lte_t2.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier table --out "$BUILD_DIR/gen/lte_table.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/lte_simd.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier unrolled --out "$BUILD_DIR/gen/lte_unrolled.rs"
 
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier tier0 --out "$BUILD_DIR/gen/nr_t0.rs"
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier tier1 --out "$BUILD_DIR/gen/nr_t1.rs"
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier tier2 --out "$BUILD_DIR/gen/nr_t2.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier table --out "$BUILD_DIR/gen/nr_table.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/nr_simd.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier unrolled --out "$BUILD_DIR/gen/nr_unrolled.rs"
 
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
-    --force-tier tier0 --out "$BUILD_DIR/gen/mini_t0.rs"
+    --force-tier table --out "$BUILD_DIR/gen/mini_table.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
-    --force-tier tier1 --out "$BUILD_DIR/gen/mini_t1.rs"
+    --out "$BUILD_DIR/gen/mini_simd.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
-    --force-tier tier2 --out "$BUILD_DIR/gen/mini_t2.rs"
+    --force-tier unrolled --out "$BUILD_DIR/gen/mini_unrolled.rs"
 
 # ------------------------------------------------------------------------------
 # 3. Compile generated codec crates (-C opt-level=3 -C codegen-units=1)
@@ -153,19 +153,19 @@ compile_mod() {
 }
 
 MODS=(
-    "s1ap_t0:aper"
-    "s1ap_t1:aper"
+    "s1ap_table:aper"
+    "s1ap_simd:aper"
     "s1ap_hybrid:aper"
-    "s1ap_t2:aper"
-    "lte_t0:uper"
-    "lte_t1:uper"
-    "lte_t2:uper"
-    "nr_t0:uper"
-    "nr_t1:uper"
-    "nr_t2:uper"
-    "mini_t0:uper"
-    "mini_t1:uper"
-    "mini_t2:uper"
+    "s1ap_unrolled:aper"
+    "lte_table:uper"
+    "lte_simd:uper"
+    "lte_unrolled:uper"
+    "nr_table:uper"
+    "nr_simd:uper"
+    "nr_unrolled:uper"
+    "mini_table:uper"
+    "mini_simd:uper"
+    "mini_unrolled:uper"
 )
 
 echo
@@ -280,30 +280,30 @@ print_linked_sizes() {
             t = $3
             s = $4
             mod = ""
-            if (s ~ /7s1ap_t0/) mod = "s1ap_t0"
-            else if (s ~ /7s1ap_t1/) mod = "s1ap_t1"
+            if (s ~ /10s1ap_table/) mod = "s1ap_table"
+            else if (s ~ /9s1ap_simd/) mod = "s1ap_simd"
             else if (s ~ /11s1ap_hybrid/) mod = "s1ap_hybrid"
-            else if (s ~ /7s1ap_t2/) mod = "s1ap_t2"
-            else if (s ~ /6lte_t0/) mod = "lte_t0"
-            else if (s ~ /6lte_t1/) mod = "lte_t1"
-            else if (s ~ /6lte_t2/) mod = "lte_t2"
-            else if (s ~ /5nr_t0/) mod = "nr_t0"
-            else if (s ~ /5nr_t1/) mod = "nr_t1"
-            else if (s ~ /5nr_t2/) mod = "nr_t2"
-            else if (s ~ /7mini_t0/) mod = "mini_t0"
-            else if (s ~ /7mini_t1/) mod = "mini_t1"
-            else if (s ~ /7mini_t2/) mod = "mini_t2"
+            else if (s ~ /13s1ap_unrolled/) mod = "s1ap_unrolled"
+            else if (s ~ /9lte_table/) mod = "lte_table"
+            else if (s ~ /8lte_simd/) mod = "lte_simd"
+            else if (s ~ /12lte_unrolled/) mod = "lte_unrolled"
+            else if (s ~ /8nr_table/) mod = "nr_table"
+            else if (s ~ /7nr_simd/) mod = "nr_simd"
+            else if (s ~ /11nr_unrolled/) mod = "nr_unrolled"
+            else if (s ~ /10mini_table/) mod = "mini_table"
+            else if (s ~ /9mini_simd/) mod = "mini_simd"
+            else if (s ~ /13mini_unrolled/) mod = "mini_unrolled"
             if (mod != "") {
                 if (t == "T" || t == "t" || t == "W" || t == "w") text[mod] += sz
                 else if (t == "R" || t == "r") ro[mod] += sz
             }
         }
         END {
-            split("s1ap_t0 s1ap_t1 s1ap_hybrid s1ap_t2 lte_t0 lte_t1 lte_t2 nr_t0 nr_t1 nr_t2 mini_t0 mini_t1 mini_t2", order, " ")
-            printf "%-14s %10s %10s %10s\n", "Crate", "Linked .T", "Linked .R", "Total"
+            split("s1ap_table s1ap_simd s1ap_hybrid s1ap_unrolled lte_table lte_simd lte_unrolled nr_table nr_simd nr_unrolled mini_table mini_simd mini_unrolled", order, " ")
+            printf "%-16s %10s %10s %10s\n", "Crate", "Linked .T", "Linked .R", "Total"
             for (i = 1; i <= 13; i++) {
                 m = order[i]
-                printf "%-14s %10d %10d %10d\n", m, text[m]+0, ro[m]+0, text[m]+ro[m]+0
+                printf "%-16s %10d %10d %10d\n", m, text[m]+0, ro[m]+0, text[m]+ro[m]+0
             }
         }
     '

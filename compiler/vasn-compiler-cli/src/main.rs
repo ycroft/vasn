@@ -4,7 +4,7 @@
 //! - `check <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]`
 //! - `stats <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]`
 //! - `dump-ir <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]`
-//! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--force-tier tier0|tier1|tier2] [--storage ...] [--cap ...]`
+//! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--force-tier table|unrolled] [--no-simd-auto-unroll] [--storage ...] [--cap ...]`
 
 use std::env;
 use std::fmt::Write as _;
@@ -56,6 +56,7 @@ enum Command {
         profile_path: Option<String>,
         hot_types: Vec<String>,
         force_tier: Option<UnrollTier>,
+        no_simd_auto_unroll: bool,
     },
 }
 
@@ -75,7 +76,7 @@ fn usage() -> String {
            vasn-compiler-cli check    <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli stats    <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli dump-ir  <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n  \
-           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--force-tier tier0|tier1|tier2] [--storage ...] [--cap ...]\n",
+           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--force-tier table|unrolled] [--no-simd-auto-unroll] [--storage ...] [--cap ...]\n",
         banner()
     )
 }
@@ -101,6 +102,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut profile_path: Option<String> = None;
     let mut hot_types: Vec<String> = Vec::new();
     let mut force_tier: Option<UnrollTier> = None;
+    let mut no_simd_auto_unroll = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -194,11 +196,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 i += 1;
                 let val = args
                     .get(i)
-                    .ok_or_else(|| "missing `tier0|tier1|tier2` after `--force-tier`".to_owned())?;
+                    .ok_or_else(|| "missing `table|unrolled` after `--force-tier`".to_owned())?;
                 force_tier = Some(parse_unroll_tier(val)?);
             }
             s if s.starts_with("--force-tier=") => {
                 force_tier = Some(parse_unroll_tier(&s["--force-tier=".len()..])?);
+            }
+            "--no-simd-auto-unroll" => {
+                no_simd_auto_unroll = true;
             }
             "--strict-imports" => {
                 config.strict_unused_imports = true;
@@ -244,6 +249,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 profile_path,
                 hot_types,
                 force_tier,
+                no_simd_auto_unroll,
             })
         }
         other => Err(format!(
@@ -895,6 +901,7 @@ fn run(args: &[String]) -> Result<String, String> {
             profile_path,
             hot_types,
             force_tier,
+            no_simd_auto_unroll,
         } => {
             let mut profile = if let Some(path) = profile_path {
                 let raw = fs::read_to_string(&path)
@@ -911,6 +918,9 @@ fn run(args: &[String]) -> Result<String, String> {
             if let Some(ft) = force_tier {
                 profile.force_tier = Some(ft);
             }
+            if no_simd_auto_unroll {
+                profile.simd_auto_unroll = false;
+            }
 
             let schema = compile_files(&files, &config).map_err(|e| format!("error: {e}"))?;
             let cg_cfg = CodegenConfig {
@@ -925,14 +935,15 @@ fn run(args: &[String]) -> Result<String, String> {
                 .map_err(|e| format!("failed to write `{out_path}`: {e}"))?;
             let st = &generated.stats;
             Ok(format!(
-                "OK: generated `{out_path}` (rule={}, types={}, structs={}, choices={}, tier0={}, tier1={}, tier2={}, bytes={})",
+                "OK: generated `{out_path}` (rule={}, types={}, structs={}, choices={}, table={}, unrolled={} [simd={}, hot={}], bytes={})",
                 rule.as_str(),
                 st.emitted_types,
                 st.emitted_structs,
                 st.emitted_choices,
-                st.tier0_count,
-                st.tier1_count,
-                st.tier2_count,
+                st.table_count,
+                st.unrolled_count,
+                st.simd_unrolled_count,
+                st.hot_unrolled_count,
                 generated.source.len(),
             ))
         }
@@ -959,7 +970,7 @@ mod tests {
 
     #[test]
     fn banner_reports_compiler_wiring() {
-        assert_eq!(banner(), "vasn-compiler-cli (ir=1, parser=vasn-peg)");
+        assert_eq!(banner(), "vasn-compiler-cli (ir=2, parser=vasn-peg)");
     }
 
     #[test]
@@ -1048,7 +1059,8 @@ mod tests {
             "--hot",
             "S1SetupRequest",
             "--force-tier",
-            "tier2",
+            "unrolled",
+            "--no-simd-auto-unroll",
             "--cap",
             "S1SetupRequest.protocolIEs=16",
         ]
@@ -1065,6 +1077,7 @@ mod tests {
                 roots,
                 hot_types,
                 force_tier,
+                no_simd_auto_unroll,
                 ..
             } => {
                 assert_eq!(files, vec!["s1ap.asn"]);
@@ -1072,7 +1085,8 @@ mod tests {
                 assert_eq!(out_path, "/tmp/out.rs");
                 assert_eq!(roots, vec!["S1AP-PDU"]);
                 assert_eq!(hot_types, vec!["S1SetupRequest"]);
-                assert_eq!(force_tier, Some(UnrollTier::Tier2HotFused));
+                assert_eq!(force_tier, Some(UnrollTier::Unrolled));
+                assert!(no_simd_auto_unroll);
                 assert_eq!(config.path_caps.get("S1SetupRequest.protocolIEs"), Some(&16));
             }
             other => panic!("expected GenRust, got {other:?}"),

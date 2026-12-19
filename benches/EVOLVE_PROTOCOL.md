@@ -20,7 +20,7 @@
 ### Gate 0 — Hypothesis & Target Lock
 Before touching any source file:
 1. Inspect `benches/snapshots/baseline.json` (and `asm_profile.py` hot-function frame profiles / `libvasn_simd.rlib` ISA counts).
-2. State a single, falsifiable **Hypothesis** targeting one concrete bottleneck (e.g., Tier 0 `.text` closure bloat, Tier 2 `#[inline(always)]` stack-frame spilling, unaligned `batch_int` `k=10` SIMD pre-shift, S1AP `ProtocolIE-Container` framing).
+2. State a single, falsifiable **Hypothesis** targeting one concrete bottleneck (e.g., `Table` `.text` closure bloat, `Unrolled` `#[inline(always)]` stack-frame spilling, unaligned `batch_int` `k=10` SIMD pre-shift, S1AP `ProtocolIE-Container` framing).
 3. Lock the exact `--target` (`bench_key`, prefix, or module name) and `--goal` (`latency` or `size`).
 4. Ensure git working tree is clean (commit or stash prior accepted work before starting a new iteration so `REVERT` is atomic).
 
@@ -64,15 +64,15 @@ python3 benches/evolve.py run \
   --target nr_ulccch_6b_t2 \
   --goal latency \
   --op enc \
-  --hypothesis "Outline cold CHOICE siblings in Tier 2 UPER encode to restore 0-byte SROA stack frame" \
+  --hypothesis "Outline cold CHOICE siblings in Unrolled UPER encode to restore 0-byte SROA stack frame" \
   --baseline benches/snapshots/baseline.json \
   --out benches/snapshots/candidate.json
 
-# Size-targeted iteration (e.g., Tier 0 .text shrink)
+# Size-targeted iteration (e.g., Table .text shrink)
 python3 benches/evolve.py run \
   --target s1ap_t0 \
   --goal size \
-  --hypothesis "Replace Tier 0 per-field closures with shared FieldLayout table interpreter" \
+  --hypothesis "Replace Table per-field closures with shared FieldLayout table interpreter" \
   --baseline benches/snapshots/baseline.json \
   --out benches/snapshots/candidate.json
 

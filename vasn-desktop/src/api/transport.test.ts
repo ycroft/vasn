@@ -179,4 +179,68 @@ describe("vasnApi transport dispatch", () => {
       expect.any(Object),
     );
   });
+
+  it("dispatches generate_rust with 2-tier forceTier and parses 2-tier response contract", async () => {
+    const mockResponse = {
+      code: "// generated rust",
+      byteLen: 17,
+      lineCount: 1,
+      rule: "aper" as const,
+      totalTypes: 3,
+      structCount: 2,
+      choiceCount: 1,
+      tableCount: 1,
+      unrolledCount: 2,
+      simdUnrolledCount: 1,
+      hotUnrolledCount: 2,
+      typeTiers: [
+        { typeId: 0, name: "S1AP-PDU", tier: "unrolled" as const, isSimd: true, isHot: true },
+        { typeId: 1, name: "InitiatingMessage", tier: "unrolled" as const, isSimd: false, isHot: true },
+        { typeId: 2, name: "ProtocolIE-Field", tier: "table" as const, isSimd: false, isHot: false },
+      ],
+    };
+
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(JSON.stringify(mockResponse), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    vi.stubGlobal("window", { location: { search: "" } });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const res = await vasnApi.generateRust({
+      workspaceId: "ws1",
+      rule: "aper",
+      roots: ["S1AP-PDU"],
+      profileText: "hot = S1AP-PDU\nhot_depth = 4\nsimd_auto_unroll = true",
+      forceTier: "unrolled",
+    });
+
+    expect(res.tableCount).toBe(1);
+    expect(res.unrolledCount).toBe(2);
+    expect(res.simdUnrolledCount).toBe(1);
+    expect(res.hotUnrolledCount).toBe(2);
+    expect(res.typeTiers[0]).toEqual({
+      typeId: 0,
+      name: "S1AP-PDU",
+      tier: "unrolled",
+      isSimd: true,
+      isHot: true,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/generate_rust",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          workspaceId: "ws1",
+          rule: "aper",
+          roots: ["S1AP-PDU"],
+          profileText: "hot = S1AP-PDU\nhot_depth = 4\nsimd_auto_unroll = true",
+          forceTier: "unrolled",
+        }),
+      }),
+    );
+  });
 });

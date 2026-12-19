@@ -32,20 +32,37 @@ from pathlib import Path
 from typing import Any
 
 GENERATED_MODS: tuple[tuple[str, str], ...] = (
-    ("s1ap_t0", "aper"),
-    ("s1ap_t1", "aper"),
+    ("s1ap_table", "aper"),
+    ("s1ap_simd", "aper"),
     ("s1ap_hybrid", "aper"),
-    ("s1ap_t2", "aper"),
-    ("lte_t0", "uper"),
-    ("lte_t1", "uper"),
-    ("lte_t2", "uper"),
-    ("nr_t0", "uper"),
-    ("nr_t1", "uper"),
-    ("nr_t2", "uper"),
-    ("mini_t0", "uper"),
-    ("mini_t1", "uper"),
-    ("mini_t2", "uper"),
+    ("s1ap_unrolled", "aper"),
+    ("lte_table", "uper"),
+    ("lte_simd", "uper"),
+    ("lte_unrolled", "uper"),
+    ("nr_table", "uper"),
+    ("nr_simd", "uper"),
+    ("nr_unrolled", "uper"),
+    ("mini_table", "uper"),
+    ("mini_simd", "uper"),
+    ("mini_unrolled", "uper"),
 )
+
+# Fallback mapping from 2-Tier+SIMD crate names to legacy 3-tier baseline crate names
+# so `format_asm_diff` compares cleanly against preserved pre-refactor snapshots.
+LEGACY_MOD_ALIASES: dict[str, str] = {
+    "s1ap_table": "s1ap_t0",
+    "s1ap_simd": "s1ap_t1",
+    "s1ap_unrolled": "s1ap_t2",
+    "lte_table": "lte_t0",
+    "lte_simd": "lte_t1",
+    "lte_unrolled": "lte_t2",
+    "nr_table": "nr_t0",
+    "nr_simd": "nr_t1",
+    "nr_unrolled": "nr_t2",
+    "mini_table": "mini_t0",
+    "mini_simd": "mini_t1",
+    "mini_unrolled": "mini_t2",
+}
 
 RUNTIME_RLIBS: tuple[str, ...] = (
     "libvasn_ir.rlib",
@@ -62,25 +79,29 @@ MANGLED_CRATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 
 # Demangled crate prefix matcher (fallback for v0 mangling & display names).
 DEMANGLED_CRATE_RE = re.compile(
-    r"(?:^|<|::)(s1ap_t0|s1ap_t1|s1ap_hybrid|s1ap_t2|lte_t0|lte_t1|lte_t2|nr_t0|nr_t1|nr_t2|mini_t0|mini_t1|mini_t2)::"
+    r"(?:^|<|::)("
+    + "|".join(re.escape(name) for name, _ in GENERATED_MODS)
+    + r")::"
 )
 
 # Tracked hot functions for deep x86_64 frame profiling.
 TRACKED_HOT_FUNCTIONS: tuple[tuple[str, str, str], ...] = (
-    ("nr_t1::UlCcchMessage::encode_pdu", "nr_t1", "UlCcchMessage::encode_pdu"),
-    ("nr_t1::UlCcchMessage::decode_pdu", "nr_t1", "UlCcchMessage::decode_pdu"),
-    ("nr_t2::UlCcchMessage::encode_pdu", "nr_t2", "UlCcchMessage::encode_pdu"),
-    ("nr_t2::UlCcchMessage::decode_pdu", "nr_t2", "UlCcchMessage::decode_pdu"),
-    ("lte_t1::UlCcchMessage::encode_pdu", "lte_t1", "UlCcchMessage::encode_pdu"),
-    ("lte_t1::UlCcchMessage::decode_pdu", "lte_t1", "UlCcchMessage::decode_pdu"),
-    ("lte_t2::UlCcchMessage::encode_pdu", "lte_t2", "UlCcchMessage::encode_pdu"),
-    ("lte_t2::UlCcchMessage::decode_pdu", "lte_t2", "UlCcchMessage::decode_pdu"),
-    ("s1ap_t0::S1apPdu::decode_pdu", "s1ap_t0", "S1apPdu::decode_pdu"),
-    ("s1ap_t0::S1apPdu::encode_pdu", "s1ap_t0", "S1apPdu::encode_pdu"),
+    ("nr_simd::UlCcchMessage::encode_pdu", "nr_simd", "UlCcchMessage::encode_pdu"),
+    ("nr_simd::UlCcchMessage::decode_pdu", "nr_simd", "UlCcchMessage::decode_pdu"),
+    ("nr_unrolled::UlCcchMessage::encode_pdu", "nr_unrolled", "UlCcchMessage::encode_pdu"),
+    ("nr_unrolled::UlCcchMessage::decode_pdu", "nr_unrolled", "UlCcchMessage::decode_pdu"),
+    ("lte_simd::UlCcchMessage::encode_pdu", "lte_simd", "UlCcchMessage::encode_pdu"),
+    ("lte_simd::UlCcchMessage::decode_pdu", "lte_simd", "UlCcchMessage::decode_pdu"),
+    ("lte_unrolled::UlCcchMessage::encode_pdu", "lte_unrolled", "UlCcchMessage::encode_pdu"),
+    ("lte_unrolled::UlCcchMessage::decode_pdu", "lte_unrolled", "UlCcchMessage::decode_pdu"),
+    ("s1ap_table::S1apPdu::decode_pdu", "s1ap_table", "S1apPdu::decode_pdu"),
+    ("s1ap_table::S1apPdu::encode_pdu", "s1ap_table", "S1apPdu::encode_pdu"),
+    ("s1ap_simd::S1apPdu::decode_pdu", "s1ap_simd", "S1apPdu::decode_pdu"),
+    ("s1ap_simd::S1apPdu::encode_pdu", "s1ap_simd", "S1apPdu::encode_pdu"),
     ("s1ap_hybrid::S1apPdu::decode_pdu", "s1ap_hybrid", "S1apPdu::decode_pdu"),
     ("s1ap_hybrid::S1apPdu::encode_pdu", "s1ap_hybrid", "S1apPdu::encode_pdu"),
-    ("s1ap_t2::S1apPdu::decode_pdu", "s1ap_t2", "S1apPdu::decode_pdu"),
-    ("s1ap_t2::S1apPdu::encode_pdu", "s1ap_t2", "S1apPdu::encode_pdu"),
+    ("s1ap_unrolled::S1apPdu::decode_pdu", "s1ap_unrolled", "S1apPdu::decode_pdu"),
+    ("s1ap_unrolled::S1apPdu::encode_pdu", "s1ap_unrolled", "S1apPdu::encode_pdu"),
 )
 
 # Regexes for instruction classification (consistent with Entry #0 baseline audit).
@@ -197,10 +218,10 @@ def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
     # 2. Demangled size-sorted pass for top-5 largest text symbols per S1AP tier & function index.
     proc_dem = _run_cmd(["nm", "--print-size", "--size-sort", "-C", str(bin_path)], check=False)
     s1ap_tops: dict[str, list[dict[str, Any]]] = {
-        "s1ap_t0": [],
-        "s1ap_t1": [],
+        "s1ap_table": [],
+        "s1ap_simd": [],
         "s1ap_hybrid": [],
-        "s1ap_t2": [],
+        "s1ap_unrolled": [],
     }
     all_text_syms: list[tuple[int, int, str]] = []
     for line in proc_dem.stdout.splitlines():
@@ -314,7 +335,7 @@ def profile_hot_functions_x86(
 
     profiles: dict[str, Any] = {}
 
-    # 1. Tracked hot PDU entrypoints (`nr_t1/t2`, `lte_t1/t2`, `s1ap_t0/hybrid/t2`).
+    # 1. Tracked hot PDU entrypoints (`nr_simd/unrolled`, `lte_simd/unrolled`, `s1ap_table/simd/hybrid/unrolled`).
     for label, mod_prefix, fn_suffix in TRACKED_HOT_FUNCTIONS:
         parts = fn_suffix.split("::")
         ty_name, method_name = parts[0], parts[1]
@@ -357,8 +378,8 @@ def profile_hot_functions_x86(
             prof["fallback_inner_symbol"] = True
         profiles[label] = prof
 
-    # 2. Top-3 largest symbols in `s1ap_t0`, `s1ap_hybrid`, `s1ap_t2` (for bloat tracking).
-    for mod_name in ("s1ap_t0", "s1ap_hybrid", "s1ap_t2"):
+    # 2. Top-3 largest symbols in `s1ap_table`, `s1ap_simd`, `s1ap_hybrid`, `s1ap_unrolled` (for bloat tracking).
+    for mod_name in ("s1ap_table", "s1ap_simd", "s1ap_hybrid", "s1ap_unrolled"):
         mod_syms = [
             (addr, sz, name)
             for addr, sz, name in text_syms
@@ -538,6 +559,27 @@ def _pct_delta(base: float, cand: float) -> float:
     return ((cand - base) / base) * 100.0
 
 
+def _lookup_mod_stats(mods: dict[str, Any], mod_name: str) -> dict[str, Any]:
+    if mod_name in mods:
+        return mods[mod_name]
+    legacy = LEGACY_MOD_ALIASES.get(mod_name)
+    if legacy and legacy in mods:
+        return mods[legacy]
+    return {"text": 0, "total": 0}
+
+
+def _lookup_hot_fn(fns: dict[str, Any], fn_key: str) -> dict[str, Any]:
+    if fn_key in fns:
+        return fns[fn_key]
+    mod_prefix, sep, rest = fn_key.partition("::")
+    legacy = LEGACY_MOD_ALIASES.get(mod_prefix)
+    if sep and legacy:
+        legacy_key = f"{legacy}::{rest}"
+        if legacy_key in fns:
+            return fns[legacy_key]
+    return {}
+
+
 def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markdown: bool = False) -> str:
     """Format a crisp side-by-side ASM & binary footprint delta report."""
     base = _extract_asm_section(base_doc)
@@ -558,8 +600,8 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
     b_mods = base.get("linked_avx2", {}).get("modules", {})
     c_mods = cand.get("linked_avx2", {}).get("modules", {})
     for mod_name, _ in GENERATED_MODS:
-        bm = b_mods.get(mod_name, {"text": 0, "total": 0})
-        cm = c_mods.get(mod_name, {"text": 0, "total": 0})
+        bm = _lookup_mod_stats(b_mods, mod_name)
+        cm = _lookup_mod_stats(c_mods, mod_name)
         dt = _pct_delta(bm.get("text", 0), cm.get("text", 0))
         dtot = _pct_delta(bm.get("total", 0), cm.get("total", 0))
         if markdown:
@@ -584,13 +626,13 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
         lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
     else:
         lines.append(
-            f"{'Function':<36} | {'Size (B)':>15} | {'Frame (B)':>11} | {'Push':>7} | {'Calls':>7} | {'Br':>9} | {'SIMD':>7}"
+            f"{'Function':<40} | {'Size (B)':>15} | {'Frame (B)':>11} | {'Push':>7} | {'Calls':>7} | {'Br':>9} | {'SIMD':>7}"
         )
-        lines.append("-" * 108)
+        lines.append("-" * 112)
 
     for k in fn_keys:
-        bf = b_fns.get(k, {})
-        cf = c_fns.get(k, {})
+        bf = _lookup_hot_fn(b_fns, k)
+        cf = _lookup_hot_fn(c_fns, k)
         if bf.get("inlined_into_caller") and cf.get("inlined_into_caller"):
             size_s = "inlined"
             frm_s = "-"
@@ -611,7 +653,7 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
             )
         else:
             lines.append(
-                f"{k:<36} | {size_s:>15} | {frm_s:>11} | {push_s:>7} | {call_s:>7} | {br_s:>9} | {simd_s:>7}"
+                f"{k:<40} | {size_s:>15} | {frm_s:>11} | {push_s:>7} | {call_s:>7} | {br_s:>9} | {simd_s:>7}"
             )
 
     # 3. `libvasn_simd.rlib` multi-ISA instruction count delta

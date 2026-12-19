@@ -2250,20 +2250,25 @@ body,
   cursor: pointer;
 }
 
-.tier-pill.tier0 {
+.tier-pill.table {
   background: var(--role-padding-bg);
   border-color: var(--role-padding-border);
   color: var(--role-padding-fg);
 }
-.tier-pill.tier1 {
-  background: var(--role-preamble-bg);
-  border-color: var(--role-preamble-border);
-  color: var(--role-preamble-fg);
+.tier-pill.unrolled {
+  background: var(--role-value-bg);
+  border-color: var(--role-value-border);
+  color: var(--role-value-fg);
 }
-.tier-pill.tier2 {
+.tier-pill.simd {
   background: var(--role-length-bg);
   border-color: var(--role-length-border);
   color: var(--role-length-fg);
+}
+.tier-pill.hot {
+  background: var(--role-preamble-bg);
+  border-color: var(--role-preamble-border);
+  color: var(--role-preamble-fg);
 }
 .tier-pill.selected {
   box-shadow: 0 0 0 1.5px var(--accent);
@@ -2293,9 +2298,48 @@ body,
   background: var(--bg-surface);
 }
 
-.type-tier-badge.tier0 { border-left: 3px solid var(--role-padding-fg); }
-.type-tier-badge.tier1 { border-left: 3px solid var(--role-preamble-fg); }
-.type-tier-badge.tier2 { border-left: 3px solid var(--role-length-fg); }
+.type-tier-badge.table {
+  border-color: var(--role-padding-border);
+}
+.type-tier-badge.unrolled {
+  border-color: var(--role-value-border);
+}
+.type-tier-badge.simd {
+  border-color: var(--role-length-border);
+}
+.type-tier-badge.hot {
+  border-color: var(--role-preamble-border);
+}
+
+.type-tier-tag {
+  color: var(--text-muted);
+}
+
+.type-tier-reason {
+  padding: 0 4px;
+  border-radius: 2px;
+  font-size: 9.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+
+.type-tier-reason.simd {
+  background: var(--role-length-bg);
+  border-color: var(--role-length-border);
+  color: var(--role-length-fg);
+}
+
+.type-tier-reason.hot {
+  background: var(--role-preamble-bg);
+  border-color: var(--role-preamble-border);
+  color: var(--role-preamble-fg);
+}
+
+.type-tier-reason.hot-simd {
+  background: var(--role-value-bg);
+  border-color: var(--role-value-border);
+  color: var(--role-value-fg);
+}
 
 .rust-code-wrap {
   flex: 1;
@@ -5037,15 +5081,16 @@ body.resizing-row * {
 .proto-source-badge.builtin,
 .proto-source-badge.custom,
 .missing-module-pill,
-.settings-notice {
+.settings-notice,
+.type-tier-reason {
   border-color: transparent;
 }
 
-.type-tier-badge.tier0,
-.type-tier-badge.tier1,
-.type-tier-badge.tier2 {
+.type-tier-badge.table,
+.type-tier-badge.unrolled,
+.type-tier-badge.simd,
+.type-tier-badge.hot {
   border-left-width: 1px;
-  border-left-color: transparent;
 }
 
 /* Soften inputs, selects & focus rings */

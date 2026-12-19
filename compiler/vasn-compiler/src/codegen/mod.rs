@@ -1,15 +1,17 @@
-//! 3-Tier Hybrid APER & UPER Rust Code Generation Backend (`AGENTS.md §3.2, §4.1`).
+//! 2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid APER & UPER Rust Code Generation Backend
+//! (`AGENTS.md §3.2, §4.1`).
 //!
 //! Strictly separates APER (`vasn-codec-aper`) and UPER (`vasn-codec-uper`) compilation spaces,
 //! generates zero-`Vec` `#![no_std]` Rust structs/enums, and combines:
-//! - **Tier 0 (`UnrollTier::Tier0Table`)**: `#[repr(C)]` structs using `AsnOpt<T>` + static
-//!   `.rodata` `StructLayout`/`FieldLayoutEntry`/`CustomCodecEntry` tables delegating in 1 line
-//!   to `vasn_codec_{aper,uper}::{decode_struct, encode_struct}`;
-//! - **Tier 1 (`UnrollTier::Tier1Partial`)**: Budget-bounded inline container framing & leaves;
-//! - **Tier 2 (`UnrollTier::Tier2HotFused`)**: Straight-line `#[inline(always)]` hot paths with
-//!   `vasn_simd::ops::bit_window` fixed-field fusion, `lookup_ioc_{aper,uper}` +
-//!   `encode_open_type_predicted`, `decode_batch_constrained_u16` / `encode_batch_constrained_u16`
-//!   SIMD batch integer packing, and `#[cold] #[inline(never)]` extension outlining.
+//! - **Table (`UnrollTier::Table`)**: `#[repr(C)]` structs using `AsnOpt<T>` + static `.rodata`
+//!   `StructLayout`/`FieldLayoutEntry`/`CustomCodecEntry` tables delegating in 1 line to
+//!   `vasn_codec_{aper,uper}::{decode_struct, encode_struct}`;
+//! - **Unrolled (`UnrollTier::Unrolled`)**: Specialized Rust codecs driven by orthogonal
+//!   `UnrollReason::SIMD` gain analysis (`vasn_simd::ops::bit_window` fixed-field fusion,
+//!   `decode_batch_constrained_{u8,u16}` / `encode_batch_constrained_{u8,u16}`) and/or
+//!   `UnrollReason::HOT` `.vasn-profile` hot-path specialization (`#[inline(always)]`,
+//!   `encode_open_type_predicted_in_place`, UPER SROA split `encode_pdu`, and `#[cold]`
+//!   extension outlining).
 
 pub mod planner;
 pub mod profile;
@@ -17,7 +19,9 @@ pub mod rust_aper;
 pub mod rust_common;
 pub mod rust_uper;
 
-pub use planner::{BoxEdge, CodegenPlan, CompactedIr, plan_codegen};
+pub use planner::{
+    BoxEdge, CodegenPlan, CompactedIr, SimdMatch, SimdPatternKind, UnrollReason, plan_codegen,
+};
 pub use profile::{
     CodegenConfig, CodegenError, CodegenRule, CodegenStats, GeneratedCode, HotProfile,
     parse_unroll_tier,

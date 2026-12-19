@@ -13,17 +13,16 @@ VASN is organized into a zero-dependency shared core and four subsystems:
 | Subsystem | Crates / Directory | Role | Runtime Dependencies |
 | :--- | :--- | :--- | :--- |
 | **Core** | `core/vasn-ir`, `core/vasn-value` | Cache-compact `#![no_std]` IR tables (`AperTypeDesc`/`UperTypeDesc` 32B, `MemberEntry` 16B, SoA `IocDispatchTable`) & flat-arena `ValueTree` with monotonic 16B `BitSpanEntry` provenance | **0 external deps** |
-| **Compiler** | `compiler/vasn-peg`, `compiler/vasn-compiler`, `compiler/vasn-compiler-cli` | Custom LL(1)+cut PEG engine + dynamic `SyntaxProgram` VM for X.681 `WITH SYNTAX`, full X.680–X.683 semantic lowering, and **3-Tier Hybrid** APER/UPER Rust backend (`gen-rust`) | **0 external deps** |
+| **Compiler** | `compiler/vasn-peg`, `compiler/vasn-compiler`, `compiler/vasn-compiler-cli` | Custom LL(1)+cut PEG engine + dynamic `SyntaxProgram` VM for X.681 `WITH SYNTAX`, full X.680–X.683 semantic lowering, and **2-Tier SIMD-First Hybrid** APER/UPER Rust backend (`gen-rust`) | **0 external deps** |
 | **Codec** | `codec/vasn-simd`, `codec/vasn-codec-aper`, `codec/vasn-codec-uper` | `#![no_std]` zero-alloc runtime (`BumpArena`, `FixedVec<T, CAP>`, `AsnOpt<T>`, 128B `OpenTypeLenPredictor`, 64-bit sliding `BitReader`/`BitWriter`), 6 domain SIMD ops × 6 ISAs, and physically isolated APER / UPER engines | **0 external deps** |
 | **Tracer** | `tracer/vasn-tracer`, `tracer/vasn-tracer-cli` | In-memory APER/UPER tracing decoder & encoder (no AOT compilation required) with lossless bidirectional **VASN-JSON v1** (`--format json-spans`), **X.693 XER XML**, and **X.680 ASN.1 Value Notation** | `serde`, `serde_json`, `clap` |
 | **Desktop** | `vasn-desktop/` *(excluded from root workspace)* | **VASN Studio** (Tauri v2 + Vite/React 19/TypeScript): synchronized virtualized Protocol Tree ↔ Hex ↔ Binary Bit-Grid with O(1) hover highlighting across 11 `SpanRole` types, bidirectional payload re-encoding, Compiler Studio, Light/Dark themes & EN/中文 UI | Isolated inside `vasn-desktop/` |
 
 ### Key Performance & Codegen Highlights
 
-- **3-Tier Hybrid Unrolling (`.vasn-profile`)**: Balances throughput and L1 instruction-cache footprint within a single compiled module:
-  - **Tier 0 (`Tier0Table`)**: Cold `SEQUENCE` types compile to `#[repr(C)]` + `AsnOpt<T>` + `offset_of!` metadata driven by a single shared table engine (`#[inline(never)]`).
-  - **Tier 1 (`PartialUnroll`)**: Budget-bounded direct per-field unrolling.
-  - **Tier 2 (`HotPath`)**: `FixedBitWindow` multi-field bit fusion (merging consecutive mandatory fixed-width fields into a single 64-bit load/store), `#[cold]` extension outlining into `.text.unlikely`, `SimdSoaU16` IOC dispatch, and `OpenTypeLenPredictor` zero-`memmove` OpenType encoding.
+- **2-Tier SIMD-First Hybrid Codegen (`.vasn-profile`)**: Balances throughput and L1 instruction-cache footprint within a single compiled module via two execution tiers (`Table` vs `Unrolled`):
+  - **`Table`**: Cold `SEQUENCE` types compile to `#[repr(C)]` + `AsnOpt<T>` + `offset_of!` metadata driven by a single shared table engine (`#[inline(never)]`).
+  - **`Unrolled` (`SIMD` Gain-Gated Auto-Unroll + `HOT` Paths)**: Global SIMD analysis automatically promotes qualifying types with gentle `#[inline]` (`FixedBitWindow` multi-field bit fusion, `BatchConstrainedInt`, `SimdSoaU16` IOC dispatch), while declarative `HOT` paths apply aggressive `#[inline(always)]`, `#[cold]` extension outlining into `.text.unlikely`, `OpenTypeLenPredictor` zero-`memmove` OpenType encoding, and UPER SROA.
 - **Zero Heap Allocation in Production Codecs**: Fixed small `BIT STRING (<=128b)` maps to LSB-aligned `u8..u128`; small `OCTET STRING (<=16B)` maps to `[u8; N]`; variable collections use `BumpArena` slices (`&'a [T]`) by default or user-capped stack `FixedVec<T, CAP>` via `--cap`.
 - **6 Domain SIMD Operators × 6 ISAs (`SVE`, `NEON`, `AVX-512`, `AVX2`, `SSE4.2`, `SWAR`)**: `bit_window`, `batch_int`, `ioc_u16`, `bit_copy`, `char_str`, and `preamble` — selected statically at compile time with zero runtime dispatch overhead.
 - **Physically Isolated APER & UPER**: Separate IR descriptors, separate codec crates, and separate codegen backends — no BER/CER/DER compromises on the hot path.
@@ -61,7 +60,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ### 2. Compiler CLI (`vasn-compiler-cli`)
 
-Validate ASN.1 modules, inspect compiled IR tables, or generate `#![no_std]` 3-Tier Hybrid Rust codecs:
+Validate ASN.1 modules, inspect compiled IR tables, or generate `#![no_std]` 2-Tier SIMD-First Hybrid Rust codecs:
 
 ```bash
 # Check syntax, X.681 CLASS/WITH SYNTAX, X.682 constraints, and X.683 parameterization
@@ -71,7 +70,7 @@ cargo run --release -p vasn-compiler-cli -- stats tests/fixtures/x681_x682_x683_
 # Inspect lowered APER or UPER IR tables and IOC dispatch strategies
 cargo run --release -p vasn-compiler-cli -- dump-ir tests/fixtures/rrc_mini.asn --rule uper
 
-# Generate a 3-Tier Hybrid Rust codec
+# Generate a 2-Tier SIMD-First Hybrid Rust codec
 cargo run --release -p vasn-compiler-cli -- gen-rust \
   tests/fixtures/rrc_mini.asn \
   --rule uper \
@@ -80,7 +79,7 @@ cargo run --release -p vasn-compiler-cli -- gen-rust \
   --out /tmp/rrc_uper.rs
 ```
 
-Supported `gen-rust` options include `--rule aper|uper`, `--root <Type>`, `--profile <file.vasn-profile>`, `--hot <Type>`, `--force-tier tier0|tier1|tier2`, `--storage pool|static-cap=<N>`, and `--cap <Path>=<N>`.
+Supported `gen-rust` options include `--rule aper|uper`, `--root <Type>`, `--profile <file.vasn-profile>`, `--hot <Type>`, `--force-tier table|unrolled`, `--no-simd-auto-unroll`, `--storage pool|static-cap=<N>`, and `--cap <Path>=<N>`.
 
 ### 3. In-Memory Tracer CLI (`vasn-tracer-cli`)
 

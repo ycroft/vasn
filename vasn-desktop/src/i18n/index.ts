@@ -170,10 +170,9 @@ const EN_TRANSLATIONS = {
   "compiler.storageCustom": "Custom policy…",
   "compiler.policyString": "Policy String",
   "compiler.forceTier": "Force-Tier Override",
-  "compiler.tierAuto": "Auto Hybrid (3-Tier)",
-  "compiler.tier0Opt": "Tier 0 (Pure T/M Table)",
-  "compiler.tier1Opt": "Tier 1 (Partial Unroll)",
-  "compiler.tier2Opt": "Tier 2 (HotPath Fusion)",
+  "compiler.tierAuto": "Auto Hybrid (2-Tier SIMD-First)",
+  "compiler.tierTableOpt": "Table (Shared T/M)",
+  "compiler.tierUnrolledOpt": "Unrolled (HOT + SIMD)",
   "compiler.hotPathProfile": "Hot-Path Profile (.vasn-profile)",
   "compiler.pathCaps": "Per-Path --cap Overrides (Type.field=N)",
   "compiler.pathCapsPlaceholder":
@@ -214,9 +213,12 @@ const EN_TRANSLATIONS = {
   "compiler.rustEmptyHintPrefix": "Configure storage policy / ",
   "compiler.rustEmptyHintMid": " on the left and click ",
   "compiler.rustEmptyHintSuffix": ".",
-  "compiler.tier0Pill": "Tier 0 Table: {count}",
-  "compiler.tier1Pill": "Tier 1 Partial: {count}",
-  "compiler.tier2Pill": "Tier 2 HotPath: {count}",
+  "compiler.tablePill": "Table: {count}",
+  "compiler.unrolledPill": "Unrolled: {count}",
+  "compiler.simdPill": "SIMD: {count}",
+  "compiler.hotPill": "HOT: {count}",
+  "compiler.badgeTable": "Table",
+  "compiler.badgeUnrolled": "Unrolled",
   "compiler.rustStats":
     "{kb} KB · {lines} lines · {structs} structs · {choices} choices",
   "compiler.copyCode": "Copy Code",
@@ -288,7 +290,7 @@ const EN_TRANSLATIONS = {
   "dialog.shortcutTreeNav": "Navigate, expand, or collapse protocol tree",
   "dialog.shortcutReEncode": "Re-encode edited payload into hex",
   "dialog.aboutDesc":
-    "Vectorized ASN.1 (ITU-T X.680–X.683 / X.691) bit-level protocol analyzer, bidirectional tracer, and 3-tier hybrid SIMD Rust compiler workbench.",
+    "Vectorized ASN.1 (ITU-T X.680–X.683 / X.691) bit-level protocol analyzer, bidirectional tracer, and 2-tier SIMD-first hybrid Rust compiler workbench.",
 
   // Scheme A Perspective Menus & Empty Cold-Start Welcome Screen
   "bar.openFiles": "Open .asn File(s)…",
@@ -439,7 +441,7 @@ const EN_TRANSLATIONS = {
     "Open a protocol with a blank bitstream — paste hex or open a .hex file to inspect X.691 bits, or encode JSON/XML/ASN.1.",
   "tabs.compilerTabTitle": "Compiler Tab",
   "tabs.compilerTabDesc":
-    "Edit ASN.1 modules, inspect IR/IOC/SIMD hints, and generate 3-tier hybrid Rust codecs.",
+    "Edit ASN.1 modules, inspect IR/IOC/SIMD hints, and generate 2-tier SIMD-first hybrid Rust codecs.",
   "tabs.emptyTabBtn": "Empty Tab",
   "tabs.openTraceAction": "Trace",
   "tabs.openCompilerAction": "Compile",
@@ -670,10 +672,9 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.storageCustom": "自定义策略…",
   "compiler.policyString": "策略字符串",
   "compiler.forceTier": "强制层级覆盖",
-  "compiler.tierAuto": "自动混合（3 级分层）",
-  "compiler.tier0Opt": "Tier 0（纯 T/M 查表）",
-  "compiler.tier1Opt": "Tier 1（局部展开）",
-  "compiler.tier2Opt": "Tier 2（热路径融合）",
+  "compiler.tierAuto": "自动混合（两层 SIMD 优先）",
+  "compiler.tierTableOpt": "查表（共享 T/M 表驱动）",
+  "compiler.tierUnrolledOpt": "展开（HOT + SIMD）",
   "compiler.hotPathProfile": "热路径配置（.vasn-profile）",
   "compiler.pathCaps": "按路径 --cap 覆盖（Type.field=N）",
   "compiler.pathCapsPlaceholder":
@@ -714,9 +715,12 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.rustEmptyHintPrefix": "在左侧配置存储策略或 ",
   "compiler.rustEmptyHintMid": "，然后点击",
   "compiler.rustEmptyHintSuffix": "。",
-  "compiler.tier0Pill": "Tier 0 查表：{count}",
-  "compiler.tier1Pill": "Tier 1 局部：{count}",
-  "compiler.tier2Pill": "Tier 2 热路径：{count}",
+  "compiler.tablePill": "查表：{count}",
+  "compiler.unrolledPill": "展开：{count}",
+  "compiler.simdPill": "SIMD 触发：{count}",
+  "compiler.hotPill": "HOT 路径：{count}",
+  "compiler.badgeTable": "查表",
+  "compiler.badgeUnrolled": "展开",
   "compiler.rustStats":
     "{kb} KB · {lines} 行 · {structs} 结构体 · {choices} 选择",
   "compiler.copyCode": "复制代码",
@@ -787,7 +791,7 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "dialog.shortcutTreeNav": "协议树上下选择、展开或折叠节点",
   "dialog.shortcutReEncode": "将编辑后的载荷重编码为十六进制码流",
   "dialog.aboutDesc":
-    "向量化 ASN.1（ITU-T X.680–X.683 / X.691）比特级协议分析、双向跟踪与三层混合 SIMD Rust 编译工作台。",
+    "向量化 ASN.1（ITU-T X.680–X.683 / X.691）比特级协议分析、双向跟踪与两层 SIMD 优先混合 Rust 编译工作台。",
 
   // Scheme A Perspective Menus & Empty Cold-Start Welcome Screen
   "bar.openFiles": "打开 .asn 文件…",
@@ -937,7 +941,7 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
     "空白码流进入 — 粘贴十六进制或打开 .hex 文件即可逐比特解码溯源，也可直接正向编码 JSON/XML/ASN.1。",
   "tabs.compilerTabTitle": "编译页签",
   "tabs.compilerTabDesc":
-    "编辑 ASN.1 协议模块、检视 IR/IOC/SIMD 优化提示，并生成三层混合 SIMD Rust 编解码器。",
+    "编辑 ASN.1 协议模块、检视 IR/IOC/SIMD 优化提示，并生成两层 SIMD 优先混合 Rust 编解码器。",
   "tabs.emptyTabBtn": "空白进入",
   "tabs.openTraceAction": "跟踪解码",
   "tabs.openCompilerAction": "编译检视",

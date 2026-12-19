@@ -801,9 +801,16 @@ pub fn compute_stats(
         }
         stats.emitted_types += 1;
         match plan.tier_of(tid) {
-            UnrollTier::Tier0Table => stats.tier0_count += 1,
-            UnrollTier::Tier1Partial => stats.tier1_count += 1,
-            UnrollTier::Tier2HotFused => stats.tier2_count += 1,
+            UnrollTier::Table => stats.table_count += 1,
+            UnrollTier::Unrolled => {
+                stats.unrolled_count += 1;
+                if plan.is_simd_unrolled(tid) {
+                    stats.simd_unrolled_count += 1;
+                }
+                if plan.is_hot(tid) {
+                    stats.hot_unrolled_count += 1;
+                }
+            }
         }
         if let Some(desc) = tables.aper_type(tid) {
             match desc.type_kind() {
@@ -815,6 +822,43 @@ pub fn compute_stats(
     }
     stats.emitted_types += names.type_aliases.len();
     stats
+}
+
+/// Returns `true` if `tid` (`SEQUENCE`/`SET`/`CHOICE`) should outline its extension branch into
+/// a `#[cold] #[inline(never)]` helper.
+///
+/// Enabled when `tid` is `HOT`:
+/// - Under blanket `force_tier = unrolled` (`plan.forced_unrolled == true`), always returns `true`
+///   so root-path hot code keeps cold extension branches out-of-line (matching legacy Tier 2).
+/// - Under normal hybrid planning (`plan.forced_unrolled == false`), returns `false` if any
+///   extension member/alternative itself has `HOT` or `SIMD` unrolling (preserving explicit
+///   hot/SIMD extension branches from being forced `#[cold]`).
+pub fn should_outline_extensions(
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    tid: TypeId,
+) -> bool {
+    if !plan.is_hot(tid) {
+        return false;
+    }
+    if plan.forced_unrolled {
+        return true;
+    }
+    let Some(desc) = tables.aper_type(tid) else {
+        return false;
+    };
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    let ext_cnt = usize::from(desc.ext_count);
+    if let Some(ext_members) = tables.members.get(start + root_cnt..start + root_cnt + ext_cnt) {
+        for m in ext_members {
+            let child = resolve_alias(tables, m.type_id);
+            if plan.is_hot(child) || plan.is_simd_unrolled(child) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// Emits the zero-`Vec` arena slice decoding helper `__vasn_decode_slice` (allows nested
@@ -970,10 +1014,10 @@ fn emit_struct_def(
     let desc = tables.aper_types[tid.index()];
     let name = names.type_name(tid);
     let tier = plan.tier_of(tid);
-    let is_tier0 = tier == UnrollTier::Tier0Table;
+    let is_table = tier == UnrollTier::Table;
     let lt_decl = if plan.has_lifetime(tid) { "<'a>" } else { "" };
 
-    if is_tier0 {
+    if is_table {
         let _ = writeln!(out, "#[repr(C)]");
     }
     let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
@@ -989,7 +1033,7 @@ fn emit_struct_def(
         let base_ty = rust_type_expr(tables, plan, names, m.type_id, boxed, "'a");
         let is_opt = m.has_preamble_bit() || m.is_extension();
         let full_ty = if is_opt {
-            if is_tier0 {
+            if is_table {
                 format!("AsnOpt<{base_ty}>")
             } else {
                 format!("Option<{base_ty}>")

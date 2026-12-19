@@ -77,23 +77,29 @@ vasn/
   1. **Phase 1 (Syntax -> CST/AST)**: Hand-written zero-copy Lexer + `vasn-peg` parses modules, imports/exports, type/value/class/object-set assignments. For `CLASS` object definitions whose grammar is defined by `WITH SYNTAX`, Phase 1 captures the balanced token slice (`RawSyntaxTokens`).
   2. **Phase 2 (Semantic, IOC & Parameterization Lowering)**: Resolves multi-file `IMPORTS`, monomorphizes X.683 parameterized templates (e.g., `ProtocolIE-Container { ... }`), dynamically compiles each `CLASS`'s `WITH SYNTAX` clause via `vasn-peg` to parse object/object-set definitions, resolves X.682 table & component-relation constraints, and lowers everything into flat, cache-friendly `vasn-ir` tables.
 
-### 3.2 Backend: Separate APER/UPER Spaces & 3-Tier Hybrid Table + Hot-Path Unrolling
-To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses a **3-Tier Hybrid Strategy** across strictly separate **APER** and **UPER** compilation spaces:
+### 3.2 Backend: Separate APER/UPER Spaces & 2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid Codegen
+To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses a **2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid Strategy** across strictly separate **APER** and **UPER** compilation spaces, driven by a **3-pass planner pipeline**:
 
-- **Tier 0 — Cold / Rare / Extension Additions (`...`) -> Pure `T/M` Table-Driven Interpreter**:
-  - Zero per-type generated codec functions. Executed via compact `#[repr(C)]` `TypeTable` (`T`) and `MemberTable` (`M`) static tables in `.rodata`.
-  - Minimizes binary size and keeps cold paths out of L1i cache.
-- **Tier 1 — Warm / Structural Containers -> Budget-Bounded Partial Unrolling**:
-  - Generates a specialized codec function for the container, inlining trivial primitive leaves (fixed-width constrained ints, booleans, enums, preamble bitmap reads, aligned copies) while keeping cold sub-members table-driven or outlined.
-  - Controlled by a configurable **per-function I-cache byte budget** and **max unroll depth** (default 2–3 levels).
-- **Tier 2 — Hot / Profile-Marked & PGO Paths -> Path-Specialized Deep Unrolling + Operator Fusion**:
-  - Driven by declarative hot-path profiles (`.vasn-profile` naming hot root PDUs / S1AP ProcedureCodes / RRC branches) or PGO telemetry collected from real packet corpora.
-  - Applies domain-aware fusions:
-    - Fuses consecutive fixed-width fields into single 64-bit/128-bit bit-window loads + shift/extract;
-    - Collapses `OPTIONAL`/`DEFAULT` preamble bitmaps into single-word bitmask scatter;
-    - Specializes S1AP `ProtocolIE-Container` open-type loops with direct ProcedureCode/IE-ID jump tables or vectorized IE-ID matching;
-    - Lowers homogeneous fixed-width `SEQUENCE OF` arrays to SIMD batch pack/unpack operators;
-    - **Cold-branch outlining**: Even inside Tier 2 functions, rare `OPTIONAL` fields and extension additions (`...`) are strictly outlined (`#[cold]`) to Tier 0/1 to preserve dense straight-line execution.
+- **Pass 1 (`SimdAnalysisPass`) — Global SIMD Pattern Recognition & Cold Gain Gate**:
+  - Scans all reachable types globally for vectorizable patterns (`FixedBitWindow`, `BatchConstrainedInt`, `UnalignedBitCopy`, `PreambleScan`, `SimdIocU16`, `RestrictedStringPack`).
+  - Applies the **Plan 2+ cold gain gate** to drive automatic 1..N layer unrolling for non-HOT types:
+    ```text
+    (saved_reads >= 2 || fused_fields * 3 >= root_cnt) && (root_cnt <= 24 || fused_fields * 3 >= root_cnt)
+    ```
+  - Already-unrolled types (`HOT`, or structurally unrolled types with `ext_count > 0` / keyed `OpenType`) unconditionally activate all recognized SIMD operators.
+- **Pass 2 (`HotPathPass`) — Declarative `.vasn-profile` Hot-Path Propagation**:
+  - Driven by declarative `.vasn-profile` directives (`hot = ...`, `hot_depth = 4`, `simd_auto_unroll = true`, `force_tier = table | unrolled`), running bounded BFS along mandatory root paths from marked PDUs / S1AP ProcedureCodes / RRC branches.
+- **Pass 3 (Monotonic Merge) — Two Execution Tiers (`Table` vs `Unrolled`) & `UnrollReason` Bitflags**:
+  - Merges Pass 1 and Pass 2 monotonically into two execution tiers (`Table` vs `Unrolled`) annotated with monotonic `UnrollReason` bitflags (`SIMD | HOT`):
+    - **`Table`**: Cold / rare types emit zero per-type generated codec functions and execute via compact `#[repr(C)]` `TypeTable` (`T`) and `MemberTable` (`M`) static tables in `.rodata`, minimizing binary size and keeping cold paths out of L1i cache.
+    - **`Unrolled` (Pure `SIMD`)**: Emits specialized unrolled codecs with gentle `#[inline]` to unlock recognized SIMD operators (`FixedBitWindow`, `BatchConstrainedInt`, `SimdSoaU16`, etc.) without aggressive inlining bloat.
+    - **`Unrolled` (`HOT`, with or without `SIMD`)**: Applies aggressive `#[inline(always)]`, `#[cold]` extension outlining into `.text.unlikely` (strict invariant: skip outlining if any extension member is `HOT` or `SIMD`), OpenType `in_place` encoding (`OpenTypeLenPredictor`), and UPER SROA register promotion.
+
+#### Next-Batch Cross-Layer SIMD Roadmap
+Owner-approved follow-up targets backed by 3GPP measurements:
+1. **Cross-Layer `FixedBitWindow`**: 1..N layers flattening mandatory fixed-width child `SEQUENCE`s into fused bit-window operations (26 NR-RRC / 52 LTE-RRC candidates).
+2. **2-Layer `BatchStruct` SIMD**: Vectorized pack/unpack for `SEQUENCE OF` fixed-width `SEQUENCE` containers (51 NR-RRC / 43 LTE-RRC candidates).
+3. **1-Layer Sparse `PreambleScan`**: `tzcnt`-driven sparse optional-field dispatch for large RRC `*-IEs`.
 
 ---
 
@@ -101,7 +107,7 @@ To balance **peak throughput** against **binary `.text` size & L1i cache hit rat
 
 ### 4.1 Production Memory, Data Representation & Ownership Model (`no_std`, Zero `malloc`)
 - Production `vasn-codec-aper` and `vasn-codec-uper` default to `#![no_std]` with **zero dynamic heap allocation (`Vec`/`String`/`Box` forbidden)** in generated high-performance business structs:
-  - **Inline Register-Friendly Fixed Types**: Small fixed-size `BIT STRING (SIZE(k))` (`k <= 8/16/32/64/128`, e.g., S1AP `MacroENB-ID (SIZE(20))`) MUST map to inline scalars (`u8`/`u16`/`u32`/`u64`/`u128`), and small fixed-size `OCTET STRING (SIZE(n))` (`n <= 16`, e.g., `PLMNidentity (SIZE(3))`, `TAC (SIZE(2))`) MUST map to inline `[u8; n]` — zero pointer indirection and ideal for Tier 2 bit-window fusion.
+  - **Inline Register-Friendly Fixed Types**: Small fixed-size `BIT STRING (SIZE(k))` (`k <= 8/16/32/64/128`, e.g., S1AP `MacroENB-ID (SIZE(20))`) MUST map to inline scalars (`u8`/`u16`/`u32`/`u64`/`u128`), and small fixed-size `OCTET STRING (SIZE(n))` (`n <= 16`, e.g., `PLMNidentity (SIZE(3))`, `TAC (SIZE(2))`) MUST map to inline `[u8; n]` — zero pointer indirection and ideal for `Unrolled` `FixedBitWindow` bit-window fusion.
   - **Zero-Copy Borrowed Slices**: Byte-aligned variable `OCTET STRING`, `BIT STRING`, and character strings borrow **`&'a [u8]`** directly from the input buffer.
   - **Compiler-Configurable Variable Container Storage (`Pool` vs `StaticCap`)**: Variable-length `SEQUENCE OF` / recursive IEs MUST NEVER use `Vec` and MUST NEVER blindly allocate static arrays using absurd 3GPP spec upper bounds (e.g., `maxProtocolIEs = 65535`). Instead, the compiler accepts explicit CLI/profile storage policies (global default + per-type-path overrides, recorded in `vasn-ir` via `StorageRepr` + `static_cap`):
     1. **`Pool` (Default)**: Reusable `BumpArena` / fixed-block memory pool slices (`&'a [T]`, O(1) bump, O(1) reset between packets, zero `malloc`/`free`);

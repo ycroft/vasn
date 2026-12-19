@@ -437,7 +437,13 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
     assert!(ir.total_types >= 1);
     assert!(ir.types.iter().any(|t| t.name == "S1AP-PDU"));
 
-    let generated = generate_rust(
+    assert_eq!(
+        ws.default_profile,
+        "# VASN 2-Tier SIMD-First Profile\nhot = S1AP-PDU\nhot_depth = 4\nsimd_auto_unroll = true\n"
+    );
+
+    // 1. Default 2-tier hybrid profile (hot = S1AP-PDU, simd_auto_unroll = true)
+    let hybrid = generate_rust(
         &state,
         GenerateRustRequest {
             workspace_id: ws.workspace_id.clone(),
@@ -446,17 +452,106 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
             profile_text: ws.default_profile.clone(),
             storage_policy: Some("pool".to_owned()),
             path_caps: BTreeMap::new(),
-            force_tier: Some(UnrollTierDto::Tier0),
+            force_tier: None,
         },
     )
-    .expect("generate_rust");
-    assert!(generated.code.contains("pub struct") || generated.code.contains("pub enum"));
-    assert!(generated.line_count > 50);
+    .expect("generate_rust hybrid");
+    assert!(hybrid.code.contains("pub struct") || hybrid.code.contains("pub enum"));
+    assert!(hybrid.line_count > 50);
+    assert!(hybrid.table_count > 0, "expected cold types in Table tier");
+    assert!(hybrid.unrolled_count > 0, "expected hot/SIMD types in Unrolled tier");
+    assert!(hybrid.hot_unrolled_count > 0, "expected hot = S1AP-PDU to promote hot types");
+    assert_eq!(
+        hybrid.table_count + hybrid.unrolled_count,
+        hybrid.type_tiers.len()
+    );
+    assert_eq!(
+        hybrid.type_tiers.iter().filter(|t| t.is_simd).count(),
+        hybrid.simd_unrolled_count
+    );
+    assert_eq!(
+        hybrid.type_tiers.iter().filter(|t| t.is_hot).count(),
+        hybrid.hot_unrolled_count
+    );
+    let pdu_tier = hybrid
+        .type_tiers
+        .iter()
+        .find(|t| t.name == "S1AP-PDU")
+        .expect("S1AP-PDU must appear in type_tiers");
+    assert_eq!(pdu_tier.tier, UnrollTierDto::Unrolled);
+    assert!(pdu_tier.is_hot);
+
+    // Verify exact JSON camelCase/lowercase wire contract
+    let json_val = serde_json::to_value(&hybrid).expect("serialize GenerateRustResponse");
+    assert_eq!(json_val["tableCount"], hybrid.table_count);
+    assert_eq!(json_val["unrolledCount"], hybrid.unrolled_count);
+    assert_eq!(json_val["simdUnrolledCount"], hybrid.simd_unrolled_count);
+    assert_eq!(json_val["hotUnrolledCount"], hybrid.hot_unrolled_count);
+    assert!(json_val.get("tier0Count").is_none());
+    let pdu_json = json_val["typeTiers"]
+        .as_array()
+        .expect("typeTiers array")
+        .iter()
+        .find(|v| v["name"] == "S1AP-PDU")
+        .expect("S1AP-PDU json entry");
+    assert_eq!(pdu_json["typeId"], pdu_tier.type_id);
+    assert_eq!(pdu_json["tier"], "unrolled");
+    assert_eq!(pdu_json["isHot"], true);
+    assert_eq!(pdu_json["isSimd"], pdu_tier.is_simd);
+
+    // 2. Force Table tier
+    let forced_table = generate_rust(
+        &state,
+        GenerateRustRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            roots: vec!["S1AP-PDU".to_owned()],
+            profile_text: ws.default_profile.clone(),
+            storage_policy: Some("pool".to_owned()),
+            path_caps: BTreeMap::new(),
+            force_tier: Some(UnrollTierDto::Table),
+        },
+    )
+    .expect("generate_rust forced table");
+    assert_eq!(forced_table.unrolled_count, 0);
+    assert_eq!(forced_table.simd_unrolled_count, 0);
+    assert_eq!(forced_table.hot_unrolled_count, 0);
+    assert!(forced_table.table_count > 0);
+    assert!(
+        forced_table
+            .type_tiers
+            .iter()
+            .all(|t| t.tier == UnrollTierDto::Table && !t.is_simd && !t.is_hot)
+    );
+
+    // 3. Force Unrolled tier
+    let forced_unrolled = generate_rust(
+        &state,
+        GenerateRustRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            roots: vec!["S1AP-PDU".to_owned()],
+            profile_text: ws.default_profile.clone(),
+            storage_policy: Some("pool".to_owned()),
+            path_caps: BTreeMap::new(),
+            force_tier: Some(UnrollTierDto::Unrolled),
+        },
+    )
+    .expect("generate_rust forced unrolled");
+    assert_eq!(forced_unrolled.table_count, 0);
+    assert!(forced_unrolled.unrolled_count > 0);
+    assert_eq!(forced_unrolled.hot_unrolled_count, forced_unrolled.unrolled_count);
+    assert!(
+        forced_unrolled
+            .type_tiers
+            .iter()
+            .all(|t| t.tier == UnrollTierDto::Unrolled && t.is_hot)
+    );
 
     let export_path = user_dir.join("s1ap_out.rs");
     let exported = export_rust_file(ExportRustRequest {
         path: export_path.to_string_lossy().into_owned(),
-        content: generated.code,
+        content: forced_table.code,
     })
     .expect("export_rust_file");
     assert!(exported.bytes_written > 100);

@@ -1079,11 +1079,10 @@ pub fn infer_default_rule(name: &str, modules: &[String], root_types: &[String])
 
 fn build_default_profile(default_root: &str) -> String {
     if default_root.is_empty() {
-        "# VASN 3-Tier Hybrid Hot Profile\ntier1_budget = 64\ntier1_depth = 2\nhot_depth = 4\n"
-            .to_owned()
+        "# VASN 2-Tier SIMD-First Profile\nhot_depth = 4\nsimd_auto_unroll = true\n".to_owned()
     } else {
         format!(
-            "# VASN 3-Tier Hybrid Hot Profile\nhot = {default_root}\ntier1_budget = 64\ntier1_depth = 2\nhot_depth = 4\n"
+            "# VASN 2-Tier SIMD-First Profile\nhot = {default_root}\nhot_depth = 4\nsimd_auto_unroll = true\n"
         )
     }
 }

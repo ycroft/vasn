@@ -1,4 +1,4 @@
-//! IR table inspection, 3-tier hybrid Rust code generation, and `.rs` export.
+//! IR table inspection, 2-tier SIMD-first hybrid Rust code generation, and `.rs` export.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -95,7 +95,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
     })
 }
 
-/// Runs the 3-tier hybrid planner and emits `#![no_std]` APER or UPER Rust source code.
+/// Runs the 2-tier SIMD-first hybrid planner and emits `#![no_std]` APER or UPER Rust source code.
 pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<GenerateRustResponse> {
     let ws = state.get_workspace(&req.workspace_id)?;
 
@@ -152,9 +152,12 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
                 .unwrap_or((None, None)),
         };
         type_tiers.push(TypeTierDto {
+            type_id: tid.as_u32(),
             name,
             kind: kind_opt.map(type_kind_name).unwrap_or("Unknown").to_owned(),
             tier: UnrollTierDto::from(plan.tier_of(tid)),
+            is_simd: plan.is_simd_unrolled(tid),
+            is_hot: plan.is_hot(tid),
             simd_hint: hint_opt.map(simd_hint_name).unwrap_or("None").to_owned(),
         });
     }
@@ -170,9 +173,10 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         total_types: generated.stats.emitted_types,
         struct_count: generated.stats.emitted_structs,
         choice_count: generated.stats.emitted_choices,
-        tier0_count: generated.stats.tier0_count,
-        tier1_count: generated.stats.tier1_count,
-        tier2_count: generated.stats.tier2_count,
+        table_count: generated.stats.table_count,
+        unrolled_count: generated.stats.unrolled_count,
+        simd_unrolled_count: generated.stats.simd_unrolled_count,
+        hot_unrolled_count: generated.stats.hot_unrolled_count,
         type_tiers,
     })
 }

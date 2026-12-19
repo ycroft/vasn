@@ -67,6 +67,7 @@ interface CompilerStudioProps {
 
 type RightTab = "ir" | "rust";
 type StorageChoice = "pool" | "static-cap=32" | "custom";
+type TierFilterKind = "table" | "unrolled" | "simd" | "hot" | null;
 
 interface PathCapsParseResult {
   caps?: Record<string, number>;
@@ -178,7 +179,7 @@ export function CompilerStudio({
 
   const [rustResult, setRustResult] = useState<GenerateRustResponse | null>(null);
   const [generatingRust, setGeneratingRust] = useState(false);
-  const [tierFilter, setTierFilter] = useState<UnrollTierName | null>(null);
+  const [tierFilter, setTierFilter] = useState<TierFilterKind>(null);
   const [copiedRust, setCopiedRust] = useState(false);
 
   const [exportOpen, setExportOpen] = useState(false);
@@ -490,7 +491,20 @@ export function CompilerStudio({
   const filteredTypeTiers = useMemo(() => {
     if (!rustResult) return [];
     if (!tierFilter) return rustResult.typeTiers;
-    return rustResult.typeTiers.filter((t) => t.tier === tierFilter);
+    if (tierFilter === "table") {
+      return rustResult.typeTiers.filter((item) => item.tier === "table");
+    }
+    if (tierFilter === "unrolled") {
+      return rustResult.typeTiers.filter((item) => item.tier === "unrolled");
+    }
+    if (tierFilter === "simd") {
+      return rustResult.typeTiers.filter(
+        (item) => item.tier === "unrolled" && item.isSimd,
+      );
+    }
+    return rustResult.typeTiers.filter(
+      (item) => item.tier === "unrolled" && item.isHot,
+    );
   }, [rustResult, tierFilter]);
 
   const stats = workspace?.stats;
@@ -750,9 +764,8 @@ export function CompilerStudio({
                 onChange={(e) => setForceTier(e.target.value as UnrollTierName | "")}
               >
                 <option value="">{t("compiler.tierAuto")}</option>
-                <option value="tier0">{t("compiler.tier0Opt")}</option>
-                <option value="tier1">{t("compiler.tier1Opt")}</option>
-                <option value="tier2">{t("compiler.tier2Opt")}</option>
+                <option value="table">{t("compiler.tierTableOpt")}</option>
+                <option value="unrolled">{t("compiler.tierUnrolledOpt")}</option>
               </select>
             </div>
           </div>
@@ -766,7 +779,7 @@ export function CompilerStudio({
                 id="vasn-profile-editor"
                 className="profile-textarea"
                 spellCheck={false}
-                placeholder="hot_root S1AP-PDU&#10;hot_type S1SetupRequest"
+                placeholder={"hot = S1AP-PDU\nhot_depth = 4\nsimd_auto_unroll = true"}
                 value={profileText}
                 onChange={(e) => setProfileText(e.target.value)}
               />
@@ -1163,30 +1176,43 @@ export function CompilerStudio({
             <div className="tier-summary-bar">
               <button
                 type="button"
-                className={`tier-pill tier0 ${tierFilter === "tier0" ? "selected" : ""}`}
+                className={`tier-pill table ${tierFilter === "table" ? "selected" : ""}`}
+                aria-pressed={tierFilter === "table"}
                 onClick={() =>
-                  setTierFilter((f) => (f === "tier0" ? null : "tier0"))
+                  setTierFilter((f) => (f === "table" ? null : "table"))
                 }
               >
-                {t("compiler.tier0Pill", { count: rustResult.tier0Count })}
+                {t("compiler.tablePill", { count: rustResult.tableCount })}
               </button>
               <button
                 type="button"
-                className={`tier-pill tier1 ${tierFilter === "tier1" ? "selected" : ""}`}
+                className={`tier-pill unrolled ${tierFilter === "unrolled" ? "selected" : ""}`}
+                aria-pressed={tierFilter === "unrolled"}
                 onClick={() =>
-                  setTierFilter((f) => (f === "tier1" ? null : "tier1"))
+                  setTierFilter((f) => (f === "unrolled" ? null : "unrolled"))
                 }
               >
-                {t("compiler.tier1Pill", { count: rustResult.tier1Count })}
+                {t("compiler.unrolledPill", { count: rustResult.unrolledCount })}
               </button>
               <button
                 type="button"
-                className={`tier-pill tier2 ${tierFilter === "tier2" ? "selected" : ""}`}
+                className={`tier-pill simd ${tierFilter === "simd" ? "selected" : ""}`}
+                aria-pressed={tierFilter === "simd"}
                 onClick={() =>
-                  setTierFilter((f) => (f === "tier2" ? null : "tier2"))
+                  setTierFilter((f) => (f === "simd" ? null : "simd"))
                 }
               >
-                {t("compiler.tier2Pill", { count: rustResult.tier2Count })}
+                {t("compiler.simdPill", { count: rustResult.simdUnrolledCount })}
+              </button>
+              <button
+                type="button"
+                className={`tier-pill hot ${tierFilter === "hot" ? "selected" : ""}`}
+                aria-pressed={tierFilter === "hot"}
+                onClick={() =>
+                  setTierFilter((f) => (f === "hot" ? null : "hot"))
+                }
+              >
+                {t("compiler.hotPill", { count: rustResult.hotUnrolledCount })}
               </button>
 
               <span
@@ -1277,18 +1303,54 @@ export function CompilerStudio({
             {/* Per-type Tier Badges */}
             {filteredTypeTiers.length > 0 && (
               <div className="type-tier-strip">
-                {filteredTypeTiers.map((tt, i) => (
-                  <span
-                    key={`${tt.name}-${i}`}
-                    className={`type-tier-badge ${tt.tier}`}
-                    title={`${tt.name} (${tt.kind}) · ${tt.tier.toUpperCase()} · SIMD: ${tt.simdHint}`}
-                  >
-                    <span>{tt.name}</span>
-                    <span style={{ color: "var(--text-muted)" }}>
-                      {tt.tier.toUpperCase()}
+                {filteredTypeTiers.map((tt) => {
+                  const isUnrolled = tt.tier === "unrolled";
+                  const tierLabel = isUnrolled
+                    ? t("compiler.badgeUnrolled")
+                    : t("compiler.badgeTable");
+                  const reasonTag = isUnrolled
+                    ? tt.isHot && tt.isSimd
+                      ? "HOT+SIMD"
+                      : tt.isHot
+                        ? "HOT"
+                        : tt.isSimd
+                          ? "SIMD"
+                          : null
+                    : null;
+                  const reasonClass =
+                    tt.isHot && tt.isSimd
+                      ? "hot-simd"
+                      : tt.isHot
+                        ? "hot"
+                        : "simd";
+                  const badgeModifier = !isUnrolled
+                    ? "table"
+                    : tt.isHot && tt.isSimd
+                      ? "unrolled"
+                      : tt.isHot
+                        ? "unrolled hot"
+                        : tt.isSimd
+                          ? "unrolled simd"
+                          : "unrolled";
+                  const titleText = `#${tt.typeId} ${tt.name} · ${tierLabel}${
+                    reasonTag ? ` (${reasonTag})` : ""
+                  }`;
+                  return (
+                    <span
+                      key={`${tt.typeId}-${tt.name}`}
+                      className={`type-tier-badge ${badgeModifier}`}
+                      title={titleText}
+                    >
+                      <span>{tt.name}</span>
+                      <span className="type-tier-tag">{tierLabel}</span>
+                      {reasonTag && (
+                        <span className={`type-tier-reason ${reasonClass}`}>
+                          {reasonTag}
+                        </span>
+                      )}
                     </span>
-                  </span>
-                ))}
+                  );
+                })}
               </div>
             )}
 

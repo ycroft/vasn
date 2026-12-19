@@ -146,4 +146,20 @@ describe("vasn-desktop i18n", () => {
     store.set(LOCALE_STORAGE_KEY, "fr");
     expect(loadInitialLocale()).toBe("en");
   });
+
+  it("exposes 2-tier SIMD-First labels and strictly uses 跟踪 (never 追踪) in zh", () => {
+    expect(t("compiler.tablePill", { count: 12 }, "en")).toBe("Table: 12");
+    expect(t("compiler.unrolledPill", { count: 5 }, "en")).toBe("Unrolled: 5");
+    expect(t("compiler.simdPill", { count: 3 }, "en")).toBe("SIMD: 3");
+    expect(t("compiler.hotPill", { count: 2 }, "en")).toBe("HOT: 2");
+
+    expect(t("compiler.tablePill", { count: 12 }, "zh")).toBe("查表：12");
+    expect(t("compiler.unrolledPill", { count: 5 }, "zh")).toBe("展开：5");
+    expect(t("compiler.simdPill", { count: 3 }, "zh")).toBe("SIMD 触发：3");
+    expect(t("compiler.hotPill", { count: 2 }, "zh")).toBe("HOT 路径：2");
+
+    for (const [key, value] of Object.entries(TRANSLATIONS.zh)) {
+      expect(value, `zh.${key} must never contain '追踪'`).not.toContain("追踪");
+    }
+  });
 });

@@ -326,16 +326,14 @@ impl StorageRepr {
     }
 }
 
-/// 3-tier hybrid codegen unrolling classification (`AGENTS.md §3.2`).
+/// 2-tier hybrid codegen unrolling classification (`AGENTS.md §3.2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum UnrollTier {
-    /// Cold / rare / extension paths — pure `T/M` table-driven interpreter.
-    Tier0Table = 0,
-    /// Warm structural containers — budget-bounded partial unrolling.
-    Tier1Partial = 1,
-    /// Hot / profile-marked paths — deep unrolling with operator fusion and cold outlining.
-    Tier2HotFused = 2,
+    /// Compact shared `T/M` table-driven interpreter (`#[repr(C)]` + `AsnOpt<T>`).
+    Table = 0,
+    /// Specialized unrolled Rust codec driven by `SIMD` gain analysis and/or `HOT` profile paths.
+    Unrolled = 1,
 }
 
 impl UnrollTier {
@@ -343,9 +341,8 @@ impl UnrollTier {
     #[inline]
     pub const fn try_from_u8(raw: u8) -> Option<Self> {
         match raw {
-            0 => Some(Self::Tier0Table),
-            1 => Some(Self::Tier1Partial),
-            2 => Some(Self::Tier2HotFused),
+            0 => Some(Self::Table),
+            1 => Some(Self::Unrolled),
             _ => None,
         }
     }
@@ -603,7 +600,7 @@ impl AperTypeDesc {
             flags: TypeFlags::NONE,
             aper_regime: aper_regime.as_u8(),
             bit_width: 0,
-            unroll_tier: UnrollTier::Tier0Table.as_u8(),
+            unroll_tier: UnrollTier::Table.as_u8(),
             simd_op_hint: SimdOpHint::None.as_u8(),
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,
@@ -702,7 +699,7 @@ impl UperTypeDesc {
             flags: TypeFlags::NONE,
             uper_regime: uper_regime.as_u8(),
             bit_width: 0,
-            unroll_tier: UnrollTier::Tier0Table.as_u8(),
+            unroll_tier: UnrollTier::Table.as_u8(),
             simd_op_hint: SimdOpHint::None.as_u8(),
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,

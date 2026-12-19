@@ -1174,50 +1174,50 @@ fn main() {
     let mut cfg = RunConfig::from_args();
 
     // 1. 3GPP S1AP `S1AP-PDU` (APER): 35B, 55B, 186B, and Rotating Multi-Message Mix
-    bench_s1ap_tier!(cfg, s1ap_t0, "s1ap_35b_t0", "S1AP 35B (Tier 0)", S1AP_35B, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_t1, "s1ap_35b_t1", "S1AP 35B (Tier 1)", S1AP_35B, 60_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_35b_table", "S1AP 35B (Table)", S1AP_35B, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_35b_simd", "S1AP 35B (SIMD-First)", S1AP_35B, 60_000);
     bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_35b_hybrid", "S1AP 35B (Hybrid hot)", S1AP_35B, 60_000);
-    bench_s1ap_tier!(cfg, s1ap_t2, "s1ap_35b_t2", "S1AP 35B (Tier 2)", S1AP_35B, 60_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_35b_unrolled", "S1AP 35B (Unrolled)", S1AP_35B, 60_000);
 
-    bench_s1ap_tier!(cfg, s1ap_t0, "s1ap_55b_t0", "S1AP 55B (Tier 0)", S1AP_55B, 40_000);
-    bench_s1ap_tier!(cfg, s1ap_t1, "s1ap_55b_t1", "S1AP 55B (Tier 1)", S1AP_55B, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_55b_table", "S1AP 55B (Table)", S1AP_55B, 40_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_55b_simd", "S1AP 55B (SIMD-First)", S1AP_55B, 50_000);
     bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_55b_hybrid", "S1AP 55B (Hybrid hot)", S1AP_55B, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_t2, "s1ap_55b_t2", "S1AP 55B (Tier 2)", S1AP_55B, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_55b_unrolled", "S1AP 55B (Unrolled)", S1AP_55B, 50_000);
 
-    bench_s1ap_tier!(cfg, s1ap_t0, "s1ap_186b_t0", "S1AP 186B (Tier 0)", S1AP_186B, 20_000);
-    bench_s1ap_tier!(cfg, s1ap_t1, "s1ap_186b_t1", "S1AP 186B (Tier 1)", S1AP_186B, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_186b_table", "S1AP 186B (Table)", S1AP_186B, 20_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_186b_simd", "S1AP 186B (SIMD-First)", S1AP_186B, 25_000);
     bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_186b_hybrid", "S1AP 186B (Hybrid hot)", S1AP_186B, 25_000);
-    bench_s1ap_tier!(cfg, s1ap_t2, "s1ap_186b_t2", "S1AP 186B (Tier 2)", S1AP_186B, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_186b_unrolled", "S1AP 186B (Unrolled)", S1AP_186B, 25_000);
 
-    bench_s1ap_mix_tier!(cfg, s1ap_t0, "s1ap_mix_t0", "S1AP Mix 35/55/186B (Tier 0)", 12_000);
-    bench_s1ap_mix_tier!(cfg, s1ap_t1, "s1ap_mix_t1", "S1AP Mix 35/55/186B (Tier 1)", 15_000);
+    bench_s1ap_mix_tier!(cfg, s1ap_table, "s1ap_mix_table", "S1AP Mix 35/55/186B (Table)", 12_000);
+    bench_s1ap_mix_tier!(cfg, s1ap_simd, "s1ap_mix_simd", "S1AP Mix 35/55/186B (SIMD-First)", 15_000);
     bench_s1ap_mix_tier!(cfg, s1ap_hybrid, "s1ap_mix_hybrid", "S1AP Mix 35/55/186B (Hybrid)", 15_000);
-    bench_s1ap_mix_tier!(cfg, s1ap_t2, "s1ap_mix_t2", "S1AP Mix 35/55/186B (Tier 2)", 15_000);
+    bench_s1ap_mix_tier!(cfg, s1ap_unrolled, "s1ap_mix_unrolled", "S1AP Mix 35/55/186B (Unrolled)", 15_000);
 
-    // 2. 3GPP LTE RRC `UL-CCCH-Message` (UPER): 6B across Tier 0 / Tier 1 / Tier 2
-    bench_lte_rrc_tier!(cfg, lte_t0, "lte_ulccch_6b_t0", "LTE RRC UL-CCCH 6B (Tier 0)", 120_000);
-    bench_lte_rrc_tier!(cfg, lte_t1, "lte_ulccch_6b_t1", "LTE RRC UL-CCCH 6B (Tier 1)", 300_000);
-    bench_lte_rrc_tier!(cfg, lte_t2, "lte_ulccch_6b_t2", "LTE RRC UL-CCCH 6B (Tier 2)", 300_000);
+    // 2. 3GPP LTE RRC `UL-CCCH-Message` (UPER): 6B across Table / SIMD-First / Unrolled
+    bench_lte_rrc_tier!(cfg, lte_table, "lte_ulccch_6b_table", "LTE RRC UL-CCCH 6B (Table)", 120_000);
+    bench_lte_rrc_tier!(cfg, lte_simd, "lte_ulccch_6b_simd", "LTE RRC UL-CCCH 6B (SIMD-First)", 300_000);
+    bench_lte_rrc_tier!(cfg, lte_unrolled, "lte_ulccch_6b_unrolled", "LTE RRC UL-CCCH 6B (Unrolled)", 300_000);
 
-    // 3. 3GPP NR RRC `UL-CCCH-Message` (UPER): 6B across Tier 0 / Tier 1 / Tier 2
-    bench_nr_rrc_tier!(cfg, nr_t0, "nr_ulccch_6b_t0", "NR RRC UL-CCCH 6B (Tier 0)", 150_000);
-    bench_nr_rrc_tier!(cfg, nr_t1, "nr_ulccch_6b_t1", "NR RRC UL-CCCH 6B (Tier 1)", 400_000);
-    bench_nr_rrc_tier!(cfg, nr_t2, "nr_ulccch_6b_t2", "NR RRC UL-CCCH 6B (Tier 2)", 400_000);
+    // 3. 3GPP NR RRC `UL-CCCH-Message` (UPER): 6B across Table / SIMD-First / Unrolled
+    bench_nr_rrc_tier!(cfg, nr_table, "nr_ulccch_6b_table", "NR RRC UL-CCCH 6B (Table)", 150_000);
+    bench_nr_rrc_tier!(cfg, nr_simd, "nr_ulccch_6b_simd", "NR RRC UL-CCCH 6B (SIMD-First)", 400_000);
+    bench_nr_rrc_tier!(cfg, nr_unrolled, "nr_ulccch_6b_unrolled", "NR RRC UL-CCCH 6B (Unrolled)", 400_000);
 
     // 4. Mini-RRC `MiniMeasurementBatch` (32x10-bit UPER, 41B) & `MiniFastControlBlock` (2B)
     let batch_samples: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 33) & 0x3FF);
-    bench_mini_batch_tier!(cfg, mini_t0, "mini_batch_32x10b_t0", "MiniBatch 32x10b 41B (Tier 0)", batch_samples, 150_000);
-    bench_mini_batch_tier!(cfg, mini_t1, "mini_batch_32x10b_t1", "MiniBatch 32x10b 41B (Tier 1)", batch_samples, 150_000);
-    bench_mini_batch_tier!(cfg, mini_t2, "mini_batch_32x10b_t2", "MiniBatch 32x10b 41B (Tier 2)", batch_samples, 150_000);
+    bench_mini_batch_tier!(cfg, mini_table, "mini_batch_32x10b_table", "MiniBatch 32x10b 41B (Table)", batch_samples, 150_000);
+    bench_mini_batch_tier!(cfg, mini_simd, "mini_batch_32x10b_simd", "MiniBatch 32x10b 41B (SIMD-First)", batch_samples, 150_000);
+    bench_mini_batch_tier!(cfg, mini_unrolled, "mini_batch_32x10b_unrolled", "MiniBatch 32x10b 41B (Unrolled)", batch_samples, 150_000);
 
-    bench_mini_fcb_tier!(cfg, mini_t0, "mini_fast_ctrl_2b_t0", "MiniFastCtrlBlock 2B (Tier 0)", 180_000);
-    bench_mini_fcb_tier!(cfg, mini_t1, "mini_fast_ctrl_2b_t1", "MiniFastCtrlBlock 2B (Tier 1)", 400_000);
-    bench_mini_fcb_tier!(cfg, mini_t2, "mini_fast_ctrl_2b_t2", "MiniFastCtrlBlock 2B (Tier 2)", 400_000);
+    bench_mini_fcb_tier!(cfg, mini_table, "mini_fast_ctrl_2b_table", "MiniFastCtrlBlock 2B (Table)", 180_000);
+    bench_mini_fcb_tier!(cfg, mini_simd, "mini_fast_ctrl_2b_simd", "MiniFastCtrlBlock 2B (SIMD-First)", 400_000);
+    bench_mini_fcb_tier!(cfg, mini_unrolled, "mini_fast_ctrl_2b_unrolled", "MiniFastCtrlBlock 2B (Unrolled)", 400_000);
 
     // 5. Multi-Message RRC L1i Pressure Mix
-    bench_rrc_mix_tier!(cfg, lte_t0, nr_t0, mini_t0, "rrc_mix_t0", "RRC Mix LTE/NR/Mini (Tier 0)", batch_samples, 30_000);
-    bench_rrc_mix_tier!(cfg, lte_t1, nr_t1, mini_t1, "rrc_mix_t1", "RRC Mix LTE/NR/Mini (Tier 1)", batch_samples, 60_000);
-    bench_rrc_mix_tier!(cfg, lte_t2, nr_t2, mini_t2, "rrc_mix_t2", "RRC Mix LTE/NR/Mini (Tier 2)", batch_samples, 60_000);
+    bench_rrc_mix_tier!(cfg, lte_table, nr_table, mini_table, "rrc_mix_table", "RRC Mix LTE/NR/Mini (Table)", batch_samples, 30_000);
+    bench_rrc_mix_tier!(cfg, lte_simd, nr_simd, mini_simd, "rrc_mix_simd", "RRC Mix LTE/NR/Mini (SIMD-First)", batch_samples, 60_000);
+    bench_rrc_mix_tier!(cfg, lte_unrolled, nr_unrolled, mini_unrolled, "rrc_mix_unrolled", "RRC Mix LTE/NR/Mini (Unrolled)", batch_samples, 60_000);
 
     // 6. Direct `vasn-simd` operator microkernels
     bench_simd_microkernels(&mut cfg);

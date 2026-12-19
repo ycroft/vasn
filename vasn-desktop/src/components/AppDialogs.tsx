@@ -113,7 +113,7 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
               <div className="about-meta">
                 <span>Runtime: <code>{getRuntimeMode()}</code></span>
                 <span>Codecs: <code>APER / UPER (ITU-T X.691)</code></span>
-                <span>Compiler: <code>X.680–X.683 Hybrid 3-Tier + 6-ISA SIMD</code></span>
+                <span>Compiler: <code>X.680–X.683 Hybrid 2-Tier + 6-ISA SIMD</code></span>
               </div>
             </div>
           )}

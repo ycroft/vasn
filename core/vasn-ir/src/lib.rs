@@ -21,7 +21,7 @@ pub mod tables;
 pub mod validate;
 
 /// Semantic version of the `vasn-ir` binary table layout.
-pub const IR_SCHEMA_VERSION: u32 = 1;
+pub const IR_SCHEMA_VERSION: u32 = 2;
 
 pub use cold::{DebugMeta, StrSpan};
 pub use hot::{
@@ -49,8 +49,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ir_schema_version_is_one() {
-        assert_eq!(IR_SCHEMA_VERSION, 1);
+    fn ir_schema_version_is_two() {
+        assert_eq!(IR_SCHEMA_VERSION, 2);
     }
 
     #[test]
@@ -136,10 +136,10 @@ mod tests {
         }
         assert!(StorageRepr::try_from_u8(5).is_none());
 
-        for raw in 0..=2u8 {
+        for raw in 0..=1u8 {
             assert_eq!(UnrollTier::try_from_u8(raw).unwrap().as_u8(), raw);
         }
-        assert!(UnrollTier::try_from_u8(3).is_none());
+        assert!(UnrollTier::try_from_u8(2).is_none());
 
         for raw in 0..=6u8 {
             assert_eq!(SimdOpHint::try_from_u8(raw).unwrap().as_u8(), raw);
@@ -834,6 +834,23 @@ mod tests {
             IrValidator::validate(&t),
             Err(IrValidationError::InvalidDebugStrSpan {
                 str_id: StrId::new(0),
+            })
+        );
+
+        // 12. Invalid UnrollTier discriminant (>= 2)
+        let mut bad_tier_aper = b_aper;
+        let mut bad_tier_uper = b_uper;
+        bad_tier_aper[0].unroll_tier = 2;
+        bad_tier_uper[0].unroll_tier = 2;
+        let t = IrTables {
+            aper_types: &bad_tier_aper,
+            uper_types: &bad_tier_uper,
+            ..IrTables::empty()
+        };
+        assert_eq!(
+            IrValidator::validate(&t),
+            Err(IrValidationError::InvalidMetadataDiscriminant {
+                type_id: TypeId::new(0),
             })
         );
     }

@@ -272,19 +272,19 @@ def _build_isolated_workspace(build_dir: Path, *, include_optional_isa: bool = T
 
     gen_dir = build_dir / "gen"
     gen_jobs: list[list[str]] = [
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--force-tier", "tier0", "--out", str(gen_dir / "s1ap_t0.rs")],
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--force-tier", "tier1", "--out", str(gen_dir / "s1ap_t1.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--force-tier", "table", "--out", str(gen_dir / "s1ap_table.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--out", str(gen_dir / "s1ap_simd.rs")],
         [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--hot", "S1AP-PDU", "--hot", "S1SetupRequest", "--hot", "Global-ENB-ID", "--hot", "SupportedTAs-Item", "--out", str(gen_dir / "s1ap_hybrid.rs")],
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--force-tier", "tier2", "--out", str(gen_dir / "s1ap_t2.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "tier0", "--out", str(gen_dir / "lte_t0.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "tier1", "--out", str(gen_dir / "lte_t1.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "tier2", "--out", str(gen_dir / "lte_t2.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "tier0", "--out", str(gen_dir / "nr_t0.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "tier1", "--out", str(gen_dir / "nr_t1.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "tier2", "--out", str(gen_dir / "nr_t2.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--force-tier", "tier0", "--out", str(gen_dir / "mini_t0.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--force-tier", "tier1", "--out", str(gen_dir / "mini_t1.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--force-tier", "tier2", "--out", str(gen_dir / "mini_t2.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--force-tier", "unrolled", "--out", str(gen_dir / "s1ap_unrolled.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "table", "--out", str(gen_dir / "lte_table.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "lte_simd.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "unrolled", "--out", str(gen_dir / "lte_unrolled.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "table", "--out", str(gen_dir / "nr_table.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "nr_simd.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "unrolled", "--out", str(gen_dir / "nr_unrolled.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--force-tier", "table", "--out", str(gen_dir / "mini_table.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--out", str(gen_dir / "mini_simd.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--force-tier", "unrolled", "--out", str(gen_dir / "mini_unrolled.rs")],
     ]
 
     max_workers = min(4, os.cpu_count() or 2)
@@ -475,6 +475,31 @@ def _pct_change(base: float, cand: float) -> float:
     return ((cand - base) / base) * 100.0
 
 
+LEGACY_TIER_SUFFIX_MAP: dict[str, str] = {
+    "_t0": "_table",
+    "_t1": "_simd",
+    "_t2": "_unrolled",
+}
+
+
+def _normalize_legacy_key(key: str) -> str:
+    for old_sfx, new_sfx in LEGACY_TIER_SUFFIX_MAP.items():
+        if key.endswith(old_sfx):
+            return key[: -len(old_sfx)] + new_sfx
+    return key
+
+
+def _alias_legacy_map(src_map: dict[str, Any], target_map: dict[str, Any]) -> dict[str, Any]:
+    """Alias legacy `_t0`/`_t1`/`_t2` keys to `_table`/`_simd`/`_unrolled` when comparing
+    against a 2-Tier+SIMD snapshot, preserving exact keys when both snapshots match."""
+    out = dict(src_map)
+    for k, v in src_map.items():
+        nk = _normalize_legacy_key(k)
+        if nk != k and nk not in out and nk in target_map:
+            out[nk] = v
+    return out
+
+
 def _resolve_target_bench_keys(all_keys: list[str], target: str, goal: str) -> list[str]:
     """Resolve `--target` (exact key, prefix, or module name) to matching benchmark keys."""
     if target in all_keys:
@@ -482,8 +507,9 @@ def _resolve_target_bench_keys(all_keys: list[str], target: str, goal: str) -> l
     prefixed = [k for k in all_keys if k.startswith(target)]
     if prefixed:
         return prefixed
-    # Map module names like `s1ap_t0`, `s1ap_hybrid`, `nr_t2` to their benchmark keys.
-    mod_match = re.match(r"^(s1ap|lte|nr|mini)_(t0|t1|t2|hybrid)$", target)
+    # Map module names like `s1ap_table`, `s1ap_simd`, `s1ap_hybrid`, `nr_unrolled`
+    # (plus legacy `t0`/`t1`/`t2` names) to their benchmark keys.
+    mod_match = re.match(r"^(s1ap|lte|nr|mini)_(table|simd|hybrid|unrolled|t0|t1|t2)$", target)
     if mod_match:
         fam, tier = mod_match.group(1), mod_match.group(2)
         matched = [k for k in all_keys if k.startswith(f"{fam}_") and k.endswith(f"_{tier}")]
@@ -504,8 +530,8 @@ def _resolve_target_modules(all_mods: list[str], target: str) -> list[str]:
     prefixed = [m for m in all_mods if m.startswith(target)]
     if prefixed:
         return prefixed
-    # Map bench key like `s1ap_35b_t0` -> `s1ap_t0`
-    m = re.match(r"^(s1ap|lte|nr|mini)_.*_(t0|t1|t2|hybrid)$", target)
+    # Map bench key like `s1ap_35b_table` -> `s1ap_table` (plus legacy `_t0`/`_t1`/`_t2`).
+    m = re.match(r"^(s1ap|lte|nr|mini)_.*_(table|simd|hybrid|unrolled|t0|t1|t2)$", target)
     if m:
         candidate_mod = f"{m.group(1)}_{m.group(2)}"
         if candidate_mod in all_mods:
@@ -597,9 +623,18 @@ def judge_candidate(
     conformance_result: dict[str, Any],
 ) -> dict[str, Any]:
     """Evaluate Tiered Pareto Judge (Primary Gain + Guardrails + Conformance)."""
-    base_benches = baseline["benchmarks"]
-    cand_benches = candidate["benchmarks"]
-    all_keys = sorted(set(base_benches["avx2"]["benchmarks"].keys()) & set(cand_benches["avx2"]["benchmarks"].keys()))
+    base_benches = {
+        prof: _alias_legacy_map(
+            baseline["benchmarks"][prof]["benchmarks"],
+            candidate["benchmarks"][prof]["benchmarks"],
+        )
+        for prof in ("avx2", "swar")
+    }
+    cand_benches = {
+        prof: candidate["benchmarks"][prof]["benchmarks"]
+        for prof in ("avx2", "swar")
+    }
+    all_keys = sorted(set(base_benches["avx2"].keys()) & set(cand_benches["avx2"].keys()))
     target_keys = _resolve_target_bench_keys(all_keys, target, goal)
     target_key_set = set(target_keys)
 
@@ -617,8 +652,8 @@ def judge_candidate(
         any_met = False
         any_regressed = False
         for prof in profiles_to_check:
-            b_map = base_benches[prof]["benchmarks"]
-            c_map = cand_benches[prof]["benchmarks"]
+            b_map = base_benches[prof]
+            c_map = cand_benches[prof]
             for k in target_keys:
                 for cur_op in ops_to_check:
                     bs = b_map[k].get(cur_op)
@@ -658,9 +693,9 @@ def judge_candidate(
                 f"At least one targeted ({target}) op regressed beyond noise-aware guardrail."
             )
     elif goal == "size":
-        b_mods = baseline["asm_profile"]["linked_avx2"]["modules"]
         c_mods = candidate["asm_profile"]["linked_avx2"]["modules"]
-        target_mods = _resolve_target_modules(list(b_mods.keys()), target)
+        b_mods = _alias_legacy_map(baseline["asm_profile"]["linked_avx2"]["modules"], c_mods)
+        target_mods = _resolve_target_modules(list(c_mods.keys()), target)
         if not target_mods:
             primary_reasons.append(f"Target {target!r} did not match any linked module for --goal size.")
         else:
@@ -684,8 +719,8 @@ def judge_candidate(
             lat_ok = True
             for k in target_keys:
                 for cur_op in ("dec", "enc"):
-                    bs = base_benches["avx2"]["benchmarks"][k].get(cur_op)
-                    cs = cand_benches["avx2"]["benchmarks"][k].get(cur_op)
+                    bs = base_benches["avx2"][k].get(cur_op)
+                    cs = cand_benches["avx2"][k].get(cur_op)
                     if not isinstance(bs, dict) or not isinstance(cs, dict):
                         continue
                     delta_pct = _pct_change(float(bs["median_ns"]), float(cs["median_ns"]))
@@ -707,8 +742,8 @@ def judge_candidate(
     # ------------------------------------------------------------------
     regressions: list[dict[str, Any]] = []
     for prof in ("avx2", "swar"):
-        b_map = base_benches[prof]["benchmarks"]
-        c_map = cand_benches[prof]["benchmarks"]
+        b_map = base_benches[prof]
+        c_map = cand_benches[prof]
         for k in all_keys:
             if k in target_key_set:
                 continue
@@ -813,9 +848,9 @@ def format_comparison(
     for prof, title in (("avx2", "AVX2+BMI2"), ("swar", "SWAR")):
         lines.append("")
         lines.append(f"### Benchmark Latency & Throughput Delta (`{title}`)")
-        b_map = baseline["benchmarks"][prof]["benchmarks"]
         c_map = candidate["benchmarks"][prof]["benchmarks"]
-        keys = [k for k in b_map.keys() if k in c_map]
+        b_map = _alias_legacy_map(baseline["benchmarks"][prof]["benchmarks"], c_map)
+        keys = [k for k in c_map.keys() if k in b_map]
         if markdown:
             lines.append(
                 "| Benchmark | Bytes | Base Dec (ns) | Cand Dec (ns) | Dec Delta | Base Enc (ns) | Cand Enc (ns) | Enc Delta | Cand IQR% |"
@@ -879,12 +914,14 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
         "s1ap_55b_hybrid",
         "s1ap_186b_hybrid",
         "s1ap_mix_hybrid",
-        "lte_ulccch_6b_t1",
-        "lte_ulccch_6b_t2",
-        "nr_ulccch_6b_t1",
-        "nr_ulccch_6b_t2",
-        "mini_batch_32x10b_t2",
-        "rrc_mix_t2",
+        "lte_ulccch_6b_simd",
+        "lte_ulccch_6b_unrolled",
+        "nr_ulccch_6b_simd",
+        "nr_ulccch_6b_unrolled",
+        "mini_batch_32x10b_simd",
+        "mini_batch_32x10b_unrolled",
+        "rrc_mix_simd",
+        "rrc_mix_unrolled",
         "simd_batch_int_32x10b_off5",
         "simd_batch_int_32x12b_off0",
         "simd_batch_int_32x16b_off0",
@@ -914,7 +951,7 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
         "Linked AVX2 .T (bytes): "
         + ", ".join(
             f"{m}={mods[m]['text']:,}"
-            for m in ("s1ap_t0", "s1ap_t1", "s1ap_hybrid", "s1ap_t2", "nr_t1", "nr_t2")
+            for m in ("s1ap_table", "s1ap_simd", "s1ap_hybrid", "s1ap_unrolled", "nr_simd", "nr_unrolled")
             if m in mods
         )
     )
@@ -964,14 +1001,15 @@ def append_to_ledger(
             cand_entry = candidate["benchmarks"][d0["profile"]]["benchmarks"][d0["key"]][d0["op"]]
             tp_summary = f"`{cand_entry['mpps']:.2f} Mpps / {cand_entry['gbps']:.2f} Gbps`"
 
-    b_mods = baseline["asm_profile"]["linked_avx2"]["modules"]
     c_mods = candidate["asm_profile"]["linked_avx2"]["modules"]
+    b_mods = _alias_legacy_map(baseline["asm_profile"]["linked_avx2"]["modules"], c_mods)
     b_hyb = b_mods["s1ap_hybrid"]["total"]
     c_hyb = c_mods["s1ap_hybrid"]["total"]
-    b_t0 = b_mods["s1ap_t0"]["text"]
-    c_t0 = c_mods["s1ap_t0"]["text"]
+    table_mod = "s1ap_table" if "s1ap_table" in c_mods else "s1ap_t0"
+    b_tbl = b_mods.get(table_mod, b_mods.get("s1ap_t0", {"text": 0}))["text"]
+    c_tbl = c_mods[table_mod]["text"]
     fp_summary = (
-        f"`s1ap_t0` `.T` `{b_t0:,}`->`{c_t0:,}`; `s1ap_hybrid` tot `{b_hyb:,}`->`{c_hyb:,}` "
+        f"`{table_mod}` `.T` `{b_tbl:,}`->`{c_tbl:,}`; `s1ap_hybrid` tot `{b_hyb:,}`->`{c_hyb:,}` "
         f"(`{_pct_change(b_hyb, c_hyb):+.1f}%`)"
     )
 
@@ -1125,6 +1163,10 @@ def main(argv: list[str] | None = None) -> int:
         base_doc = json.loads(args.baseline.read_text(encoding="utf-8"))
         cand_doc = json.loads(args.candidate.read_text(encoding="utf-8"))
         if args.json:
+            c_avx2 = cand_doc["benchmarks"]["avx2"]["benchmarks"]
+            b_avx2 = _alias_legacy_map(base_doc["benchmarks"]["avx2"]["benchmarks"], c_avx2)
+            c_mods = cand_doc["asm_profile"]["linked_avx2"]["modules"]
+            b_mods = _alias_legacy_map(base_doc["asm_profile"]["linked_avx2"]["modules"], c_mods)
             summary = {
                 "baseline_commit": base_doc.get("metadata", {}).get("git_commit"),
                 "candidate_commit": cand_doc.get("metadata", {}).get("git_commit"),
@@ -1132,37 +1174,37 @@ def main(argv: list[str] | None = None) -> int:
                     k: {
                         "dec_pct": round(
                             _pct_change(
-                                float(base_doc["benchmarks"]["avx2"]["benchmarks"][k]["dec"]["median_ns"]),
-                                float(cand_doc["benchmarks"]["avx2"]["benchmarks"][k]["dec"]["median_ns"]),
+                                float(b_avx2[k]["dec"]["median_ns"]),
+                                float(c_avx2[k]["dec"]["median_ns"]),
                             ),
                             2,
                         ),
                         "enc_pct": (
                             round(
                                 _pct_change(
-                                    float(base_doc["benchmarks"]["avx2"]["benchmarks"][k]["enc"]["median_ns"]),
-                                    float(cand_doc["benchmarks"]["avx2"]["benchmarks"][k]["enc"]["median_ns"]),
+                                    float(b_avx2[k]["enc"]["median_ns"]),
+                                    float(c_avx2[k]["enc"]["median_ns"]),
                                 ),
                                 2,
                             )
-                            if isinstance(base_doc["benchmarks"]["avx2"]["benchmarks"][k].get("enc"), dict)
-                            and isinstance(cand_doc["benchmarks"]["avx2"]["benchmarks"][k].get("enc"), dict)
+                            if isinstance(b_avx2[k].get("enc"), dict)
+                            and isinstance(c_avx2[k].get("enc"), dict)
                             else None
                         ),
                     }
-                    for k in base_doc["benchmarks"]["avx2"]["benchmarks"]
-                    if k in cand_doc["benchmarks"]["avx2"]["benchmarks"]
+                    for k in c_avx2
+                    if k in b_avx2
                 },
                 "linked_avx2_text_deltas_pct": {
                     m: round(
                         _pct_change(
-                            float(base_doc["asm_profile"]["linked_avx2"]["modules"][m]["text"]),
-                            float(cand_doc["asm_profile"]["linked_avx2"]["modules"][m]["text"]),
+                            float(b_mods[m]["text"]),
+                            float(c_mods[m]["text"]),
                         ),
                         2,
                     )
-                    for m in base_doc["asm_profile"]["linked_avx2"]["modules"]
-                    if m in cand_doc["asm_profile"]["linked_avx2"]["modules"]
+                    for m in c_mods
+                    if m in b_mods
                 },
             }
             print(json.dumps(summary, indent=2))

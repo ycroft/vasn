@@ -25,7 +25,7 @@ python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
 python3 benches/evolve.py run \
   --target nr_ulccch_6b_t2 \
   --goal latency \
-  --hypothesis "Outline cold CHOICE arms in Tier 2 UPER encode for zero-frame SROA" \
+  --hypothesis "Outline cold CHOICE arms in Unrolled UPER encode for zero-frame SROA" \
   --baseline benches/snapshots/baseline.json \
   --out benches/snapshots/candidate.json
 
@@ -37,6 +37,8 @@ python3 benches/asm_profile.py diff benches/snapshots/baseline.json benches/snap
 ```
 
 ## Benchmark Corpus (42 Tracked Benchmarks)
+
+*(Codec mode suffixes: `t0` = `Table`, `t1` = `SIMD Auto-Unroll`, `hybrid` = `Hybrid HOT`, `t2` = `Unrolled`.)*
 
 - **3GPP S1AP APER (`S1AP-PDU`, 16 benchmarks)**:
   - `s1ap_35b_{t0,t1,hybrid,t2}` — 35B 3-IE `S1SetupRequest` (`tshark 4.2.2` verified)

@@ -6,7 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **SIMD-First Auto-Unrolling & CLI Control**: Added global SIMD pattern recognition with a cold gain gate (`SimdAnalysisPass`) that automatically promotes qualifying types to `Unrolled` with gentle `#[inline]`, configurable via `.vasn-profile` (`simd_auto_unroll = true|false`) and `vasn-compiler-cli gen-rust --no-simd-auto-unroll`.
+
 ### Changed
+- **2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid Compiler & IR v2**:
+  - Replaced the legacy 3-tier (`Tier0`/`Tier1`/`Tier2`) unrolling planner with a 3-pass 2-Tier (`Table` vs `Unrolled`) + monotonic `UnrollReason` (`SIMD | HOT`) planner separating gentle `#[inline]` (pure `SIMD`) from aggressive `#[inline(always)]`, `#[cold]` extension outlining, OpenType `in_place` encoding, and UPER SROA (`HOT`).
+  - Bumped `vasn-ir` binary layout contract to `IR_SCHEMA_VERSION = 2` (`UnrollTier::{Table, Unrolled}`).
+  - Updated `.vasn-profile` (added `simd_auto_unroll`, removed obsolete `tier1_depth` and `tier1_budget`, updated `force_tier` to `table | unrolled`) and `vasn-compiler-cli gen-rust --force-tier table|unrolled`.
+  - Updated VASN Studio's Compiler tab UI to the 2-Tier (`Table` / `Unrolled`) + SIMD Auto-Unroll configuration model.
 - Simplified VASN Studio Trace & Compiler toolbars:
   - Replaced `APER` / `UPER` segmented toggles in both Trace and Compiler tabs with a unified extensible encoding-rule dropdown.
   - Removed redundant toolbar `Expand` / `Collapse` buttons from the Trace tab (kept `⊞` / `⊟` controls in the Protocol Tree pane header).

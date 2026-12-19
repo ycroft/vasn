@@ -1,6 +1,6 @@
 export type EncodingRule = "aper" | "uper";
 export type PayloadFormat = "json" | "xml" | "asn1";
-export type UnrollTierName = "tier0" | "tier1" | "tier2";
+export type UnrollTierName = "table" | "unrolled";
 export type ProtocolSourceKind = "builtin" | "custom";
 
 export type SpanRoleName =
@@ -249,10 +249,11 @@ export interface IrInspectResponse {
 }
 
 export interface TypeTierDto {
+  typeId: number;
   name: string;
-  kind: string;
   tier: UnrollTierName;
-  simdHint: string;
+  isSimd: boolean;
+  isHot: boolean;
 }
 
 export interface GenerateRustResponse {
@@ -263,9 +264,10 @@ export interface GenerateRustResponse {
   totalTypes: number;
   structCount: number;
   choiceCount: number;
-  tier0Count: number;
-  tier1Count: number;
-  tier2Count: number;
+  tableCount: number;
+  unrolledCount: number;
+  simdUnrolledCount: number;
+  hotUnrolledCount: number;
   typeTiers: TypeTierDto[];
 }
 
