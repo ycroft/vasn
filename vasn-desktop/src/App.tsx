@@ -6,24 +6,21 @@ import {
   type VasnApiError,
 } from "./api/transport";
 import type {
-  EncodingRule,
   ExampleEntryDto,
-  PayloadFormat,
   RecentWorkspaceEntry,
-  TraceResponse,
   WorkspaceLoadedResponse,
 } from "./api/types";
 import { AppDialogs, type DialogKind } from "./components/AppDialogs";
-import { CompilerStudio } from "./components/CompilerStudio";
-import { MenuBar } from "./components/MenuBar";
-import { type SelectionSummary, StatusBar } from "./components/StatusBar";
-import { formatHexPairs, TraceWorkspace } from "./components/TraceWorkspace";
-import { WelcomeScreen } from "./components/WelcomeScreen";
+import { CompilerTab } from "./components/CompilerTab";
 import {
-  type AppMode,
-  type ThemeMode,
-  WorkspaceBar,
-} from "./components/WorkspaceBar";
+  ManualPathModal,
+  type TargetTabKind,
+} from "./components/ManualPathModal";
+import { MenuBar, type ThemeMode } from "./components/MenuBar";
+import { StatusBar } from "./components/StatusBar";
+import { TabBar, type TabKind } from "./components/TabBar";
+import { type TabStatusReport, TraceTab } from "./components/TraceTab";
+import { WelcomeScreen } from "./components/WelcomeScreen";
 import { I18nProvider, useI18n } from "./i18n";
 
 const THEME_STORAGE_KEY = "vasn-theme";
@@ -31,12 +28,19 @@ const LAST_DIR_STORAGE_KEY = "vasn-last-dir";
 const RECENT_WORKSPACES_KEY = "vasn-recent-workspaces";
 const MAX_RECENT_WORKSPACES = 8;
 
+interface WorkbenchTab {
+  id: string;
+  kind: TabKind;
+  title: string;
+  initialWorkspace: WorkspaceLoadedResponse | null;
+}
+
 function loadInitialTheme(): ThemeMode {
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
     if (saved === "light" || saved === "dark") return saved;
   } catch {
-    // ignore storage restrictions
+    // ignore
   }
   return "light";
 }
@@ -96,9 +100,18 @@ function isEditableElement(target: EventTarget | null): boolean {
 function AppContent() {
   const { t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
-  const [mode, setMode] = useState<AppMode>("trace");
 
-  // Physical examples/ discovery & persistent directory/recent history
+  // Tab management — starts with one clean Blank Tab!
+  const nextTabIdRef = useRef(2);
+  const [tabs, setTabs] = useState<WorkbenchTab[]>([
+    { id: "tab-1", kind: "blank", title: "", initialWorkspace: null },
+  ]);
+  const [activeTabId, setActiveTabId] = useState<string>("tab-1");
+  const [tabStatuses, setTabStatuses] = useState<
+    Record<string, TabStatusReport>
+  >({});
+
+  // Examples discovery & persistent directory/recent history
   const [examplesDir, setExamplesDir] = useState<string | null>(null);
   const [examples, setExamples] = useState<ExampleEntryDto[]>([]);
   const [lastDir, setLastDir] = useState<string | null>(loadStoredLastDir);
@@ -106,50 +119,17 @@ function AppContent() {
     RecentWorkspaceEntry[]
   >(loadStoredRecentWorkspaces);
 
-  // Active workspace (null on clean cold start!)
-  const [workspace, setWorkspace] = useState<WorkspaceLoadedResponse | null>(
-    null,
-  );
-  const [rule, setRule] = useState<EncodingRule>("aper");
-  const [selectedRoot, setSelectedRoot] = useState<string>("");
-
-  const [hexInput, setHexInput] = useState<string>("");
-  const [trace, setTrace] = useState<TraceResponse | null>(null);
-
-  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
-  const [decoding, setDecoding] = useState(false);
-  const [encoding, setEncoding] = useState(false);
-
+  const [globalLoading, setGlobalLoading] = useState(false);
   const [globalError, setGlobalError] = useState<VasnApiError | null>(null);
-  const [encodeError, setEncodeError] = useState<VasnApiError | null>(null);
-
-  // Perspective panel visibility & dialogs
-  const [showTreePane, setShowTreePane] = useState(true);
-  const [showPayloadPane, setShowPayloadPane] = useState(true);
-  const [showInspectorDock, setShowInspectorDock] = useState(true);
-  const [showBuildConfig, setShowBuildConfig] = useState(true);
-  const [selectionSummary, setSelectionSummary] =
-    useState<SelectionSummary | null>(null);
   const [activeDialog, setActiveDialog] = useState<DialogKind>(null);
-
-  // Action sequence counters for MenuBar -> child triggers
-  const [manualPathOpenSeq, setManualPathOpenSeq] = useState(0);
-  const [expandAllSeq, setExpandAllSeq] = useState(0);
-  const [collapseAllSeq, setCollapseAllSeq] = useState(0);
-  const [clearSelectionSeq, setClearSelectionSeq] = useState(0);
-  const [copyPayloadSeq, setCopyPayloadSeq] = useState(0);
   const [resetLayoutSeq, setResetLayoutSeq] = useState(0);
-  const [recompileSeq, setRecompileSeq] = useState(0);
-  const [generateRustSeq, setGenerateRustSeq] = useState(0);
-  const [addModuleSeq, setAddModuleSeq] = useState(0);
-  const [compilerTabRequest, setCompilerTabRequest] = useState<{
-    tab: "ir" | "rust";
-    seq: number;
-  } | null>(null);
 
-  // Monotonic sequence counters to discard stale out-of-order async responses
-  const decodeSeqRef = useRef(0);
-  const workspaceSeqRef = useRef(0);
+  // Manual path fallback modal (HTTP browser mode & File -> Open Path Manually)
+  const [manualModal, setManualModal] = useState<{
+    open: boolean;
+    targetKind: TargetTabKind;
+    replaceTabId: string | null;
+  }>({ open: false, targetKind: "trace", replaceTabId: null });
 
   // Sync theme attribute on <html>
   useEffect(() => {
@@ -160,6 +140,45 @@ function AppContent() {
       // ignore
     }
   }, [theme]);
+
+  // Discover physical examples/ on cold start (never auto-load a demo!)
+  useEffect(() => {
+    let cancelled = false;
+    async function discoverDefaults() {
+      try {
+        const info = await vasnApi.getDefaultPaths();
+        if (cancelled) return;
+        setExamplesDir(info.examplesDir ?? null);
+        if (info.examples.length > 0) {
+          setExamples(info.examples);
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+      try {
+        const fallbackPresets = await vasnApi.listPresets();
+        if (cancelled) return;
+        setExamples(
+          fallbackPresets
+            .filter((p) => !p.isLocal3gpp)
+            .map((p) => ({
+              id: p.id,
+              name: p.name,
+              path: `examples/${p.id}`,
+              description: p.description,
+              defaultRule: p.defaultRule,
+            })),
+        );
+      } catch {
+        // ignore
+      }
+    }
+    void discoverDefaults();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const rememberDirectory = useCallback((dir: string | null | undefined) => {
     const clean = dir?.trim();
@@ -195,112 +214,122 @@ function AppContent() {
     }
   }, []);
 
-  // Clean cold start: discover physical examples/ directory only — NEVER force-load a demo!
-  useEffect(() => {
-    let cancelled = false;
-    async function discoverDefaults() {
-      try {
-        const info = await vasnApi.getDefaultPaths();
-        if (cancelled) return;
-        setExamplesDir(info.examplesDir ?? null);
-        if (info.examples.length > 0) {
-          setExamples(info.examples);
-          return;
-        }
-      } catch {
-        // Fall through to preset metadata discovery if examples/ is outside binary dir
-      }
-      try {
-        const fallbackPresets = await vasnApi.listPresets();
-        if (cancelled) return;
-        setExamples(
-          fallbackPresets
-            .filter((p) => !p.isLocal3gpp)
-            .map((p) => ({
-              id: p.id,
-              name: p.name,
-              path: `examples/${p.id}`,
-              description: p.description,
-              defaultRule: p.defaultRule,
-            })),
-        );
-      } catch {
-        // ignore
-      }
-    }
-    void discoverDefaults();
-    return () => {
-      cancelled = true;
-    };
+  const allocTabId = useCallback(() => {
+    const id = `tab-${nextTabIdRef.current++}`;
+    return id;
   }, []);
 
-  const runDecode = useCallback(
-    async (
-      workspaceId: string,
-      targetRule: EncodingRule,
-      targetRoot: string,
-      rawHex: string,
+  // Open or upgrade a tab cleanly
+  const openOrUpgradeTab = useCallback(
+    (
+      kind: TabKind,
+      ws: WorkspaceLoadedResponse | null,
+      replaceBlankId?: string | null,
     ) => {
-      const cleaned = rawHex.replace(/\s+/g, "");
-      if (!cleaned || !targetRoot) return;
-      const seq = ++decodeSeqRef.current;
-      setDecoding(true);
-      setGlobalError(null);
-      setEncodeError(null);
-      try {
-        const res = await vasnApi.decodePdu({
-          workspaceId,
-          rule: targetRule,
-          rootType: targetRoot,
-          hex: cleaned,
-        });
-        if (seq !== decodeSeqRef.current) return;
-        setTrace(res);
-      } catch (err) {
-        if (seq !== decodeSeqRef.current) return;
-        setGlobalError(parseApiError(err, "DECODE_ERROR"));
-      } finally {
-        if (seq === decodeSeqRef.current) {
-          setDecoding(false);
-        }
+      if (replaceBlankId) {
+        const newId = allocTabId();
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === replaceBlankId
+              ? {
+                  id: newId,
+                  kind,
+                  title: ws?.name || "",
+                  initialWorkspace: ws,
+                }
+              : tab,
+          ),
+        );
+        setActiveTabId(newId);
+        return;
       }
+
+      const id = allocTabId();
+      setTabs((prev) => [
+        ...prev,
+        { id, kind, title: ws?.name || "", initialWorkspace: ws },
+      ]);
+      setActiveTabId(id);
+    },
+    [allocTabId],
+  );
+
+  const handleNewBlankTab = useCallback(() => {
+    openOrUpgradeTab("blank", null);
+  }, [openOrUpgradeTab]);
+
+  const handleNewTraceTab = useCallback(() => {
+    openOrUpgradeTab("trace", null);
+  }, [openOrUpgradeTab]);
+
+  const handleNewCompilerTab = useCallback(() => {
+    openOrUpgradeTab("compiler", null);
+  }, [openOrUpgradeTab]);
+
+  const handleCloseTab = useCallback(
+    (tabId: string) => {
+      setTabStatuses((prev) => {
+        if (!(tabId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[tabId];
+        return copy;
+      });
+      setTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        if (idx < 0) return prev;
+        const remaining = prev.filter((t) => t.id !== tabId);
+        // Closing the last tab automatically spawns a fresh Blank Tab
+        if (remaining.length === 0) {
+          const freshId = allocTabId();
+          setActiveTabId(freshId);
+          return [
+            { id: freshId, kind: "blank", title: "", initialWorkspace: null },
+          ];
+        }
+        if (activeTabId === tabId) {
+          const nextIdx = Math.min(idx, remaining.length - 1);
+          setActiveTabId(remaining[nextIdx].id);
+        }
+        return remaining;
+      });
+    },
+    [activeTabId, allocTabId],
+  );
+
+  const handleCloseAllTabs = useCallback(() => {
+    const freshId = allocTabId();
+    setTabStatuses({});
+    setTabs([
+      { id: freshId, kind: "blank", title: "", initialWorkspace: null },
+    ]);
+    setActiveTabId(freshId);
+  }, [allocTabId]);
+
+  const handleTitleChange = useCallback((tabId: string, title: string) => {
+    setTabs((prev) =>
+      prev.map((tab) => (tab.id === tabId ? { ...tab, title } : tab)),
+    );
+  }, []);
+
+  const handleStatusReport = useCallback(
+    (tabId: string, report: TabStatusReport) => {
+      setTabStatuses((prev) => ({ ...prev, [tabId]: report }));
     },
     [],
   );
 
-  const applyLoadedWorkspace = useCallback(
-    async (ws: WorkspaceLoadedResponse) => {
-      setWorkspace(ws);
-      setRule(ws.defaultRule);
-      const nextRoot = ws.defaultRoot || ws.rootTypes[0] || "";
-      setSelectedRoot(nextRoot);
-      const formattedHex = formatHexPairs(ws.sampleHex || "");
-      setHexInput(formattedHex);
-      setTrace(null);
-      setEncodeError(null);
-
-      if (formattedHex && nextRoot) {
-        await runDecode(ws.workspaceId, ws.defaultRule, nextRoot, formattedHex);
-      }
-    },
-    [runDecode],
-  );
-
-  const handleLoadLocalPaths = useCallback(
+  // Core loader: reads local paths (with graceful example preset fallback in locked HTTP bridge)
+  const loadWorkspaceFromPaths = useCallback(
     async (
       paths: string[],
       options?: { parentDir?: string | null; presetFallbackId?: string },
-    ) => {
-      if (paths.length === 0) return;
-      const wsSeq = ++workspaceSeqRef.current;
-      decodeSeqRef.current++;
-      setLoadingWorkspace(true);
+    ): Promise<WorkspaceLoadedResponse | null> => {
+      if (paths.length === 0) return null;
+      setGlobalLoading(true);
       setGlobalError(null);
       try {
         const ws = await vasnApi.loadLocalPaths({ paths });
-        if (wsSeq !== workspaceSeqRef.current) return;
-        const parentDir =
-          options?.parentDir || deriveParentDir(paths[0]);
+        const parentDir = options?.parentDir || deriveParentDir(paths[0]);
         rememberDirectory(parentDir);
         recordRecentWorkspace({
           name: ws.name,
@@ -310,11 +339,9 @@ function AppContent() {
           openedAt: Date.now(),
           presetFallbackId: options?.presetFallbackId,
         });
-        await applyLoadedWorkspace(ws);
+        return ws;
       } catch (err) {
-        if (wsSeq !== workspaceSeqRef.current) return;
         const apiErr = parseApiError(err, "LOAD_LOCAL_ERROR");
-        // In locked HTTP bridge mode (without --allow-local-fs), gracefully open examples via built-in copy
         if (
           options?.presetFallbackId &&
           (apiErr.code === "LOCAL_FS_DISABLED" || apiErr.code === "INVALID_PATH")
@@ -323,9 +350,7 @@ function AppContent() {
             const ws = await vasnApi.loadPreset({
               presetId: options.presetFallbackId,
             });
-            if (wsSeq !== workspaceSeqRef.current) return;
-            const parentDir =
-              options.parentDir || deriveParentDir(paths[0]);
+            const parentDir = options.parentDir || deriveParentDir(paths[0]);
             rememberDirectory(parentDir);
             recordRecentWorkspace({
               name: ws.name,
@@ -335,382 +360,246 @@ function AppContent() {
               openedAt: Date.now(),
               presetFallbackId: options.presetFallbackId,
             });
-            await applyLoadedWorkspace(ws);
-            return;
+            return ws;
           } catch (fallbackErr) {
             setGlobalError(parseApiError(fallbackErr, "LOAD_EXAMPLE_ERROR"));
-            return;
+            return null;
           }
         }
         setGlobalError(apiErr);
+        return null;
       } finally {
-        if (wsSeq === workspaceSeqRef.current) {
-          setLoadingWorkspace(false);
-        }
+        setGlobalLoading(false);
       }
     },
-    [applyLoadedWorkspace, recordRecentWorkspace, rememberDirectory],
+    [rememberDirectory, recordRecentWorkspace],
   );
 
-  const handleOpenFiles = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      setManualPathOpenSeq((s) => s + 1);
-      return;
-    }
-    try {
-      const picked = await vasnApi.pickAsnFiles({
-        defaultDir: lastDir || examplesDir || undefined,
-      });
-      if (picked.paths.length > 0) {
-        await handleLoadLocalPaths(picked.paths, {
+  // Open Files / Folder into a NEW tab (or upgrade a Blank tab if replaceBlankId is given)
+  const openDialogIntoTab = useCallback(
+    async (
+      picker: "files" | "folder",
+      targetKind: TargetTabKind,
+      replaceBlankId?: string | null,
+    ) => {
+      if (!isTauriRuntime()) {
+        setManualModal({
+          open: true,
+          targetKind,
+          replaceTabId: replaceBlankId ?? null,
+        });
+        return;
+      }
+      try {
+        const defaultDir = lastDir || examplesDir || undefined;
+        const picked =
+          picker === "files"
+            ? await vasnApi.pickAsnFiles({ defaultDir })
+            : await vasnApi.pickAsnFolder({ defaultDir });
+        if (picked.paths.length === 0) return;
+        const ws = await loadWorkspaceFromPaths(picked.paths, {
           parentDir: picked.parentDir,
         });
+        if (ws) {
+          openOrUpgradeTab(targetKind, ws, replaceBlankId);
+        }
+      } catch (err) {
+        setGlobalError(parseApiError(err, "DIALOG_ERROR"));
       }
-    } catch (err) {
-      setGlobalError(parseApiError(err, "DIALOG_ERROR"));
-    }
-  }, [lastDir, examplesDir, handleLoadLocalPaths]);
+    },
+    [lastDir, examplesDir, loadWorkspaceFromPaths, openOrUpgradeTab],
+  );
 
-  const handleOpenFolder = useCallback(async () => {
-    if (!isTauriRuntime()) {
-      setManualPathOpenSeq((s) => s + 1);
-      return;
-    }
-    try {
-      const picked = await vasnApi.pickAsnFolder({
-        defaultDir: lastDir || examplesDir || undefined,
-      });
-      if (picked.paths.length > 0) {
-        await handleLoadLocalPaths(picked.paths, {
+  // In-tab file/folder pickers (reloads schema directly inside the existing TraceTab / CompilerTab)
+  const pickIntoExistingTab = useCallback(
+    async (
+      picker: "files" | "folder",
+      tabId: string,
+      kind: TargetTabKind,
+    ): Promise<WorkspaceLoadedResponse | null> => {
+      if (!isTauriRuntime()) {
+        setManualModal({
+          open: true,
+          targetKind: kind,
+          replaceTabId: tabId,
+        });
+        return null;
+      }
+      try {
+        const defaultDir = lastDir || examplesDir || undefined;
+        const picked =
+          picker === "files"
+            ? await vasnApi.pickAsnFiles({ defaultDir })
+            : await vasnApi.pickAsnFolder({ defaultDir });
+        if (picked.paths.length === 0) return null;
+        return await loadWorkspaceFromPaths(picked.paths, {
           parentDir: picked.parentDir,
         });
+      } catch (err) {
+        setGlobalError(parseApiError(err, "DIALOG_ERROR"));
+        return null;
       }
-    } catch (err) {
-      setGlobalError(parseApiError(err, "DIALOG_ERROR"));
-    }
-  }, [lastDir, examplesDir, handleLoadLocalPaths]);
+    },
+    [lastDir, examplesDir, loadWorkspaceFromPaths],
+  );
 
   const handleOpenExample = useCallback(
-    (ex: ExampleEntryDto) => {
-      void handleLoadLocalPaths([ex.path], {
+    async (
+      ex: ExampleEntryDto,
+      kind: TargetTabKind,
+      replaceBlankId?: string | null,
+    ) => {
+      const ws = await loadWorkspaceFromPaths([ex.path], {
         parentDir: examplesDir || deriveParentDir(ex.path),
         presetFallbackId: ex.id,
       });
+      if (ws) {
+        openOrUpgradeTab(kind, ws, replaceBlankId);
+      }
     },
-    [examplesDir, handleLoadLocalPaths],
+    [examplesDir, loadWorkspaceFromPaths, openOrUpgradeTab],
   );
 
   const handleOpenRecent = useCallback(
-    (entry: RecentWorkspaceEntry) => {
-      void handleLoadLocalPaths(entry.paths, {
+    async (
+      entry: RecentWorkspaceEntry,
+      kind: TargetTabKind,
+      replaceBlankId?: string | null,
+    ) => {
+      const ws = await loadWorkspaceFromPaths(entry.paths, {
         parentDir: entry.parentDir,
         presetFallbackId: entry.presetFallbackId,
       });
-    },
-    [handleLoadLocalPaths],
-  );
-
-  const handleCloseWorkspace = useCallback(() => {
-    workspaceSeqRef.current++;
-    decodeSeqRef.current++;
-    setWorkspace(null);
-    setTrace(null);
-    setHexInput("");
-    setSelectedRoot("");
-    setSelectionSummary(null);
-    setGlobalError(null);
-    setEncodeError(null);
-  }, []);
-
-  const handleChangeRule = useCallback(
-    (nextRule: EncodingRule) => {
-      setRule(nextRule);
-      if (workspace && selectedRoot && hexInput.trim()) {
-        void runDecode(workspace.workspaceId, nextRule, selectedRoot, hexInput);
+      if (ws) {
+        openOrUpgradeTab(kind, ws, replaceBlankId);
       }
     },
-    [workspace, selectedRoot, hexInput, runDecode],
+    [loadWorkspaceFromPaths, openOrUpgradeTab],
   );
 
-  const handleChangeRoot = useCallback(
-    (nextRoot: string) => {
-      setSelectedRoot(nextRoot);
-      if (workspace && nextRoot && hexInput.trim()) {
-        void runDecode(workspace.workspaceId, rule, nextRoot, hexInput);
+  const handleManualSubmit = useCallback(
+    async (paths: string[], targetKind: TargetTabKind) => {
+      const ws = await loadWorkspaceFromPaths(paths);
+      if (ws) {
+        openOrUpgradeTab(targetKind, ws, manualModal.replaceTabId);
       }
     },
-    [workspace, rule, hexInput, runDecode],
+    [loadWorkspaceFromPaths, openOrUpgradeTab, manualModal.replaceTabId],
   );
-
-  const handleDecodeHex = useCallback(
-    async (overrideHex?: string) => {
-      if (!workspace || !selectedRoot) return;
-      await runDecode(
-        workspace.workspaceId,
-        rule,
-        selectedRoot,
-        overrideHex ?? hexInput,
-      );
-    },
-    [workspace, rule, selectedRoot, hexInput, runDecode],
-  );
-
-  const handleReEncode = useCallback(
-    async (inputFormat: PayloadFormat, payload: string) => {
-      if (!workspace || !selectedRoot) return;
-      setEncoding(true);
-      setEncodeError(null);
-      setGlobalError(null);
-      try {
-        const nextTrace = await vasnApi.encodeAndTrace({
-          workspaceId: workspace.workspaceId,
-          rule,
-          rootType: selectedRoot,
-          inputFormat,
-          payload,
-          prevHex: trace?.hex,
-        });
-        setTrace(nextTrace);
-        setHexInput(formatHexPairs(nextTrace.hex));
-      } catch (err) {
-        setEncodeError(parseApiError(err, "ENCODE_ERROR"));
-      } finally {
-        setEncoding(false);
-      }
-    },
-    [workspace, rule, selectedRoot, trace?.hex],
-  );
-
-  const handleWorkspaceCompiled = useCallback(
-    (ws: WorkspaceLoadedResponse) => {
-      setWorkspace(ws);
-      const nextRoot = ws.rootTypes.includes(selectedRoot)
-        ? selectedRoot
-        : ws.defaultRoot || ws.rootTypes[0] || "";
-      setSelectedRoot(nextRoot);
-      if (hexInput.trim() && nextRoot) {
-        void runDecode(ws.workspaceId, rule, nextRoot, hexInput);
-      }
-    },
-    [selectedRoot, hexInput, rule, runDecode],
-  );
-
-  const handleDismissEncodeError = useCallback(() => {
-    setEncodeError(null);
-  }, []);
-
-  const handleFormatHex = useCallback(() => {
-    setHexInput((prev) => formatHexPairs(prev));
-  }, []);
-
-  const handleCopyHex = useCallback(() => {
-    if (!hexInput.trim()) return;
-    void navigator.clipboard?.writeText(hexInput).catch(() => undefined);
-  }, [hexInput]);
-
-  const handleTriggerRecompile = useCallback(() => {
-    if (!workspace) return;
-    setMode("compiler");
-    setRecompileSeq((s) => s + 1);
-  }, [workspace]);
-
-  const handleTriggerGenerateRust = useCallback(() => {
-    if (!workspace) return;
-    setMode("compiler");
-    setGenerateRustSeq((s) => s + 1);
-  }, [workspace]);
-
-  const handleTriggerAddModule = useCallback(() => {
-    if (!workspace) return;
-    setMode("compiler");
-    setAddModuleSeq((s) => s + 1);
-  }, [workspace]);
 
   const handleToggleTheme = useCallback(() => {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
 
-  // Classic desktop workbench keyboard shortcuts
+  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const activeBlankId = activeTab?.kind === "blank" ? activeTab.id : null;
+
+  // Pure Global Keyboard Shortcuts (Tab lifecycle + File open + Help)
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const mod = e.ctrlKey || e.metaKey;
       const inInput = isEditableElement(e.target);
 
-      if (e.key === "F5") {
-        e.preventDefault();
-        if (workspace && mode === "trace") {
-          void handleDecodeHex();
-        }
-        return;
-      }
       if (e.key === "F1") {
         e.preventDefault();
         setActiveDialog("shortcuts");
         return;
       }
-      if (mod && e.key === "1") {
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "t") {
         e.preventDefault();
-        setMode("trace");
+        handleNewTraceTab();
         return;
       }
-      if (mod && e.key === "2") {
+      if (mod && e.shiftKey && e.key.toLowerCase() === "t") {
         e.preventDefault();
-        setMode("compiler");
+        handleNewCompilerTab();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        handleNewBlankTab();
+        return;
+      }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "w" && !inInput) {
+        e.preventDefault();
+        handleCloseTab(activeTabId);
         return;
       }
       if (mod && !e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
-        void handleOpenFiles();
+        void openDialogIntoTab("files", "trace", activeBlankId);
         return;
       }
       if (mod && e.shiftKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
-        void handleOpenFolder();
-        return;
-      }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === "w" && workspace && !inInput) {
-        e.preventDefault();
-        handleCloseWorkspace();
-        return;
-      }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === "b" && !inInput && mode === "trace") {
-        e.preventDefault();
-        setShowTreePane((v) => !v);
-        return;
-      }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === "j") {
-        e.preventDefault();
-        if (mode === "trace") {
-          setShowInspectorDock((v) => !v);
-        } else {
-          setShowBuildConfig((v) => !v);
-        }
-        return;
-      }
-      if (mod && e.shiftKey && e.key.toLowerCase() === "p" && mode === "trace") {
-        e.preventDefault();
-        setShowPayloadPane((v) => !v);
-        return;
-      }
-      if (mod && e.shiftKey && e.key.toLowerCase() === "f" && mode === "trace") {
-        e.preventDefault();
-        handleFormatHex();
-        return;
-      }
-      if (mod && e.shiftKey && e.key.toLowerCase() === "b" && workspace) {
-        e.preventDefault();
-        handleTriggerRecompile();
-        return;
-      }
-      if (mod && !e.shiftKey && e.key.toLowerCase() === "g" && workspace) {
-        e.preventDefault();
-        handleTriggerGenerateRust();
+        void openDialogIntoTab("folder", "trace", activeBlankId);
       }
     }
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    workspace,
-    mode,
-    handleDecodeHex,
-    handleOpenFiles,
-    handleOpenFolder,
-    handleCloseWorkspace,
-    handleFormatHex,
-    handleTriggerRecompile,
-    handleTriggerGenerateRust,
+    activeTabId,
+    activeBlankId,
+    handleNewTraceTab,
+    handleNewCompilerTab,
+    handleNewBlankTab,
+    handleCloseTab,
+    openDialogIntoTab,
   ]);
 
-  const busy = loadingWorkspace || decoding || encoding;
-  const hasWorkspace = workspace !== null;
+  const activeStatus = activeTab ? tabStatuses[activeTab.id] : undefined;
   const defaultPathHint = lastDir || examplesDir || "";
 
   return (
     <div className="app-shell">
-      {/* Row 1: Scheme A Perspective-Aware Desktop Menu Bar */}
+      {/* Row 1: Pure Global Menu Bar (File / View / Help — zero pane controls) */}
       <MenuBar
-        workspaceName={workspace?.name ?? null}
-        hasWorkspace={hasWorkspace}
         examples={examples}
         recentWorkspaces={recentWorkspaces}
-        rule={rule}
-        mode={mode}
+        tabCount={tabs.length}
         theme={theme}
-        showTreePane={showTreePane}
-        showPayloadPane={showPayloadPane}
-        showInspectorDock={showInspectorDock}
-        showBuildConfig={showBuildConfig}
-        hasTrace={trace !== null}
-        hasSelection={Boolean(selectionSummary?.locked)}
-        loading={busy}
-        onOpenFiles={() => void handleOpenFiles()}
-        onOpenFolder={() => void handleOpenFolder()}
-        onOpenManualPaths={() => setManualPathOpenSeq((s) => s + 1)}
-        onOpenRecent={handleOpenRecent}
-        onClearRecent={handleClearRecent}
-        onOpenExample={handleOpenExample}
-        onCloseWorkspace={handleCloseWorkspace}
-        onChangeMode={setMode}
-        onChangeRule={handleChangeRule}
-        onDecodePdu={() => void handleDecodeHex()}
-        onFormatHex={handleFormatHex}
-        onCopyHex={handleCopyHex}
-        onCopyPayload={() => setCopyPayloadSeq((s) => s + 1)}
-        onClearSelection={() => setClearSelectionSeq((s) => s + 1)}
-        onExpandAllTree={() => setExpandAllSeq((s) => s + 1)}
-        onCollapseAllTree={() => setCollapseAllSeq((s) => s + 1)}
-        onToggleTreePane={() => setShowTreePane((v) => !v)}
-        onTogglePayloadPane={() => setShowPayloadPane((v) => !v)}
-        onToggleInspectorDock={() => setShowInspectorDock((v) => !v)}
-        onToggleBuildConfig={() => setShowBuildConfig((v) => !v)}
-        onResetLayout={() => {
-          setShowTreePane(true);
-          setShowPayloadPane(true);
-          setShowInspectorDock(true);
-          setShowBuildConfig(true);
-          setResetLayoutSeq((s) => s + 1);
-        }}
-        onToggleTheme={handleToggleTheme}
-        onTriggerAddModule={handleTriggerAddModule}
-        onTriggerRecompile={handleTriggerRecompile}
-        onTriggerGenerateRust={handleTriggerGenerateRust}
-        onSwitchCompilerTab={(tab) =>
-          setCompilerTabRequest((prev) => ({
-            tab,
-            seq: (prev?.seq ?? 0) + 1,
-          }))
+        loading={globalLoading}
+        onNewTraceTab={handleNewTraceTab}
+        onNewCompilerTab={handleNewCompilerTab}
+        onNewBlankTab={handleNewBlankTab}
+        onOpenFilesIntoTab={(kind) =>
+          void openDialogIntoTab("files", kind, activeBlankId)
         }
+        onOpenFolderIntoTab={(kind) =>
+          void openDialogIntoTab("folder", kind, activeBlankId)
+        }
+        onOpenManualPaths={(kind) =>
+          setManualModal({
+            open: true,
+            targetKind: kind,
+            replaceTabId: activeBlankId,
+          })
+        }
+        onOpenRecent={(entry, kind) =>
+          void handleOpenRecent(entry, kind, activeBlankId)
+        }
+        onClearRecent={handleClearRecent}
+        onOpenExample={(ex, kind) =>
+          void handleOpenExample(ex, kind, activeBlankId)
+        }
+        onCloseCurrentTab={() => handleCloseTab(activeTabId)}
+        onCloseAllTabs={handleCloseAllTabs}
+        onResetLayouts={() => setResetLayoutSeq((s) => s + 1)}
+        onToggleTheme={handleToggleTheme}
         onOpenShortcuts={() => setActiveDialog("shortcuts")}
         onOpenAbout={() => setActiveDialog("about")}
       />
 
-      {/* Row 2: Slim Global Workspace Context Bar (Zero mode-specific actions) */}
-      <WorkspaceBar
-        workspaceName={workspace?.name ?? null}
-        hasWorkspace={hasWorkspace}
-        rule={rule}
-        rootTypes={workspace?.rootTypes || []}
-        selectedRoot={selectedRoot}
-        mode={mode}
-        loading={busy}
-        showTreePane={showTreePane}
-        showPayloadPane={showPayloadPane}
-        showInspectorDock={showInspectorDock}
-        manualPathOpenSeq={manualPathOpenSeq}
-        defaultPathHint={defaultPathHint}
-        examples={examples}
-        onOpenFiles={() => void handleOpenFiles()}
-        onOpenFolder={() => void handleOpenFolder()}
-        onLoadLocalPaths={(paths) => handleLoadLocalPaths(paths)}
-        onOpenExample={handleOpenExample}
-        onCloseWorkspace={handleCloseWorkspace}
-        onChangeRule={handleChangeRule}
-        onChangeRoot={handleChangeRoot}
-        onChangeMode={setMode}
-        onToggleTreePane={() => setShowTreePane((v) => !v)}
-        onTogglePayloadPane={() => setShowPayloadPane((v) => !v)}
-        onToggleInspectorDock={() => setShowInspectorDock((v) => !v)}
+      {/* Row 2: Classic Document Tab Bar (Blank / Trace / Compiler tabs + '+' menu) */}
+      <TabBar
+        tabs={tabs}
+        activeTabId={activeTabId}
+        onSelectTab={setActiveTabId}
+        onCloseTab={handleCloseTab}
+        onNewBlankTab={handleNewBlankTab}
+        onNewTraceTab={handleNewTraceTab}
+        onNewCompilerTab={handleNewCompilerTab}
       />
 
       {globalError && (
@@ -735,76 +624,112 @@ function AppContent() {
         </div>
       )}
 
-      {/* Row 3: Empty Start Screen OR Active Perspective */}
+      {/* Row 3: Mounted Multi-Tab Workspace (Zero state loss on tab switch!) */}
       <main className="app-main">
-        {!hasWorkspace ? (
-          <WelcomeScreen
-            examplesDir={examplesDir}
-            lastDir={lastDir}
-            examples={examples}
-            recentWorkspaces={recentWorkspaces}
-            loading={busy}
-            onOpenFiles={() => void handleOpenFiles()}
-            onOpenFolder={() => void handleOpenFolder()}
-            onOpenRecent={handleOpenRecent}
-            onClearRecent={handleClearRecent}
-            onOpenExample={handleOpenExample}
-          />
-        ) : mode === "trace" ? (
-          <TraceWorkspace
-            hexInput={hexInput}
-            trace={trace}
-            decoding={decoding}
-            encoding={encoding}
-            encodeError={encodeError}
-            showTreePane={showTreePane}
-            showPayloadPane={showPayloadPane}
-            showInspectorDock={showInspectorDock}
-            expandAllSeq={expandAllSeq}
-            collapseAllSeq={collapseAllSeq}
-            clearSelectionSeq={clearSelectionSeq}
-            copyPayloadSeq={copyPayloadSeq}
-            resetLayoutSeq={resetLayoutSeq}
-            onChangeHexInput={setHexInput}
-            onDecodeHex={handleDecodeHex}
-            onReEncode={handleReEncode}
-            onDismissEncodeError={handleDismissEncodeError}
-            onCollapseInspectorDock={() => setShowInspectorDock(false)}
-            onSelectionSummaryChange={setSelectionSummary}
-          />
-        ) : (
-          <CompilerStudio
-            workspace={workspace}
-            rule={rule}
-            selectedRoot={selectedRoot}
-            defaultExportDir={lastDir || examplesDir}
-            showBuildConfig={showBuildConfig}
-            recompileSeq={recompileSeq}
-            generateRustSeq={generateRustSeq}
-            addModuleSeq={addModuleSeq}
-            resetLayoutSeq={resetLayoutSeq}
-            tabRequest={compilerTabRequest}
-            onToggleBuildConfig={() => setShowBuildConfig((v) => !v)}
-            onRememberDir={rememberDirectory}
-            onWorkspaceCompiled={handleWorkspaceCompiled}
-          />
-        )}
+        {tabs.map((tab) => {
+          const isActive = tab.id === activeTabId;
+          return (
+            <div
+              key={tab.id}
+              className="tab-viewport"
+              style={{ display: isActive ? "flex" : "none" }}
+              role="tabpanel"
+              aria-hidden={!isActive}
+            >
+              {tab.kind === "blank" ? (
+                <WelcomeScreen
+                  examplesDir={examplesDir}
+                  lastDir={lastDir}
+                  examples={examples}
+                  recentWorkspaces={recentWorkspaces}
+                  loading={globalLoading}
+                  onOpenFiles={(kind) =>
+                    void openDialogIntoTab("files", kind, tab.id)
+                  }
+                  onOpenFolder={(kind) =>
+                    void openDialogIntoTab("folder", kind, tab.id)
+                  }
+                  onCreateEmptyTab={(kind) =>
+                    openOrUpgradeTab(kind, null, tab.id)
+                  }
+                  onOpenRecent={(entry, kind) =>
+                    void handleOpenRecent(entry, kind, tab.id)
+                  }
+                  onClearRecent={handleClearRecent}
+                  onOpenExample={(ex, kind) =>
+                    void handleOpenExample(ex, kind, tab.id)
+                  }
+                />
+              ) : tab.kind === "trace" ? (
+                <TraceTab
+                  tabId={tab.id}
+                  isActive={isActive}
+                  initialWorkspace={tab.initialWorkspace}
+                  resetLayoutSeq={resetLayoutSeq}
+                  onTitleChange={handleTitleChange}
+                  onPickFilesForTab={(id) =>
+                    pickIntoExistingTab("files", id, "trace")
+                  }
+                  onPickFolderForTab={(id) =>
+                    pickIntoExistingTab("folder", id, "trace")
+                  }
+                  onOpenInCompilerTab={(ws) =>
+                    openOrUpgradeTab("compiler", ws)
+                  }
+                  onStatusReport={handleStatusReport}
+                />
+              ) : (
+                <CompilerTab
+                  tabId={tab.id}
+                  isActive={isActive}
+                  initialWorkspace={tab.initialWorkspace}
+                  defaultExportDir={lastDir || examplesDir}
+                  resetLayoutSeq={resetLayoutSeq}
+                  onTitleChange={handleTitleChange}
+                  onPickFilesForTab={(id) =>
+                    pickIntoExistingTab("files", id, "compiler")
+                  }
+                  onPickFolderForTab={(id) =>
+                    pickIntoExistingTab("folder", id, "compiler")
+                  }
+                  onRememberDir={rememberDirectory}
+                  onOpenInTraceTab={(ws) => openOrUpgradeTab("trace", ws)}
+                  onStatusReport={handleStatusReport}
+                />
+              )}
+            </div>
+          );
+        })}
       </main>
 
-      {/* Row 4: Full-Width Classic Status Bar */}
+      {/* Row 4: Full-Width Global Status Bar (follows active tab) */}
       <StatusBar
-        workspace={workspace}
-        rule={rule}
-        selectedRoot={selectedRoot}
-        mode={mode}
+        activeTabKind={activeTab?.kind ?? "blank"}
+        workspace={activeStatus?.workspace ?? null}
+        rule={activeStatus?.rule ?? "aper"}
+        selectedRoot={activeStatus?.selectedRoot ?? ""}
         theme={theme}
-        trace={trace}
-        loading={busy}
-        selectionSummary={hasWorkspace && mode === "trace" ? selectionSummary : null}
-        showInspectorDock={showInspectorDock}
-        onClearSelection={() => setClearSelectionSeq((s) => s + 1)}
-        onToggleInspectorDock={() => setShowInspectorDock((v) => !v)}
+        trace={activeStatus?.trace ?? null}
+        loading={globalLoading || Boolean(activeStatus?.loading)}
+        selectionSummary={activeStatus?.selectionSummary ?? null}
+        showInspectorDock={Boolean(activeStatus?.showInspectorDock)}
+        onClearSelection={activeStatus?.onClearSelection}
+        onToggleInspectorDock={activeStatus?.onToggleInspectorDock}
         onToggleTheme={handleToggleTheme}
+      />
+
+      <ManualPathModal
+        open={manualModal.open}
+        targetKind={manualModal.targetKind}
+        defaultPathHint={defaultPathHint}
+        examples={examples}
+        onClose={() =>
+          setManualModal((prev) => ({ ...prev, open: false }))
+        }
+        onSubmitPaths={(paths, kind) => void handleManualSubmit(paths, kind)}
+        onSelectExample={(ex, kind) =>
+          void handleOpenExample(ex, kind, manualModal.replaceTabId)
+        }
       />
 
       <AppDialogs

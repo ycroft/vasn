@@ -317,6 +317,54 @@ const EN_TRANSLATIONS = {
     "No recent workspaces yet. Opened folders and files will appear here.",
   "welcome.examplesTitle": "Examples",
   "welcome.noExamples": "No example directories detected.",
+
+  // Multi-Tab Document Workbench
+  "tabs.aria": "Open workspace tabs",
+  "tabs.blankTitle": "New Tab",
+  "tabs.blankStatus": "Blank Tab",
+  "tabs.untitledTrace": "Trace Tab",
+  "tabs.untitledCompiler": "Compiler Tab",
+  "tabs.badgeTrace": "TRC",
+  "tabs.badgeCompiler": "BLD",
+  "tabs.closeTab": "Close Tab",
+  "tabs.newTabTooltip": "Open a new Trace, Compiler, or Blank tab",
+  "tabs.openCount": "{count} tab(s)",
+  "tabs.openAsLabel": "Open Into",
+  "tabs.traceTabShort": "Trace Tab",
+  "tabs.compilerTabShort": "Compiler Tab",
+  "tabs.traceTabTitle": "Trace Tab",
+  "tabs.traceTabDesc":
+    "Decode APER/UPER bitstreams, inspect X.691 bit provenance, and re-encode JSON/XML/ASN.1.",
+  "tabs.compilerTabTitle": "Compiler Tab",
+  "tabs.compilerTabDesc":
+    "Edit ASN.1 modules, inspect IR/IOC/SIMD hints, and generate 3-tier hybrid Rust codecs.",
+  "tabs.emptyTabBtn": "Empty Tab",
+  "tabs.openTraceAction": "Open Trace",
+  "tabs.openCompilerAction": "Open Compiler",
+  "tabs.traceToolbarAria": "Trace tab toolbar",
+  "tabs.compilerToolbarAria": "Compiler tab toolbar",
+  "tabs.openInCompiler": "→ Compile",
+  "tabs.openInCompilerTitle": "Open this schema in a new Compiler tab",
+  "tabs.openInTrace": "→ Trace",
+  "tabs.openInTraceTitle":
+    "Open this compiled schema in a new Trace tab to test bitstreams",
+  "tabs.emptyTraceTitle": "No ASN.1 Schema Loaded",
+  "tabs.emptyTraceHint":
+    "Open an ASN.1 file or folder above to start decoding APER/UPER bitstreams in this tab.",
+  "tabs.emptyCompilerTitle": "No ASN.1 Schema Loaded",
+  "tabs.emptyCompilerHint":
+    "Open an ASN.1 file or folder above to inspect IR/SIMD hints and generate Rust codecs.",
+  "menu.newTabSection": "New Tab",
+  "menu.newTraceTab": "New Trace Tab",
+  "menu.newCompilerTab": "New Compiler Tab",
+  "menu.newBlankTab": "New Blank Tab",
+  "menu.openIntoTabSection": "Open Schema Into Tab",
+  "menu.openFilesTrace": "Open File(s) → Trace Tab…",
+  "menu.openFolderTrace": "Open Folder → Trace Tab…",
+  "menu.openFilesCompiler": "Open File(s) → Compiler Tab…",
+  "menu.openFolderCompiler": "Open Folder → Compiler Tab…",
+  "menu.closeCurrentTab": "Close Current Tab",
+  "menu.closeAllTabs": "Close All Tabs",
 } as const;
 
 export type TranslationKey = keyof typeof EN_TRANSLATIONS;
@@ -615,6 +663,53 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "welcome.noRecent": "暂无最近打开记录。打开本地协议目录或文件后会显示在这里。",
   "welcome.examplesTitle": "示例协议",
   "welcome.noExamples": "未检测到示例目录。",
+
+  // Multi-Tab Document Workbench
+  "tabs.aria": "已打开的工作区页签",
+  "tabs.blankTitle": "空白页签",
+  "tabs.blankStatus": "空白页签",
+  "tabs.untitledTrace": "追踪页签",
+  "tabs.untitledCompiler": "编译页签",
+  "tabs.badgeTrace": "追踪",
+  "tabs.badgeCompiler": "编译",
+  "tabs.closeTab": "关闭页签",
+  "tabs.newTabTooltip": "新建追踪、编译或空白页签",
+  "tabs.openCount": "{count} 个页签",
+  "tabs.openAsLabel": "打开到",
+  "tabs.traceTabShort": "追踪页签",
+  "tabs.compilerTabShort": "编译页签",
+  "tabs.traceTabTitle": "追踪页签",
+  "tabs.traceTabDesc":
+    "解码 APER/UPER 比特流、逐比特溯源 X.691 协议字段，并支持 JSON/XML/ASN.1 双向重编码。",
+  "tabs.compilerTabTitle": "编译页签",
+  "tabs.compilerTabDesc":
+    "编辑 ASN.1 协议模块、检视 IR/IOC/SIMD 优化提示，并生成三层混合 SIMD Rust 编解码器。",
+  "tabs.emptyTabBtn": "空白进入",
+  "tabs.openTraceAction": "追踪打开",
+  "tabs.openCompilerAction": "编译打开",
+  "tabs.traceToolbarAria": "追踪页签工具栏",
+  "tabs.compilerToolbarAria": "编译页签工具栏",
+  "tabs.openInCompiler": "→ 编译页签",
+  "tabs.openInCompilerTitle": "在新的编译页签中打开当前协议",
+  "tabs.openInTrace": "→ 追踪页签",
+  "tabs.openInTraceTitle": "将当前编译好的协议打开到新的追踪页签中测试码流",
+  "tabs.emptyTraceTitle": "尚未加载 ASN.1 协议",
+  "tabs.emptyTraceHint":
+    "点击上方「打开文件…」或「打开目录…」加载协议后，即可在本页签中进行 APER/UPER 码流追踪。",
+  "tabs.emptyCompilerTitle": "尚未加载 ASN.1 协议",
+  "tabs.emptyCompilerHint":
+    "点击上方「打开文件…」或「打开目录…」加载协议后，即可检视 IR/SIMD 并生成 Rust 编解码器。",
+  "menu.newTabSection": "新建页签",
+  "menu.newTraceTab": "新建追踪页签",
+  "menu.newCompilerTab": "新建编译页签",
+  "menu.newBlankTab": "新建空白页签",
+  "menu.openIntoTabSection": "打开协议到新页签",
+  "menu.openFilesTrace": "打开文件 → 追踪页签…",
+  "menu.openFolderTrace": "打开目录 → 追踪页签…",
+  "menu.openFilesCompiler": "打开文件 → 编译页签…",
+  "menu.openFolderCompiler": "打开目录 → 编译页签…",
+  "menu.closeCurrentTab": "关闭当前页签",
+  "menu.closeAllTabs": "关闭全部页签",
 };
 
 export const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {

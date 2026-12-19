@@ -57,32 +57,32 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
             <table className="shortcuts-table">
               <tbody>
                 <tr>
-                  <td><kbd>F5</kbd></td>
-                  <td>{t("menu.toolsDecode")}</td>
+                  <td><kbd>Ctrl</kbd>+<kbd>T</kbd></td>
+                  <td>{t("menu.newTraceTab")}</td>
                 </tr>
                 <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>1</kbd> / <kbd>Ctrl</kbd>+<kbd>2</kbd></td>
-                  <td>{t("dialog.shortcutSwitchMode")}</td>
+                  <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd></td>
+                  <td>{t("menu.newCompilerTab")}</td>
                 </tr>
                 <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>O</kbd></td>
-                  <td>{t("menu.fileOpenFiles")}</td>
-                </tr>
-                <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td>
-                  <td>{t("menu.fileOpenFolder")}</td>
+                  <td><kbd>Ctrl</kbd>+<kbd>N</kbd></td>
+                  <td>{t("menu.newBlankTab")}</td>
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>W</kbd></td>
-                  <td>{t("menu.fileCloseWorkspace")}</td>
+                  <td>{t("menu.closeCurrentTab")}</td>
                 </tr>
                 <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>B</kbd></td>
-                  <td>{t("menu.viewTreePane")}</td>
+                  <td><kbd>Ctrl</kbd>+<kbd>O</kbd></td>
+                  <td>{t("menu.openFilesTrace")}</td>
                 </tr>
                 <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>J</kbd></td>
-                  <td>{t("menu.viewInspectorDock")} / {t("menu.viewBuildConfig")}</td>
+                  <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>O</kbd></td>
+                  <td>{t("menu.openFolderTrace")}</td>
+                </tr>
+                <tr>
+                  <td><kbd>F5</kbd></td>
+                  <td>{t("menu.toolsDecode")}</td>
                 </tr>
                 <tr>
                   <td><kbd>↑</kbd> / <kbd>↓</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td>
@@ -93,16 +93,16 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
                   <td>{t("menu.editClearSelection")}</td>
                 </tr>
                 <tr>
-                  <td><kbd>Ctrl</kbd>+<kbd>Enter</kbd></td>
-                  <td>{t("dialog.shortcutReEncode")}</td>
-                </tr>
-                <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd></td>
                   <td>{t("menu.toolsRecompile")}</td>
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>G</kbd></td>
                   <td>{t("menu.toolsGenerateRust")}</td>
+                </tr>
+                <tr>
+                  <td><kbd>Ctrl</kbd>+<kbd>J</kbd></td>
+                  <td>{t("menu.viewInspectorDock")} / {t("menu.viewBuildConfig")}</td>
                 </tr>
               </tbody>
             </table>

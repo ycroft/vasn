@@ -3336,3 +3336,285 @@ body.resizing-row * {
   padding: 4px 7px;
   font-size: 11px;
 }
+
+/* ==========================================================================
+   Multi-Tab Document Workbench (TabBar, Per-Tab Toolbars, Dual Welcome Cards)
+   ========================================================================== */
+
+.doc-tabbar {
+  display: flex;
+  align-items: flex-end;
+  height: 32px;
+  padding: 0 8px;
+  background: var(--bg-app);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 42;
+  user-select: none;
+}
+
+.doc-tabs-scroll {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.doc-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.doc-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 27px;
+  max-width: 210px;
+  min-width: 96px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-bottom: none;
+  border-radius: 5px 5px 0 0;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  position: relative;
+  transition: background 90ms ease, color 90ms ease;
+}
+
+.doc-tab:hover {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.doc-tab.active {
+  height: 28px;
+  margin-bottom: -1px;
+  padding-bottom: 1px;
+  background: var(--bg-topbar);
+  border-color: var(--border);
+  color: var(--text-primary);
+  font-weight: 600;
+  z-index: 2;
+}
+
+.doc-tab.active.kind-trace {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.doc-tab.active.kind-compiler {
+  box-shadow: inset 0 2px 0 var(--ok);
+}
+
+.doc-tab.active.kind-blank {
+  box-shadow: inset 0 2px 0 var(--border-strong);
+}
+
+.doc-tab-kind-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  height: 15px;
+  line-height: 15px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  letter-spacing: 0.02em;
+}
+
+.doc-tab-kind-dot.kind-trace {
+  background: var(--accent-bg);
+  color: var(--accent-strong);
+  border: 1px solid var(--accent-border);
+}
+
+[data-theme="dark"] .doc-tab-kind-dot.kind-trace {
+  color: var(--accent);
+}
+
+.doc-tab-kind-dot.kind-compiler {
+  background: var(--ok-bg);
+  color: var(--ok);
+  border: 1px solid var(--ok-border);
+}
+
+.doc-tab-kind-dot.kind-blank {
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.doc-tab-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.doc-tab-close {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  cursor: pointer;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.doc-tab-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.doc-tab-add-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  margin-left: 3px;
+  margin-bottom: 3px;
+}
+
+.doc-tab-add-btn {
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.doc-tab-add-btn:hover,
+.doc-tab-add-btn.open {
+  background: var(--bg-elevated);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.doc-tab-add-menu {
+  left: 0;
+  top: calc(100% + 4px);
+}
+
+/* Mounted Tab Viewport & Per-Tab Internal Toolbar */
+.tab-viewport {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tab-pane-container {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.tab-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px;
+  background: var(--bg-topbar);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 30;
+}
+
+/* Dual-Track Welcome Screen Launchers & Card Actions */
+.welcome-launch-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.welcome-launch-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.welcome-launch-box.kind-trace {
+  border-top: 2px solid var(--accent);
+}
+
+.welcome-launch-box.kind-compiler {
+  border-top: 2px solid var(--ok);
+}
+
+.welcome-launch-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.welcome-launch-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.welcome-launch-desc {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.welcome-launch-btns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.welcome-list-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.welcome-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+}

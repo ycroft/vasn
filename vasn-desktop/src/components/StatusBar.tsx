@@ -5,7 +5,8 @@ import type {
   WorkspaceLoadedResponse,
 } from "../api/types";
 import { useI18n } from "../i18n";
-import type { AppMode, ThemeMode } from "./WorkspaceBar";
+import type { ThemeMode } from "./MenuBar";
+import type { TabKind } from "./TabBar";
 
 export interface SelectionSummary {
   locked: boolean;
@@ -14,25 +15,25 @@ export interface SelectionSummary {
 }
 
 interface StatusBarProps {
+  activeTabKind: TabKind;
   workspace: WorkspaceLoadedResponse | null;
   rule: EncodingRule;
   selectedRoot: string;
-  mode: AppMode;
   theme: ThemeMode;
   trace: TraceResponse | null;
   loading: boolean;
   selectionSummary: SelectionSummary | null;
   showInspectorDock: boolean;
-  onClearSelection: () => void;
-  onToggleInspectorDock: () => void;
+  onClearSelection?: () => void;
+  onToggleInspectorDock?: () => void;
   onToggleTheme: () => void;
 }
 
 export function StatusBar({
+  activeTabKind,
   workspace,
   rule,
   selectedRoot,
-  mode,
   theme,
   trace,
   loading,
@@ -48,7 +49,7 @@ export function StatusBar({
 
   return (
     <footer className="status-bar" role="status" aria-live="polite">
-      {/* Left: Transport + Schema Telemetry */}
+      {/* Left: Transport + Active Tab Schema Telemetry */}
       <div className="status-group status-left">
         <span
           className="status-chip status-transport"
@@ -57,8 +58,24 @@ export function StatusBar({
           {runtimeMode.toUpperCase()}
         </span>
         <span className="status-divider" />
-        {workspace ? (
+        {activeTabKind === "blank" ? (
+          <span className="status-item muted">{t("tabs.blankStatus")}</span>
+        ) : !workspace ? (
           <>
+            <span className={`doc-tab-kind-dot kind-${activeTabKind}`}>
+              {activeTabKind === "trace"
+                ? t("tabs.badgeTrace")
+                : t("tabs.badgeCompiler")}
+            </span>
+            <span className="status-item muted">{t("bar.noWorkspace")}</span>
+          </>
+        ) : (
+          <>
+            <span className={`doc-tab-kind-dot kind-${activeTabKind}`}>
+              {activeTabKind === "trace"
+                ? t("tabs.badgeTrace")
+                : t("tabs.badgeCompiler")}
+            </span>
             <span className="status-item mono">
               {rule.toUpperCase()} · {selectedRoot || "—"}
             </span>
@@ -70,8 +87,6 @@ export function StatusBar({
               })}
             </span>
           </>
-        ) : (
-          <span className="status-item muted">{t("bar.noWorkspace")}</span>
         )}
       </div>
 
@@ -94,7 +109,7 @@ export function StatusBar({
               {selectionSummary.label}
             </span>
             <span className="mono muted">{selectionSummary.rangeText}</span>
-            {selectionSummary.locked && (
+            {selectionSummary.locked && onClearSelection && (
               <button
                 type="button"
                 className="status-clear-btn"
@@ -105,14 +120,14 @@ export function StatusBar({
               </button>
             )}
           </span>
-        ) : workspace ? (
+        ) : workspace && activeTabKind === "trace" ? (
           <span className="status-item muted">{t("status.ready")}</span>
         ) : null}
       </div>
 
       {/* Right: PDU Telemetry + Dock/Locale/Theme Quick Controls */}
       <div className="status-group status-right">
-        {trace && (
+        {trace && activeTabKind === "trace" && (
           <>
             <span className="status-item mono">
               {t("trace.sizeSummary", {
@@ -145,7 +160,7 @@ export function StatusBar({
           </>
         )}
 
-        {workspace && mode === "trace" && (
+        {workspace && activeTabKind === "trace" && onToggleInspectorDock && (
           <button
             type="button"
             className={`status-btn ${showInspectorDock ? "active" : ""}`}

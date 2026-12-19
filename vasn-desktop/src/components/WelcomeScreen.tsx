@@ -1,5 +1,6 @@
 import type { ExampleEntryDto, RecentWorkspaceEntry } from "../api/types";
 import { useI18n } from "../i18n";
+import type { TargetTabKind } from "./ManualPathModal";
 
 interface WelcomeScreenProps {
   examplesDir: string | null;
@@ -7,11 +8,12 @@ interface WelcomeScreenProps {
   examples: ExampleEntryDto[];
   recentWorkspaces: RecentWorkspaceEntry[];
   loading: boolean;
-  onOpenFiles: () => void;
-  onOpenFolder: () => void;
-  onOpenRecent: (entry: RecentWorkspaceEntry) => void;
+  onOpenFiles: (kind: TargetTabKind) => void;
+  onOpenFolder: (kind: TargetTabKind) => void;
+  onCreateEmptyTab: (kind: TargetTabKind) => void;
+  onOpenRecent: (entry: RecentWorkspaceEntry, kind: TargetTabKind) => void;
   onClearRecent: () => void;
-  onOpenExample: (example: ExampleEntryDto) => void;
+  onOpenExample: (example: ExampleEntryDto, kind: TargetTabKind) => void;
 }
 
 export function WelcomeScreen({
@@ -22,6 +24,7 @@ export function WelcomeScreen({
   loading,
   onOpenFiles,
   onOpenFolder,
+  onCreateEmptyTab,
   onOpenRecent,
   onClearRecent,
   onOpenExample,
@@ -50,25 +53,83 @@ export function WelcomeScreen({
           </div>
         </div>
 
-        <div className="welcome-actions">
-          <button
-            type="button"
-            className="ui-btn primary welcome-action-btn"
-            onClick={onOpenFiles}
-            disabled={loading}
-          >
-            <span>{t("welcome.openFiles")}</span>
-            <kbd className="welcome-kbd">Ctrl+O</kbd>
-          </button>
-          <button
-            type="button"
-            className="ui-btn welcome-action-btn"
-            onClick={onOpenFolder}
-            disabled={loading}
-          >
-            <span>{t("welcome.openFolder")}</span>
-            <kbd className="welcome-kbd">Ctrl+Shift+O</kbd>
-          </button>
+        {/* Dual-track Tab Launchers: Trace Tab vs Compiler Tab */}
+        <div className="welcome-launch-grid">
+          <div className="welcome-launch-box kind-trace">
+            <div className="welcome-launch-head">
+              <span className="doc-tab-kind-dot kind-trace">
+                {t("tabs.badgeTrace")}
+              </span>
+              <span className="welcome-launch-title">
+                {t("tabs.traceTabTitle")}
+              </span>
+            </div>
+            <p className="welcome-launch-desc">{t("tabs.traceTabDesc")}</p>
+            <div className="welcome-launch-btns">
+              <button
+                type="button"
+                className="ui-btn primary"
+                onClick={() => onOpenFiles("trace")}
+                disabled={loading}
+              >
+                {t("bar.openFiles")}
+              </button>
+              <button
+                type="button"
+                className="ui-btn"
+                onClick={() => onOpenFolder("trace")}
+                disabled={loading}
+              >
+                {t("bar.openFolder")}
+              </button>
+              <button
+                type="button"
+                className="ui-btn"
+                onClick={() => onCreateEmptyTab("trace")}
+                disabled={loading}
+              >
+                {t("tabs.emptyTabBtn")}
+              </button>
+            </div>
+          </div>
+
+          <div className="welcome-launch-box kind-compiler">
+            <div className="welcome-launch-head">
+              <span className="doc-tab-kind-dot kind-compiler">
+                {t("tabs.badgeCompiler")}
+              </span>
+              <span className="welcome-launch-title">
+                {t("tabs.compilerTabTitle")}
+              </span>
+            </div>
+            <p className="welcome-launch-desc">{t("tabs.compilerTabDesc")}</p>
+            <div className="welcome-launch-btns">
+              <button
+                type="button"
+                className="ui-btn success"
+                onClick={() => onOpenFiles("compiler")}
+                disabled={loading}
+              >
+                {t("bar.openFiles")}
+              </button>
+              <button
+                type="button"
+                className="ui-btn"
+                onClick={() => onOpenFolder("compiler")}
+                disabled={loading}
+              >
+                {t("bar.openFolder")}
+              </button>
+              <button
+                type="button"
+                className="ui-btn"
+                onClick={() => onCreateEmptyTab("compiler")}
+                disabled={loading}
+              >
+                {t("tabs.emptyTabBtn")}
+              </button>
+            </div>
+          </div>
         </div>
 
         {initialDirDisplay && (
@@ -101,12 +162,9 @@ export function WelcomeScreen({
             ) : (
               <div className="welcome-list">
                 {recentWorkspaces.map((item) => (
-                  <button
+                  <div
                     key={`${item.name}:${item.paths.join("|")}`}
-                    type="button"
-                    className="welcome-list-item"
-                    disabled={loading}
-                    onClick={() => onOpenRecent(item)}
+                    className="welcome-list-card"
                     title={item.paths.join("\n")}
                   >
                     <div className="welcome-item-top">
@@ -118,7 +176,25 @@ export function WelcomeScreen({
                     <div className="welcome-item-path">
                       {item.paths[0] || item.parentDir}
                     </div>
-                  </button>
+                    <div className="welcome-item-actions">
+                      <button
+                        type="button"
+                        className="ui-btn xs primary"
+                        disabled={loading}
+                        onClick={() => onOpenRecent(item, "trace")}
+                      >
+                        {t("tabs.openTraceAction")}
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn xs"
+                        disabled={loading}
+                        onClick={() => onOpenRecent(item, "compiler")}
+                      >
+                        {t("tabs.openCompilerAction")}
+                      </button>
+                    </div>
+                  </div>
                 ))}
               </div>
             )}
@@ -136,12 +212,9 @@ export function WelcomeScreen({
             ) : (
               <div className="welcome-list">
                 {examples.map((ex) => (
-                  <button
+                  <div
                     key={ex.id}
-                    type="button"
-                    className="welcome-list-item"
-                    disabled={loading}
-                    onClick={() => onOpenExample(ex)}
+                    className="welcome-list-card"
                     title={ex.path}
                   >
                     <div className="welcome-item-top">
@@ -151,7 +224,25 @@ export function WelcomeScreen({
                       </span>
                     </div>
                     <div className="welcome-item-desc">{ex.description}</div>
-                  </button>
+                    <div className="welcome-item-actions">
+                      <button
+                        type="button"
+                        className="ui-btn xs primary"
+                        disabled={loading}
+                        onClick={() => onOpenExample(ex, "trace")}
+                      >
+                        {t("tabs.openTraceAction")}
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn xs"
+                        disabled={loading}
+                        onClick={() => onOpenExample(ex, "compiler")}
+                      >
+                        {t("tabs.openCompilerAction")}
+                      </button>
+                    </div>
+                  </div>
                 ))}
               </div>
             )}
