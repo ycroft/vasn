@@ -124,6 +124,12 @@ export function BitInspectorBar({
   }
 
   const info = bitIndex.bitSliceInfo(targetBit);
+  const diag = bitIndex.diagnosticForBit(targetBit);
+  const isUnconsumed =
+    !info.span &&
+    !diag &&
+    bitIndex.consumedBits < bitIndex.totalBits &&
+    targetBit >= bitIndex.consumedBits;
   const selectedNodeId = isLocked
     ? hoverState.pinnedNodeId
     : hoverState.hoveredNodeId;
@@ -175,12 +181,32 @@ export function BitInspectorBar({
             })}
           </span>
 
-          {span ? (
+          {diag ? (
+            <span
+              className={`inspector-role-badge ${
+                diag.severity === "error" ? "role-diag-error" : "role-diag-warn"
+              }`}
+              title={diag.message}
+            >
+              <span>
+                {diag.severity === "error"
+                  ? t("diag.severityError")
+                  : t("diag.severityWarning")}
+              </span>
+              {diag.x691Clause && (
+                <span className="inspector-clause">{diag.x691Clause}</span>
+              )}
+            </span>
+          ) : span ? (
             <span className={`inspector-role-badge role-${span.roleGroup}`}>
               <span>{roleLabelForLocale(span.role, locale)}</span>
               {span.x691Clause && (
                 <span className="inspector-clause">{span.x691Clause}</span>
               )}
+            </span>
+          ) : isUnconsumed ? (
+            <span className="inspector-role-badge role-unconsumed">
+              {t("diag.unconsumedBit")}
             </span>
           ) : (
             <span className="inspector-role-badge role-padding">
@@ -188,25 +214,43 @@ export function BitInspectorBar({
             </span>
           )}
 
-          <span className="inspector-span-range">
-            {displayLen === 1
-              ? t("inspector.spanRangeSingle", {
-                  start: displayStart,
-                  end: displayEnd,
-                  len: displayLen,
-                })
-              : t("inspector.spanRangePlural", {
-                  start: displayStart,
-                  end: displayEnd,
-                  len: displayLen,
-                })}
-          </span>
+          {isUnconsumed ? (
+            <span className="inspector-span-range">
+              {t("diag.unconsumedAfterStop", {
+                consumed: bitIndex.consumedBits,
+                delta: targetBit - bitIndex.consumedBits,
+              })}
+            </span>
+          ) : (
+            <span className="inspector-span-range">
+              {displayLen === 1
+                ? t("inspector.spanRangeSingle", {
+                    start: displayStart,
+                    end: displayEnd,
+                    len: displayLen,
+                  })
+                : t("inspector.spanRangePlural", {
+                    start: displayStart,
+                    end: displayEnd,
+                    len: displayLen,
+                  })}
+            </span>
+          )}
 
-          {selectedNode?.summary && (
+          {diag ? (
+            <span
+              className={`inspector-node-summary ${
+                diag.severity === "error" ? "is-err" : "is-warn"
+              }`}
+              title={diag.message}
+            >
+              {diag.message}
+            </span>
+          ) : selectedNode?.summary ? (
             <span className="inspector-node-summary" title={selectedNode.summary}>
               = {selectedNode.summary}
             </span>
-          )}
+          ) : null}
 
           <div style={{ flex: 1 }} />
 

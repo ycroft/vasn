@@ -26,6 +26,15 @@ pub fn encode_uper_pdu(
     root_type: TypeId,
     tree: &ValueTree,
 ) -> Result<Vec<u8>, TracerError> {
+    if tree
+        .nodes()
+        .iter()
+        .any(|n| matches!(n.kind, ValueKind::DecodeError { .. }))
+    {
+        return Err(TracerError::encode(
+            "cannot encode a partial ValueTree containing DecodeError nodes",
+        ));
+    }
     let root = tree
         .root()
         .ok_or_else(|| TracerError::encode("cannot encode empty ValueTree (no root node)"))?;
@@ -173,6 +182,11 @@ fn encode_node(
     writer: &mut BitWriter,
     depth: usize,
 ) -> Result<(), TracerError> {
+    if matches!(node.kind(), ValueKind::DecodeError { .. }) {
+        return Err(TracerError::encode(
+            "cannot encode a partial ValueTree containing DecodeError nodes",
+        ));
+    }
     if depth >= MAX_NESTING_DEPTH {
         return Err(TracerError::encode(format!(
             "maximum nesting depth ({MAX_NESTING_DEPTH}) exceeded"

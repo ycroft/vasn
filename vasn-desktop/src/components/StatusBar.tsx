@@ -127,38 +127,59 @@ export function StatusBar({
 
       {/* Right: PDU Telemetry + Dock/Locale/Theme Quick Controls */}
       <div className="status-group status-right">
-        {trace && activeTabKind === "trace" && (
-          <>
-            <span className="status-item mono">
-              {t("trace.sizeSummary", {
-                bytes: trace.bytes.length,
-                bits: trace.totalBits,
-              })}
-            </span>
-            <span
-              className={`status-item ${
-                trace.hasCompleteCoverage ? "status-ok" : "status-warn"
-              }`}
-              title={
-                trace.hasCompleteCoverage
-                  ? t("trace.fullCoverageTitle")
-                  : t("trace.partialCoverageTitle")
-              }
-            >
-              {trace.hasCompleteCoverage
-                ? t("trace.fullCoverage")
-                : t("trace.partialCoverage")}
-            </span>
-            {diffCount > 0 && (
-              <span className="status-item status-warn">
-                {diffCount === 1
-                  ? t("trace.diffSingle", { count: diffCount })
-                  : t("trace.diffPlural", { count: diffCount })}
+        {trace && activeTabKind === "trace" && (() => {
+          const errCount = trace.diagnostics.filter((d) => d.severity === "error").length;
+          const warnCount = trace.diagnostics.filter((d) => d.severity === "warning").length;
+          return (
+            <>
+              <span className="status-item mono">
+                {t("trace.sizeSummary", {
+                  bytes: trace.bytes.length,
+                  bits: trace.totalBits,
+                })}
               </span>
-            )}
-            <span className="status-divider" />
-          </>
-        )}
+              {trace.status === "failed" ? (
+                <span className="status-item status-err">
+                  {t("diag.statusBarFailed", { errors: Math.max(1, errCount) })}
+                </span>
+              ) : trace.status === "partial" ? (
+                <span className="status-item status-err">
+                  {t("diag.statusBarPartial", {
+                    consumed: trace.consumedBits,
+                    total: trace.totalBits,
+                  })}
+                </span>
+              ) : warnCount > 0 ? (
+                <span className="status-item status-warn">
+                  {t("diag.statusBarWarnings", { warnings: warnCount })}
+                </span>
+              ) : (
+                <span
+                  className={`status-item ${
+                    trace.hasCompleteCoverage ? "status-ok" : "status-warn"
+                  }`}
+                  title={
+                    trace.hasCompleteCoverage
+                      ? t("trace.fullCoverageTitle")
+                      : t("trace.partialCoverageTitle")
+                  }
+                >
+                  {trace.hasCompleteCoverage
+                    ? t("trace.fullCoverage")
+                    : t("trace.partialCoverage")}
+                </span>
+              )}
+              {diffCount > 0 && (
+                <span className="status-item status-warn">
+                  {diffCount === 1
+                    ? t("trace.diffSingle", { count: diffCount })
+                    : t("trace.diffPlural", { count: diffCount })}
+                </span>
+              )}
+              <span className="status-divider" />
+            </>
+          );
+        })()}
 
         {workspace && activeTabKind === "trace" && onToggleInspectorDock && (
           <button

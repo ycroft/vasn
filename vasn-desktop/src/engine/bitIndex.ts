@@ -1,4 +1,6 @@
 import type {
+  DecodeDiagnosticDto,
+  DecodeStatus,
   DesktopBitSpan,
   DesktopTreeNode,
   SpanRoleGroup,
@@ -125,13 +127,22 @@ export interface BitSliceInfo {
 
 export type NodeHighlightKind = "active" | "ancestor" | "descendant" | "none";
 
+export const DIAG_SEV_NONE = 0;
+export const DIAG_SEV_WARN = 1;
+export const DIAG_SEV_ERROR = 2;
+
 export interface BitIndex {
+  readonly status: DecodeStatus;
+  readonly consumedBits: number;
   readonly totalBits: number;
   readonly totalBytes: number;
   readonly bytes: Uint8Array;
   readonly spanOfBit: Int32Array;
   readonly nodeOfBit: Int32Array;
   readonly roleGroupOfBit: Uint8Array;
+  readonly diagSeverityOfBit: Uint8Array;
+  readonly diagIndexOfBit: Int32Array;
+  readonly diagnostics: DecodeDiagnosticDto[];
   readonly ancestorsOfNode: number[][];
   readonly nodeById: DesktopTreeNode[];
   readonly spans: DesktopBitSpan[];
@@ -139,6 +150,7 @@ export interface BitIndex {
   readonly roleCounts: Record<SpanRoleGroup, number>;
 
   bitSliceInfo(bitOffset: number): BitSliceInfo;
+  diagnosticForBit(bitOffset: number): DecodeDiagnosticDto | null;
   spansInByte(byteIdx: number): DesktopBitSpan[];
   nodesInByte(byteIdx: number): number[];
   breadcrumbForNode(nodeId: number): DesktopTreeNode[];
@@ -304,6 +316,42 @@ export function buildBitIndex(trace: TraceResponse): BitIndex {
     if (idx >= 0 && idx < totalBytes) {
       diffByteFlags[idx] = 1;
     }
+  }
+
+  // Diagnostic bit-range spatial index (error severity overrides warning on overlap)
+  const status: DecodeStatus = trace.status ?? "ok";
+  const consumedBits = Math.max(
+    0,
+    Math.min(totalBits, (trace.consumedBits ?? totalBits) | 0),
+  );
+  const diagnostics = trace.diagnostics ?? [];
+  const diagSeverityOfBit = new Uint8Array(totalBits);
+  const diagIndexOfBit = new Int32Array(totalBits);
+  diagIndexOfBit.fill(-1);
+
+  if (totalBits > 0 && diagnostics.length > 0) {
+    for (let i = 0; i < diagnostics.length; i++) {
+      const diag = diagnostics[i];
+      const sev =
+        diag.severity === "error" ? DIAG_SEV_ERROR : DIAG_SEV_WARN;
+      const start = Math.max(0, Math.min(diag.bitOffset | 0, totalBits - 1));
+      const len = Math.max(1, diag.bitLen | 0);
+      const end = Math.min(totalBits, start + len);
+      for (let b = start; b < end; b++) {
+        if (sev >= diagSeverityOfBit[b]) {
+          diagSeverityOfBit[b] = sev;
+          diagIndexOfBit[b] = i;
+        }
+      }
+    }
+  }
+
+  function diagnosticForBit(bitOffset: number): DecodeDiagnosticDto | null {
+    if (!Number.isFinite(bitOffset) || totalBits === 0) return null;
+    const b = Math.trunc(bitOffset);
+    if (b < 0 || b >= totalBits) return null;
+    const idx = diagIndexOfBit[b];
+    return idx >= 0 ? (diagnostics[idx] ?? null) : null;
   }
 
   function breadcrumbForNode(nodeId: number): DesktopTreeNode[] {
@@ -499,18 +547,24 @@ export function buildBitIndex(trace: TraceResponse): BitIndex {
   }
 
   return {
+    status,
+    consumedBits,
     totalBits,
     totalBytes,
     bytes,
     spanOfBit,
     nodeOfBit,
     roleGroupOfBit,
+    diagSeverityOfBit,
+    diagIndexOfBit,
+    diagnostics,
     ancestorsOfNode,
     nodeById,
     spans,
     diffByteFlags,
     roleCounts,
     bitSliceInfo,
+    diagnosticForBit,
     spansInByte,
     nodesInByte,
     breadcrumbForNode,

@@ -8,6 +8,7 @@ pub mod bits;
 pub mod common;
 pub mod decode_aper;
 pub mod decode_uper;
+pub mod diagnostic;
 pub mod encode_aper;
 pub mod encode_uper;
 pub mod error;
@@ -15,6 +16,10 @@ pub mod format;
 pub mod session;
 
 pub use bits::{bytes_to_upper_hex, parse_hex_string};
+pub use diagnostic::{
+    DecodeDiagnostic, DecodeErrorKind, DecodeMode, DecodeOptions, DecodeReport, DecodeStatus,
+    DiagnosticFrame, DiagnosticSeverity,
+};
 pub use error::TracerError;
 pub use session::{EncodingRule, OutputFormat, TracerSession};
 

@@ -194,9 +194,12 @@ fn real_3gpp_protocols_and_seeded_streams_decode_and_roundtrip() {
                 rule,
                 root_type: root_type.to_owned(),
                 hex: hex_file.hex.clone(),
+                tolerant: false,
             },
         )
         .unwrap_or_else(|e| panic!("decode_pdu({rel_hex}): {e}"));
+        assert_eq!(traced.status, vasn_tracer::DecodeStatus::Ok);
+        assert!(traced.diagnostics.is_empty());
         assert!(
             traced.has_complete_coverage,
             "{rel_hex} must have complete bit coverage"
@@ -476,3 +479,75 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
 
     let _ = fs::remove_dir_all(&user_dir);
 }
+
+#[test]
+fn decode_pdu_returns_partial_tree_and_tolerant_isolation_for_real_s1ap() {
+    let user_dir = temp_user_dir("diag_s1ap");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+    let ws = state
+        .load_protocol(LoadProtocolRequest {
+            protocol_id: "s1ap".to_owned(),
+        })
+        .expect("load s1ap");
+
+    // 1. Truncated S1SetupRequest returns Ok(TraceResponse) with Partial status & prefix nodes
+    let trunc_hex = "00 11 00 1F 00 00 03 00 3B 00 08 00 00 F1 10 00 00 01 90 00 40 00 07 00 00 00 40";
+    let trunc = decode_pdu(
+        &state,
+        DecodePduRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            root_type: "S1AP-PDU".to_owned(),
+            hex: trunc_hex.to_owned(),
+            tolerant: false,
+        },
+    )
+    .expect("truncated PDU should return structured partial TraceResponse");
+    assert_eq!(trunc.status, vasn_tracer::DecodeStatus::Partial);
+    assert_eq!(trunc.diagnostics.len(), 1);
+    assert!(trunc.nodes.len() >= 5);
+    assert!(trunc.nodes.iter().any(|n| n.is_error && n.diag_index == Some(0)));
+    assert!(trunc.formats.json.contains("$decodeError"));
+
+    // 2. Damaged IE[1] OpenType (byte 23 = FF): Strict stops vs Tolerant isolates & decodes IE[2] (v128)
+    let damaged_hex = "00 11 00 1F 00 00 03 00 3B 00 08 00 00 F1 10 00 \
+                       00 01 90 00 40 00 07 FF 00 00 40 00 F1 10 00 89 \
+                       40 01 40";
+    let strict_dmg = decode_pdu(
+        &state,
+        DecodePduRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            root_type: "S1AP-PDU".to_owned(),
+            hex: damaged_hex.to_owned(),
+            tolerant: false,
+        },
+    )
+    .expect("strict damaged");
+    assert_eq!(strict_dmg.status, vasn_tracer::DecodeStatus::Partial);
+    assert!(strict_dmg.diagnostics[0].toleratable);
+
+    let tol_dmg = decode_pdu(
+        &state,
+        DecodePduRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            root_type: "S1AP-PDU".to_owned(),
+            hex: damaged_hex.to_owned(),
+            tolerant: true,
+        },
+    )
+    .expect("tolerant damaged");
+    assert_eq!(tol_dmg.status, vasn_tracer::DecodeStatus::Ok);
+    assert!(!tol_dmg.diagnostics.is_empty());
+    assert!(
+        tol_dmg
+            .diagnostics
+            .iter()
+            .all(|d| d.severity == vasn_tracer::DiagnosticSeverity::Warning)
+    );
+    assert!(tol_dmg.formats.json.contains("v128"));
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+

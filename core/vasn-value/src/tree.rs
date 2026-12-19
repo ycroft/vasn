@@ -153,6 +153,16 @@ pub enum ValueKind {
         /// Exact bit length of `raw_bytes`.
         bit_len: u32,
     },
+    /// Diagnostic placeholder node inserted in-place when decoding fails or a bounded container
+    /// (`OpenType`, extension addition, `CONTAINING`) is isolated in tolerant mode.
+    DecodeError {
+        /// 0-based index into the associated diagnostic report's `diagnostics` list.
+        diag_index: u32,
+        /// Optional raw octets covering the damaged/skipped region (empty on abrupt EOF).
+        raw_bytes: ByteRange,
+        /// Exact bit length associated with this diagnostic placeholder (`0` on abrupt EOF).
+        bit_len: u32,
+    },
 }
 
 /// Single node inside a flat arena [`ValueTree`].

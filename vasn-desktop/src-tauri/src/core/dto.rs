@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use vasn_compiler::CodegenRule;
 use vasn_ir::UnrollTier;
-use vasn_tracer::{EncodingRule, OutputFormat};
+use vasn_tracer::{DecodeDiagnostic, DecodeMode, DecodeStatus, EncodingRule, OutputFormat};
 use vasn_value::SpanRole;
 
 /// Structured error payload returned by both Tauri v2 commands and `vasn_web_bridge`.
@@ -397,6 +397,10 @@ pub struct DesktopTreeNode {
     pub own_span_indices: Vec<usize>,
     pub is_extension: bool,
     pub is_open_type: bool,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diag_index: Option<u32>,
 }
 
 /// Atomic bit-span provenance record aligned with `ValueTree::spans()`.
@@ -424,15 +428,18 @@ pub struct TraceFormatsDto {
     pub asn1: String,
 }
 
-/// Full bit-level decode / encode-and-trace response.
+/// Full bit-level decode / encode-and-trace response (including partial trees and diagnostics).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TraceResponse {
     pub workspace_id: String,
     pub rule: EncodingRuleDto,
     pub root_type: String,
+    pub status: DecodeStatus,
+    pub mode: DecodeMode,
     pub hex: String,
     pub bytes: Vec<u8>,
+    pub consumed_bits: u32,
     pub total_bits: u32,
     pub has_complete_coverage: bool,
     pub root_node_id: u32,
@@ -440,6 +447,8 @@ pub struct TraceResponse {
     pub spans: Vec<DesktopBitSpan>,
     pub formats: TraceFormatsDto,
     pub diff_byte_indices: Vec<usize>,
+    #[serde(default)]
+    pub diagnostics: Vec<DecodeDiagnostic>,
 }
 
 /// Single `vasn-ir` type descriptor entry for the IR Inspector tab.
@@ -622,6 +631,8 @@ pub struct DecodePduRequest {
     pub rule: EncodingRuleDto,
     pub root_type: String,
     pub hex: String,
+    #[serde(default)]
+    pub tolerant: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -5222,4 +5222,595 @@ body.resizing-row * {
   line-height: 1.35;
 }
 
+/* ==========================================================================
+   Failed-Bitstream Diagnostics, 3-Zone Grid, Fault Tree & Bit Microscope
+   ========================================================================== */
+
+/* Tolerant mode active pill inside toolbar segmented control */
+.segmented button.is-tolerant-active {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+/* StatusBar error tint */
+.status-item.status-err {
+  color: var(--err);
+  font-weight: 600;
+}
+
+/* Compact Flat Diagnostic Summary Strip */
+.diag-summary-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 4px 10px;
+  background: var(--err-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.diag-summary-strip.is-warn {
+  background: var(--warn-bg);
+}
+
+.diag-strip-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.diag-strip-status.is-err {
+  background: var(--err);
+  color: var(--on-accent);
+}
+
+.diag-strip-status.is-warn {
+  background: var(--warn);
+  color: var(--on-accent);
+}
+
+.diag-strip-counts {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.diag-strip-progress {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  flex-shrink: 0;
+}
+
+.diag-strip-headline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diag-strip-clause {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 0 5px;
+  border-radius: 3px;
+  background: var(--bg-panel);
+  flex-shrink: 0;
+}
+
+.diag-strip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.diag-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.diag-stepper-pos {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  min-width: 28px;
+  text-align: center;
+}
+
+.diag-retry-btn {
+  background: var(--warn-bg) !important;
+  color: var(--warn) !important;
+  border-color: var(--warn-border) !important;
+  font-weight: 600;
+}
+
+.diag-retry-btn:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+/* ProtocolTree Fault / Warning Nodes */
+.diag-empty-err-title {
+  color: var(--err);
+}
+
+.tree-row.is-error-node {
+  background: var(--err-bg);
+}
+
+.tree-row.is-warn-node {
+  background: var(--warn-bg);
+}
+
+.tree-row.is-error-node.is-selected,
+.tree-row.is-warn-node.is-selected {
+  box-shadow: inset 2px 0 0 var(--err);
+}
+
+.tree-row.is-warn-node.is-selected {
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+
+.tree-tag.diag-err {
+  background: var(--err);
+  color: var(--on-accent);
+  border-color: transparent;
+}
+
+.tree-tag.diag-warn {
+  background: var(--warn);
+  color: var(--on-accent);
+  border-color: transparent;
+}
+
+.tree-summary.is-err {
+  color: var(--err);
+}
+
+.tree-summary.is-warn {
+  color: var(--warn);
+}
+
+/* HexBitGrid 3-Zone Visuals (Decoded + Fault/Warning + Unconsumed) */
+.role-pill.is-static {
+  cursor: default;
+}
+
+.role-pill.role-diag-error {
+  color: var(--err);
+  background: var(--err-bg);
+}
+
+.role-pill.role-diag-error .role-pill-swatch {
+  background: var(--err);
+}
+
+.role-pill.role-diag-warn {
+  color: var(--warn);
+  background: var(--warn-bg);
+}
+
+.role-pill.role-diag-warn .role-pill-swatch {
+  background: var(--warn);
+}
+
+.role-pill.role-unconsumed {
+  color: var(--text-muted);
+  background: var(--bg-surface);
+}
+
+.role-pill.role-unconsumed .role-pill-swatch {
+  background: var(--border-strong);
+}
+
+.hex-cell.is-diag-error {
+  background: var(--err-bg);
+  color: var(--err);
+  font-weight: 700;
+  box-shadow: inset 0 -2px 0 var(--err);
+}
+
+.hex-cell.is-diag-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-weight: 700;
+  box-shadow: inset 0 -2px 0 var(--warn);
+}
+
+.hex-cell.is-unconsumed {
+  color: var(--text-muted);
+  background: transparent;
+  opacity: 0.56;
+}
+
+.bit-cell.is-diag-error {
+  background: var(--err-bg);
+  color: var(--err);
+  font-weight: 700;
+  box-shadow: inset 0 -2px 0 var(--err);
+}
+
+.bit-cell.is-diag-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-weight: 700;
+  box-shadow: inset 0 -2px 0 var(--warn);
+}
+
+.bit-cell.is-unconsumed {
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  opacity: 0.55;
+}
+
+.bit-cell.is-stop-boundary {
+  box-shadow: inset 2px 0 0 var(--err);
+}
+
+/* BitInspectorBar Diagnostic / Unconsumed Badges */
+.inspector-role-badge.role-diag-error {
+  background: var(--err-bg);
+  color: var(--err);
+  border-color: var(--err-border);
+}
+
+.inspector-role-badge.role-diag-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: var(--warn-border);
+}
+
+.inspector-role-badge.role-unconsumed {
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  border-color: var(--border);
+}
+
+.inspector-node-summary.is-err {
+  color: var(--err);
+}
+
+.inspector-node-summary.is-warn {
+  color: var(--warn);
+}
+
+/* PayloadPanel Diagnostics Tab, Cards, Bit Microscope & Call Stack */
+.tab-btn-diag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.diag-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.diag-tab-count.is-err {
+  background: var(--err);
+  color: var(--on-accent);
+}
+
+.diag-tab-count.is-warn {
+  background: var(--warn);
+  color: var(--on-accent);
+}
+
+.diag-panel-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--bg-panel);
+}
+
+.diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 110ms ease;
+}
+
+.diag-card.is-active.is-err {
+  border-color: var(--err-border);
+}
+
+.diag-card.is-active.is-warn {
+  border-color: var(--warn-border);
+}
+
+.diag-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.diag-sev-pill {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  letter-spacing: 0.02em;
+}
+
+.diag-sev-pill.is-err {
+  background: var(--err);
+  color: var(--on-accent);
+}
+
+.diag-sev-pill.is-warn {
+  background: var(--warn);
+  color: var(--on-accent);
+}
+
+.diag-clause-pill,
+.diag-bounds-pill {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  color: var(--text-secondary);
+}
+
+.diag-loc-btn {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: none;
+  background: var(--accent-bg);
+  color: var(--accent-strong);
+  cursor: pointer;
+}
+
+[data-theme="dark"] .diag-loc-btn {
+  color: var(--accent);
+}
+
+.diag-loc-btn:hover {
+  filter: brightness(0.95);
+}
+
+.diag-card-msg {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.4;
+}
+
+.diag-kv-grid {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  gap: 4px 8px;
+  padding: 7px 8px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.diag-kv-k {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.diag-kv-v {
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.diag-suggestion {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  padding: 6px 8px;
+  border-radius: 5px;
+  background: var(--bg-panel);
+}
+
+.diag-suggestion-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.diag-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.diag-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.diag-subblock-title {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+/* Bit Context Microscope */
+.diag-microscope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.diag-micro-byte {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 5px;
+  border-radius: 4px;
+  background: var(--bg-panel);
+}
+
+.diag-micro-byte-hdr {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.diag-micro-bits {
+  display: inline-flex;
+  gap: 1px;
+}
+
+.diag-micro-bit {
+  width: 14px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.diag-micro-bit:hover {
+  background: var(--accent-bg);
+  color: var(--text-primary);
+}
+
+.diag-micro-bit.is-err {
+  background: var(--err-bg);
+  color: var(--err);
+  font-weight: 700;
+}
+
+.diag-micro-bit.is-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-weight: 700;
+}
+
+.diag-micro-bit.is-exact {
+  outline: 1.5px solid var(--err);
+  outline-offset: -1px;
+}
+
+.diag-micro-bit.is-warn.is-exact {
+  outline-color: var(--warn);
+}
+
+/* Clickable ASN.1 Call Stack */
+.diag-callstack {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.diag-frame-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 4px 6px;
+  border: none;
+  border-radius: 4px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  text-align: left;
+  font-size: 11px;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.diag-frame-btn:hover {
+  background: var(--accent-bg);
+}
+
+.diag-frame-depth {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  width: 14px;
+  flex-shrink: 0;
+  text-align: right;
+}
+
+.diag-frame-field {
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diag-frame-type {
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diag-frame-kind {
+  font-size: 9.5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.diag-frame-constraint {
+  font-size: 9.5px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.diag-frame-bit {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+
 

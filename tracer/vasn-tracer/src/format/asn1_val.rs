@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use vasn_ir::{IocSetId, IrTables, MemberFlags, MemberId, NO_PAYLOAD, TypeId, TypeKind};
-use vasn_value::{NodeId, NodeView, ValueBuilder, ValueKind, ValueTree};
+use vasn_value::{DecodeErrorView, NodeId, NodeView, ValueBuilder, ValueKind, ValueTree};
 
 use crate::bits::{
     DecodedReal, ParsedInt, bigint_be_to_decimal, bits_to_bin_string, bytes_to_upper_hex,
@@ -32,12 +32,40 @@ fn push_indent(out: &mut String, depth: usize) {
     }
 }
 
+fn write_asn1_decode_error(err: DecodeErrorView<'_>, out: &mut String) {
+    if err.raw_bytes.is_empty() {
+        out.push_str(&format!(
+            "/* DECODE_ERROR #{} ({}b) */",
+            err.diag_index, err.bit_len
+        ));
+    } else {
+        const MAX_PREVIEW_BYTES: usize = 16;
+        let preview = if err.raw_bytes.len() > MAX_PREVIEW_BYTES {
+            format!(
+                "{}...",
+                bytes_to_upper_hex(&err.raw_bytes[..MAX_PREVIEW_BYTES])
+            )
+        } else {
+            bytes_to_upper_hex(err.raw_bytes)
+        };
+        out.push_str(&format!(
+            "/* DECODE_ERROR #{} ({}b, rawHex='{}'H) */",
+            err.diag_index, err.bit_len, preview
+        ));
+    }
+}
+
 fn write_asn1_node(
     tables: &IrTables<'_>,
     node: NodeView<'_>,
     depth: usize,
     out: &mut String,
 ) -> Result<(), TracerError> {
+    if let Some(err) = node.as_decode_error() {
+        write_asn1_decode_error(err, out);
+        return Ok(());
+    }
+
     let tid = resolve_alias(tables, node.type_id())?;
     let desc = tables
         .aper_type(tid)
@@ -141,11 +169,18 @@ fn write_asn1_node(
                 out.push_str("{\n");
                 let total_items = node.child_count() + usize::from(emit_unk);
                 for (i, child) in node.children().enumerate() {
+                    push_indent(out, depth + 1);
+                    if !child.member_id().is_valid() {
+                        if let Some(err) = child.as_decode_error() {
+                            write_asn1_decode_error(err, out);
+                            out.push('\n');
+                            continue;
+                        }
+                    }
                     let cname = meta
                         .and_then(|m| child.member_name(m))
                         .map(str::to_owned)
                         .unwrap_or_else(|| format!("field_{}", child.member_id().as_u32()));
-                    push_indent(out, depth + 1);
                     out.push_str(&cname);
                     out.push(' ');
                     write_asn1_node(tables, child, depth + 1, out)?;
@@ -253,6 +288,12 @@ fn write_asn1_node(
                 u.ext_index,
                 bytes_to_upper_hex(u.raw_bytes)
             ));
+        }
+        ValueKind::DecodeError { .. } => {
+            let err = node
+                .as_decode_error()
+                .ok_or_else(|| TracerError::format("ASN.1", "malformed DecodeError"))?;
+            write_asn1_decode_error(err, out);
         }
     }
     Ok(())

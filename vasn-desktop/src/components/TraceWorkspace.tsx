@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { VasnApiError } from "../api/transport";
 import type {
+  DecodeDiagnosticDto,
   DesktopTreeNode,
+  DiagnosticFrameDto,
   PayloadFormat,
   SpanRoleGroup,
   TraceResponse,
@@ -27,6 +29,7 @@ interface TraceWorkspaceProps {
   hexFileName?: string | null;
   saveNotice?: string | null;
   trace: TraceResponse | null;
+  tolerant: boolean;
   decoding: boolean;
   encoding: boolean;
   encodeError: VasnApiError | null;
@@ -39,6 +42,7 @@ interface TraceWorkspaceProps {
   copyPayloadSeq: number;
   resetLayoutSeq: number;
   onChangeHexInput: (hex: string) => void;
+  onSetTolerant: (tolerant: boolean) => void;
   onDecodeHex: (hex?: string) => Promise<void>;
   onOpenHexFile: () => void;
   onSaveHexFile: () => void;
@@ -63,6 +67,7 @@ export function TraceWorkspace({
   hexFileName,
   saveNotice,
   trace,
+  tolerant,
   decoding,
   encoding,
   encodeError,
@@ -75,6 +80,7 @@ export function TraceWorkspace({
   copyPayloadSeq,
   resetLayoutSeq,
   onChangeHexInput,
+  onSetTolerant,
   onDecodeHex,
   onOpenHexFile,
   onSaveHexFile,
@@ -85,6 +91,7 @@ export function TraceWorkspace({
 }: TraceWorkspaceProps) {
   const { t } = useI18n();
   const [hoverState, setHoverState] = useState<HoverState>(EMPTY_HOVER_STATE);
+  const [activeDiagIdx, setActiveDiagIdx] = useState<number>(0);
   const [scrollToBitRequest, setScrollToBitRequest] = useState<{
     bitOffset: number;
     seq: number;
@@ -97,8 +104,35 @@ export function TraceWorkspace({
 
   const bitIndex = useMemo(() => (trace ? buildBitIndex(trace) : null), [trace]);
 
+  // Auto-focus first diagnostic when a trace arrives with errors/warnings; otherwise reset selection
   useEffect(() => {
-    setHoverState(EMPTY_HOVER_STATE);
+    setActiveDiagIdx(0);
+    if (!trace || trace.diagnostics.length === 0) {
+      setHoverState(EMPTY_HOVER_STATE);
+      return;
+    }
+    const first = trace.diagnostics[0];
+    const clampedBit =
+      trace.totalBits > 0
+        ? Math.max(0, Math.min(first.bitOffset, trace.totalBits - 1))
+        : null;
+    setHoverState({
+      ...EMPTY_HOVER_STATE,
+      pinnedBit: clampedBit,
+      pinnedNodeId: first.nodeId ?? null,
+    });
+    if (clampedBit !== null) {
+      setScrollToBitRequest((prev) => ({
+        bitOffset: clampedBit,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    }
+    if (first.nodeId !== undefined && first.nodeId !== null) {
+      setRevealNodeRequest((prev) => ({
+        nodeId: first.nodeId!,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    }
   }, [trace]);
 
   useEffect(() => {
@@ -125,7 +159,12 @@ export function TraceWorkspace({
     if (activeBit !== null) {
       const info = bitIndex.bitSliceInfo(activeBit);
       const span = info.span;
-      const label = info.node ? info.node.fieldName : `Bit #${info.bitOffset}`;
+      const diag = bitIndex.diagnosticForBit(activeBit);
+      const label = diag
+        ? `${diag.severity.toUpperCase()} (${diag.x691Clause})`
+        : info.node
+          ? info.node.fieldName
+          : `Bit #${info.bitOffset}`;
       const rangeText = span
         ? `[${span.startBit}..${span.startBit + span.bitLen}) (${span.bitLen}b) · Byte ${info.byteIdx}:b${info.bitInByte}`
         : `Bit #${info.bitOffset} (Byte ${info.byteIdx}:b${info.bitInByte})`;
@@ -175,17 +214,24 @@ export function TraceWorkspace({
     );
   }, []);
 
-  const handleSelectNode = useCallback((node: DesktopTreeNode) => {
-    setHoverState((prev) => ({
-      ...prev,
-      pinnedNodeId: node.id,
-      pinnedBit: null,
-    }));
-    setScrollToBitRequest((prev) => ({
-      bitOffset: node.startBit,
-      seq: (prev?.seq ?? 0) + 1,
-    }));
-  }, []);
+  const handleSelectNode = useCallback(
+    (node: DesktopTreeNode) => {
+      if (node.isError && node.diagIndex !== undefined && node.diagIndex !== null && trace) {
+        const idx = trace.diagnostics.findIndex((d) => d.index === node.diagIndex);
+        if (idx >= 0) setActiveDiagIdx(idx);
+      }
+      setHoverState((prev) => ({
+        ...prev,
+        pinnedNodeId: node.id,
+        pinnedBit: null,
+      }));
+      setScrollToBitRequest((prev) => ({
+        bitOffset: node.startBit,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    [trace],
+  );
 
   const handleHoverBit = useCallback((bitOffset: number | null) => {
     setHoverState((prev) =>
@@ -203,15 +249,24 @@ export function TraceWorkspace({
 
   const handlePinBit = useCallback(
     (bitOffset: number) => {
+      const clampedBit =
+        bitIndex && bitIndex.totalBits > 0
+          ? Math.max(0, Math.min(bitOffset, bitIndex.totalBits - 1))
+          : bitOffset;
       const owningNodeId =
-        bitIndex && bitOffset >= 0 && bitOffset < bitIndex.totalBits
-          ? bitIndex.nodeOfBit[bitOffset]
+        bitIndex && clampedBit >= 0 && clampedBit < bitIndex.totalBits
+          ? bitIndex.nodeOfBit[clampedBit]
           : -1;
 
       setHoverState((prev) => ({
         ...prev,
-        pinnedBit: bitOffset,
+        pinnedBit: clampedBit,
         pinnedNodeId: owningNodeId >= 0 ? owningNodeId : null,
+      }));
+
+      setScrollToBitRequest((prev) => ({
+        bitOffset: clampedBit,
+        seq: (prev?.seq ?? 0) + 1,
       }));
 
       if (owningNodeId >= 0) {
@@ -222,6 +277,61 @@ export function TraceWorkspace({
       }
     },
     [bitIndex],
+  );
+
+  const handleFocusDiagnostic = useCallback(
+    (diag: DecodeDiagnosticDto, listIdx: number) => {
+      setActiveDiagIdx(listIdx);
+      const clampedBit =
+        trace && trace.totalBits > 0
+          ? Math.max(0, Math.min(diag.bitOffset, trace.totalBits - 1))
+          : null;
+      setHoverState((prev) => ({
+        ...prev,
+        pinnedBit: clampedBit,
+        pinnedNodeId: diag.nodeId ?? null,
+      }));
+      if (clampedBit !== null) {
+        setScrollToBitRequest((prev) => ({
+          bitOffset: clampedBit,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+      if (diag.nodeId !== undefined && diag.nodeId !== null) {
+        setRevealNodeRequest((prev) => ({
+          nodeId: diag.nodeId!,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      }
+    },
+    [trace],
+  );
+
+  const handleFocusCallFrame = useCallback(
+    (frame: DiagnosticFrameDto) => {
+      if (frame.nodeId !== undefined && frame.nodeId !== null) {
+        setHoverState((prev) => ({
+          ...prev,
+          pinnedNodeId: frame.nodeId!,
+          pinnedBit: null,
+        }));
+        setRevealNodeRequest((prev) => ({
+          nodeId: frame.nodeId!,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+      } else {
+        setHoverState((prev) => ({
+          ...prev,
+          pinnedBit: frame.startBit,
+          pinnedNodeId: null,
+        }));
+      }
+      setScrollToBitRequest((prev) => ({
+        bitOffset: frame.startBit,
+        seq: (prev?.seq ?? 0) + 1,
+      }));
+    },
+    [],
   );
 
   const handleSelectBreadcrumbNode = useCallback(
@@ -273,6 +383,17 @@ export function TraceWorkspace({
     onChangeHexInput(formatHexPairs(hexInput));
   };
 
+  const diagnostics = trace?.diagnostics ?? [];
+  const errCount = diagnostics.filter((d) => d.severity === "error").length;
+  const warnCount = diagnostics.filter((d) => d.severity === "warning").length;
+  const canRetryTolerant =
+    !tolerant && diagnostics.some((d) => d.toleratable);
+  const currentDiag = diagnostics[activeDiagIdx] ?? diagnostics[0] ?? null;
+  const consumedPct =
+    trace && trace.totalBits > 0
+      ? Math.round((trace.consumedBits / trace.totalBits) * 100)
+      : 0;
+
   const panes: SplitPaneItem[] = [
     {
       id: "protocol-tree",
@@ -317,9 +438,15 @@ export function TraceWorkspace({
       content: (
         <PayloadPanel
           trace={trace}
+          tolerant={tolerant}
+          activeDiagIdx={activeDiagIdx}
           encoding={encoding}
           encodeError={encodeError}
           copyPayloadSeq={copyPayloadSeq}
+          onSetTolerant={onSetTolerant}
+          onFocusDiagnostic={handleFocusDiagnostic}
+          onFocusCallFrame={handleFocusCallFrame}
+          onPinBit={handlePinBit}
           onReEncode={onReEncode}
           onDismissError={onDismissEncodeError}
         />
@@ -392,6 +519,112 @@ export function TraceWorkspace({
           {t("trace.formatHex")}
         </button>
       </div>
+
+      {/* Compact Flat Diagnostic Summary Strip (shown on partial/failed decode or tolerant warnings) */}
+      {trace && (diagnostics.length > 0 || trace.status !== "ok") && (
+        <div
+          className={`diag-summary-strip ${errCount > 0 || trace.status !== "ok" ? "is-err" : "is-warn"}`}
+          role="status"
+        >
+          <span
+            className={`diag-strip-status ${errCount > 0 || trace.status !== "ok" ? "is-err" : "is-warn"}`}
+          >
+            {trace.status === "failed"
+              ? t("diag.statusFailed")
+              : trace.status === "partial"
+                ? t("diag.statusPartial")
+                : t("diag.statusWarnings")}
+          </span>
+
+          <span className="diag-strip-counts mono">
+            {[
+              errCount > 0 ? t("diag.errorCount", { count: errCount }) : null,
+              warnCount > 0 ? t("diag.warnCount", { count: warnCount }) : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </span>
+
+          <span className="diag-strip-progress mono">
+            {t("diag.consumedProgress", {
+              consumed: trace.consumedBits,
+              total: trace.totalBits,
+              pct: consumedPct,
+            })}
+          </span>
+
+          {currentDiag && (
+            <span
+              className="diag-strip-headline"
+              title={`${currentDiag.x691Clause} · ${currentDiag.message}`}
+            >
+              <span className="mono diag-strip-clause">
+                {currentDiag.x691Clause}
+              </span>
+              <span>
+                Bit #{currentDiag.bitOffset} · {currentDiag.message}
+              </span>
+            </span>
+          )}
+
+          <div className="diag-strip-actions">
+            {diagnostics.length > 1 && (
+              <div className="diag-stepper">
+                <button
+                  type="button"
+                  className="ui-btn xs icon-compact"
+                  onClick={() => {
+                    const nextIdx =
+                      (activeDiagIdx - 1 + diagnostics.length) %
+                      diagnostics.length;
+                    handleFocusDiagnostic(diagnostics[nextIdx], nextIdx);
+                  }}
+                  title={t("diag.prevDiag")}
+                  aria-label={t("diag.prevDiag")}
+                >
+                  ↑
+                </button>
+                <span className="mono diag-stepper-pos">
+                  {activeDiagIdx + 1}/{diagnostics.length}
+                </span>
+                <button
+                  type="button"
+                  className="ui-btn xs icon-compact"
+                  onClick={() => {
+                    const nextIdx = (activeDiagIdx + 1) % diagnostics.length;
+                    handleFocusDiagnostic(diagnostics[nextIdx], nextIdx);
+                  }}
+                  title={t("diag.nextDiag")}
+                  aria-label={t("diag.nextDiag")}
+                >
+                  ↓
+                </button>
+              </div>
+            )}
+
+            {currentDiag && (
+              <button
+                type="button"
+                className="ui-btn xs"
+                onClick={() => handleFocusDiagnostic(currentDiag, activeDiagIdx)}
+              >
+                {t("diag.jumpToFault")}
+              </button>
+            )}
+
+            {canRetryTolerant && (
+              <button
+                type="button"
+                className="ui-btn xs diag-retry-btn"
+                onClick={() => onSetTolerant(true)}
+                title={t("diag.modeTolerantTooltip")}
+              >
+                {t("diag.retryTolerant")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Synchronized Resizable 3-Pane Split Layout */}
       <SplitPane

@@ -55,6 +55,17 @@ pub struct UnknownExtView<'a> {
     pub bit_len: u32,
 }
 
+/// Diagnostic error placeholder payload returned by [`NodeView::as_decode_error`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DecodeErrorView<'a> {
+    /// 0-based index into the associated diagnostic report's `diagnostics` list.
+    pub diag_index: u32,
+    /// Optional raw octets covering the damaged/skipped region.
+    pub raw_bytes: &'a [u8],
+    /// Exact bit length associated with this diagnostic placeholder.
+    pub bit_len: u32,
+}
+
 /// Ergonomic read-only handle pairing a [`ValueNode`] with its owning [`ValueTree`].
 #[derive(Copy, Clone)]
 pub struct NodeView<'a> {
@@ -277,6 +288,23 @@ impl<'a> NodeView<'a> {
                 bit_len,
             } => Some(UnknownExtView {
                 ext_index,
+                raw_bytes: self.tree.byte_slice(raw_bytes),
+                bit_len,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Returns a [`DecodeErrorView`] if this node is [`ValueKind::DecodeError`].
+    #[inline]
+    pub fn as_decode_error(&self) -> Option<DecodeErrorView<'a>> {
+        match self.node.kind {
+            ValueKind::DecodeError {
+                diag_index,
+                raw_bytes,
+                bit_len,
+            } => Some(DecodeErrorView {
+                diag_index,
                 raw_bytes: self.tree.byte_slice(raw_bytes),
                 bit_len,
             }),

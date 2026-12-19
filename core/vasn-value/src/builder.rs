@@ -446,6 +446,39 @@ impl ValueBuilder {
         )
     }
 
+    /// Pushes a [`ValueKind::DecodeError`] diagnostic placeholder node.
+    pub fn push_decode_error(
+        &mut self,
+        type_id: TypeId,
+        member_id: MemberId,
+        diag_index: u32,
+        raw_bytes: &[u8],
+        bit_len: u32,
+    ) -> NodeId {
+        let range = self.alloc_bytes(raw_bytes);
+        self.alloc_node(
+            type_id,
+            member_id,
+            ValueKind::DecodeError {
+                diag_index,
+                raw_bytes: range,
+                bit_len,
+            },
+        )
+    }
+
+    /// Sets a node's anchor bit offset when its `total_span` is still empty.
+    #[inline]
+    pub fn set_node_anchor(&mut self, node_id: NodeId, start_bit: u32) {
+        if node_id.is_valid() {
+            if let Some(node) = self.nodes.get_mut(node_id.index()) {
+                if node.total_span == BitSpan::EMPTY {
+                    node.total_span = BitSpan::new(start_bit, 0);
+                }
+            }
+        }
+    }
+
     /// Records an atomic bit span owned by `node_id` with `flags = 0`.
     ///
     /// If `bit_len == 0` (for example, a zero-bit `NULL` or already-aligned padding check), no
@@ -506,5 +539,47 @@ impl ValueBuilder {
         tree.validate_spans()?;
         tree.finalize_spans_and_totals();
         Ok(tree)
+    }
+
+    /// Finalizes a diagnostic/partial [`ValueTree`] without failing on incomplete coverage or
+    /// minor unwind edge cases. Sanitizes spans to keep strict monotonicity and non-overlap.
+    pub fn build_partial(mut self, root: Option<NodeId>, total_bits: u32) -> ValueTree {
+        let node_count = self.nodes.len();
+        self.spans.retain(|s| {
+            s.bit_len > 0
+                && s.node_id.is_valid()
+                && s.node_id.index() < node_count
+                && s.start_bit
+                    .checked_add(s.bit_len)
+                    .is_some_and(|end| end <= total_bits)
+        });
+        self.spans
+            .sort_by_key(|s| (s.start_bit, core::cmp::Reverse(s.bit_len)));
+        let mut clean_spans = Vec::with_capacity(self.spans.len());
+        let mut cursor = 0u32;
+        for mut entry in self.spans {
+            if entry.start_bit < cursor {
+                let end = entry.start_bit.saturating_add(entry.bit_len);
+                if end <= cursor {
+                    continue;
+                }
+                entry.bit_len = end - cursor;
+                entry.start_bit = cursor;
+            }
+            cursor = entry.start_bit.saturating_add(entry.bit_len);
+            clean_spans.push(entry);
+        }
+
+        let valid_root = root.filter(|r| r.is_valid() && r.index() < node_count);
+        let mut tree = ValueTree::from_parts(
+            valid_root,
+            total_bits,
+            self.nodes,
+            clean_spans,
+            self.bytes,
+            self.children,
+        );
+        tree.finalize_spans_and_totals();
+        tree
     }
 }

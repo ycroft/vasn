@@ -23,8 +23,8 @@ pub use builder::ValueBuilder;
 pub use span::{BitSpan, BitSpanEntry, NodeId, SpanError, SpanRole};
 pub use tree::{BitHit, ByteRange, ChildRange, SpanRange, ValueKind, ValueNode, ValueTree};
 pub use view::{
-    AncestorsIter, ChoiceView, ChildrenIter, EnumValue, NodeView, OpenTypeView, OwnSpansIter,
-    UnknownExtView,
+    AncestorsIter, ChoiceView, ChildrenIter, DecodeErrorView, EnumValue, NodeView, OpenTypeView,
+    OwnSpansIter, UnknownExtView,
 };
 
 #[cfg(test)]

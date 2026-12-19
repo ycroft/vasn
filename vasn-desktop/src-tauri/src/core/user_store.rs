@@ -817,7 +817,7 @@ fn parse_hex_text(path: &Path, filename: String, text: &str) -> ApiResult<ReadHe
             format!("no hexadecimal bytes found in `{filename}`"),
         ));
     }
-    if digits.len() % 2 != 0 {
+    if !digits.len().is_multiple_of(2) {
         return Err(ApiError::new(
             "INVALID_HEX",
             format!(
@@ -829,7 +829,7 @@ fn parse_hex_text(path: &Path, filename: String, text: &str) -> ApiResult<ReadHe
 
     let byte_len = digits.len() / 2;
     let mut spaced = String::with_capacity(digits.len() + byte_len);
-    for (i, chunk) in digits.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in digits.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         if i > 0 {
             spaced.push(' ');
         }
@@ -968,7 +968,7 @@ pub fn save_hex_file(req: SaveHexFileRequest) -> ApiResult<SaveHexFileResponse> 
             "cannot save empty hexadecimal stream",
         ));
     }
-    if digits.len() % 2 != 0 {
+    if !digits.len().is_multiple_of(2) {
         return Err(ApiError::new(
             "INVALID_HEX",
             format!("odd number of hexadecimal digits ({})", digits.len()),
@@ -996,7 +996,9 @@ pub fn save_hex_file(req: SaveHexFileRequest) -> ApiResult<SaveHexFileResponse> 
 
     let pairs: Vec<String> = digits
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| format!("{}{}", c[0] as char, c[1] as char))
         .collect();
     for line_chunk in pairs.chunks(16) {

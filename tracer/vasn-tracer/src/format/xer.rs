@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use vasn_ir::{IocSetId, IrTables, MemberFlags, MemberId, NO_PAYLOAD, TypeId, TypeKind};
-use vasn_value::{NodeId, NodeView, ValueBuilder, ValueKind, ValueTree};
+use vasn_value::{DecodeErrorView, NodeId, NodeView, ValueBuilder, ValueKind, ValueTree};
 
 use crate::bits::{
     DecodedReal, ParsedInt, bigint_be_to_decimal, bits_to_bin_string, bytes_to_upper_hex,
@@ -68,6 +68,34 @@ fn escape_xml_text(s: &str, out: &mut String) {
     }
 }
 
+fn write_xer_decode_error_tag(err: DecodeErrorView<'_>, out: &mut String) {
+    if err.raw_bytes.is_empty() {
+        out.push_str(&format!(
+            "<DECODE-ERROR diagIndex=\"{}\" bitLen=\"{}\"/>",
+            err.diag_index, err.bit_len
+        ));
+    } else {
+        out.push_str(&format!(
+            "<DECODE-ERROR diagIndex=\"{}\" bitLen=\"{}\" rawHex=\"{}\"/>",
+            err.diag_index,
+            err.bit_len,
+            bytes_to_upper_hex(err.raw_bytes)
+        ));
+    }
+}
+
+fn write_xer_decode_error(
+    err: DecodeErrorView<'_>,
+    tag: &str,
+    depth: usize,
+    out: &mut String,
+) {
+    push_indent(out, depth);
+    out.push_str(&format!("<{tag}>"));
+    write_xer_decode_error_tag(err, out);
+    out.push_str(&format!("</{tag}>\n"));
+}
+
 fn write_xer_element(
     tables: &IrTables<'_>,
     node: NodeView<'_>,
@@ -75,6 +103,11 @@ fn write_xer_element(
     depth: usize,
     out: &mut String,
 ) -> Result<(), TracerError> {
+    if let Some(err) = node.as_decode_error() {
+        write_xer_decode_error(err, tag, depth, out);
+        return Ok(());
+    }
+
     let tid = resolve_alias(tables, node.type_id())?;
     let desc = tables
         .aper_type(tid)
@@ -212,6 +245,14 @@ fn write_xer_element(
                 push_indent(out, depth);
                 out.push_str(&format!("<{tag}>\n"));
                 for child in node.children() {
+                    if !child.member_id().is_valid() {
+                        if let Some(err) = child.as_decode_error() {
+                            push_indent(out, depth + 1);
+                            write_xer_decode_error_tag(err, out);
+                            out.push('\n');
+                            continue;
+                        }
+                    }
                     let cname = meta
                         .and_then(|m| child.member_name(m))
                         .map(str::to_owned)
@@ -340,6 +381,12 @@ fn write_xer_element(
                 u.ext_index,
                 bytes_to_upper_hex(u.raw_bytes)
             ));
+        }
+        ValueKind::DecodeError { .. } => {
+            let err = node
+                .as_decode_error()
+                .ok_or_else(|| TracerError::format("XER", "malformed DecodeError"))?;
+            write_xer_decode_error(err, tag, depth, out);
         }
     }
     Ok(())

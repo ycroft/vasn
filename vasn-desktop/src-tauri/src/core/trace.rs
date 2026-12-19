@@ -3,7 +3,8 @@
 
 use vasn_ir::{DebugMeta, IrTables, MemberFlags, TypeId, TypeKind};
 use vasn_tracer::{
-    EncodingRule, OutputFormat, TracerError, TracerSession, bytes_to_upper_hex, parse_hex_string,
+    DecodeDiagnostic, DecodeMode, DecodeOptions, DecodeStatus, DiagnosticSeverity, EncodingRule,
+    OutputFormat, TracerError, TracerSession, bytes_to_upper_hex, parse_hex_string,
 };
 use vasn_value::{NodeId, SpanRole, ValueKind, ValueTree};
 
@@ -19,6 +20,10 @@ const MAX_PDU_BYTES: usize = 256 * 1024;
 const MAX_HEX_TEXT_LEN: usize = 1024 * 1024;
 
 /// Decodes a hexadecimal APER/UPER PDU into a full bit-level [`TraceResponse`].
+///
+/// ASN.1 / X.691 bitstream errors return `Ok(TraceResponse)` with `status: Partial | Failed`,
+/// any recovered partial tree / bit spans, and full structured `diagnostics` so the Studio UI
+/// can highlight the exact fault site alongside decoded prefix and unconsumed trailing bytes.
 pub fn decode_pdu(state: &AppState, req: DecodePduRequest) -> ApiResult<TraceResponse> {
     if req.hex.len() > MAX_HEX_TEXT_LEN {
         return Err(ApiError::new(
@@ -49,10 +54,14 @@ pub fn decode_pdu(state: &AppState, req: DecodePduRequest) -> ApiResult<TraceRes
         .session
         .require_type(&req.root_type)
         .map_err(map_tracer_err)?;
-    let tree = ws
+    let mode = if req.tolerant {
+        DecodeMode::Tolerant
+    } else {
+        DecodeMode::Strict
+    };
+    let report = ws
         .session
-        .decode(rule, root_tid, &bytes)
-        .map_err(map_tracer_err)?;
+        .decode_diagnostic(rule, root_tid, &bytes, DecodeOptions { mode });
 
     build_trace_response(
         &ws.id,
@@ -60,7 +69,12 @@ pub fn decode_pdu(state: &AppState, req: DecodePduRequest) -> ApiResult<TraceRes
         &req.root_type,
         &ws.session,
         &bytes,
-        &tree,
+        report.tree.as_ref(),
+        report.status,
+        report.mode,
+        report.consumed_bits,
+        report.total_bits,
+        report.diagnostics,
         Vec::new(),
     )
 }
@@ -108,13 +122,19 @@ pub fn encode_and_trace(state: &AppState, req: EncodeAndTraceRequest) -> ApiResu
         _ => Vec::new(),
     };
 
+    let total_bits = traced_tree.total_bits();
     build_trace_response(
         &ws.id,
         req.rule,
         &req.root_type,
         &ws.session,
         &encoded_bytes,
-        &traced_tree,
+        Some(&traced_tree),
+        DecodeStatus::Ok,
+        DecodeMode::Strict,
+        total_bits,
+        total_bits,
+        Vec::new(),
         diff_byte_indices,
     )
 }
@@ -129,18 +149,50 @@ fn compute_diff_byte_indices(prev: &[u8], next: &[u8]) -> Vec<usize> {
     diff
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_trace_response(
     workspace_id: &str,
     rule_dto: EncodingRuleDto,
     root_type: &str,
     session: &TracerSession,
     bytes: &[u8],
-    tree: &ValueTree,
+    tree_opt: Option<&ValueTree>,
+    status: DecodeStatus,
+    mode: DecodeMode,
+    consumed_bits: u32,
+    total_bits: u32,
+    diagnostics: Vec<DecodeDiagnostic>,
     diff_byte_indices: Vec<usize>,
 ) -> ApiResult<TraceResponse> {
     let tables = session.tables();
     let meta = session.debug_meta().unwrap_or_else(DebugMeta::empty);
     let rule: EncodingRule = rule_dto.into();
+
+    let Some(tree) = tree_opt else {
+        return Ok(TraceResponse {
+            workspace_id: workspace_id.to_owned(),
+            rule: rule_dto,
+            root_type: root_type.to_owned(),
+            status,
+            mode,
+            hex: bytes_to_upper_hex(bytes),
+            bytes: bytes.to_vec(),
+            consumed_bits,
+            total_bits,
+            has_complete_coverage: false,
+            root_node_id: 0,
+            nodes: Vec::new(),
+            spans: Vec::new(),
+            formats: TraceFormatsDto {
+                json: String::new(),
+                json_spans: String::new(),
+                xml: String::new(),
+                asn1: String::new(),
+            },
+            diff_byte_indices,
+            diagnostics,
+        });
+    };
 
     let node_count = tree.node_count();
     let mut own_spans_by_node: Vec<Vec<usize>> = vec![Vec::new(); node_count];
@@ -172,8 +224,26 @@ fn build_trace_response(
             .unwrap_or("<anonymous>")
             .to_owned();
         let field_name = resolve_field_name(tree, raw_node.id, &meta, &type_name);
-        let kind = value_kind_label(&raw_node.kind).to_owned();
-        let summary = format_node_summary(tree, &tables, &meta, raw_node.id);
+        let (is_error, diag_index) = match raw_node.kind {
+            ValueKind::DecodeError { diag_index, .. } => (true, Some(diag_index)),
+            _ => (false, None),
+        };
+        let kind = match raw_node.kind {
+            ValueKind::DecodeError { diag_index, .. } => {
+                match diagnostics.get(diag_index as usize).map(|d| d.severity) {
+                    Some(DiagnosticSeverity::Warning) => "WARNING".to_owned(),
+                    _ => "ERROR".to_owned(),
+                }
+            }
+            _ => value_kind_label(&raw_node.kind).to_owned(),
+        };
+        let summary = match raw_node.kind {
+            ValueKind::DecodeError { diag_index, .. } => diagnostics
+                .get(diag_index as usize)
+                .map(|d| d.message.clone())
+                .unwrap_or_else(|| format!("decode error #{diag_index}")),
+            _ => format_node_summary(tree, &tables, &meta, raw_node.id),
+        };
         let children = collect_child_ids(tree, &raw_node.kind);
 
         let member_flags = if raw_node.member_id.is_valid() {
@@ -214,6 +284,8 @@ fn build_trace_response(
             own_span_indices: std::mem::take(&mut own_spans_by_node[idx]),
             is_extension,
             is_open_type,
+            is_error,
+            diag_index,
         });
     }
 
@@ -242,16 +314,16 @@ fn build_trace_response(
 
     let json = session
         .format_tree(OutputFormat::Json, tree, Some(rule), Some(bytes))
-        .map_err(map_tracer_err)?;
+        .unwrap_or_default();
     let json_spans = session
         .format_tree(OutputFormat::JsonSpans, tree, Some(rule), Some(bytes))
-        .map_err(map_tracer_err)?;
+        .unwrap_or_default();
     let xml = session
         .format_tree(OutputFormat::Xml, tree, Some(rule), Some(bytes))
-        .map_err(map_tracer_err)?;
+        .unwrap_or_default();
     let asn1 = session
         .format_tree(OutputFormat::Asn1, tree, Some(rule), Some(bytes))
-        .map_err(map_tracer_err)?;
+        .unwrap_or_default();
 
     let root_node_id = tree.root_id().map(NodeId::as_u32).unwrap_or(0);
 
@@ -259,8 +331,11 @@ fn build_trace_response(
         workspace_id: workspace_id.to_owned(),
         rule: rule_dto,
         root_type: root_type.to_owned(),
+        status,
+        mode,
         hex: bytes_to_upper_hex(bytes),
         bytes: bytes.to_vec(),
+        consumed_bits,
         total_bits: tree.total_bits(),
         has_complete_coverage: tree.has_complete_coverage(),
         root_node_id,
@@ -273,6 +348,7 @@ fn build_trace_response(
             asn1,
         },
         diff_byte_indices,
+        diagnostics,
     })
 }
 
@@ -299,6 +375,9 @@ fn resolve_field_name(
         && let Some(pos) = tree.child_ids(range).iter().position(|&id| id == node_id)
     {
         return format!("[{pos}]");
+    }
+    if matches!(node.kind, ValueKind::DecodeError { .. }) && type_name == "<anonymous>" {
+        return "$decodeError".to_owned();
     }
     type_name.to_owned()
 }
@@ -355,6 +434,7 @@ fn value_kind_label(kind: &ValueKind) -> &'static str {
         ValueKind::Choice { .. } => "CHOICE",
         ValueKind::OpenType { .. } => "OPEN TYPE",
         ValueKind::UnknownExtension { .. } => "UNKNOWN EXT",
+        ValueKind::DecodeError { .. } => "ERROR",
     }
 }
 
@@ -508,6 +588,11 @@ fn format_node_summary(
             "ext[{ext_index}] {} ({bit_len}b)",
             preview_hex(tree.byte_slice(raw_bytes), 12)
         ),
+        ValueKind::DecodeError {
+            diag_index,
+            bit_len,
+            ..
+        } => format!("decode diagnostic #{diag_index} ({bit_len}b)"),
     }
 }
 

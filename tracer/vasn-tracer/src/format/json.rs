@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde_json::{Map, Number, Value as JsonValue};
 use vasn_ir::{IocSetId, IrTables, MemberFlags, MemberId, NO_PAYLOAD, TypeId, TypeKind};
-use vasn_value::{NodeId, NodeView, ValueBuilder, ValueKind, ValueTree};
+use vasn_value::{DecodeErrorView, NodeId, NodeView, ValueBuilder, ValueKind, ValueTree};
 
 use crate::bits::{
     DecodedReal, ParsedInt, bigint_be_to_decimal, bits_to_bin_string, bytes_to_upper_hex,
@@ -16,6 +16,7 @@ use crate::common::{
     KeyFrame, collect_ext_slots, compute_node_path, find_enum_by_name, lookup_enum_by_wire,
     lookup_open_type_target, resolve_alias, type_name_or_id,
 };
+use crate::diagnostic::{DecodeDiagnostic, DecodeMode, DecodeReport, DecodeStatus};
 use crate::error::TracerError;
 use crate::session::EncodingRule;
 
@@ -59,6 +60,17 @@ struct SpanRecord {
     bits: Option<String>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticJsonEnvelope<'a> {
+    status: DecodeStatus,
+    mode: DecodeMode,
+    consumed_bits: u32,
+    total_bits: u32,
+    diagnostics: &'a [DecodeDiagnostic],
+    payload: Option<JsonValue>,
+}
+
 /// Serializes a [`ValueTree`] into pretty-printed `VASN-JSON v1` (optionally with bit spans).
 pub fn to_vasn_json(
     tables: &IrTables<'_>,
@@ -83,48 +95,113 @@ pub fn to_vasn_json_detailed(
     let val_json = node_to_json(tables, root)?;
 
     if with_spans {
-        let meta = tables.debug.as_ref();
-        let mut path_cache: HashMap<NodeId, String> = HashMap::new();
-        let mut spans = Vec::with_capacity(tree.spans().len());
-        for entry in tree.spans() {
-            let path = path_cache
-                .entry(entry.node_id)
-                .or_insert_with(|| compute_node_path(tree, entry.node_id, meta))
-                .clone();
-            let type_name = tree
-                .node(entry.node_id)
-                .map(|n| type_name_or_id(meta, n.type_id()))
-                .unwrap_or_else(|| "Unknown".to_owned());
-
-            spans.push(SpanRecord {
-                path,
-                type_name,
-                node_id: entry.node_id.as_u32(),
-                role: entry.role.as_str(),
-                kind: entry.role.vasn_json_kind(),
-                start_bit: entry.start_bit,
-                bit_len: entry.bit_len,
-                bits: raw_pdu
-                    .map(|raw| extract_pdu_bits_string(raw, entry.start_bit, entry.bit_len)),
-            });
-        }
-        let envelope = SpanEnvelope {
-            schema: "vasn-json/v1+spans",
-            encoding: rule.map(EncodingRule::as_str),
-            root_type: type_name_or_id(meta, root.type_id()),
-            total_bits: tree.total_bits(),
-            total_bytes: tree.total_bytes(),
-            raw_hex: raw_pdu.map(bytes_to_upper_hex),
-            value: val_json,
-            spans,
-        };
+        let envelope = build_span_envelope(tables, tree, root, val_json, rule, raw_pdu);
         Ok(serde_json::to_string_pretty(&envelope)?)
     } else {
         Ok(serde_json::to_string_pretty(&val_json)?)
     }
 }
 
+/// Serializes a [`DecodeReport`] into a structured JSON diagnostic envelope containing
+/// `status`, `mode`, `consumedBits`, `totalBits`, `diagnostics`, and optional formatted `payload`.
+pub fn diagnostic_report_to_json(
+    tables: &IrTables<'_>,
+    report: &DecodeReport,
+    with_spans: bool,
+    rule: Option<EncodingRule>,
+    raw_pdu: Option<&[u8]>,
+) -> Result<String, TracerError> {
+    let payload = report.tree.as_ref().and_then(|tree| {
+        let root = tree.root()?;
+        let val_json = node_to_json(tables, root).ok()?;
+        if with_spans {
+            let envelope = build_span_envelope(tables, tree, root, val_json, rule, raw_pdu);
+            serde_json::to_value(&envelope).ok()
+        } else {
+            Some(val_json)
+        }
+    });
+    let envelope = DiagnosticJsonEnvelope {
+        status: report.status,
+        mode: report.mode,
+        consumed_bits: report.consumed_bits,
+        total_bits: report.total_bits,
+        diagnostics: &report.diagnostics,
+        payload,
+    };
+    Ok(serde_json::to_string_pretty(&envelope)?)
+}
+
+fn build_span_envelope(
+    tables: &IrTables<'_>,
+    tree: &ValueTree,
+    root: NodeView<'_>,
+    val_json: JsonValue,
+    rule: Option<EncodingRule>,
+    raw_pdu: Option<&[u8]>,
+) -> SpanEnvelope {
+    let meta = tables.debug.as_ref();
+    let mut path_cache: HashMap<NodeId, String> = HashMap::new();
+    let mut spans = Vec::with_capacity(tree.spans().len());
+    for entry in tree.spans() {
+        let path = path_cache
+            .entry(entry.node_id)
+            .or_insert_with(|| compute_node_path(tree, entry.node_id, meta))
+            .clone();
+        let type_name = tree
+            .node(entry.node_id)
+            .map(|n| type_name_or_id(meta, n.type_id()))
+            .unwrap_or_else(|| "Unknown".to_owned());
+
+        spans.push(SpanRecord {
+            path,
+            type_name,
+            node_id: entry.node_id.as_u32(),
+            role: entry.role.as_str(),
+            kind: entry.role.vasn_json_kind(),
+            start_bit: entry.start_bit,
+            bit_len: entry.bit_len,
+            bits: raw_pdu.map(|raw| extract_pdu_bits_string(raw, entry.start_bit, entry.bit_len)),
+        });
+    }
+    SpanEnvelope {
+        schema: "vasn-json/v1+spans",
+        encoding: rule.map(EncodingRule::as_str),
+        root_type: type_name_or_id(meta, root.type_id()),
+        total_bits: tree.total_bits(),
+        total_bytes: tree.total_bytes(),
+        raw_hex: raw_pdu.map(bytes_to_upper_hex),
+        value: val_json,
+        spans,
+    }
+}
+
+fn decode_error_to_json(err: DecodeErrorView<'_>) -> JsonValue {
+    let mut inner = Map::new();
+    inner.insert(
+        "diagIndex".to_owned(),
+        JsonValue::Number(Number::from(err.diag_index)),
+    );
+    inner.insert(
+        "bitLen".to_owned(),
+        JsonValue::Number(Number::from(err.bit_len)),
+    );
+    if !err.raw_bytes.is_empty() {
+        inner.insert(
+            "rawHex".to_owned(),
+            JsonValue::String(bytes_to_upper_hex(err.raw_bytes)),
+        );
+    }
+    let mut outer = Map::new();
+    outer.insert("$decodeError".to_owned(), JsonValue::Object(inner));
+    JsonValue::Object(outer)
+}
+
 fn node_to_json(tables: &IrTables<'_>, node: NodeView<'_>) -> Result<JsonValue, TracerError> {
+    if let Some(err) = node.as_decode_error() {
+        return Ok(decode_error_to_json(err));
+    }
+
     let tid = resolve_alias(tables, node.type_id())?;
     let desc = tables
         .aper_type(tid)
@@ -207,6 +284,14 @@ fn node_to_json(tables: &IrTables<'_>, node: NodeView<'_>) -> Result<JsonValue, 
             let meta = tables.debug.as_ref();
             let mut obj = Map::new();
             for child in node.children() {
+                if !child.member_id().is_valid()
+                    && let Some(err) = child.as_decode_error()
+                    && let JsonValue::Object(mut err_obj) = decode_error_to_json(err)
+                    && let Some(inner) = err_obj.remove("$decodeError")
+                {
+                    obj.insert("$decodeError".to_owned(), inner);
+                    continue;
+                }
                 let key = meta
                     .and_then(|m| child.member_name(m))
                     .map(str::to_owned)
@@ -306,6 +391,12 @@ fn node_to_json(tables: &IrTables<'_>, node: NodeView<'_>) -> Result<JsonValue, 
                 JsonValue::String(bytes_to_upper_hex(u.raw_bytes)),
             );
             Ok(JsonValue::Object(obj))
+        }
+        ValueKind::DecodeError { .. } => {
+            let err = node
+                .as_decode_error()
+                .ok_or_else(|| TracerError::format("VASN-JSON", "malformed DecodeError"))?;
+            Ok(decode_error_to_json(err))
         }
     }
 }

@@ -2,6 +2,7 @@
 
 use vasn_value::{BitSpanEntry, NodeId, SpanRole, ValueBuilder};
 
+use crate::diagnostic::{DecodeContext, DecodeErrorKind, DiagnosticSeverity};
 use crate::error::TracerError;
 
 /// Ordered tape of atomic bit spans recorded during tracing decode, supporting deferred
@@ -466,6 +467,298 @@ impl<'a> TracingBitReader<'a> {
                 ),
             ))
         }
+    }
+
+    /// Returns the underlying raw byte buffer backing this bit reader.
+    #[inline]
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Diagnostic-aware APER octet alignment (`X.691 §11.1.4`).
+    ///
+    /// Checks that skipped alignment padding bits are all zero:
+    /// - In [`crate::DecodeMode::Strict`]: non-zero alignment padding records a structured `Error`.
+    /// - In [`crate::DecodeMode::Tolerant`]: non-zero alignment padding records a `Warning` and continues.
+    pub(crate) fn align_to_byte_diag(
+        &mut self,
+        tape: &mut SpanTape,
+        node: NodeId,
+        ctx: &mut DecodeContext<'_>,
+    ) -> Result<u32, TracerError> {
+        let rem = self.consumed_bits() % 8;
+        if rem == 0 {
+            return Ok(0);
+        }
+        let pad = 8 - rem;
+        let start = self.pos;
+        ctx.active_role = SpanRole::AlignmentPadding;
+        let pad_bits = self.read_bits_u64_raw(pad)?;
+        self.record(tape, node, start, pad, SpanRole::AlignmentPadding);
+        ctx.update_consumed(self.pos);
+        if pad_bits != 0 {
+            let bin = format!("{pad_bits:0width$b}", width = pad as usize);
+            let msg = format!(
+                "non-zero APER alignment padding: {pad} pad bit(s) = 0b{bin} (expected all zeros)"
+            );
+            let severity = if ctx.is_tolerant() {
+                DiagnosticSeverity::Warning
+            } else {
+                DiagnosticSeverity::Error
+            };
+            let idx = ctx.push_diagnostic(
+                severity,
+                DecodeErrorKind::NonZeroPadding {
+                    padding_bits: pad,
+                    raw_value: pad_bits,
+                    is_alignment: true,
+                },
+                start,
+                pad,
+                SpanRole::AlignmentPadding,
+                "X.691 §11.1.4",
+                msg.clone(),
+                format!("{pad} zero pad bit(s) (0b{})", "0".repeat(pad as usize)),
+                format!("0b{bin} (0x{pad_bits:X})"),
+                Some(
+                    "Peer encoder did not zero-fill APER alignment padding bits. Enable Tolerant mode to downgrade non-zero padding to a warning and continue decoding.".to_owned(),
+                ),
+                Some(node),
+                true,
+            );
+            if !ctx.is_tolerant() {
+                ctx.active_unwind_diag = Some(idx);
+                return Err(TracerError::decode(start, msg));
+            }
+        }
+        Ok(pad)
+    }
+
+    /// Diagnostic-aware outermost PDU / OpenType trailing padding & trailing-bytes check.
+    ///
+    /// - Non-zero trailing pad bits (`X.691 §11.1.3.1`): `Error` in Strict mode, `Warning` in Tolerant mode.
+    /// - Extra trailing bytes beyond the octet boundary: `Error` in Strict mode, `Warning` in Tolerant mode
+    ///   (preserving the complete decoded PDU tree in both cases!).
+    pub(crate) fn consume_outermost_padding_diag(
+        &mut self,
+        tape: &mut SpanTape,
+        owner_node: NodeId,
+        bit_string_uper: bool,
+        ctx: &mut DecodeContext<'_>,
+    ) -> Result<(), TracerError> {
+        let consumed = self.consumed_bits();
+        let rem = self.remaining_bits();
+        ctx.active_role = SpanRole::TrailingPduPadding;
+
+        if bit_string_uper {
+            if consumed == 0 {
+                if rem == 1 {
+                    let start = self.pos;
+                    let b = u64::from(self.read_bit_raw()?);
+                    self.record(tape, owner_node, start, 1, SpanRole::TrailingPduPadding);
+                    ctx.update_consumed(self.pos);
+                    if b != 0 {
+                        let msg = "non-zero UPER empty BIT STRING (CONTAINING) pad bit (expected 0b0, got 0b1)".to_owned();
+                        let sev = if ctx.is_tolerant() {
+                            DiagnosticSeverity::Warning
+                        } else {
+                            DiagnosticSeverity::Error
+                        };
+                        let idx = ctx.push_diagnostic(
+                            sev,
+                            DecodeErrorKind::NonZeroPadding {
+                                padding_bits: 1,
+                                raw_value: b,
+                                is_alignment: false,
+                            },
+                            start,
+                            1,
+                            SpanRole::TrailingPduPadding,
+                            "X.691 §11.1.3.2",
+                            msg.clone(),
+                            "1 zero pad bit (0b0)".to_owned(),
+                            "0b1".to_owned(),
+                            Some("Enable Tolerant mode to accept non-zero padding bits as a warning.".to_owned()),
+                            Some(owner_node),
+                            true,
+                        );
+                        if !ctx.is_tolerant() {
+                            ctx.active_unwind_diag = Some(idx);
+                            return Err(TracerError::decode(start, msg));
+                        }
+                    }
+                    return Ok(());
+                }
+                if rem == 0 {
+                    return Ok(());
+                }
+                let start = self.pos;
+                let msg = format!(
+                    "UPER BIT STRING (CONTAINING) empty PDU expected 1 pad bit, found {rem}"
+                );
+                let sev = if ctx.is_tolerant() {
+                    DiagnosticSeverity::Warning
+                } else {
+                    DiagnosticSeverity::Error
+                };
+                let idx = ctx.push_diagnostic(
+                    sev,
+                    DecodeErrorKind::TrailingBytes {
+                        extra_bits: rem,
+                        expected_pad_bits: 1,
+                    },
+                    start,
+                    rem,
+                    SpanRole::TrailingPduPadding,
+                    "X.691 §11.1.3.2",
+                    msg.clone(),
+                    "1 zero pad bit".to_owned(),
+                    format!("{rem} remaining bit(s)"),
+                    Some("Enable Tolerant mode to accept trailing bits as a warning.".to_owned()),
+                    Some(owner_node),
+                    true,
+                );
+                if !ctx.is_tolerant() {
+                    ctx.active_unwind_diag = Some(idx);
+                    return Err(TracerError::decode(start, msg));
+                }
+                return Ok(());
+            }
+            if rem != 0 {
+                let start = self.pos;
+                let msg = format!(
+                    "UPER BIT STRING (CONTAINING) had {rem} unexpected trailing bits"
+                );
+                let sev = if ctx.is_tolerant() {
+                    DiagnosticSeverity::Warning
+                } else {
+                    DiagnosticSeverity::Error
+                };
+                let idx = ctx.push_diagnostic(
+                    sev,
+                    DecodeErrorKind::TrailingBytes {
+                        extra_bits: rem,
+                        expected_pad_bits: 0,
+                    },
+                    start,
+                    rem,
+                    SpanRole::TrailingPduPadding,
+                    "X.691 §11.1.3.2",
+                    msg.clone(),
+                    "0 trailing bits".to_owned(),
+                    format!("{rem} unconsumed bit(s)"),
+                    Some("Enable Tolerant mode to accept trailing bits as a warning.".to_owned()),
+                    Some(owner_node),
+                    true,
+                );
+                if !ctx.is_tolerant() {
+                    ctx.active_unwind_diag = Some(idx);
+                    return Err(TracerError::decode(start, msg));
+                }
+            }
+            return Ok(());
+        }
+
+        let expected_pad = if consumed == 0 {
+            if rem == 0 {
+                return Ok(());
+            }
+            8
+        } else {
+            (8 - (consumed % 8)) % 8
+        };
+
+        if rem < expected_pad {
+            let start = self.pos;
+            let msg = format!(
+                "unexpected end of bitstream: need {expected_pad} bits, only {rem} remaining"
+            );
+            return Err(TracerError::decode(start, msg));
+        }
+
+        if expected_pad > 0 {
+            let start = self.pos;
+            let pad_bits = self.read_bits_u64_raw(expected_pad)?;
+            self.record(tape, owner_node, start, expected_pad, SpanRole::TrailingPduPadding);
+            ctx.update_consumed(self.pos);
+            if pad_bits != 0 {
+                let bin = format!("{pad_bits:0width$b}", width = expected_pad as usize);
+                let msg = format!(
+                    "non-zero trailing PDU padding: {expected_pad} pad bit(s) = 0b{bin} (expected all zeros)"
+                );
+                let sev = if ctx.is_tolerant() {
+                    DiagnosticSeverity::Warning
+                } else {
+                    DiagnosticSeverity::Error
+                };
+                let idx = ctx.push_diagnostic(
+                    sev,
+                    DecodeErrorKind::NonZeroPadding {
+                        padding_bits: expected_pad,
+                        raw_value: pad_bits,
+                        is_alignment: false,
+                    },
+                    start,
+                    expected_pad,
+                    SpanRole::TrailingPduPadding,
+                    "X.691 §11.1.3.1",
+                    msg.clone(),
+                    format!(
+                        "{expected_pad} zero pad bit(s) (0b{})",
+                        "0".repeat(expected_pad as usize)
+                    ),
+                    format!("0b{bin} (0x{pad_bits:X})"),
+                    Some(
+                        "Trailing octet padding bits were non-zero. Enable Tolerant mode to downgrade non-zero padding to a warning.".to_owned(),
+                    ),
+                    Some(owner_node),
+                    true,
+                );
+                if !ctx.is_tolerant() {
+                    ctx.active_unwind_diag = Some(idx);
+                    return Err(TracerError::decode(start, msg));
+                }
+            }
+        }
+
+        let extra = self.remaining_bits();
+        if extra > 0 {
+            let start = self.pos;
+            let extra_bytes = extra.div_ceil(8);
+            let msg = format!(
+                "trailing unconsumed data: {extra} bits ({extra_bytes} byte(s)) remaining after PDU end"
+            );
+            let sev = if ctx.is_tolerant() {
+                DiagnosticSeverity::Warning
+            } else {
+                DiagnosticSeverity::Error
+            };
+            let idx = ctx.push_diagnostic(
+                sev,
+                DecodeErrorKind::TrailingBytes {
+                    extra_bits: extra,
+                    expected_pad_bits: expected_pad,
+                },
+                start,
+                extra,
+                SpanRole::TrailingPduPadding,
+                "X.691 §11.1.3.1",
+                msg.clone(),
+                "0 extra bytes after PDU octet boundary".to_owned(),
+                format!("{extra_bytes} extra byte(s) ({extra} bits)"),
+                Some(
+                    "PDU decoded completely, but extra trailing bytes remain (e.g. capture padding or FCS). Enable Tolerant mode to accept trailing bytes as a warning.".to_owned(),
+                ),
+                Some(owner_node),
+                true,
+            );
+            if !ctx.is_tolerant() {
+                ctx.active_unwind_diag = Some(idx);
+                return Err(TracerError::decode(start, msg));
+            }
+        }
+
+        Ok(())
     }
 }
 

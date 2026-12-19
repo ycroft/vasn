@@ -111,6 +111,55 @@ export interface WorkspaceLoadedResponse {
   stats: SchemaStatsDto;
 }
 
+export type DecodeMode = "strict" | "tolerant";
+export type DecodeStatus = "ok" | "partial" | "failed";
+export type DiagnosticSeverity = "error" | "warning";
+
+export interface DiagnosticFrameDto {
+  nodeId?: number;
+  fieldName: string;
+  typeName: string;
+  typeKind: string;
+  constraint?: string;
+  startBit: number;
+}
+
+export type DecodeErrorKindDto =
+  | { type: "truncatedBitstream"; neededBits: number; remainingBits: number }
+  | { type: "constraintViolation"; detail: string }
+  | { type: "invalidChoiceIndex"; index: number; rootCount: number; isExtension: boolean }
+  | { type: "invalidEnumIndex"; index: number; rootCount: number }
+  | { type: "lengthOutOfBounds"; detail: string }
+  | { type: "invalidFragmentation"; multiplier: number }
+  | { type: "openTypeLengthMismatch"; declaredBits: number; consumedBits: number; remainingBits: number }
+  | { type: "openTypeInnerError"; detail: string }
+  | { type: "nonZeroPadding"; paddingBits: number; rawValue: number; isAlignment: boolean }
+  | { type: "trailingBytes"; extraBits: number; expectedPadBits: number }
+  | { type: "invalidCharacterEncoding"; detail: string }
+  | { type: "invalidOidOrReal"; detail: string }
+  | { type: "recursionLimitExceeded"; maxDepth: number }
+  | { type: "other"; detail: string };
+
+export interface DecodeDiagnosticDto {
+  index: number;
+  severity: DiagnosticSeverity;
+  kind: DecodeErrorKindDto;
+  bitOffset: number;
+  bitLen: number;
+  byteOffset: number;
+  bitInByte: number;
+  stepRole: string;
+  x691Clause: string;
+  message: string;
+  expected: string;
+  actual: string;
+  suggestion?: string;
+  path: DiagnosticFrameDto[];
+  containerBounds?: [number, number];
+  nodeId?: number;
+  toleratable: boolean;
+}
+
 export interface DesktopTreeNode {
   id: number;
   parent: number | null;
@@ -125,6 +174,8 @@ export interface DesktopTreeNode {
   ownSpanIndices: number[];
   isExtension: boolean;
   isOpenType: boolean;
+  isError?: boolean;
+  diagIndex?: number | null;
 }
 
 export interface DesktopBitSpan {
@@ -142,8 +193,11 @@ export interface TraceResponse {
   workspaceId: string;
   rule: EncodingRule;
   rootType: string;
+  status: DecodeStatus;
+  mode: DecodeMode;
   hex: string;
   bytes: number[];
+  consumedBits: number;
   totalBits: number;
   hasCompleteCoverage: boolean;
   rootNodeId: number;
@@ -156,6 +210,7 @@ export interface TraceResponse {
     asn1: string;
   };
   diffByteIndices: number[];
+  diagnostics: DecodeDiagnosticDto[];
 }
 
 export interface IrTypeEntryDto {
@@ -283,6 +338,7 @@ export interface DecodePduRequest {
   rule: EncodingRule;
   rootType: string;
   hex: string;
+  tolerant?: boolean;
 }
 
 export interface EncodeAndTraceRequest {

@@ -3,6 +3,8 @@ import type { SpanRoleGroup } from "../api/types";
 import {
   type BitIndex,
   CODE_TO_ROLE_GROUP,
+  DIAG_SEV_ERROR,
+  DIAG_SEV_WARN,
   hasPinnedSelection,
   type HoverState,
   ROLE_GROUP_TO_CODE,
@@ -247,6 +249,35 @@ export function HexBitGrid({
             </button>
           );
         })}
+        {bitIndex && bitIndex.diagnostics.some((d) => d.severity === "error") && (
+          <span className="role-pill role-diag-error is-static">
+            <span className="role-pill-swatch" />
+            <span>{t("diag.legendError")}</span>
+            <span className="role-pill-count">
+              {bitIndex.diagnostics.filter((d) => d.severity === "error").length}
+            </span>
+          </span>
+        )}
+        {bitIndex && bitIndex.diagnostics.some((d) => d.severity === "warning") && (
+          <span className="role-pill role-diag-warn is-static">
+            <span className="role-pill-swatch" />
+            <span>{t("diag.legendWarn")}</span>
+            <span className="role-pill-count">
+              {bitIndex.diagnostics.filter((d) => d.severity === "warning").length}
+            </span>
+          </span>
+        )}
+        {bitIndex &&
+          bitIndex.totalBits > 0 &&
+          bitIndex.consumedBits < bitIndex.totalBits && (
+            <span className="role-pill role-unconsumed is-static">
+              <span className="role-pill-swatch" />
+              <span>{t("diag.legendUnconsumed")}</span>
+              <span className="role-pill-count">
+                {bitIndex.totalBits - bitIndex.consumedBits}b
+              </span>
+            </span>
+          )}
       </div>
 
       {/* Column Header */}
@@ -341,10 +372,14 @@ export function HexBitGrid({
 
                         let byteMatchesActiveSpan = false;
                         let byteMatchesNode = false;
+                        let byteHasSpan = false;
+                        let byteDiagSev = 0;
+                        let byteDiagIdx = -1;
                         const bStart = byteIdx * 8;
                         const bEnd = Math.min(bStart + 8, bitIndex.totalBits);
                         for (let b = bStart; b < bEnd; b++) {
                           const sIdx = bitIndex.spanOfBit[b];
+                          if (sIdx >= 0) byteHasSpan = true;
                           if (
                             (activeSpanIndex >= 0 && sIdx === activeSpanIndex) ||
                             (hoveredByteSpanSet && hoveredByteSpanSet.has(sIdx))
@@ -355,13 +390,30 @@ export function HexBitGrid({
                           if (highlightedNodeSet && highlightedNodeSet.has(nId)) {
                             byteMatchesNode = true;
                           }
+                          const dSev = bitIndex.diagSeverityOfBit[b];
+                          if (dSev > byteDiagSev) {
+                            byteDiagSev = dSev;
+                            byteDiagIdx = bitIndex.diagIndexOfBit[b];
+                          }
                         }
 
+                        const isUnconsumedByte =
+                          !byteHasSpan &&
+                          byteDiagSev === 0 &&
+                          bitIndex.consumedBits < bitIndex.totalBits &&
+                          bStart >= bitIndex.consumedBits;
                         const isHoveredByte =
                           !isPinned && hoverState.hoveredByteIdx === byteIdx;
                         const hexCls = [
                           "hex-cell",
                           isDiff ? "is-diff" : "",
+                          byteDiagSev === DIAG_SEV_ERROR
+                            ? "is-diag-error"
+                            : byteDiagSev === DIAG_SEV_WARN
+                              ? "is-diag-warn"
+                              : isUnconsumedByte
+                                ? "is-unconsumed"
+                                : "",
                           byteMatchesActiveSpan || isHoveredByte
                             ? "is-active"
                             : byteMatchesNode
@@ -370,6 +422,34 @@ export function HexBitGrid({
                         ]
                           .filter(Boolean)
                           .join(" ");
+
+                        const hexPair = byteVal
+                          .toString(16)
+                          .toUpperCase()
+                          .padStart(2, "0");
+                        const byteDiag =
+                          byteDiagIdx >= 0
+                            ? bitIndex.diagnostics[byteDiagIdx]
+                            : null;
+                        const byteTitle = byteDiag
+                          ? t("diag.byteFaultTooltip", {
+                              index: byteIdx,
+                              hex: hexPair,
+                              severity:
+                                byteDiag.severity === "error"
+                                  ? t("diag.severityError")
+                                  : t("diag.severityWarning"),
+                              message: byteDiag.message,
+                            })
+                          : isUnconsumedByte
+                            ? t("diag.byteUnconsumedTooltip", {
+                                index: byteIdx,
+                                hex: hexPair,
+                              })
+                            : t("grid.byteTooltip", {
+                                index: byteIdx,
+                                hex: hexPair,
+                              });
 
                         return (
                           <span
@@ -384,15 +464,9 @@ export function HexBitGrid({
                                 onPinBit(bStart);
                               }
                             }}
-                            title={t("grid.byteTooltip", {
-                              index: byteIdx,
-                              hex: byteVal
-                                .toString(16)
-                                .toUpperCase()
-                                .padStart(2, "0"),
-                            })}
+                            title={byteTitle}
                           >
-                            {byteVal.toString(16).toUpperCase().padStart(2, "0")}
+                            {hexPair}
                           </span>
                         );
                       })}
@@ -421,6 +495,17 @@ export function HexBitGrid({
                               const nodeId = bitIndex.nodeOfBit[absBit];
                               const roleCode = bitIndex.roleGroupOfBit[absBit];
                               const roleName = CODE_TO_ROLE_GROUP[roleCode] ?? "none";
+                              const diagSev = bitIndex.diagSeverityOfBit[absBit];
+                              const isUnconsumedBit =
+                                spanIdx < 0 &&
+                                diagSev === 0 &&
+                                bitIndex.consumedBits < bitIndex.totalBits &&
+                                absBit >= bitIndex.consumedBits;
+                              const isStopBoundary =
+                                bitIndex.status !== "ok" &&
+                                bitIndex.consumedBits > 0 &&
+                                bitIndex.consumedBits < bitIndex.totalBits &&
+                                absBit === bitIndex.consumedBits;
 
                               const prevSpanIdx =
                                 absBit > 0 ? bitIndex.spanOfBit[absBit - 1] : -2;
@@ -456,6 +541,14 @@ export function HexBitGrid({
                                 `role-${roleName}`,
                                 isSpanStart ? "span-start" : "",
                                 isSpanEnd ? "span-end" : "",
+                                diagSev === DIAG_SEV_ERROR
+                                  ? "is-diag-error"
+                                  : diagSev === DIAG_SEV_WARN
+                                    ? "is-diag-warn"
+                                    : isUnconsumedBit
+                                      ? "is-unconsumed"
+                                      : "",
+                                isStopBoundary ? "is-stop-boundary" : "",
                                 isDimmed ? "is-dimmed" : "",
                                 isNodeMatchBit ? "is-node-match" : "",
                                 isActiveSpanBit ? "is-active-span" : "",

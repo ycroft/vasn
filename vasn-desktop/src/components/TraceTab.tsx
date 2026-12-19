@@ -68,6 +68,7 @@ export function TraceTab({
   const { t } = useI18n();
   const workspace = initialWorkspace;
   const [rule, setRule] = useState<EncodingRule>(workspace.defaultRule);
+  const [tolerant, setTolerant] = useState<boolean>(false);
   const [selectedRoot, setSelectedRoot] = useState<string>(
     workspace.defaultRoot ||
       workspace.recommendedRoots[0] ||
@@ -121,6 +122,7 @@ export function TraceTab({
       targetRule: EncodingRule,
       targetRoot: string,
       rawHex: string,
+      targetTolerant: boolean,
     ) => {
       const cleaned = rawHex.replace(/\s+/g, "");
       if (!cleaned || !targetRoot) return;
@@ -134,6 +136,7 @@ export function TraceTab({
           rule: targetRule,
           rootType: targetRoot,
           hex: cleaned,
+          tolerant: targetTolerant,
         });
         if (seq !== decodeSeqRef.current) return;
         setTrace(res);
@@ -153,20 +156,48 @@ export function TraceTab({
     (nextRule: EncodingRule) => {
       setRule(nextRule);
       if (selectedRoot && hexInput.trim()) {
-        void runDecode(workspace.workspaceId, nextRule, selectedRoot, hexInput);
+        void runDecode(
+          workspace.workspaceId,
+          nextRule,
+          selectedRoot,
+          hexInput,
+          tolerant,
+        );
       }
     },
-    [workspace.workspaceId, selectedRoot, hexInput, runDecode],
+    [workspace.workspaceId, selectedRoot, hexInput, tolerant, runDecode],
+  );
+
+  const handleChangeTolerant = useCallback(
+    (nextTolerant: boolean) => {
+      setTolerant(nextTolerant);
+      if (selectedRoot && hexInput.trim()) {
+        void runDecode(
+          workspace.workspaceId,
+          rule,
+          selectedRoot,
+          hexInput,
+          nextTolerant,
+        );
+      }
+    },
+    [workspace.workspaceId, rule, selectedRoot, hexInput, runDecode],
   );
 
   const handleChangeRoot = useCallback(
     (nextRoot: string) => {
       setSelectedRoot(nextRoot);
       if (nextRoot && hexInput.trim()) {
-        void runDecode(workspace.workspaceId, rule, nextRoot, hexInput);
+        void runDecode(
+          workspace.workspaceId,
+          rule,
+          nextRoot,
+          hexInput,
+          tolerant,
+        );
       }
     },
-    [workspace.workspaceId, rule, hexInput, runDecode],
+    [workspace.workspaceId, rule, hexInput, tolerant, runDecode],
   );
 
   const handleDecodeHex = useCallback(
@@ -177,9 +208,10 @@ export function TraceTab({
         rule,
         selectedRoot,
         overrideHex ?? hexInput,
+        tolerant,
       );
     },
-    [workspace.workspaceId, rule, selectedRoot, hexInput, runDecode],
+    [workspace.workspaceId, rule, selectedRoot, hexInput, tolerant, runDecode],
   );
 
   const applyLoadedHexFile = useCallback(
@@ -200,10 +232,23 @@ export function TraceTab({
       if (nextRule !== rule) setRule(nextRule);
       if (nextRoot !== selectedRoot) setSelectedRoot(nextRoot);
       if (formatted && nextRoot) {
-        await runDecode(workspace.workspaceId, nextRule, nextRoot, formatted);
+        await runDecode(
+          workspace.workspaceId,
+          nextRule,
+          nextRoot,
+          formatted,
+          tolerant,
+        );
       }
     },
-    [workspace.workspaceId, workspace.rootTypes, rule, selectedRoot, runDecode],
+    [
+      workspace.workspaceId,
+      workspace.rootTypes,
+      rule,
+      selectedRoot,
+      tolerant,
+      runDecode,
+    ],
   );
 
   const handleOpenHexFile = useCallback(async () => {
@@ -459,6 +504,37 @@ export function TraceTab({
             disabled={busy}
             onChangeRoot={handleChangeRoot}
           />
+
+          <span className="ws-label">{t("diag.modeLabel")}</span>
+          <div
+            className="segmented"
+            role="group"
+            aria-label={t("diag.modeAria")}
+            title={
+              tolerant
+                ? t("diag.modeTolerantTooltip")
+                : t("diag.modeStrictTooltip")
+            }
+          >
+            <button
+              type="button"
+              className={!tolerant ? "active" : ""}
+              onClick={() => handleChangeTolerant(false)}
+              disabled={busy}
+              title={t("diag.modeStrictTooltip")}
+            >
+              {t("diag.modeStrict")}
+            </button>
+            <button
+              type="button"
+              className={tolerant ? "active is-tolerant-active" : ""}
+              onClick={() => handleChangeTolerant(true)}
+              disabled={busy}
+              title={t("diag.modeTolerantTooltip")}
+            >
+              {t("diag.modeTolerant")}
+            </button>
+          </div>
         </div>
 
         <span className="tb-sep" aria-hidden="true" />
@@ -654,6 +730,7 @@ export function TraceTab({
         hexFileName={hexFileName}
         saveNotice={saveNotice}
         trace={trace}
+        tolerant={tolerant}
         decoding={decoding}
         encoding={encoding}
         encodeError={encodeError}
@@ -669,6 +746,7 @@ export function TraceTab({
           setHexInput(v);
           if (!v.trim()) setHexFileName(null);
         }}
+        onSetTolerant={handleChangeTolerant}
         onDecodeHex={handleDecodeHex}
         onOpenHexFile={() => void handleOpenHexFile()}
         onSaveHexFile={() => void handleSaveHexFile()}

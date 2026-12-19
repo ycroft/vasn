@@ -8,8 +8,9 @@ use vasn_compiler::{CompiledSchema, CompilerConfig, compile_files, compile_sourc
 use vasn_ir::{DebugMeta, IrTables, TypeId};
 use vasn_value::ValueTree;
 
-use crate::decode_aper::decode_aper_pdu;
-use crate::decode_uper::decode_uper_pdu;
+use crate::decode_aper::{decode_aper_pdu, decode_aper_pdu_diagnostic};
+use crate::decode_uper::{decode_uper_pdu, decode_uper_pdu_diagnostic};
+use crate::diagnostic::{DecodeOptions, DecodeReport};
 use crate::encode_aper::encode_aper_pdu;
 use crate::encode_uper::encode_uper_pdu;
 use crate::error::TracerError;
@@ -191,6 +192,22 @@ impl TracerSession {
         }
     }
 
+    /// Decodes a raw APER or UPER PDU byte slice with structured diagnostics, call-stack
+    /// provenance, partial-tree preservation, and optional tolerant fault isolation.
+    pub fn decode_diagnostic(
+        &self,
+        rule: EncodingRule,
+        root_type: TypeId,
+        bytes: &[u8],
+        options: DecodeOptions,
+    ) -> DecodeReport {
+        let tables = self.tables();
+        match rule {
+            EncodingRule::Aper => decode_aper_pdu_diagnostic(&tables, root_type, bytes, options),
+            EncodingRule::Uper => decode_uper_pdu_diagnostic(&tables, root_type, bytes, options),
+        }
+    }
+
     /// Encodes a [`ValueTree`] into a canonical APER or UPER outermost PDU byte vector.
     pub fn encode(
         &self,
@@ -223,6 +240,19 @@ impl TracerSession {
     ) -> Result<String, TracerError> {
         let tables = self.tables();
         json::to_vasn_json_detailed(&tables, tree, with_spans, rule, raw_pdu)
+    }
+
+    /// Serializes a [`DecodeReport`] into a structured JSON diagnostic envelope containing
+    /// `status`, `mode`, `consumedBits`, `totalBits`, `diagnostics`, and optional formatted `payload`.
+    pub fn format_diagnostic_report_json(
+        &self,
+        report: &DecodeReport,
+        with_spans: bool,
+        rule: Option<EncodingRule>,
+        raw_pdu: Option<&[u8]>,
+    ) -> Result<String, TracerError> {
+        let tables = self.tables();
+        json::diagnostic_report_to_json(&tables, report, with_spans, rule, raw_pdu)
     }
 
     /// Parses a `VASN-JSON v1` string (plain value or `vasn-json/v1+spans` envelope) into a [`ValueTree`].

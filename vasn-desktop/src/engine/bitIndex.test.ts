@@ -14,19 +14,24 @@ import {
 } from "./bitIndex";
 
 function makeBaseTrace(overrides: Partial<TraceResponse>): TraceResponse {
+  const totalBits = overrides.totalBits ?? 0;
   return {
     workspaceId: "ws-test",
     rule: "aper",
     rootType: "TestPDU",
+    status: "ok",
+    mode: "strict",
     hex: "",
     bytes: [],
-    totalBits: 0,
+    consumedBits: totalBits,
+    totalBits,
     hasCompleteCoverage: true,
     rootNodeId: 0,
     nodes: [],
     spans: [],
     formats: { json: "{}", jsonSpans: "{}", xml: "<TestPDU/>", asn1: "{}" },
     diffByteIndices: [],
+    diagnostics: [],
     ...overrides,
   };
 }
@@ -649,5 +654,69 @@ describe("buildBitIndex", () => {
     expect(idx.nodesInByte(Number.POSITIVE_INFINITY)).toEqual([]);
     expect(idx.nodesInByte(-5)).toEqual([]);
     expect(idx.nodesInByte(1.7)).toEqual([0]);
+  });
+
+  it("indexes diagnostic fault ranges, warning vs error precedence, and EOF clamping", () => {
+    const trace = makeBaseTrace({
+      status: "partial",
+      mode: "strict",
+      hex: "00110020",
+      bytes: [0x00, 0x11, 0x00, 0x20],
+      consumedBits: 16,
+      totalBits: 32,
+      hasCompleteCoverage: false,
+      diagnostics: [
+        {
+          index: 0,
+          severity: "warning",
+          kind: {
+            type: "nonZeroPadding",
+            paddingBits: 2,
+            rawValue: 1,
+            isAlignment: true,
+          },
+          bitOffset: 10,
+          bitLen: 2,
+          byteOffset: 1,
+          bitInByte: 5,
+          stepRole: "align_pad",
+          x691Clause: "X.691 §11.1.4",
+          message: "non-zero alignment padding",
+          expected: "0",
+          actual: "1",
+          path: [],
+          toleratable: true,
+        },
+        {
+          index: 1,
+          severity: "error",
+          kind: {
+            type: "truncatedBitstream",
+            neededBits: 8,
+            remainingBits: 0,
+          },
+          bitOffset: 32,
+          bitLen: 0,
+          byteOffset: 4,
+          bitInByte: 0,
+          stepRole: "value",
+          x691Clause: "X.691 §11",
+          message: "unexpected EOF",
+          expected: "8 bits",
+          actual: "0 bits",
+          path: [],
+          toleratable: false,
+        },
+      ],
+    });
+
+    const idx = buildBitIndex(trace);
+    expect(idx.status).toBe("partial");
+    expect(idx.consumedBits).toBe(16);
+    expect(idx.diagnosticForBit(10)?.severity).toBe("warning");
+    expect(idx.diagnosticForBit(11)?.severity).toBe("warning");
+    expect(idx.diagnosticForBit(12)).toBeNull();
+    expect(idx.diagnosticForBit(31)?.severity).toBe("error");
+    expect(idx.diagnosticForBit(31)?.message).toBe("unexpected EOF");
   });
 });

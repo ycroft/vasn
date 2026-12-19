@@ -54,7 +54,8 @@ export function ProtocolTree({
   const expandSeqRef = useRef(expandAllSeq);
   const collapseSeqRef = useRef(collapseAllSeq);
 
-  // Default to ALL nodes expanded when a new trace arrives (with safety cap for gigantic PDUs)
+  // Default to ALL nodes expanded when a new trace arrives (with safety cap for gigantic PDUs),
+  // and always ensure ancestors of any error/warning node are expanded.
   useEffect(() => {
     if (!trace) {
       setExpanded(new Set());
@@ -66,13 +67,17 @@ export function ProtocolTree({
       if (node.children.length > 0 && (expandAll || node.depth <= 3)) {
         next.add(node.id);
       }
+      if (node.isError && bitIndex) {
+        const ancestors = bitIndex.ancestorsOfNode[node.id] ?? [];
+        for (const a of ancestors) next.add(a);
+      }
     }
     setExpanded(next);
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
       setScrollTop(0);
     }
-  }, [trace]);
+  }, [trace, bitIndex]);
 
   // Track viewport height via ResizeObserver
   useEffect(() => {
@@ -361,6 +366,13 @@ export function ProtocolTree({
           <div className="empty-state-title">{t("tree.emptyTitle")}</div>
           <div>{t("tree.emptyHint")}</div>
         </div>
+      ) : trace.nodes.length === 0 && trace.diagnostics.length > 0 ? (
+        <div className="empty-state">
+          <div className="empty-state-title diag-empty-err-title">
+            {t("diag.treeFailedRootTitle")}
+          </div>
+          <div>{t("diag.treeFailedRootHint")}</div>
+        </div>
       ) : flatNodes.length === 0 ? (
         <div className="empty-state">
           <div className="empty-state-title">{t("tree.noMatchTitle")}</div>
@@ -391,6 +403,8 @@ export function ProtocolTree({
               const isSelected = hoverState.pinnedNodeId === node.id;
               const overheads = overheadByNode.get(node.id);
               const endBit = node.startBit + node.bitLen;
+              const isWarnNode = Boolean(node.isError && node.kind === "WARNING");
+              const isErrNode = Boolean(node.isError && !isWarnNode);
 
               return (
                 <div
@@ -402,6 +416,8 @@ export function ProtocolTree({
                     "tree-row",
                     hl !== "none" ? `hl-${hl}` : "",
                     isSelected ? "is-selected" : "",
+                    isErrNode ? "is-error-node" : "",
+                    isWarnNode ? "is-warn-node" : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
@@ -434,6 +450,12 @@ export function ProtocolTree({
                   </button>
 
                   <div className="tree-main">
+                    {isErrNode && (
+                      <span className="tree-tag diag-err">ERR</span>
+                    )}
+                    {isWarnNode && (
+                      <span className="tree-tag diag-warn">WARN</span>
+                    )}
                     <span className="tree-field">{node.fieldName}</span>
                     {node.typeName && node.typeName !== node.fieldName && (
                       <span className="tree-type">: {node.typeName}</span>
@@ -441,8 +463,17 @@ export function ProtocolTree({
                     {node.isOpenType && <span className="tree-tag open">OPEN</span>}
                     {node.isExtension && <span className="tree-tag ext">EXT</span>}
                     {node.summary && (
-                      <span className="tree-summary" title={node.summary}>
-                        = {node.summary}
+                      <span
+                        className={`tree-summary ${
+                          isErrNode
+                            ? "is-err"
+                            : isWarnNode
+                              ? "is-warn"
+                              : ""
+                        }`}
+                        title={node.summary}
+                      >
+                        {node.isError ? `· ${node.summary}` : `= ${node.summary}`}
                       </span>
                     )}
                   </div>
