@@ -107,7 +107,7 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
             <div className="about-body">
               <div className="about-headline" style={{ display: "flex", alignItems: "center", gap: 10 }}>
                 <VasnLogo size={28} />
-                <span>VASN Studio v0.1.0</span>
+                <span>VASN Studio v{__APP_VERSION__}</span>
               </div>
               <p className="about-desc">{t("dialog.aboutDesc")}</p>
               <div className="about-meta">

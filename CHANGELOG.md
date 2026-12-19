@@ -1,0 +1,33 @@
+# Changelog
+
+All notable user-visible changes to **vasn** (Compiler, SIMD Codec Runtime, Tracer CLI, and VASN Studio) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this repository uses **lockstep Semantic Versioning** across all Cargo crates and VASN Studio (`vX.Y.Z`).
+
+## [Unreleased]
+
+### Added
+- **Bit-Level Failed-Bitstream Diagnostics & Unified Strict / Tolerant Mode** across `vasn-value`, `vasn-tracer`, `vasn-tracer-cli` (`--tolerant`, `--diagnose`), and VASN Studio:
+  - Preserves partial decoded trees, in-place `ERR` / `WARN` nodes, exact ASN.1 call stacks, ITU-T X.691 clause citations, Expected vs. Actual diagnostics, clickable Bit Context Microscope, and unconsumed trailing bytes on decode failure.
+  - Unified `Strict` (default) vs. `Tolerant` switch that isolates damaged bounded containers (`OpenType`, extension additions, `CONTAINING`), non-zero alignment/trailing padding, and extra trailing bytes uniformly as `Warning`s, with one-click tolerant retry.
+- **VASN Studio Multi-Tab Workbench & Protocol Library**:
+  - Tabbed Trace & Compiler workbench with resizable split panes, cold-start Welcome guide, and persisted `~/.vasn/` user store (`protocols/builtin`, `protocols/custom`, `streams/`, `config.json`).
+  - Pre-seeded 3GPP Rel-17 (V17.5.0) built-in protocols (`S1AP`, `NGAP`, `X2AP`, `XnAP`, `LTE RRC`, `NR RRC`) and Wireshark-verified `.hex` signaling streams, plus custom protocol management and `Save Stream…` (`Ctrl+S`).
+  - Three flat low-saturation color palettes (**Nordic Slate**, **Warm Graphite**, **Monochrome Swiss**) × Light/Dark modes, EN/ZH language switching, and flat geometric A1 VASN application icons.
+- **Unified Lockstep Versioning & Automated GitHub Releases**:
+  - Added `scripts/release.py` (`check`, `prepare`, `publish`, `notes`), GitHub Actions CI & tag-triggered binary release workflows archiving Linux `x86_64-unknown-linux-gnu` (CLI `.tar.gz` + Studio `.deb`) and Windows `x86_64-pc-windows-msvc` (CLI `.zip` + Studio `.msi`) with `SHA256SUMS.txt`.
+
+### Changed
+- Replaced bit/byte selection background fills and contrast filters in VASN Studio's Bitstream Grid with a clean, high-contrast continuous dashed selection frame (`is-selected-bit` / `is-selected-byte`) so all 6 X.691 semantic role colors remain crisp and unobstructed across all 6 themes.
+- Eliminated hardcoded frontend version literals in VASN Studio by injecting `package.json` version at build time via `__APP_VERSION__`.
+
+## [0.1.0] - 2026-12-18
+
+### Added
+- Initial `vasn` monorepo architecture:
+  - `core/`: zero-dependency `#![no_std]` `vasn-ir` static T/M & IOC tables and `vasn-value` flat arena `ValueTree` with atomic bit-span provenance.
+  - `compiler/`: custom LL(1)+backtracking `vasn-peg` engine, ITU-T X.680–X.683 parser with 2-phase `WITH SYNTAX` & IOC lowering, and 3-tier hybrid APER/UPER Rust code generator (`vasn-compiler`, `vasn-compiler-cli`).
+  - `codec/`: 6-ISA vectorized operators (`SWAR`, `SSE4.2`, `AVX2`, `AVX-512`, `NEON`, `SVE` in `vasn-simd`) and dedicated `#![no_std]` zero-`malloc` `vasn-codec-aper` & `vasn-codec-uper` runtimes.
+  - `tracer/`: in-memory APER/UPER tracing codec with `VASN-JSON v1`, XER XML, and ASN.1 Value serializers (`vasn-tracer`, `vasn-tracer-cli`).
+  - `vasn-desktop/`: Tauri v2 VASN Studio workbench with synchronized Protocol Tree, Hex + Bit-Grid, and X.691 Bit Provenance Inspector.
+  - Conformance suite verified against Wireshark (`tshark`) and `benches/evolve.py` performance self-evolution harness.

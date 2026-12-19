@@ -244,3 +244,23 @@ Because `vasn` spans four complex subsystems, multiple ITU-T/3GPP standards, dua
 - **Phase 3**: `codec` (`vasn-simd`, `vasn-codec-aper`, `vasn-codec-uper`) + `compiler` hybrid APER/UPER Rust backend + `tracer` (`VASN-JSON v1`/XML/Value) + `tshark` adversarial conformance suite.
 - **Phase 4**: `vasn-desktop` (Tauri v2 compile & bit-level trace workbench).
 - **Phase 5**: Performance self-evolution loop (hot-path unroll tuning, NEON/SVE & SSE/AVX2/AVX-512 operator specialization, L1i/binary-size Pareto optimization) + future C backend.
+
+---
+
+## 11. Versioning, Changelog & Release Governance (Strict Human-in-the-Loop)
+
+`vasn` uses **unified lockstep Semantic Versioning (`vX.Y.Z`)** across all 10 Cargo workspace crates and `vasn-desktop` (4 synchronized manifests: root `Cargo.toml`, `vasn-desktop/src-tauri/Cargo.toml`, `vasn-desktop/package.json`, and `vasn-desktop/src-tauri/tauri.conf.json`). Frontend code MUST read `__APP_VERSION__` (injected by Vite from `package.json`) and NEVER hardcode version literals.
+
+### Mandatory AI Agent Rules
+1. **Strict Separation of Development vs. Release**:
+   - **During normal feature/fix development**: NEVER bump version numbers, NEVER run `scripts/release.py prepare` or `publish`, NEVER create git tags (`v*`), and NEVER create GitHub Releases on your own initiative.
+   - Instead, append concise bullet points for user-visible changes under `## [Unreleased]` in `CHANGELOG.md` (categorized as `Added` / `Changed` / `Fixed` / `Performance`; skip trivial internal refactors).
+2. **Explicit Owner Authorization Required for Releases**:
+   - Releases are **strictly owner-initiated**. Only execute the release workflow when the repository owner explicitly instructs you to release (e.g., "release v0.2.1", "cut a minor release").
+   - If `[Unreleased]` accumulates substantial changes, you may gently remind the owner, but MUST wait for explicit confirmation.
+3. **Single Tooling Entry Point (`scripts/release.py`)**:
+   - Never hand-edit version numbers in individual manifests. Always use `python3 scripts/release.py`:
+     - `python3 scripts/release.py check` — verify all 4 manifests, frontend hygiene, and `CHANGELOG.md` (enforced by CI).
+     - `python3 scripts/release.py prepare <X.Y.Z|patch|minor|major>` — update manifests, lockfiles, and cut `[Unreleased]` locally without committing/tagging/pushing.
+     - `python3 scripts/release.py publish` — dry-run preview; pass `--confirm` ONLY after owner approval to tag `vX.Y.Z` and trigger `.github/workflows/release.yml` (archiving Linux `x86_64-unknown-linux-gnu` CLI `.tar.gz` + Studio `.deb`, Windows `x86_64-pc-windows-msvc` CLI `.zip` + Studio `.msi`, and `SHA256SUMS.txt`).
+

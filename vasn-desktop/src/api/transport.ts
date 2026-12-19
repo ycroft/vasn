@@ -420,7 +420,7 @@ export const vasnApi = {
 
   async checkHealth(): Promise<HealthResponse> {
     if (isTauriRuntime()) {
-      return { ok: true, version: "0.1.0" };
+      return { ok: true, version: __APP_VERSION__ };
     }
     const url = `${getHttpApiBase()}/api/health`;
     const response = await fetch(url);

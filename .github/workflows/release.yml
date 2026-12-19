@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Tag, Lockstep Version & Notes
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag matches lockstep manifests & CHANGELOG.md
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          python3 scripts/release.py check --expect-tag "${TAG}"
+          python3 scripts/release.py notes "${VERSION}" > /dev/null
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "${VERSION}" == *-* ]]; then
+            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-linux:
+    name: Build Linux (x86_64-unknown-linux-gnu)
+    needs: verify
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vasn-desktop/package-lock.json
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            vasn-desktop/src-tauri -> vasn-desktop/src-tauri/target
+
+      - name: Build & package CLI binaries (x86_64-unknown-linux-gnu)
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          cargo build --release -p vasn-compiler-cli -p vasn-tracer-cli
+          mkdir -p dist-release "stage/vasn-cli-${TAG}-x86_64-unknown-linux-gnu"
+          cp target/release/vasn-compiler-cli target/release/vasn-tracer-cli README.md CHANGELOG.md \
+            "stage/vasn-cli-${TAG}-x86_64-unknown-linux-gnu/"
+          tar -C stage -czf "dist-release/vasn-cli-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "vasn-cli-${TAG}-x86_64-unknown-linux-gnu"
+
+      - name: Build & package VASN Studio (.deb)
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          cd vasn-desktop
+          npm ci
+          npm run build
+          npx --yes @tauri-apps/cli@^2 build --bundles deb --features custom-protocol --ci
+          DEB_FILE="$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -n 1)"
+          test -n "${DEB_FILE}"
+          cp "${DEB_FILE}" "../dist-release/vasn-studio-${TAG}-x86_64-unknown-linux-gnu.deb"
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64-pc-windows-msvc)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vasn-desktop/package-lock.json
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            vasn-desktop/src-tauri -> vasn-desktop/src-tauri/target
+
+      - name: Build & package CLI binaries (x86_64-pc-windows-msvc)
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          cargo build --release -p vasn-compiler-cli -p vasn-tracer-cli
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          $stage = "stage\vasn-cli-$env:TAG-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release\vasn-compiler-cli.exe, target\release\vasn-tracer-cli.exe, README.md, CHANGELOG.md $stage
+          Compress-Archive -Path $stage -DestinationPath "dist-release\vasn-cli-$env:TAG-x86_64-pc-windows-msvc.zip" -Force
+
+      - name: Build & package VASN Studio (.msi)
+        shell: pwsh
+        env:
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          Set-Location vasn-desktop
+          npm ci
+          npm run build
+          npx --yes "@tauri-apps/cli@^2" build --bundles msi --features custom-protocol --ci
+          $msi = Get-ChildItem -Path "src-tauri\target\release\bundle\msi\*.msi" | Select-Object -First 1
+          if (-not $msi) { throw "No .msi bundle generated" }
+          Copy-Item $msi.FullName "..\dist-release\vasn-studio-$env:TAG-x86_64-pc-windows-msvc.msi"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, build-linux, build-windows]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & release notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          cd dist-all
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          python3 scripts/release.py notes "${VERSION}" > release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          EXTRA_ARGS=()
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" dist-all/* \
+            --title "vasn ${TAG}" \
+            --notes-file release-notes.md \
+            --verify-tag \
+            "${EXTRA_ARGS[@]}"
