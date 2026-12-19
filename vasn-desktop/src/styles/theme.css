@@ -1,158 +1,452 @@
+/* =========================================================================
+   VASN Studio — Flat Low-Saturation Theme System
+   3 Color Palettes (nordic | warm | swiss) × 2 Modes (light | dark)
+   ========================================================================= */
+
+/* 1. Nordic Slate (Default — aligned with the flat A1 VASN icon) */
 :root,
-[data-theme="light"] {
+[data-theme="light"],
+[data-theme="light"][data-palette="nordic"] {
   color-scheme: light;
   --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
 
-  --bg-app: #edf2f7;
-  --bg-topbar: #ffffff;
+  --bg-app: #f3f5f8;
+  --bg-topbar: #f6f8fa;
   --bg-panel: #ffffff;
-  --bg-surface: #f4f7fb;
-  --bg-elevated: #e6eef7;
+  --bg-surface: #f1f4f7;
+  --bg-elevated: #e8edf2;
   --bg-input: #ffffff;
-  --bg-hover: rgba(15, 23, 42, 0.06);
-  --bg-row-alt: rgba(15, 23, 42, 0.024);
+  --bg-hover: rgba(35, 46, 60, 0.055);
+  --bg-row-alt: rgba(35, 46, 60, 0.02);
 
-  --border: #cbd5e1;
-  --border-subtle: #e2e8f0;
-  --border-strong: #94a3b8;
+  --border: #e2e7ee;
+  --border-subtle: #ebeff4;
+  --border-strong: #c8d1dc;
 
-  --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-muted: #64748b;
+  --text-primary: #1e2631;
+  --text-secondary: #4a5666;
+  --text-muted: #7a8696;
 
-  --accent: #0284c7;
-  --accent-strong: #0369a1;
-  --accent-bg: rgba(2, 132, 199, 0.12);
-  --accent-border: rgba(2, 132, 199, 0.5);
-  --on-accent: #ffffff;
+  --accent: #3e5d7a;
+  --accent-strong: #324c64;
+  --accent-bg: rgba(62, 93, 122, 0.10);
+  --accent-border: rgba(62, 93, 122, 0.28);
+  --on-accent: #f8fafc;
 
-  --ok: #047857;
-  --ok-bg: rgba(5, 150, 105, 0.13);
-  --ok-border: rgba(5, 150, 105, 0.45);
-  --on-ok: #ffffff;
+  --ok: #44726d;
+  --ok-bg: rgba(68, 114, 109, 0.11);
+  --ok-border: rgba(68, 114, 109, 0.28);
+  --on-ok: #f8fafc;
 
-  --warn: #b45309;
-  --warn-ring: #d97706;
-  --warn-bg: rgba(245, 158, 11, 0.2);
-  --warn-border: rgba(217, 119, 6, 0.6);
+  --warn: #8c6d3f;
+  --warn-ring: #a6824c;
+  --warn-bg: rgba(166, 130, 76, 0.14);
+  --warn-border: rgba(166, 130, 76, 0.34);
 
-  --err: #be123c;
-  --err-bg: rgba(225, 29, 72, 0.11);
-  --err-border: rgba(225, 29, 72, 0.45);
+  --err: #994d58;
+  --err-bg: rgba(168, 92, 104, 0.11);
+  --err-border: rgba(168, 92, 104, 0.30);
 
-  /* Semantic Bit Role Tokens (Light — high-contrast crisp palette) */
-  --role-value-fg: #0369a1;
-  --role-value-bg: rgba(2, 132, 199, 0.15);
-  --role-value-border: rgba(2, 132, 199, 0.58);
+  /* Semantic Bit Role Tokens (Desaturated Morandi — Nordic Light) */
+  --role-value-fg: #395975;
+  --role-value-bg: rgba(74, 107, 138, 0.12);
+  --role-value-border: rgba(74, 107, 138, 0.26);
 
-  --role-preamble-fg: #92400e;
-  --role-preamble-bg: rgba(245, 158, 11, 0.22);
-  --role-preamble-border: rgba(217, 119, 6, 0.65);
+  --role-preamble-fg: #7b603a;
+  --role-preamble-bg: rgba(166, 130, 76, 0.14);
+  --role-preamble-border: rgba(166, 130, 76, 0.28);
 
-  --role-extension-fg: #be123c;
-  --role-extension-bg: rgba(225, 29, 72, 0.16);
-  --role-extension-border: rgba(225, 29, 72, 0.58);
+  --role-extension-fg: #8c4d57;
+  --role-extension-bg: rgba(168, 92, 104, 0.13);
+  --role-extension-border: rgba(168, 92, 104, 0.28);
 
-  --role-choice-fg: #6d28d9;
-  --role-choice-bg: rgba(124, 58, 237, 0.16);
-  --role-choice-border: rgba(124, 58, 237, 0.58);
+  --role-choice-fg: #63547d;
+  --role-choice-bg: rgba(122, 106, 152, 0.13);
+  --role-choice-border: rgba(122, 106, 152, 0.28);
 
-  --role-length-fg: #047857;
-  --role-length-bg: rgba(5, 150, 105, 0.17);
-  --role-length-border: rgba(5, 150, 105, 0.58);
+  --role-length-fg: #3e6b66;
+  --role-length-bg: rgba(85, 128, 124, 0.14);
+  --role-length-border: rgba(85, 128, 124, 0.28);
 
-  --role-padding-fg: #334155;
-  --role-padding-bg: rgba(100, 116, 139, 0.14);
-  --role-padding-stripe: rgba(51, 65, 85, 0.24);
-  --role-padding-border: rgba(71, 85, 105, 0.55);
+  --role-padding-fg: #667180;
+  --role-padding-bg: rgba(122, 134, 150, 0.11);
+  --role-padding-stripe: rgba(102, 113, 128, 0.16);
+  --role-padding-border: rgba(122, 134, 150, 0.24);
 
-  --active-ring: #0284c7;
-  --active-glow: rgba(2, 132, 199, 0.42);
-  --node-match-bg: rgba(2, 132, 199, 0.18);
-  --ancestor-bg: rgba(2, 132, 199, 0.08);
-  --descendant-bg: rgba(2, 132, 199, 0.05);
-  --node-match-filter: saturate(1.18) contrast(1.04);
-  --active-span-filter: saturate(1.3) contrast(1.08);
-  --dimmed-opacity: 0.28;
-  --shadow-popover: 0 12px 28px rgba(15, 23, 42, 0.16);
+  --active-ring: #4a6b8a;
+  --active-glow: rgba(74, 107, 138, 0.26);
+  --node-match-bg: rgba(62, 93, 122, 0.13);
+  --ancestor-bg: rgba(62, 93, 122, 0.055);
+  --descendant-bg: rgba(62, 93, 122, 0.035);
+  --node-match-filter: contrast(1.03);
+  --active-span-filter: contrast(1.06);
+  --dimmed-opacity: 0.34;
+  --shadow-popover: 0 8px 24px rgba(15, 23, 42, 0.09);
 }
 
-[data-theme="dark"] {
+[data-theme="dark"],
+[data-theme="dark"][data-palette="nordic"] {
   color-scheme: dark;
 
-  --bg-app: #090d14;
-  --bg-topbar: #0d131f;
-  --bg-panel: #0f1623;
-  --bg-surface: #141d2e;
-  --bg-elevated: #1a253a;
-  --bg-input: #0b1019;
-  --bg-hover: rgba(148, 163, 184, 0.09);
-  --bg-row-alt: rgba(148, 163, 184, 0.025);
+  --bg-app: #14181e;
+  --bg-topbar: #181d24;
+  --bg-panel: #1b2028;
+  --bg-surface: #222832;
+  --bg-elevated: #29313d;
+  --bg-input: #151920;
+  --bg-hover: rgba(226, 232, 240, 0.06);
+  --bg-row-alt: rgba(226, 232, 240, 0.02);
 
-  --border: #1f2b40;
-  --border-subtle: #182235;
-  --border-strong: #2e405e;
+  --border: #272f3a;
+  --border-subtle: #212832;
+  --border-strong: #374252;
 
-  --text-primary: #e6edf7;
-  --text-secondary: #9fb0c7;
-  --text-muted: #647690;
+  --text-primary: #dce3ec;
+  --text-secondary: #9aa6b5;
+  --text-muted: #6c7888;
 
-  --accent: #38bdf8;
-  --accent-strong: #0ea5e9;
-  --accent-bg: rgba(56, 189, 248, 0.14);
-  --accent-border: rgba(56, 189, 248, 0.45);
-  --on-accent: #04101d;
+  --accent: #7a9bb8;
+  --accent-strong: #8eacC7;
+  --accent-bg: rgba(122, 155, 184, 0.14);
+  --accent-border: rgba(122, 155, 184, 0.30);
+  --on-accent: #11161c;
 
-  --ok: #10b981;
-  --ok-bg: rgba(16, 185, 129, 0.14);
-  --ok-border: rgba(16, 185, 129, 0.4);
-  --on-ok: #031912;
+  --ok: #6e9a96;
+  --ok-bg: rgba(110, 154, 150, 0.14);
+  --ok-border: rgba(110, 154, 150, 0.30);
+  --on-ok: #101817;
 
-  --warn: #f59e0b;
-  --warn-ring: #f59e0b;
-  --warn-bg: rgba(245, 158, 11, 0.15);
-  --warn-border: rgba(245, 158, 11, 0.55);
+  --warn: #c4a778;
+  --warn-ring: #c4a778;
+  --warn-bg: rgba(196, 167, 120, 0.14);
+  --warn-border: rgba(196, 167, 120, 0.32);
 
-  --err: #f43f5e;
-  --err-bg: rgba(244, 63, 94, 0.14);
-  --err-border: rgba(244, 63, 94, 0.45);
+  --err: #c78d96;
+  --err-bg: rgba(199, 141, 150, 0.14);
+  --err-border: rgba(199, 141, 150, 0.30);
 
-  /* Semantic Bit Role Tokens (Dark) */
-  --role-value-fg: #7dd3fc;
-  --role-value-bg: rgba(56, 189, 248, 0.16);
-  --role-value-border: rgba(56, 189, 248, 0.5);
+  /* Semantic Bit Role Tokens (Nordic Dark) */
+  --role-value-fg: #93b2ce;
+  --role-value-bg: rgba(122, 155, 184, 0.15);
+  --role-value-border: rgba(122, 155, 184, 0.28);
 
-  --role-preamble-fg: #fcd34d;
-  --role-preamble-bg: rgba(245, 158, 11, 0.22);
-  --role-preamble-border: rgba(245, 158, 11, 0.62);
+  --role-preamble-fg: #c8ab7d;
+  --role-preamble-bg: rgba(198, 169, 123, 0.16);
+  --role-preamble-border: rgba(198, 169, 123, 0.30);
 
-  --role-extension-fg: #fda4af;
-  --role-extension-bg: rgba(244, 63, 94, 0.22);
-  --role-extension-border: rgba(244, 63, 94, 0.62);
+  --role-extension-fg: #c98f98;
+  --role-extension-bg: rgba(199, 142, 150, 0.16);
+  --role-extension-border: rgba(199, 142, 150, 0.30);
 
-  --role-choice-fg: #c4b5fd;
-  --role-choice-bg: rgba(167, 139, 250, 0.22);
-  --role-choice-border: rgba(167, 139, 250, 0.62);
+  --role-choice-fg: #ab9fc6;
+  --role-choice-bg: rgba(169, 157, 196, 0.16);
+  --role-choice-border: rgba(169, 157, 196, 0.30);
 
-  --role-length-fg: #6ee7b7;
-  --role-length-bg: rgba(16, 185, 129, 0.2);
-  --role-length-border: rgba(16, 185, 129, 0.58);
+  --role-length-fg: #8bb8b3;
+  --role-length-bg: rgba(110, 154, 150, 0.16);
+  --role-length-border: rgba(110, 154, 150, 0.30);
 
-  --role-padding-fg: #94a3b8;
-  --role-padding-bg: rgba(100, 116, 139, 0.16);
-  --role-padding-stripe: rgba(148, 163, 184, 0.2);
-  --role-padding-border: rgba(148, 163, 184, 0.45);
+  --role-padding-fg: #8c97a6;
+  --role-padding-bg: rgba(140, 151, 166, 0.13);
+  --role-padding-stripe: rgba(140, 151, 166, 0.16);
+  --role-padding-border: rgba(140, 151, 166, 0.24);
 
-  --active-ring: #38bdf8;
-  --active-glow: rgba(56, 189, 248, 0.45);
-  --node-match-bg: rgba(56, 189, 248, 0.24);
-  --ancestor-bg: rgba(56, 189, 248, 0.08);
-  --descendant-bg: rgba(56, 189, 248, 0.05);
-  --node-match-filter: brightness(1.12);
-  --active-span-filter: brightness(1.25);
-  --dimmed-opacity: 0.24;
-  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.55);
+  --active-ring: #8baac6;
+  --active-glow: rgba(139, 170, 198, 0.28);
+  --node-match-bg: rgba(122, 155, 184, 0.16);
+  --ancestor-bg: rgba(122, 155, 184, 0.065);
+  --descendant-bg: rgba(122, 155, 184, 0.04);
+  --node-match-filter: brightness(1.06);
+  --active-span-filter: brightness(1.12);
+  --dimmed-opacity: 0.30;
+  --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.42);
+}
+
+/* 2. Warm Paper & Graphite (Zero-blue eye-comfort light & pure neutral charcoal dark) */
+[data-theme="light"][data-palette="warm"] {
+  --bg-app: #f1efe9;
+  --bg-topbar: #f6f4ef;
+  --bg-panel: #faf9f6;
+  --bg-surface: #efece6;
+  --bg-elevated: #e7e3db;
+  --bg-input: #ffffff;
+  --bg-hover: rgba(40, 38, 34, 0.05);
+  --bg-row-alt: rgba(40, 38, 34, 0.018);
+
+  --border: #e4e0d8;
+  --border-subtle: #ece8e1;
+  --border-strong: #ccc6bb;
+
+  --text-primary: #262522;
+  --text-secondary: #57544e;
+  --text-muted: #868179;
+
+  --accent: #4a6678;
+  --accent-strong: #3b5363;
+  --accent-bg: rgba(74, 102, 120, 0.10);
+  --accent-border: rgba(74, 102, 120, 0.28);
+  --on-accent: #faf9f6;
+
+  --ok: #4c735f;
+  --ok-bg: rgba(76, 115, 95, 0.11);
+  --ok-border: rgba(76, 115, 95, 0.28);
+  --on-ok: #faf9f6;
+
+  --warn: #88693c;
+  --warn-ring: #a37f4a;
+  --warn-bg: rgba(163, 127, 74, 0.14);
+  --warn-border: rgba(163, 127, 74, 0.34);
+
+  --err: #96534e;
+  --err-bg: rgba(168, 97, 92, 0.11);
+  --err-border: rgba(168, 97, 92, 0.30);
+
+  --role-value-fg: #3f5e72;
+  --role-value-bg: rgba(79, 106, 126, 0.12);
+  --role-value-border: rgba(79, 106, 126, 0.26);
+
+  --role-preamble-fg: #7f623a;
+  --role-preamble-bg: rgba(163, 127, 74, 0.14);
+  --role-preamble-border: rgba(163, 127, 74, 0.28);
+
+  --role-extension-fg: #8e524d;
+  --role-extension-bg: rgba(168, 97, 92, 0.13);
+  --role-extension-border: rgba(168, 97, 92, 0.28);
+
+  --role-choice-fg: #6b5b7b;
+  --role-choice-bg: rgba(126, 111, 143, 0.13);
+  --role-choice-border: rgba(126, 111, 143, 0.28);
+
+  --role-length-fg: #466c5a;
+  --role-length-bg: rgba(92, 134, 113, 0.13);
+  --role-length-border: rgba(92, 134, 113, 0.28);
+
+  --role-padding-fg: #6e6a63;
+  --role-padding-bg: rgba(134, 129, 121, 0.12);
+  --role-padding-stripe: rgba(110, 106, 99, 0.16);
+  --role-padding-border: rgba(134, 129, 121, 0.24);
+
+  --active-ring: #4a6678;
+  --active-glow: rgba(74, 102, 120, 0.25);
+  --node-match-bg: rgba(74, 102, 120, 0.12);
+  --ancestor-bg: rgba(74, 102, 120, 0.055);
+  --descendant-bg: rgba(74, 102, 120, 0.035);
+  --shadow-popover: 0 8px 24px rgba(38, 37, 34, 0.09);
+}
+
+[data-theme="dark"][data-palette="warm"] {
+  --bg-app: #151514;
+  --bg-topbar: #1a1a19;
+  --bg-panel: #1f1f1e;
+  --bg-surface: #262624;
+  --bg-elevated: #2e2d2b;
+  --bg-input: #171716;
+  --bg-hover: rgba(240, 237, 230, 0.055);
+  --bg-row-alt: rgba(240, 237, 230, 0.02);
+
+  --border: #2c2b29;
+  --border-subtle: #242321;
+  --border-strong: #3e3c39;
+
+  --text-primary: #e3e1dc;
+  --text-secondary: #a39f97;
+  --text-muted: #736f68;
+
+  --accent: #7996aa;
+  --accent-strong: #92aec0;
+  --accent-bg: rgba(121, 150, 170, 0.14);
+  --accent-border: rgba(121, 150, 170, 0.30);
+  --on-accent: #151514;
+
+  --ok: #749e88;
+  --ok-bg: rgba(116, 158, 136, 0.14);
+  --ok-border: rgba(116, 158, 136, 0.30);
+  --on-ok: #141916;
+
+  --warn: #c7ab7f;
+  --warn-ring: #c7ab7f;
+  --warn-bg: rgba(195, 165, 118, 0.14);
+  --warn-border: rgba(195, 165, 118, 0.32);
+
+  --err: #c9928d;
+  --err-bg: rgba(194, 138, 133, 0.14);
+  --err-border: rgba(194, 138, 133, 0.30);
+
+  --role-value-fg: #97b2c4;
+  --role-value-bg: rgba(121, 150, 170, 0.15);
+  --role-value-border: rgba(121, 150, 170, 0.28);
+
+  --role-preamble-fg: #c9ad82;
+  --role-preamble-bg: rgba(195, 165, 118, 0.16);
+  --role-preamble-border: rgba(195, 165, 118, 0.30);
+
+  --role-extension-fg: #ca948f;
+  --role-extension-bg: rgba(194, 138, 133, 0.16);
+  --role-extension-border: rgba(194, 138, 133, 0.30);
+
+  --role-choice-fg: #b1a3c2;
+  --role-choice-bg: rgba(167, 152, 186, 0.16);
+  --role-choice-border: rgba(167, 152, 186, 0.30);
+
+  --role-length-fg: #90b6a2;
+  --role-length-bg: rgba(116, 158, 136, 0.16);
+  --role-length-border: rgba(116, 158, 136, 0.30);
+
+  --role-padding-fg: #99948c;
+  --role-padding-bg: rgba(153, 148, 140, 0.13);
+  --role-padding-stripe: rgba(153, 148, 140, 0.16);
+  --role-padding-border: rgba(153, 148, 140, 0.24);
+
+  --active-ring: #92aec0;
+  --active-glow: rgba(146, 174, 192, 0.28);
+  --node-match-bg: rgba(121, 150, 170, 0.16);
+  --ancestor-bg: rgba(121, 150, 170, 0.065);
+  --descendant-bg: rgba(121, 150, 170, 0.04);
+  --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+/* 3. Monochrome Swiss (Ultra-minimal borderless neutral gray craft) */
+[data-theme="light"][data-palette="swiss"] {
+  --bg-app: #f6f6f7;
+  --bg-topbar: #fafafb;
+  --bg-panel: #ffffff;
+  --bg-surface: #f2f3f5;
+  --bg-elevated: #e9eaee;
+  --bg-input: #f8f8f9;
+  --bg-hover: rgba(24, 24, 27, 0.048);
+  --bg-row-alt: rgba(24, 24, 27, 0.015);
+
+  --border: #eaecef;
+  --border-subtle: #f0f1f4;
+  --border-strong: #d4d6dc;
+
+  --text-primary: #18181b;
+  --text-secondary: #52525b;
+  --text-muted: #888892;
+
+  --accent: #272a30;
+  --accent-strong: #18191c;
+  --accent-bg: rgba(24, 24, 27, 0.07);
+  --accent-border: rgba(24, 24, 27, 0.22);
+  --on-accent: #ffffff;
+
+  --ok: #3e625b;
+  --ok-bg: rgba(82, 120, 112, 0.10);
+  --ok-border: rgba(82, 120, 112, 0.26);
+  --on-ok: #ffffff;
+
+  --warn: #766142;
+  --warn-ring: #967c54;
+  --warn-bg: rgba(150, 124, 84, 0.12);
+  --warn-border: rgba(150, 124, 84, 0.30);
+
+  --err: #824d54;
+  --err-bg: rgba(154, 96, 104, 0.11);
+  --err-border: rgba(154, 96, 104, 0.28);
+
+  --role-value-fg: #3b4f63;
+  --role-value-bg: rgba(82, 106, 130, 0.10);
+  --role-value-border: rgba(82, 106, 130, 0.22);
+
+  --role-preamble-fg: #6f5b3e;
+  --role-preamble-bg: rgba(150, 124, 84, 0.12);
+  --role-preamble-border: rgba(150, 124, 84, 0.24);
+
+  --role-extension-fg: #7d4c52;
+  --role-extension-bg: rgba(154, 96, 104, 0.11);
+  --role-extension-border: rgba(154, 96, 104, 0.24);
+
+  --role-choice-fg: #5d526e;
+  --role-choice-bg: rgba(116, 104, 136, 0.11);
+  --role-choice-border: rgba(116, 104, 136, 0.24);
+
+  --role-length-fg: #3e625b;
+  --role-length-bg: rgba(82, 120, 112, 0.11);
+  --role-length-border: rgba(82, 120, 112, 0.24);
+
+  --role-padding-fg: #6a6a72;
+  --role-padding-bg: rgba(128, 128, 136, 0.10);
+  --role-padding-stripe: rgba(106, 106, 114, 0.15);
+  --role-padding-border: rgba(128, 128, 136, 0.22);
+
+  --active-ring: #3f5368;
+  --active-glow: rgba(63, 83, 104, 0.22);
+  --node-match-bg: rgba(24, 24, 27, 0.08);
+  --ancestor-bg: rgba(24, 24, 27, 0.04);
+  --descendant-bg: rgba(24, 24, 27, 0.025);
+  --shadow-popover: 0 8px 22px rgba(0, 0, 0, 0.08);
+}
+
+[data-theme="dark"][data-palette="swiss"] {
+  --bg-app: #111214;
+  --bg-topbar: #151619;
+  --bg-panel: #18191c;
+  --bg-surface: #212226;
+  --bg-elevated: #2a2c31;
+  --bg-input: #131417;
+  --bg-hover: rgba(255, 255, 255, 0.052);
+  --bg-row-alt: rgba(255, 255, 255, 0.016);
+
+  --border: #24262b;
+  --border-subtle: #1e2024;
+  --border-strong: #363840;
+
+  --text-primary: #e4e4e7;
+  --text-secondary: #9c9ca6;
+  --text-muted: #6c6c76;
+
+  --accent: #d4d6dc;
+  --accent-strong: #f0f1f4;
+  --accent-bg: rgba(255, 255, 255, 0.09);
+  --accent-border: rgba(255, 255, 255, 0.22);
+  --on-accent: #111214;
+
+  --ok: #7ca39a;
+  --ok-bg: rgba(116, 154, 145, 0.14);
+  --ok-border: rgba(116, 154, 145, 0.28);
+  --on-ok: #111615;
+
+  --warn: #bfa57e;
+  --warn-ring: #bfa57e;
+  --warn-bg: rgba(184, 158, 118, 0.14);
+  --warn-border: rgba(184, 158, 118, 0.30);
+
+  --err: #bd8c93;
+  --err-bg: rgba(180, 130, 138, 0.14);
+  --err-border: rgba(180, 130, 138, 0.28);
+
+  --role-value-fg: #96abc0;
+  --role-value-bg: rgba(128, 152, 176, 0.14);
+  --role-value-border: rgba(128, 152, 176, 0.26);
+
+  --role-preamble-fg: #bfa57e;
+  --role-preamble-bg: rgba(184, 158, 118, 0.14);
+  --role-preamble-border: rgba(184, 158, 118, 0.26);
+
+  --role-extension-fg: #bd8c93;
+  --role-extension-bg: rgba(180, 130, 138, 0.14);
+  --role-extension-border: rgba(180, 130, 138, 0.26);
+
+  --role-choice-fg: #a79cba;
+  --role-choice-bg: rgba(158, 146, 178, 0.14);
+  --role-choice-border: rgba(158, 146, 178, 0.26);
+
+  --role-length-fg: #8ab0a7;
+  --role-length-bg: rgba(116, 154, 145, 0.14);
+  --role-length-border: rgba(116, 154, 145, 0.26);
+
+  --role-padding-fg: #8e8e96;
+  --role-padding-bg: rgba(142, 142, 150, 0.12);
+  --role-padding-stripe: rgba(142, 142, 150, 0.15);
+  --role-padding-border: rgba(142, 142, 150, 0.22);
+
+  --active-ring: #9bb0c4;
+  --active-glow: rgba(155, 176, 196, 0.26);
+  --node-match-bg: rgba(255, 255, 255, 0.10);
+  --ancestor-bg: rgba(255, 255, 255, 0.05);
+  --descendant-bg: rgba(255, 255, 255, 0.03);
+  --shadow-popover: 0 10px 28px rgba(0, 0, 0, 0.48);
 }
 
 *,
@@ -4539,4 +4833,393 @@ body.resizing-row * {
   flex: 1;
   min-width: 0;
 }
+
+/* =========================================================================
+   Flat Borderless Craft Layer ("去框减线" — Calm Hairlines & Tonal Surfaces)
+   ========================================================================= */
+
+/* 1. Ghost / low-border flat buttons & recessed segmented controls */
+.ui-btn {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+
+.ui-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+
+.ui-btn.primary {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--on-accent);
+}
+
+.ui-btn.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: transparent;
+  color: var(--on-accent);
+}
+
+.ui-btn.success {
+  background: var(--ok);
+  border-color: transparent;
+  color: var(--on-ok);
+}
+
+.ui-btn.danger {
+  background: transparent;
+  border-color: transparent;
+}
+
+.ui-btn.danger:hover:not(:disabled) {
+  background: var(--err-bg);
+  border-color: transparent;
+}
+
+/* Keep action buttons inside forms/cards subtly tonal rather than boxed */
+.welcome-action-card .ui-btn,
+.welcome-item-actions .ui-btn,
+.settings-section .ui-btn:not(.primary):not(.danger),
+.settings-win-footer .ui-btn:not(.primary),
+.modal-footer .ui-btn:not(.primary) {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.welcome-action-card .ui-btn:hover:not(:disabled),
+.welcome-item-actions .ui-btn:hover:not(:disabled),
+.settings-section .ui-btn:not(.primary):not(.danger):hover:not(:disabled),
+.settings-win-footer .ui-btn:not(.primary):hover:not(:disabled),
+.modal-footer .ui-btn:not(.primary):hover:not(:disabled) {
+  background: var(--bg-elevated);
+}
+
+.seg-group,
+.rule-toggle,
+.grid-mode-toggle {
+  background: var(--bg-surface);
+  border-color: transparent;
+  padding: 2px;
+  gap: 2px;
+}
+
+.seg-btn,
+.rule-btn {
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.seg-btn.active,
+.rule-btn.active {
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+[data-theme="dark"] .seg-btn.active,
+[data-theme="dark"] .rule-btn.active {
+  background: var(--bg-elevated);
+  box-shadow: none;
+}
+
+/* 2. Remove thick colored top bars on tabs & cards */
+.doc-tab {
+  border-color: transparent;
+}
+
+.doc-tab.active,
+.doc-tab.active.kind-trace,
+.doc-tab.active.kind-compiler,
+.doc-tab.active.kind-blank {
+  box-shadow: none;
+  border-color: var(--border-subtle);
+  border-bottom-color: transparent;
+}
+
+.doc-tab-kind-dot {
+  border: none;
+  font-weight: 600;
+}
+
+.welcome-card {
+  box-shadow: none;
+  border-color: var(--border-subtle);
+}
+
+.welcome-action-card,
+.welcome-action-card.kind-trace,
+.welcome-action-card.kind-compiler {
+  border-top: 1px solid var(--border-subtle);
+  border-color: var(--border-subtle);
+  background: var(--bg-surface);
+  box-shadow: none;
+}
+
+.welcome-list-card,
+.welcome-list-card.compact {
+  background: transparent;
+  border-color: transparent;
+  border-radius: 6px;
+}
+
+.welcome-list-card:hover {
+  background: var(--bg-hover);
+  border-color: transparent;
+}
+
+.welcome-footer-strip {
+  border-color: transparent;
+  background: var(--bg-surface);
+}
+
+/* 3. Remove thick left stripe on ProtocolTree rows — use calm rounded tonal pill */
+.tree-row {
+  border-radius: 4px;
+  margin: 0 4px;
+}
+
+.tree-row.hl-active,
+.tree-row.hl-selected {
+  box-shadow: none;
+  background: var(--node-match-bg);
+}
+
+/* 4. Borderless calm Bit & Hex cells and Role Legend Pills */
+.role-pill {
+  border-color: transparent;
+}
+
+.role-pill.active.role-value,
+.role-pill.active.role-preamble,
+.role-pill.active.role-extension,
+.role-pill.active.role-choice,
+.role-pill.active.role-length,
+.role-pill.active.role-padding {
+  border-color: transparent;
+}
+
+.hex-cell {
+  border-color: transparent;
+}
+
+.hex-cell.is-node-match {
+  border-color: transparent;
+}
+
+.hex-cell.is-active {
+  border-color: var(--active-ring);
+  box-shadow: none;
+}
+
+.hex-cell.is-diff {
+  box-shadow: inset 0 0 0 1.5px var(--warn-ring);
+}
+
+.bit-cell {
+  border-color: transparent;
+}
+
+.bit-cell.span-start {
+  border-left-color: transparent;
+}
+
+.bit-cell.span-end {
+  border-right-color: transparent;
+}
+
+.bit-cell.is-node-match {
+  box-shadow: none;
+}
+
+.bit-cell.is-active-span {
+  box-shadow: none;
+  border-top-color: var(--active-ring);
+  border-bottom-color: var(--active-ring);
+}
+
+.bit-cell.is-active-span.span-start {
+  border-left-color: var(--active-ring);
+}
+
+.bit-cell.is-active-span.span-end {
+  border-right-color: var(--active-ring);
+}
+
+.bit-cell.is-exact-bit {
+  outline: 1.5px solid var(--active-ring);
+  outline-offset: -1px;
+}
+
+/* Soften badges & pills across toolbars & IR tables */
+.hex-file-pill,
+.hex-save-pill,
+.proto-source-badge,
+.proto-source-badge.builtin,
+.proto-source-badge.custom,
+.missing-module-pill,
+.settings-notice {
+  border-color: transparent;
+}
+
+.type-tier-badge.tier0,
+.type-tier-badge.tier1,
+.type-tier-badge.tier2 {
+  border-left-width: 1px;
+  border-left-color: transparent;
+}
+
+/* Soften inputs, selects & focus rings */
+.ui-input,
+.ui-select,
+.ui-textarea,
+.hex-input,
+.tree-filter {
+  border-color: var(--border);
+  box-shadow: none;
+}
+
+.ui-input:focus,
+.ui-select:focus,
+.ui-textarea:focus,
+.hex-input:focus,
+.tree-filter:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 2px var(--accent-bg);
+}
+
+/* Swiss palette: extra-minimal borderless inputs */
+[data-palette="swiss"] .hex-input,
+[data-palette="swiss"] .tree-filter {
+  border-color: transparent;
+  background: var(--bg-surface);
+}
+
+[data-palette="swiss"] .hex-input:focus,
+[data-palette="swiss"] .tree-filter:focus {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+}
+
+/* Flatten Settings sections & cards */
+.settings-window {
+  border-color: var(--border);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.14);
+}
+
+[data-theme="dark"] .settings-window {
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.50);
+}
+
+.settings-section {
+  border-color: transparent;
+  background: var(--bg-surface);
+}
+
+.settings-proto-row {
+  border-color: transparent;
+}
+
+.settings-kv-code {
+  border-color: transparent;
+}
+
+.settings-tree-item.active {
+  background: var(--accent-bg);
+  border-color: transparent;
+  color: var(--text-primary);
+}
+
+.settings-choice-card {
+  border-color: transparent;
+  background: var(--bg-panel);
+}
+
+.settings-choice-card:hover {
+  border-color: var(--border-strong);
+}
+
+.settings-choice-card.active {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
+  box-shadow: none;
+}
+
+/* 3-Palette Selector Cards in Settings -> Appearance & Language */
+.settings-palette-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 720px) {
+  .settings-palette-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.settings-palette-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 10px 11px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 110ms ease, background 110ms ease;
+}
+
+.settings-palette-card:hover {
+  border-color: var(--border-strong);
+}
+
+.settings-palette-card.active {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-panel));
+}
+
+.settings-palette-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.settings-palette-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.settings-palette-swatch {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  display: inline-block;
+}
+
+.settings-palette-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-palette-desc {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
 

@@ -62,9 +62,12 @@ export interface ProtocolListResponse {
   protocols: ProtocolEntryDto[];
 }
 
+export type PaletteId = "nordic" | "warm" | "swiss";
+
 export interface UserConfigDto {
   locale: "zh" | "en";
   theme: "light" | "dark";
+  palette?: PaletteId;
   streamsDir?: string | null;
   lastAsnDir?: string | null;
   lastHexDir?: string | null;

@@ -360,11 +360,13 @@ fn user_config_persists_in_vasn_home_and_binary_hex_reader_works() {
     let def = state.get_user_config().expect("default user config");
     assert_eq!(def.theme, "light");
     assert_eq!(def.locale, "zh");
+    assert_eq!(def.palette, "nordic");
 
     let custom_streams = user_dir.join("my_custom_streams");
     let updated = UserConfigDto {
         locale: "en".to_owned(),
         theme: "dark".to_owned(),
+        palette: "warm".to_owned(),
         streams_dir: Some(custom_streams.to_string_lossy().into_owned()),
         last_asn_dir: Some("/tmp/asn".to_owned()),
         last_hex_dir: Some("/tmp/hex".to_owned()),

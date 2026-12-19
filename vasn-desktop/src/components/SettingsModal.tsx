@@ -11,7 +11,7 @@ import {
   vasnApi,
   type VasnApiError,
 } from "../api/transport";
-import type { EncodingRule, ProtocolEntryDto } from "../api/types";
+import type { EncodingRule, PaletteId, ProtocolEntryDto } from "../api/types";
 import { useI18n } from "../i18n";
 import type { ThemeMode } from "./MenuBar";
 
@@ -27,12 +27,46 @@ interface SettingsModalProps {
   protocols: ProtocolEntryDto[];
   lastAsnDir: string | null;
   theme: ThemeMode;
+  palette: PaletteId;
   onClose: () => void;
   onSetTheme: (theme: ThemeMode) => void;
+  onSetPalette: (palette: PaletteId) => void;
   onUpdateStreamsDir: (nextDir: string | null) => Promise<void>;
   onProtocolsChanged: () => Promise<void>;
   onRememberAsnDir: (dir: string | null | undefined) => void;
 }
+
+const PALETTE_OPTIONS: Array<{
+  id: PaletteId;
+  titleKey:
+    | "settings.paletteNordicTitle"
+    | "settings.paletteWarmTitle"
+    | "settings.paletteSwissTitle";
+  descKey:
+    | "settings.paletteNordicDesc"
+    | "settings.paletteWarmDesc"
+    | "settings.paletteSwissDesc";
+  swatches: [string, string, string, string];
+}> = [
+  {
+    id: "nordic",
+    titleKey: "settings.paletteNordicTitle",
+    descKey: "settings.paletteNordicDesc",
+    swatches: ["#F4F6F8", "#181D24", "#3E5D7A", "#55807C"],
+  },
+  {
+    id: "warm",
+    titleKey: "settings.paletteWarmTitle",
+    descKey: "settings.paletteWarmDesc",
+    swatches: ["#FAF9F6", "#1B1B1A", "#4A6678", "#5C8671"],
+  },
+  {
+    id: "swiss",
+    titleKey: "settings.paletteSwissTitle",
+    descKey: "settings.paletteSwissDesc",
+    swatches: ["#FFFFFF", "#151619", "#272A30", "#5C748C"],
+  },
+];
 
 interface WindowRect {
   x: number;
@@ -84,8 +118,10 @@ export function SettingsModal({
   protocols,
   lastAsnDir,
   theme,
+  palette,
   onClose,
   onSetTheme,
+  onSetPalette,
   onUpdateStreamsDir,
   onProtocolsChanged,
   onRememberAsnDir,
@@ -689,6 +725,46 @@ export function SettingsModal({
                           <span className="settings-choice-check">✓</span>
                         )}
                       </button>
+                    </div>
+                  </div>
+
+                  <div className="settings-section">
+                    <div className="settings-section-head">
+                      <h3>{t("settings.paletteHeading")}</h3>
+                    </div>
+                    <div className="settings-palette-grid">
+                      {PALETTE_OPTIONS.map((opt) => {
+                        const isActive = palette === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`settings-palette-card ${isActive ? "active" : ""}`}
+                            onClick={() => onSetPalette(opt.id)}
+                          >
+                            <div className="settings-palette-top">
+                              <div className="settings-palette-swatches" aria-hidden="true">
+                                {opt.swatches.map((hex) => (
+                                  <span
+                                    key={hex}
+                                    className="settings-palette-swatch"
+                                    style={{ background: hex }}
+                                  />
+                                ))}
+                              </div>
+                              {isActive && (
+                                <span className="settings-choice-check">✓</span>
+                              )}
+                            </div>
+                            <strong className="settings-palette-title">
+                              {t(opt.titleKey)}
+                            </strong>
+                            <span className="settings-palette-desc">
+                              {t(opt.descKey)}
+                            </span>
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
 

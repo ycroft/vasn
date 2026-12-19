@@ -285,12 +285,18 @@ pub struct ProtocolListResponse {
     pub protocols: Vec<ProtocolEntryDto>,
 }
 
+fn default_palette() -> String {
+    "nordic".to_owned()
+}
+
 /// Persisted user-level settings in `~/.vasn/config.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UserConfigDto {
     pub locale: String,
     pub theme: String,
+    #[serde(default = "default_palette")]
+    pub palette: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streams_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +312,7 @@ impl Default for UserConfigDto {
         Self {
             locale: "zh".to_owned(),
             theme: "light".to_owned(),
+            palette: default_palette(),
             streams_dir: None,
             last_asn_dir: None,
             last_hex_dir: None,

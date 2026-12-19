@@ -6,6 +6,7 @@ import {
   type VasnApiError,
 } from "./api/transport";
 import type {
+  PaletteId,
   ProtocolEntryDto,
   RecentWorkspaceEntry,
   UserConfigDto,
@@ -26,6 +27,7 @@ import { WelcomeScreen } from "./components/WelcomeScreen";
 import { I18nProvider, useI18n } from "./i18n";
 
 const THEME_STORAGE_KEY = "vasn-theme";
+const PALETTE_STORAGE_KEY = "vasn-palette";
 const LAST_ASN_DIR_KEY = "vasn-last-asn-dir";
 const LAST_HEX_DIR_KEY = "vasn-last-hex-dir";
 const RECENT_WORKSPACES_KEY = "vasn-recent-workspaces";
@@ -52,6 +54,18 @@ function loadInitialTheme(): ThemeMode {
     // ignore
   }
   return "light";
+}
+
+function loadInitialPalette(): PaletteId {
+  try {
+    const saved = window.localStorage.getItem(PALETTE_STORAGE_KEY);
+    if (saved === "nordic" || saved === "warm" || saved === "swiss") {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return "nordic";
 }
 
 function loadStoredString(key: string): string | null {
@@ -106,6 +120,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 function AppContent() {
   const { locale, setLocale, t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+  const [palette, setPalette] = useState<PaletteId>(loadInitialPalette);
 
   // Tab management — starts with one clean Blank Tab!
   const nextTabIdRef = useRef(2);
@@ -165,6 +180,7 @@ function AppContent() {
       const payload: UserConfigDto = {
         locale: patch.locale ?? locale,
         theme: patch.theme ?? theme,
+        palette: patch.palette ?? palette,
         streamsDir:
           patch.streamsDir !== undefined ? patch.streamsDir : customStreamsDir,
         lastAsnDir:
@@ -176,7 +192,7 @@ function AppContent() {
       };
       await vasnApi.saveUserConfig(payload);
     },
-    [locale, theme, customStreamsDir, lastAsnDir, lastHexDir],
+    [locale, theme, palette, customStreamsDir, lastAsnDir, lastHexDir],
   );
 
   // Sync theme attribute on <html>
@@ -191,6 +207,19 @@ function AppContent() {
       void persistUserConfig({ theme }).catch(() => {});
     }
   }, [theme, persistUserConfig]);
+
+  // Sync color palette attribute on <html>
+  useEffect(() => {
+    document.documentElement.dataset.palette = palette;
+    try {
+      window.localStorage.setItem(PALETTE_STORAGE_KEY, palette);
+    } catch {
+      // ignore
+    }
+    if (configLoadedRef.current) {
+      void persistUserConfig({ palette }).catch(() => {});
+    }
+  }, [palette, persistUserConfig]);
 
   // Sync locale changes back to ~/.vasn/config.json
   useEffect(() => {
@@ -222,6 +251,13 @@ function AppContent() {
         if (cancelled) return;
         if (cfg.theme === "light" || cfg.theme === "dark") {
           setTheme(cfg.theme);
+        }
+        if (
+          cfg.palette === "nordic" ||
+          cfg.palette === "warm" ||
+          cfg.palette === "swiss"
+        ) {
+          setPalette(cfg.palette);
         }
         if (cfg.locale === "zh" || cfg.locale === "en") {
           setLocale(cfg.locale);
@@ -846,8 +882,10 @@ function AppContent() {
         protocols={protocols}
         lastAsnDir={lastAsnDir}
         theme={theme}
+        palette={palette}
         onClose={() => setSettingsModal((prev) => ({ ...prev, open: false }))}
         onSetTheme={setTheme}
+        onSetPalette={setPalette}
         onUpdateStreamsDir={handleUpdateStreamsDir}
         onProtocolsChanged={refreshProtocols}
         onRememberAsnDir={rememberAsnDir}

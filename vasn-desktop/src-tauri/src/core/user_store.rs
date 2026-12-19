@@ -643,12 +643,19 @@ impl UserStore {
         let Ok(raw) = fs::read_to_string(&path) else {
             return Ok(UserConfigDto::default());
         };
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        let mut cfg: UserConfigDto = serde_json::from_str(&raw).unwrap_or_default();
+        if !matches!(cfg.palette.as_str(), "nordic" | "warm" | "swiss") {
+            cfg.palette = "nordic".to_owned();
+        }
+        Ok(cfg)
     }
 
     /// Persists user settings to `~/.vasn/config.json`.
-    pub fn save_user_config(&mut self, cfg: UserConfigDto) -> ApiResult<UserConfigDto> {
+    pub fn save_user_config(&mut self, mut cfg: UserConfigDto) -> ApiResult<UserConfigDto> {
         self.ensure_initialized()?;
+        if !matches!(cfg.palette.as_str(), "nordic" | "warm" | "swiss") {
+            cfg.palette = "nordic".to_owned();
+        }
         write_json_file(&self.config_path(), &cfg)?;
         Ok(cfg)
     }
