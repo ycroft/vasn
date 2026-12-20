@@ -1218,7 +1218,7 @@ mod tests {
         assert!(list_resp.starts_with("HTTP/1.1 200 OK"), "{list_resp}");
         assert!(list_resp.contains("\"id\":\"default\""), "{list_resp}");
 
-        let save_body = r#"{"name":"MCU Static","description":"Embedded","profile":{"schemaVersion":1,"memory":{"mode":"static_cap","staticCap":16,"pathCaps":{}},"optimization":{"simdAutoUnroll":true,"hotEnabled":false,"hotTypes":[],"hotDepth":4}}}"#;
+        let save_body = r#"{"name":"MCU Static","description":"Embedded","profile":{"schemaVersion":1,"memory":{"mode":"static_hybrid","autoStaticThreshold":16,"pathCaps":{}},"optimization":{"simdAutoUnroll":true,"hotEnabled":false,"hotTypes":[],"hotDepth":4}}}"#;
         let save_req = format!(
             "POST /api/save_profile HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nContent-Length: {}\r\n\r\n{}",
             save_body.len(),
@@ -1227,6 +1227,20 @@ mod tests {
         let save_resp = run_raw_http(save_req.as_bytes(), &ctx);
         assert!(save_resp.starts_with("HTTP/1.1 200 OK"), "{save_resp}");
         assert!(save_resp.contains("\"id\":\"mcu-static\""), "{save_resp}");
+        assert!(save_resp.contains("\"mode\":\"static_hybrid\""), "{save_resp}");
+        assert!(save_resp.contains("\"autoStaticThreshold\":16"), "{save_resp}");
+
+        // Legacy static_cap + staticCap payload must deserialize cleanly into static_hybrid + autoStaticThreshold
+        let legacy_body = r#"{"name":"Legacy Static","description":"Compat","profile":{"schemaVersion":1,"memory":{"mode":"static_cap","staticCap":24,"pathCaps":{}},"optimization":{"simdAutoUnroll":true,"hotEnabled":false,"hotTypes":[],"hotDepth":4}}}"#;
+        let legacy_req = format!(
+            "POST /api/save_profile HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nContent-Length: {}\r\n\r\n{}",
+            legacy_body.len(),
+            legacy_body
+        );
+        let legacy_resp = run_raw_http(legacy_req.as_bytes(), &ctx);
+        assert!(legacy_resp.starts_with("HTTP/1.1 200 OK"), "{legacy_resp}");
+        assert!(legacy_resp.contains("\"mode\":\"static_hybrid\""), "{legacy_resp}");
+        assert!(legacy_resp.contains("\"autoStaticThreshold\":24"), "{legacy_resp}");
 
         let del_body = r#"{"id":"mcu-static"}"#;
         let del_req = format!(

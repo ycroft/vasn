@@ -236,11 +236,11 @@ export interface TraceResponse {
 
 // Build Profile & Optimization Planning DTOs (Wave 2)
 
-export type MemoryStorageMode = "pool" | "static_cap";
+export type MemoryStorageMode = "pool" | "static_hybrid";
 
 export interface BuildProfileMemoryDto {
   mode: MemoryStorageMode;
-  staticCap: number;
+  autoStaticThreshold: number;
   pathCaps: Record<string, number>;
 }
 

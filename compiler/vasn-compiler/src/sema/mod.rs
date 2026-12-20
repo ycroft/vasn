@@ -25,7 +25,12 @@ pub enum StoragePolicy {
     /// Default: `BumpArena` / memory pool slices (`StorageRepr::PooledSlice`, `static_cap = 0`).
     #[default]
     Pool,
-    /// Inline fixed-capacity `FixedVec<T, CAP>` (`StorageRepr::StaticCapVec`, `static_cap = cap`).
+    /// Static Hybrid auto-staticization threshold (`max_inline_ub`): automatically staticizes
+    /// non-extensible `SEQUENCE OF` / `SET OF` whose finite `SIZE` upper bound satisfies
+    /// `1 <= ub <= max_inline_ub` to `FixedVec<T, ub>` (`StorageRepr::StaticCapVec`,
+    /// `static_cap = ub`). Setting `0` disables the automatic threshold so only explicit
+    /// `CompilerConfig::path_caps` overrides staticize; lists with `ub > max_inline_ub`,
+    /// unbounded, extensible, or `ub == 0` fall back to `StorageRepr::PooledSlice`.
     StaticCap(u16),
 }
 

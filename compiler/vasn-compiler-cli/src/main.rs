@@ -1,8 +1,8 @@
 //! `vasn-compiler-cli`: Zero-dependency command-line driver for [`vasn_compiler`].
 //!
 //! Subcommands:
-//! - `check <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]`
-//! - `stats <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]`
+//! - `check <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]`
+//! - `stats <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]`
 //! - `dump-ir <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]`
 //! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--no-simd-auto-unroll] [--unroll-all] [--storage ...] [--cap ...]`
 
@@ -72,10 +72,15 @@ fn usage() -> String {
     format!(
         "{}\n\n\
          USAGE:\n  \
-           vasn-compiler-cli check    <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
-           vasn-compiler-cli stats    <files...> [--storage pool|static-cap=<N>] [--cap <Path>=<N>]\n  \
+           vasn-compiler-cli check    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
+           vasn-compiler-cli stats    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli dump-ir  <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n  \
-           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--no-simd-auto-unroll] [--unroll-all] [--storage ...] [--cap ...]\n",
+           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--no-simd-auto-unroll] [--unroll-all] [--storage ...] [--cap ...]\n\n\
+         STORAGE OPTIONS:\n  \
+           --storage pool              All SEQUENCE OF / SET OF use BumpArena slices (default)\n  \
+           --storage static-hybrid=<N> Auto-staticize non-extensible lists with 1 <= SIZE upper bound <= <N> to FixedVec<T, ub>\n  \
+                                       (alias: static-cap=<N>; N=0 disables auto-threshold so only --cap overrides staticize)\n  \
+           --cap <Path>=<N>            Manual per-type/field StaticCap override (priority over auto threshold)\n",
         banner()
     )
 }
@@ -253,14 +258,17 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 fn parse_storage_policy(raw: &str) -> Result<StoragePolicy, String> {
     if raw == "pool" {
         Ok(StoragePolicy::Pool)
-    } else if let Some(n_str) = raw.strip_prefix("static-cap=") {
-        let cap: u16 = n_str
-            .parse()
-            .map_err(|_| format!("invalid static-cap integer `{n_str}` (expected 0..=65535)"))?;
+    } else if let Some(n_str) = raw
+        .strip_prefix("static-hybrid=")
+        .or_else(|| raw.strip_prefix("static-cap="))
+    {
+        let cap: u16 = n_str.parse().map_err(|_| {
+            format!("invalid static-hybrid threshold `{n_str}` (expected 0..=65535)")
+        })?;
         Ok(StoragePolicy::StaticCap(cap))
     } else {
         Err(format!(
-            "invalid `--storage` value `{raw}` (expected `pool` or `static-cap=<N>`)"
+            "invalid `--storage` value `{raw}` (expected `pool`, `static-hybrid=<N>`, or `static-cap=<N>`)"
         ))
     }
 }
@@ -985,6 +993,35 @@ mod tests {
                 assert_eq!(files, vec!["a.asn", "b.asn"]);
                 assert_eq!(config.default_storage, StoragePolicy::StaticCap(32));
                 assert_eq!(config.path_caps.get("S1SetupRequest.protocolIEs"), Some(&16));
+            }
+            other => panic!("expected Check, got {other:?}"),
+        }
+
+        let hybrid_args: Vec<String> = [
+            "check",
+            "a.asn",
+            "--storage=static-hybrid=16",
+            "--cap",
+            "SmallList=4",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        match parse_args(&hybrid_args).expect("parse static-hybrid args") {
+            Command::Check { config, .. } => {
+                assert_eq!(config.default_storage, StoragePolicy::StaticCap(16));
+                assert_eq!(config.path_caps.get("SmallList"), Some(&4));
+            }
+            other => panic!("expected Check, got {other:?}"),
+        }
+
+        let zero_hybrid_args: Vec<String> = ["check", "a.asn", "--storage", "static-hybrid=0"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        match parse_args(&zero_hybrid_args).expect("parse static-hybrid=0 args") {
+            Command::Check { config, .. } => {
+                assert_eq!(config.default_storage, StoragePolicy::StaticCap(0));
             }
             other => panic!("expected Check, got {other:?}"),
         }

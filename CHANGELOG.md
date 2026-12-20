@@ -25,10 +25,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Unified Compiler tab **Recompile Schema** and **Generate Rust** toolbar buttons with the flat low-saturation theme button style across all 3 palettes (`Nordic`, `Warm`, `Swiss`) and removed duplicate action buttons from the ASN.1 Modules and Build Config headers.
 - **Compiler Profile & CLI Simplification**:
   - Replaced `force_tier` / `--force-tier` with orthogonal `simd_auto_unroll` + `hot` + `unroll_all` / `--unroll-all` (CLI/bench blanket unroll escape hatch) and exposed `CodegenPlan::simd_matches()` metadata for tooling and inspection.
-- **VASN Studio Compiler Workbench Redesign**:
-  - Added unified single-file `.vasn-profile.json` Build Profile presets persisted under `~/.vasn/profiles/` (directory configurable in Settings) and a 3-tab Build Profile panel (`Memory` / `Optimization` / `JSON`) with inline `(i)` guidance popovers.
-  - Added live dry-run **Type & Optimization Explorer** with reachable-type filtering, blocked-gate inspection, one-click `hot` / `--cap` toggles, ASN.1 source jump, and a member detail inspector.
-  - Added a collapsible **Optimization Overview** dual-table with click-to-jump to generated Rust lines and a zero-dependency **Virtualized Rust Code Viewer** with syntax highlighting, line numbers, and search.
+- **VASN Studio Compiler Workbench Redesign & Memory Policy Refinement**:
+  - Added unified single-file `.vasn-profile.json` Build Profile presets persisted under `~/.vasn/profiles/` (directory configurable in Settings) and a 3-tab Build Profile panel (`Memory` / `Optimization` / `JSON`) with inline `(i)` guidance popovers, calm low-weight typography across all 6 themes, a 2/3 : 1/3 vertical left-column split, and 100%-height per-path capacity rules.
+  - Refined memory storage policy across `vasn-compiler`, `vasn-compiler-cli` (`--storage static-hybrid=<N>`), and VASN Studio into two modes: **Full Memory Pool** (`pool`) vs **Static Hybrid** (`static_hybrid`), where manual per-path `pathCaps` take priority and non-extensible bounded lists with `1 <= SIZE UB <= autoStaticThreshold` auto-staticize to exact `FixedVec<T, UB>` while larger/unbounded/extensible lists fall back to `BumpArena` slices.
+  - Added live dry-run **Type & Optimization Explorer** with reachable-type filtering, blocked-gate inspection, one-click `hot` / capacity-rule actions, pixel-exact ASN.1 source jump, and a member detail inspector.
+  - Generalized the zero-dependency **Virtualized Code Viewer** (syntax highlighting, line numbers, search) to browse both **ASN.1 modules** (with on-demand `Edit Source` / `Done Editing` toggle) and **generated Rust output**, paired with a concise collapsible **Optimization Overview** strategy-count summary table.
 
 ## [0.2.0] - 2026-12-19
 

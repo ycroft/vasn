@@ -1,5 +1,4 @@
 import {
-  type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -33,10 +32,10 @@ import {
   deriveStoragePolicy,
   formatHotTypesText,
   formatPathCapsText,
+  MAX_AUTO_STATIC_THRESHOLD,
   MAX_HOT_DEPTH,
-  MAX_STATIC_CAP,
+  MIN_AUTO_STATIC_THRESHOLD,
   MIN_HOT_DEPTH,
-  MIN_STATIC_CAP,
   normalizeBuildProfile,
   parseBuildProfileJson,
   parseHotTypesText,
@@ -53,29 +52,12 @@ import {
 import { InfoTip } from "./InfoTip";
 import { SplitPane, type SplitPaneItem } from "./SplitPane";
 import {
-  type VirtualRustJumpTarget,
-  VirtualRustViewer,
-} from "./VirtualRustViewer";
+  type VirtualCodeJumpTarget,
+  VirtualCodeViewer,
+} from "./VirtualCodeViewer";
 
 const COMPILER_H_RATIOS = [0.45, 0.55] as const;
-const CONFIG_HEIGHT_STORAGE_KEY = "vasn-compiler-config-height";
-const CONFIG_DEFAULT_HEIGHT = 244;
-const CONFIG_MIN_HEIGHT = 188;
-
-function loadStoredConfigHeight(): number {
-  try {
-    const raw = window.localStorage.getItem(CONFIG_HEIGHT_STORAGE_KEY);
-    if (raw) {
-      const n = Number.parseInt(raw, 10);
-      if (Number.isFinite(n) && n >= CONFIG_MIN_HEIGHT && n <= 560) {
-        return n;
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return CONFIG_DEFAULT_HEIGHT;
-}
+const COMPILER_LEFT_V_RATIOS = [0.67, 0.33] as const;
 
 interface CompilerStudioProps {
   workspace: WorkspaceLoadedResponse | null;
@@ -105,7 +87,6 @@ type ExplorerFilterPill =
   | "blocked"
   | "seqof"
   | "ioc";
-type RustTypesFilter = "unrolled" | "hot" | "simd" | "all";
 
 interface CompileBannerStats {
   moduleCount: number;
@@ -116,11 +97,6 @@ interface CompileBannerStats {
 interface ExportBannerStatus {
   bytesWritten: number;
   savedPath: string;
-}
-
-interface PendingAsnJump {
-  line: number;
-  file: string;
 }
 
 function formatPathCapsError(
@@ -239,22 +215,16 @@ export function CompilerStudio({
 }: CompilerStudioProps) {
   const { t } = useI18n();
 
-  // Left column & drawer height
-  const leftColRef = useRef<HTMLElement>(null);
-  const asnTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const [configHeight, setConfigHeight] = useState<number>(
-    loadStoredConfigHeight,
-  );
-  const [draggingConfigSash, setDraggingConfigSash] = useState(false);
-  const resetSeqRef = useRef(resetLayoutSeq);
-
-  // ASN.1 editable source modules
+  // ASN.1 source modules & virtualized browse/edit toggle
   const [sources, setSources] = useState<SourceFileDto[]>([]);
   const [activeFileIdx, setActiveFileIdx] = useState(0);
+  const [asnEditMode, setAsnEditMode] = useState(false);
+  const [asnJumpTarget, setAsnJumpTarget] =
+    useState<VirtualCodeJumpTarget | null>(null);
+  const asnJumpSeqRef = useRef(0);
   const [addingModule, setAddingModule] = useState(false);
   const [newModuleFilename, setNewModuleFilename] = useState("Custom-Module.asn");
   const [asnJumpNotice, setAsnJumpNotice] = useState<string | null>(null);
-  const pendingAsnJumpRef = useRef<PendingAsnJump | null>(null);
   const asnNoticeTimerRef = useRef<number | null>(null);
 
   // Saved Build Profiles & Active Profile (bidirectionally synced across 3 tabs)
@@ -307,15 +277,10 @@ export function CompilerStudio({
     useState<ExplorerFilterPill>("all");
   const [selectedTypeId, setSelectedTypeId] = useState<number | null>(null);
 
-  // Right Column: Tab 2 (Generated Rust + Optimization Summary + VirtualRustViewer)
+  // Right Column: Tab 2 (Generated Rust + Optimization Summary + VirtualCodeViewer)
   const [rustResult, setRustResult] = useState<GenerateRustResponse | null>(null);
   const [generatingRust, setGeneratingRust] = useState(false);
   const [optSummaryOpen, setOptSummaryOpen] = useState(true);
-  const [rustTypesFilter, setRustTypesFilter] =
-    useState<RustTypesFilter>("unrolled");
-  const [rustJumpTarget, setRustJumpTarget] =
-    useState<VirtualRustJumpTarget | null>(null);
-  const rustJumpSeqRef = useRef(0);
   const [copiedRust, setCopiedRust] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPath, setExportPath] = useState("/tmp/vasn_generated.rs");
@@ -420,58 +385,13 @@ export function CompilerStudio({
     }
     setSources(workspace.sources.map((s) => ({ ...s })));
     setActiveFileIdx(0);
+    setAsnEditMode(false);
+    setAsnJumpTarget(null);
     setCompileError(null);
     setCompileBannerOk(null);
     setRustResult(null);
     setSelectedTypeId(null);
   }, [workspace?.workspaceId]);
-
-  // Execute pending ASN.1 source jump after tab switch renders
-  const executeTextareaJump = useCallback((line1Based: number, filename: string) => {
-    const ta = asnTextareaRef.current;
-    if (!ta) return;
-    const text = ta.value;
-    const lines = text.split("\n");
-    const clampedLine = Math.max(1, Math.min(lines.length, line1Based));
-    let startOffset = 0;
-    for (let i = 0; i < clampedLine - 1; i++) {
-      startOffset += lines[i].length + 1;
-    }
-    const endOffset = startOffset + (lines[clampedLine - 1]?.length ?? 0);
-    ta.focus();
-    ta.setSelectionRange(startOffset, endOffset);
-    const computedLh = Number.parseFloat(window.getComputedStyle(ta).lineHeight);
-    const lineHeightPx = Number.isFinite(computedLh) && computedLh > 0 ? computedLh : 18;
-    const targetScroll = Math.max(
-      0,
-      (clampedLine - 1) * lineHeightPx - ta.clientHeight * 0.35,
-    );
-    ta.scrollTop = targetScroll;
-
-    setAsnJumpNotice(
-      t("compiler.asnJumpIndicator", {
-        file: basenameOf(filename),
-        line: clampedLine,
-      }),
-    );
-    if (asnNoticeTimerRef.current !== null) {
-      window.clearTimeout(asnNoticeTimerRef.current);
-    }
-    asnNoticeTimerRef.current = window.setTimeout(() => {
-      setAsnJumpNotice(null);
-      asnNoticeTimerRef.current = null;
-    }, 2400);
-  }, [t]);
-
-  useEffect(() => {
-    const pending = pendingAsnJumpRef.current;
-    if (!pending) return;
-    pendingAsnJumpRef.current = null;
-    const raf = window.requestAnimationFrame(() => {
-      executeTextareaJump(pending.line, pending.file);
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [activeFileIdx, executeTextareaJump]);
 
   useEffect(() => {
     return () => {
@@ -491,14 +411,26 @@ export function CompilerStudio({
       );
       if (!hit) return;
       const targetFile = sources[hit.idx]?.filename ?? entry.sourceFile ?? "";
-      if (hit.idx === activeFileIdx) {
-        executeTextareaJump(hit.line, targetFile);
-      } else {
-        pendingAsnJumpRef.current = { line: hit.line, file: targetFile };
-        setActiveFileIdx(hit.idx);
+      setAsnEditMode(false);
+      setActiveFileIdx(hit.idx);
+      asnJumpSeqRef.current += 1;
+      setAsnJumpTarget({ line: hit.line, seq: asnJumpSeqRef.current });
+
+      setAsnJumpNotice(
+        t("compiler.asnJumpIndicator", {
+          file: basenameOf(targetFile),
+          line: hit.line,
+        }),
+      );
+      if (asnNoticeTimerRef.current !== null) {
+        window.clearTimeout(asnNoticeTimerRef.current);
       }
+      asnNoticeTimerRef.current = window.setTimeout(() => {
+        setAsnJumpNotice(null);
+        asnNoticeTimerRef.current = null;
+      }, 2400);
     },
-    [sources, activeFileIdx, executeTextareaJump],
+    [sources, t],
   );
 
   // Live dry-run inspectIr: instant on workspace/rule/root change, debounced 250ms on profile edits
@@ -564,9 +496,12 @@ export function CompilerStudio({
     [effectiveSavedProfiles, applyProfileState],
   );
 
+  const effectivePathCapsError =
+    profile.memory.mode === "static_hybrid" ? pathCapsError : null;
+
   const handleSaveCurrentProfile = useCallback(async () => {
     if (!selectedSavedProfile || selectedSavedProfile.isBuiltin) return;
-    if (jsonError || pathCapsError) return;
+    if (jsonError || effectivePathCapsError) return;
     setProfileBusy(true);
     setCompileError(null);
     try {
@@ -591,7 +526,7 @@ export function CompilerStudio({
   }, [
     selectedSavedProfile,
     jsonError,
-    pathCapsError,
+    effectivePathCapsError,
     profile,
     loadProfiles,
     showProfileNotice,
@@ -600,7 +535,7 @@ export function CompilerStudio({
 
   const handleSaveAsConfirm = useCallback(async () => {
     const cleanName = saveAsName.trim();
-    if (!cleanName || jsonError || pathCapsError) return;
+    if (!cleanName || jsonError || effectivePathCapsError) return;
     setProfileBusy(true);
     setCompileError(null);
     try {
@@ -626,7 +561,7 @@ export function CompilerStudio({
     saveAsName,
     saveAsDesc,
     jsonError,
-    pathCapsError,
+    effectivePathCapsError,
     profile,
     loadProfiles,
     showProfileNotice,
@@ -662,22 +597,29 @@ export function CompilerStudio({
   // Memory Tab handlers
   const handleMemoryModeChange = useCallback(
     (mode: MemoryStorageMode) => {
-      applyProfileState({
-        ...profile,
-        memory: { ...profile.memory, mode },
-      });
+      applyProfileState(
+        {
+          ...profile,
+          memory: { ...profile.memory, mode },
+        },
+        { skipPathCapsText: true },
+      );
     },
     [profile, applyProfileState],
   );
 
-  const handleStaticCapChange = useCallback(
+  const handleAutoStaticThresholdChange = useCallback(
     (raw: string) => {
-      const n = Number.parseInt(raw, 10);
+      const trimmed = raw.trim();
+      const n = trimmed === "" ? 0 : Number.parseInt(trimmed, 10);
       if (!Number.isFinite(n)) return;
-      const clamped = Math.max(MIN_STATIC_CAP, Math.min(MAX_STATIC_CAP, n));
+      const clamped = Math.max(
+        MIN_AUTO_STATIC_THRESHOLD,
+        Math.min(MAX_AUTO_STATIC_THRESHOLD, n),
+      );
       applyProfileState({
         ...profile,
-        memory: { ...profile.memory, staticCap: clamped },
+        memory: { ...profile.memory, autoStaticThreshold: clamped },
       });
     },
     [profile, applyProfileState],
@@ -795,26 +737,37 @@ export function CompilerStudio({
       if (!(capPath in nextCaps)) {
         nextCaps[capPath] = 16;
       }
+      const switchingFromPool = profile.memory.mode === "pool";
       applyProfileState({
         ...profile,
         memory: {
           ...profile.memory,
+          mode: "static_hybrid",
+          autoStaticThreshold: switchingFromPool
+            ? 0
+            : profile.memory.autoStaticThreshold,
           pathCaps: nextCaps,
         },
       });
+      setProfileInnerTab("memory");
+      if (!showBuildConfig) {
+        onToggleBuildConfig?.();
+      }
       setFlashedCapPath(capPath);
       window.setTimeout(() => {
         setFlashedCapPath((cur) => (cur === capPath ? null : cur));
       }, 1500);
     },
-    [profile, applyProfileState],
+    [profile, applyProfileState, showBuildConfig, onToggleBuildConfig],
   );
 
   // Compile & Generate Rust
   async function handleRecompileSchema() {
     if (sources.length === 0) return;
-    if (pathCapsError) {
-      setCompileError(new VasnApiError("INVALID_PATH_CAPS", pathCapsError));
+    if (effectivePathCapsError) {
+      setCompileError(
+        new VasnApiError("INVALID_PATH_CAPS", effectivePathCapsError),
+      );
       return;
     }
     if (jsonError) {
@@ -830,12 +783,14 @@ export function CompilerStudio({
     setCompileError(null);
     setCompileBannerOk(null);
     try {
-      const hasCaps = Object.keys(profile.memory.pathCaps).length > 0;
       const ws = await vasnApi.compileSources({
         name: workspace?.name || t("compiler.customWorkspaceName"),
         sources,
         storagePolicy: deriveStoragePolicy(profile.memory),
-        pathCaps: hasCaps ? profile.memory.pathCaps : undefined,
+        pathCaps:
+          profile.memory.mode === "static_hybrid"
+            ? profile.memory.pathCaps
+            : {},
       });
       internalRecompileWsIdRef.current = ws.workspaceId;
       onWorkspaceCompiled(ws);
@@ -853,8 +808,10 @@ export function CompilerStudio({
 
   async function handleGenerateRust() {
     if (!workspace) return;
-    if (pathCapsError) {
-      setCompileError(new VasnApiError("INVALID_PATH_CAPS", pathCapsError));
+    if (effectivePathCapsError) {
+      setCompileError(
+        new VasnApiError("INVALID_PATH_CAPS", effectivePathCapsError),
+      );
       return;
     }
     if (jsonError) {
@@ -871,7 +828,6 @@ export function CompilerStudio({
     setExportStatus(null);
     try {
       const roots = selectedRoot ? [selectedRoot] : workspace.rootTypes.slice(0, 1);
-      const hasCaps = Object.keys(profile.memory.pathCaps).length > 0;
       const res = await vasnApi.generateRust({
         workspaceId: workspace.workspaceId,
         rule,
@@ -879,11 +835,12 @@ export function CompilerStudio({
         profile,
         profileText: buildLegacyProfileText(profile),
         storagePolicy: deriveStoragePolicy(profile.memory),
-        pathCaps: hasCaps ? profile.memory.pathCaps : undefined,
+        pathCaps:
+          profile.memory.mode === "static_hybrid"
+            ? profile.memory.pathCaps
+            : {},
       });
       setRustResult(res);
-      setRustTypesFilter(res.unrolledCount > 0 ? "unrolled" : "all");
-      setRustJumpTarget(null);
       setRightTab("rust");
     } catch (err) {
       setCompileError(parseApiError(err, "CODEGEN_ERROR"));
@@ -902,6 +859,8 @@ export function CompilerStudio({
       setActiveFileIdx(next.length - 1);
       return next;
     });
+    setAsnEditMode(true);
+    setAsnJumpTarget(null);
     setAddingModule(false);
     setNewModuleFilename(`Module-${sources.length + 1}.asn`);
   }
@@ -966,92 +925,12 @@ export function CompilerStudio({
     }
   }
 
-  // Sync Build menu tab switch requests & layout reset
+  // Sync Build menu tab switch requests
   useEffect(() => {
     if (tabRequest) {
       setRightTab(tabRequest.tab);
     }
   }, [tabRequest]);
-
-  useEffect(() => {
-    if (resetLayoutSeq !== resetSeqRef.current) {
-      resetSeqRef.current = resetLayoutSeq;
-      setConfigHeight(CONFIG_DEFAULT_HEIGHT);
-      try {
-        window.localStorage.removeItem(CONFIG_HEIGHT_STORAGE_KEY);
-      } catch {
-        // ignore
-      }
-    }
-  }, [resetLayoutSeq]);
-
-  const handleResetConfigHeight = useCallback(() => {
-    setConfigHeight(CONFIG_DEFAULT_HEIGHT);
-    try {
-      window.localStorage.removeItem(CONFIG_HEIGHT_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const handleConfigSashPointerDown = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (e.button !== 0 || !showBuildConfig) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const target = e.currentTarget;
-      const startY = e.clientY;
-      const startHeight = configHeight;
-      const colHeight = leftColRef.current?.clientHeight ?? 680;
-      const maxHeight = Math.max(260, Math.floor(colHeight * 0.62));
-      let latest = startHeight;
-
-      setDraggingConfigSash(true);
-      document.body.classList.add("resizing-row");
-
-      const onMove = (moveEvent: PointerEvent) => {
-        const deltaUp = startY - moveEvent.clientY;
-        latest = Math.min(
-          maxHeight,
-          Math.max(CONFIG_MIN_HEIGHT, Math.round(startHeight + deltaUp)),
-        );
-        setConfigHeight(latest);
-      };
-
-      const onUp = () => {
-        setDraggingConfigSash(false);
-        document.body.classList.remove("resizing-row");
-        try {
-          window.localStorage.setItem(
-            CONFIG_HEIGHT_STORAGE_KEY,
-            String(latest),
-          );
-        } catch {
-          // ignore
-        }
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        if (target.hasPointerCapture(e.pointerId)) {
-          try {
-            target.releasePointerCapture(e.pointerId);
-          } catch {
-            // ignore
-          }
-        }
-      };
-
-      try {
-        target.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [configHeight, showBuildConfig],
-  );
 
   // Toolbar seq triggers
   const recompileSeqRef = useRef(recompileSeq);
@@ -1161,27 +1040,11 @@ export function CompilerStudio({
     return irData.types.find((x) => x.typeId === selectedTypeId) ?? null;
   }, [irData, selectedTypeId]);
 
-  // Derived Optimization Summary + Filtered Types for Tab 2 (Generated Rust)
+  // Derived Optimization Summary for Tab 2 (Generated Rust)
   const rustSummary = useMemo(
     () => (rustResult ? deriveFallbackSummary(rustResult) : null),
     [rustResult],
   );
-
-  const filteredRustTypes = useMemo(() => {
-    if (!rustResult) return [];
-    return rustResult.typeTiers.filter((tt) => {
-      if (rustTypesFilter === "unrolled") return tt.tier === "unrolled";
-      if (rustTypesFilter === "hot") return tt.tier === "unrolled" && tt.isHot;
-      if (rustTypesFilter === "simd") return tt.tier === "unrolled" && tt.isSimd;
-      return true;
-    });
-  }, [rustResult, rustTypesFilter]);
-
-  const handleJumpRustLine = useCallback((line?: number | null) => {
-    if (!line || line < 1) return;
-    rustJumpSeqRef.current += 1;
-    setRustJumpTarget({ line, seq: rustJumpSeqRef.current });
-  }, []);
 
   // Optimization strategy live status line
   const optStatusSummary = useMemo(() => {
@@ -1214,6 +1077,15 @@ export function CompilerStudio({
         {asnJumpNotice && (
           <span className="compiler-jump-badge mono">{asnJumpNotice}</span>
         )}
+        <div style={{ flex: 1 }} />
+        <button
+          type="button"
+          className={`ui-btn xs asn-edit-toggle-btn ${asnEditMode ? "tonal active" : ""}`}
+          disabled={!activeSource}
+          onClick={() => setAsnEditMode((v) => !v)}
+        >
+          {asnEditMode ? t("compiler.doneEditing") : t("compiler.editSource")}
+        </button>
       </div>
 
       {/* Add Module Inline Bar */}
@@ -1296,7 +1168,10 @@ export function CompilerStudio({
           <div
             key={`${src.filename}-${idx}`}
             className={`file-tab ${idx === activeFileIdx ? "active" : ""}`}
-            onClick={() => setActiveFileIdx(idx)}
+            onClick={() => {
+              setActiveFileIdx(idx);
+              setAsnJumpTarget(null);
+            }}
             role="tab"
             aria-selected={idx === activeFileIdx}
           >
@@ -1318,11 +1193,12 @@ export function CompilerStudio({
         ))}
       </div>
 
-      {/* Source Code Buffer */}
+      {/* Source Code Viewer / Editor */}
       <div className="source-editor-section">
-        {activeSource ? (
+        {!activeSource ? (
+          <div className="empty-state">{t("compiler.noSources")}</div>
+        ) : asnEditMode ? (
           <textarea
-            ref={asnTextareaRef}
             className="payload-textarea"
             spellCheck={false}
             value={activeSource.content}
@@ -1339,7 +1215,17 @@ export function CompilerStudio({
             })}
           />
         ) : (
-          <div className="empty-state">{t("compiler.noSources")}</div>
+          <VirtualCodeViewer
+            key={`${activeFileIdx}-${activeSource.filename}`}
+            language="asn1"
+            code={activeSource.content}
+            jumpTarget={asnJumpTarget}
+            searchPlaceholder={t("compiler.asnSearchPlaceholder")}
+            searchAriaLabel={t("compiler.asnSearchAria")}
+            regionAriaLabel={t("compiler.sourceViewerAria", {
+              filename: activeSource.filename,
+            })}
+          />
         )}
       </div>
     </div>
@@ -1381,7 +1267,7 @@ export function CompilerStudio({
             !selectedSavedProfile ||
             selectedSavedProfile.isBuiltin ||
             Boolean(jsonError) ||
-            Boolean(pathCapsError)
+            Boolean(effectivePathCapsError)
           }
           onClick={() => void handleSaveCurrentProfile()}
         >
@@ -1391,7 +1277,9 @@ export function CompilerStudio({
         <button
           type="button"
           className={`ui-btn xs ${saveAsOpen ? "active" : ""}`}
-          disabled={profileBusy || Boolean(jsonError) || Boolean(pathCapsError)}
+          disabled={
+            profileBusy || Boolean(jsonError) || Boolean(effectivePathCapsError)
+          }
           onClick={() => {
             setSaveAsOpen((v) => !v);
             if (!saveAsOpen && !saveAsName) {
@@ -1478,11 +1366,12 @@ export function CompilerStudio({
           onClick={() => setProfileInnerTab("memory")}
         >
           {t("compiler.profileTabMemory")}
-          {Object.keys(profile.memory.pathCaps).length > 0 && (
-            <span className="profile-tab-badge mono">
-              {Object.keys(profile.memory.pathCaps).length}
-            </span>
-          )}
+          {profile.memory.mode === "static_hybrid" &&
+            Object.keys(profile.memory.pathCaps).length > 0 && (
+              <span className="profile-tab-badge mono">
+                {Object.keys(profile.memory.pathCaps).length}
+              </span>
+            )}
         </button>
         <button
           type="button"
@@ -1514,7 +1403,7 @@ export function CompilerStudio({
       {/* Inner Tab Content */}
       <div className="profile-inner-content">
         {profileInnerTab === "memory" && (
-          <div className="profile-tab-pane">
+          <div className="profile-tab-panel profile-tab-pane">
             <div className="profile-form-row">
               <span className="profile-field-label">
                 {t("compiler.memoryPolicyLabel")}
@@ -1542,55 +1431,91 @@ export function CompilerStudio({
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={profile.memory.mode === "static_cap"}
+                  aria-checked={profile.memory.mode === "static_hybrid"}
                   className={`profile-mode-btn ${
-                    profile.memory.mode === "static_cap" ? "active" : ""
+                    profile.memory.mode === "static_hybrid" ? "active" : ""
                   }`}
-                  onClick={() => handleMemoryModeChange("static_cap")}
+                  onClick={() => handleMemoryModeChange("static_hybrid")}
                 >
-                  {t("compiler.memoryModeStaticCap")}
+                  {t("compiler.memoryModeStaticHybrid")}
                 </button>
               </div>
-              {profile.memory.mode === "static_cap" && (
-                <label className="profile-inline-num">
-                  <span>{t("compiler.memoryStaticCapLabel")}</span>
-                  <input
-                    type="number"
-                    className="ui-input mono profile-num-input"
-                    min={MIN_STATIC_CAP}
-                    max={MAX_STATIC_CAP}
-                    value={profile.memory.staticCap}
-                    onChange={(e) => handleStaticCapChange(e.target.value)}
-                  />
-                </label>
-              )}
             </div>
 
-            <div className="profile-field-col">
-              <label className="profile-field-label" htmlFor="vasn-path-caps">
-                {t("compiler.pathCapsLabel")}
-                <InfoTip
-                  title={t("compiler.pathCapsTipTitle")}
-                  lines={[
-                    t("compiler.pathCapsTipLine1"),
-                    t("compiler.pathCapsTipLine2"),
-                    t("compiler.pathCapsTipLine3"),
-                  ]}
-                  width={360}
-                />
-              </label>
-              <textarea
-                id="vasn-path-caps"
-                className="profile-textarea"
-                spellCheck={false}
-                placeholder={"S1SetupRequest.protocolIEs = 16"}
-                value={pathCapsText}
-                onChange={(e) => handlePathCapsTextChange(e.target.value)}
-              />
-              {pathCapsError && (
-                <div className="profile-inline-err">{pathCapsError}</div>
-              )}
-            </div>
+            {profile.memory.mode === "pool" ? (
+              <div className="profile-pool-card">
+                <div className="profile-pool-card-title">
+                  {t("compiler.memoryPoolCardTitle")}
+                </div>
+                <div className="profile-pool-card-desc">
+                  {t("compiler.memoryPoolCardDesc")}
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="profile-threshold-row">
+                  <label
+                    className="profile-field-label"
+                    htmlFor="vasn-auto-static-threshold"
+                  >
+                    <span>{t("compiler.memoryAutoThresholdLabel")}</span>
+                    <span className="profile-field-sub mono">
+                      ({t("compiler.memoryAutoThresholdSub")})
+                    </span>
+                    <InfoTip
+                      title={t("compiler.memoryAutoThresholdTipTitle")}
+                      lines={[
+                        t("compiler.memoryAutoThresholdTipLine1"),
+                        t("compiler.memoryAutoThresholdTipLine2"),
+                      ]}
+                      width={360}
+                    />
+                  </label>
+                  <div className="profile-threshold-control">
+                    <input
+                      id="vasn-auto-static-threshold"
+                      type="number"
+                      className="ui-input mono profile-num-input"
+                      min={MIN_AUTO_STATIC_THRESHOLD}
+                      max={MAX_AUTO_STATIC_THRESHOLD}
+                      value={profile.memory.autoStaticThreshold}
+                      onChange={(e) =>
+                        handleAutoStaticThresholdChange(e.target.value)
+                      }
+                    />
+                    <span className="profile-threshold-hint">
+                      {t("compiler.memoryAutoThresholdHint")}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="profile-field profile-field-col profile-field-grow">
+                  <label className="profile-field-label" htmlFor="vasn-path-caps">
+                    {t("compiler.pathCapsLabel")}
+                    <InfoTip
+                      title={t("compiler.pathCapsTipTitle")}
+                      lines={[
+                        t("compiler.pathCapsTipLine1"),
+                        t("compiler.pathCapsTipLine2"),
+                        t("compiler.pathCapsTipLine3"),
+                      ]}
+                      width={360}
+                    />
+                  </label>
+                  <textarea
+                    id="vasn-path-caps"
+                    className="profile-textarea profile-pathcaps-textarea"
+                    spellCheck={false}
+                    placeholder={"S1SetupRequest.protocolIEs = 16"}
+                    value={pathCapsText}
+                    onChange={(e) => handlePathCapsTextChange(e.target.value)}
+                  />
+                  {pathCapsError && (
+                    <div className="profile-inline-err">{pathCapsError}</div>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -1710,68 +1635,46 @@ export function CompilerStudio({
   );
 
   // =========================================================================
-  // Left Column Assembly
+  // Left Column Assembly (2/3 ASN.1 Viewer : 1/3 Build Profile via SplitPane)
   // =========================================================================
-  const leftCol = (
-    <section
-      ref={leftColRef}
-      className="compiler-col"
-      aria-label={t("compiler.leftAria")}
-    >
-      {leftTopSourcePane}
-
-      {showBuildConfig && (
-        <div
-          role="separator"
-          tabIndex={0}
-          aria-orientation="horizontal"
-          aria-label="Resize build profile drawer"
-          title="Drag up/down to resize · Double-click to reset"
-          className={`split-sash split-sash-vertical ${
-            draggingConfigSash ? "is-dragging" : ""
-          }`}
-          onPointerDown={handleConfigSashPointerDown}
-          onDoubleClick={handleResetConfigHeight}
-          onKeyDown={(e) => {
-            const colHeight = leftColRef.current?.clientHeight ?? 680;
-            const maxH = Math.max(260, Math.floor(colHeight * 0.62));
-            if (e.key === "ArrowUp") {
-              e.preventDefault();
-              setConfigHeight((h) => Math.min(maxH, h + 20));
-            } else if (e.key === "ArrowDown") {
-              e.preventDefault();
-              setConfigHeight((h) => Math.max(CONFIG_MIN_HEIGHT, h - 20));
-            } else if (e.key === "Home") {
-              e.preventDefault();
-              handleResetConfigHeight();
-            }
-          }}
-        />
-      )}
-
-      <div
-        className={`compiler-config-drawer ${showBuildConfig ? "open" : "collapsed"}`}
-        style={showBuildConfig ? { height: configHeight } : undefined}
-      >
-        <div className="compiler-drawer-header">
-          <button
-            type="button"
-            className="compiler-drawer-toggle"
-            onClick={() => onToggleBuildConfig?.()}
-            aria-expanded={showBuildConfig}
-          >
-            <span className="compiler-drawer-caret">
-              {showBuildConfig ? "▾" : "▸"}
-            </span>
-            <span className="pane-title">{t("compiler.profilePanelTitle")}</span>
-          </button>
-          <span className="compiler-drawer-meta mono">
-            {rule.toUpperCase()} · {selectedRoot || "—"}
-          </span>
-        </div>
-
-        {showBuildConfig && leftBottomConfigPane}
+  const leftBottomDrawerPane = (
+    <div className="compiler-config-drawer open">
+      <div className="compiler-drawer-header">
+        <button
+          type="button"
+          className="compiler-drawer-toggle"
+          onClick={() => onToggleBuildConfig?.()}
+          aria-expanded={true}
+        >
+          <span className="compiler-drawer-caret">▾</span>
+          <span className="pane-title">{t("compiler.profilePanelTitle")}</span>
+        </button>
+        <span className="compiler-drawer-meta mono">
+          {rule.toUpperCase()} · {selectedRoot || "—"}
+        </span>
       </div>
+      {leftBottomConfigPane}
+    </div>
+  );
+
+  const leftVerticalPanes: SplitPaneItem[] = [
+    { id: "compiler-asn-pane", minSize: 160, content: leftTopSourcePane },
+    { id: "compiler-profile-pane", minSize: 180, content: leftBottomDrawerPane },
+  ];
+
+  const leftCol = (
+    <section className="compiler-col" aria-label={t("compiler.leftAria")}>
+      {showBuildConfig ? (
+        <SplitPane
+          direction="vertical"
+          storageKey="vasn-split-compiler-left-v2"
+          defaultRatios={COMPILER_LEFT_V_RATIOS}
+          panes={leftVerticalPanes}
+          resetSeq={resetLayoutSeq}
+        />
+      ) : (
+        leftTopSourcePane
+      )}
     </section>
   );
 
@@ -2356,236 +2259,101 @@ export function CompilerStudio({
               </button>
 
               {optSummaryOpen && (
-                <div className="opt-summary-grid">
-                  {/* Left: 3-column Summary Table */}
-                  <div className="opt-summary-left">
-                    <table className="data-table compact-table">
-                      <thead>
-                        <tr>
-                          <th>{t("compiler.optSummaryColItem")}</th>
-                          <th style={{ width: 54, textAlign: "right" }}>
-                            {t("compiler.optSummaryColCount")}
-                          </th>
-                          <th>{t("compiler.optSummaryColDesc")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <tr>
-                          <td className="strong-cell">
-                            {t("compiler.optRowTable")}
-                          </td>
-                          <td className="mono num-cell">
-                            {rustSummary.tableCount}
-                          </td>
-                          <td className="muted-cell">
-                            {t("compiler.optRowTableDesc")}
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="strong-cell">
-                            {t("compiler.optRowUnrolled")}
-                          </td>
-                          <td className="mono num-cell">
-                            {rustSummary.unrolledCount}
-                          </td>
-                          <td className="muted-cell mono">
-                            {t("compiler.optRowUnrolledDesc", {
-                              hotOnly: rustSummary.hotOnlyCount,
-                              simdOnly: rustSummary.simdOnlyCount,
-                              both: rustSummary.hotAndSimdCount,
-                            })}
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="mono">{t("compiler.optRowFixedWin")}</td>
-                          <td className="mono num-cell">
-                            {rustSummary.fixedBitWindowCount}
-                          </td>
-                          <td className="muted-cell">
-                            {t("compiler.optRowFixedWinDesc", {
-                              cross: rustSummary.crossLayerWindowCount,
-                            })}
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="mono">
-                            {t("compiler.optRowBatchStruct")}
-                          </td>
-                          <td className="mono num-cell">
-                            {rustSummary.batchStructCount}
-                          </td>
-                          <td className="muted-cell">
-                            {t("compiler.optRowBatchStructDesc")}
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="mono">
-                            {t("compiler.optRowSparsePreamble")}
-                          </td>
-                          <td className="mono num-cell">
-                            {rustSummary.sparsePreambleCount}
-                          </td>
-                          <td className="muted-cell">
-                            {t("compiler.optRowSparsePreambleDesc")}
-                          </td>
-                        </tr>
-                        <tr>
-                          <td className="mono">{t("compiler.optRowBatchInt")}</td>
-                          <td className="mono num-cell">
-                            {rustSummary.batchIntCount}
-                          </td>
-                          <td className="muted-cell">
-                            {t("compiler.optRowBatchIntDesc")}
-                          </td>
-                        </tr>
-                        {rustSummary.blockedSimdCount > 0 && (
-                          <tr>
-                            <td className="warn-cell">
-                              {t("compiler.optRowBlocked")}
-                            </td>
-                            <td className="mono num-cell warn-cell">
-                              {rustSummary.blockedSimdCount}
-                            </td>
-                            <td className="muted-cell">
-                              {t("compiler.optRowBlockedDesc")}
-                            </td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Right: Scrollable Optimized Types Table with Jump-to-Rust-Line */}
-                  <div className="opt-summary-right">
-                    <div className="opt-types-bar">
-                      <div className="opt-types-filters" role="tablist">
-                        {(
-                          [
-                            ["unrolled", t("compiler.filterUnrolled")],
-                            ["hot", "HOT"],
-                            ["simd", "SIMD"],
-                            ["all", t("compiler.filterAll")],
-                          ] as const
-                        ).map(([id, label]) => (
-                          <button
-                            key={id}
-                            type="button"
-                            role="tab"
-                            aria-selected={rustTypesFilter === id}
-                            className={`explorer-pill xs ${
-                              rustTypesFilter === id ? "active" : ""
-                            }`}
-                            onClick={() => setRustTypesFilter(id)}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      <span className="opt-types-hint">
-                        {t("compiler.optTypesJumpHint")}
-                      </span>
-                    </div>
-
-                    <div className="opt-types-scroll">
-                      <table className="data-table compact-table">
-                        <thead>
-                          <tr>
-                            <th>{t("compiler.colTypeName")}</th>
-                            <th style={{ width: 64 }}>
-                              {t("compiler.colStrategy")}
-                            </th>
-                            <th style={{ width: 74 }}>
-                              {t("compiler.optTypesColSource")}
-                            </th>
-                            <th>{t("compiler.colOpsStatus")}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {filteredRustTypes.map((tt) => {
-                            const isUnrolled = tt.tier === "unrolled";
-                            const sourceTag = isUnrolled
-                              ? tt.isHot && tt.isSimd
-                                ? "HOT+SIMD"
-                                : tt.isHot
-                                  ? "HOT"
-                                  : tt.isSimd
-                                    ? "SIMD"
-                                    : "—"
-                              : "—";
-                            const sourceCls =
-                              tt.isHot && tt.isSimd
-                                ? "hot-simd"
-                                : tt.isHot
-                                  ? "hot"
-                                  : "simd";
-                            const canJump =
-                              typeof tt.codeLine === "number" && tt.codeLine > 0;
-                            return (
-                              <tr
-                                key={`${tt.typeId}-${tt.name}`}
-                                className={canJump ? "opt-type-jump-row" : ""}
-                                title={
-                                  canJump ? `Line ${tt.codeLine}` : undefined
-                                }
-                                onClick={() => handleJumpRustLine(tt.codeLine)}
-                              >
-                                <td className="mono strong-cell">
-                                  <span>{tt.name}</span>
-                                  {canJump && (
-                                    <span className="opt-line-tag">
-                                      :{tt.codeLine}
-                                    </span>
-                                  )}
-                                </td>
-                                <td>
-                                  <span
-                                    className={`strategy-badge ${
-                                      isUnrolled ? "unrolled" : "table"
-                                    }`}
-                                  >
-                                    {isUnrolled
-                                      ? t("compiler.badgeUnrolled")
-                                      : t("compiler.badgeTable")}
-                                  </span>
-                                </td>
-                                <td>
-                                  {sourceTag !== "—" ? (
-                                    <span
-                                      className={`type-tier-reason ${sourceCls}`}
-                                    >
-                                      {sourceTag}
-                                    </span>
-                                  ) : (
-                                    <span className="muted-cell">—</span>
-                                  )}
-                                </td>
-                                <td>
-                                  <div className="explorer-ops-cell">
-                                    {(tt.activeOps ?? []).length > 0 ? (
-                                      tt.activeOps.map((op) => (
-                                        <span key={op} className="simd-pill">
-                                          {op}
-                                        </span>
-                                      ))
-                                    ) : (
-                                      <span className="muted-cell">—</span>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
+                <div className="opt-summary-body">
+                  <table className="data-table compact-table">
+                    <thead>
+                      <tr>
+                        <th>{t("compiler.optSummaryColItem")}</th>
+                        <th style={{ width: 64, textAlign: "right" }}>
+                          {t("compiler.optSummaryColCount")}
+                        </th>
+                        <th>{t("compiler.optSummaryColDesc")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr>
+                        <td className="strong-cell">
+                          {t("compiler.optRowTable")}
+                        </td>
+                        <td className="mono num-cell">
+                          {rustSummary.tableCount}
+                        </td>
+                        <td className="muted-cell">
+                          {t("compiler.optRowTableDesc")}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="strong-cell">
+                          {t("compiler.optRowUnrolled")}
+                        </td>
+                        <td className="mono num-cell">
+                          {rustSummary.unrolledCount}
+                        </td>
+                        <td className="muted-cell mono">
+                          {t("compiler.optRowUnrolledDesc", {
+                            hotOnly: rustSummary.hotOnlyCount,
+                            simdOnly: rustSummary.simdOnlyCount,
+                            both: rustSummary.hotAndSimdCount,
                           })}
-                          {filteredRustTypes.length === 0 && (
-                            <tr>
-                              <td colSpan={4} className="table-empty-cell">
-                                {t("compiler.optTypesEmpty")}
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="mono">{t("compiler.optRowFixedWin")}</td>
+                        <td className="mono num-cell">
+                          {rustSummary.fixedBitWindowCount}
+                        </td>
+                        <td className="muted-cell">
+                          {t("compiler.optRowFixedWinDesc", {
+                            cross: rustSummary.crossLayerWindowCount,
+                          })}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="mono">
+                          {t("compiler.optRowBatchStruct")}
+                        </td>
+                        <td className="mono num-cell">
+                          {rustSummary.batchStructCount}
+                        </td>
+                        <td className="muted-cell">
+                          {t("compiler.optRowBatchStructDesc")}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="mono">
+                          {t("compiler.optRowSparsePreamble")}
+                        </td>
+                        <td className="mono num-cell">
+                          {rustSummary.sparsePreambleCount}
+                        </td>
+                        <td className="muted-cell">
+                          {t("compiler.optRowSparsePreambleDesc")}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="mono">{t("compiler.optRowBatchInt")}</td>
+                        <td className="mono num-cell">
+                          {rustSummary.batchIntCount}
+                        </td>
+                        <td className="muted-cell">
+                          {t("compiler.optRowBatchIntDesc")}
+                        </td>
+                      </tr>
+                      {rustSummary.blockedSimdCount > 0 && (
+                        <tr>
+                          <td className="warn-cell">
+                            {t("compiler.optRowBlocked")}
+                          </td>
+                          <td className="mono num-cell warn-cell">
+                            {rustSummary.blockedSimdCount}
+                          </td>
+                          <td className="muted-cell">
+                            {t("compiler.optRowBlockedDesc")}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
@@ -2593,10 +2361,7 @@ export function CompilerStudio({
 
           {/* Virtualized 60fps Rust Code Viewer */}
           <div className="rust-virtual-wrap">
-            <VirtualRustViewer
-              code={rustResult.code}
-              jumpTarget={rustJumpTarget}
-            />
+            <VirtualCodeViewer language="rust" code={rustResult.code} />
           </div>
         </div>
       )}

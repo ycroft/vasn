@@ -662,7 +662,7 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
     assert!(def.file_path.is_none());
     assert_eq!(def.profile.schema_version, 1);
     assert_eq!(def.profile.memory.mode, MemoryStorageModeDto::Pool);
-    assert_eq!(def.profile.memory.static_cap, 32);
+    assert_eq!(def.profile.memory.auto_static_threshold, 16);
     assert!(def.profile.memory.path_caps.is_empty());
     assert!(def.profile.optimization.simd_auto_unroll);
     assert!(!def.profile.optimization.hot_enabled);
@@ -674,9 +674,23 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
     assert_eq!(def_json["isBuiltin"], true);
     assert_eq!(def_json["profile"]["schemaVersion"], 1);
     assert_eq!(def_json["profile"]["memory"]["mode"], "pool");
-    assert_eq!(def_json["profile"]["memory"]["staticCap"], 32);
+    assert_eq!(def_json["profile"]["memory"]["autoStaticThreshold"], 16);
     assert_eq!(def_json["profile"]["optimization"]["simdAutoUnroll"], true);
     assert_eq!(def_json["profile"]["optimization"]["hotEnabled"], false);
+
+    // Verify backward-compatible deserialization of legacy `"static_cap"` + `"staticCap"` JSON
+    let legacy_json = r#"{"schemaVersion":1,"memory":{"mode":"static_cap","staticCap":32,"pathCaps":{"BigList":8}},"optimization":{"simdAutoUnroll":true,"hotEnabled":false,"hotTypes":[],"hotDepth":4}}"#;
+    let legacy_parsed: BuildProfileDataDto =
+        serde_json::from_str(legacy_json).expect("deserialize legacy static_cap profile JSON");
+    assert_eq!(
+        legacy_parsed.memory.mode,
+        MemoryStorageModeDto::StaticHybrid
+    );
+    assert_eq!(legacy_parsed.memory.auto_static_threshold, 32);
+    assert_eq!(legacy_parsed.memory.path_caps.get("BigList"), Some(&8));
+    let reserialized = serde_json::to_value(&legacy_parsed).expect("reserialize legacy profile");
+    assert_eq!(reserialized["memory"]["mode"], "static_hybrid");
+    assert_eq!(reserialized["memory"]["autoStaticThreshold"], 32);
 
     // 2. Reject overwriting or deleting built-in "default"
     let err_overwrite = state
@@ -696,18 +710,36 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
         .expect_err("cannot delete built-in default");
     assert_eq!(err_del_default.code, "BAD_REQUEST");
 
-    // 3. Reject invalid profile fields and traversal IDs
-    let mut bad_cap = BuildProfileDataDto::default();
-    bad_cap.memory.static_cap = 0;
+    // 3. Reject invalid profile fields and traversal IDs (auto_static_threshold == 0 is valid!)
+    let mut manual_only = BuildProfileDataDto::default();
+    manual_only.memory.mode = MemoryStorageModeDto::StaticHybrid;
+    manual_only.memory.auto_static_threshold = 0;
+    let saved_manual_only = state
+        .save_profile(SaveProfileRequest {
+            id: None,
+            name: "Manual Caps Only".to_owned(),
+            description: "Threshold disabled".to_owned(),
+            profile: manual_only,
+        })
+        .expect("auto_static_threshold=0 must succeed");
+    assert_eq!(saved_manual_only.profile.memory.auto_static_threshold, 0);
+    state
+        .delete_profile(DeleteProfileRequest {
+            id: saved_manual_only.id,
+        })
+        .expect("cleanup manual-caps-only profile");
+
+    let mut bad_path_cap = BuildProfileDataDto::default();
+    bad_path_cap.memory.path_caps.insert("BigList".to_owned(), 0);
     assert_eq!(
         state
             .save_profile(SaveProfileRequest {
                 id: None,
-                name: "Bad Cap".to_owned(),
+                name: "Bad Path Cap".to_owned(),
                 description: String::new(),
-                profile: bad_cap,
+                profile: bad_path_cap,
             })
-            .expect_err("static_cap=0 must fail")
+            .expect_err("path_caps entry 0 must fail")
             .code,
         "INVALID_PROFILE"
     );
@@ -746,8 +778,8 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
     let mcu_profile = BuildProfileDataDto {
         schema_version: 1,
         memory: BuildProfileMemoryDto {
-            mode: MemoryStorageModeDto::StaticCap,
-            static_cap: 16,
+            mode: MemoryStorageModeDto::StaticHybrid,
+            auto_static_threshold: 16,
             path_caps,
         },
         optimization: BuildProfileOptimizationDto {
@@ -775,7 +807,8 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
             .is_some_and(|p| p.ends_with("zeta-static-mcu.vasn-profile.json"))
     );
     let z_json = serde_json::to_value(&saved_z).expect("serialize saved profile");
-    assert_eq!(z_json["profile"]["memory"]["mode"], "static_cap");
+    assert_eq!(z_json["profile"]["memory"]["mode"], "static_hybrid");
+    assert_eq!(z_json["profile"]["memory"]["autoStaticThreshold"], 16);
 
     let saved_a = state
         .save_profile(SaveProfileRequest {
@@ -811,7 +844,7 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
     assert_eq!(updated_a.name, "Alpha Tuned");
     assert_eq!(
         updated_a.profile.memory.mode,
-        MemoryStorageModeDto::StaticCap
+        MemoryStorageModeDto::StaticHybrid
     );
 
     // Delete user profile
@@ -1030,15 +1063,54 @@ END
         "expected suggested_cap_path `RootMsg.inlineList` for inline SEQUENCE OF"
     );
 
-    // 2. Live dry-run with path cap override on FixedSeqOf -> storage switches to StaticCapVec(8)
+    // 2. Mode 1 (Pool) MUST ignore saved path_caps and auto_static_threshold!
     let mut caps = BTreeMap::new();
     caps.insert("FixedSeqOf".to_owned(), 8);
-    let capped_profile = BuildProfileDataDto {
+    let pool_with_caps = BuildProfileDataDto {
         schema_version: 1,
         memory: BuildProfileMemoryDto {
             mode: MemoryStorageModeDto::Pool,
-            static_cap: 32,
-            path_caps: caps,
+            auto_static_threshold: 32,
+            path_caps: caps.clone(),
+        },
+        optimization: BuildProfileOptimizationDto::default(),
+    };
+    let ir_pool = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(200),
+            root: Some("RootMsg".to_owned()),
+            profile: Some(pool_with_caps),
+        },
+    )
+    .expect("inspect_ir pool with saved caps");
+
+    let fixed_seq_of_pool = ir_pool
+        .types
+        .iter()
+        .find(|t| t.name == "FixedSeqOf")
+        .expect("FixedSeqOf in Pool mode");
+    assert_eq!(fixed_seq_of_pool.storage, "PooledSlice");
+    assert_eq!(fixed_seq_of_pool.static_cap, 0);
+
+    let inline_list_pool = ir_pool
+        .types
+        .iter()
+        .find(|t| t.suggested_cap_path.as_deref() == Some("RootMsg.inlineList"))
+        .expect("RootMsg.inlineList in Pool mode");
+    assert_eq!(inline_list_pool.storage, "PooledSlice");
+    assert_eq!(inline_list_pool.static_cap, 0);
+
+    // 3. Mode 2 (StaticHybrid): manual path_caps > auto_static_threshold (16) > Pool fallback
+    let hybrid_profile = BuildProfileDataDto {
+        schema_version: 1,
+        memory: BuildProfileMemoryDto {
+            mode: MemoryStorageModeDto::StaticHybrid,
+            auto_static_threshold: 16,
+            path_caps: caps.clone(),
         },
         optimization: BuildProfileOptimizationDto {
             simd_auto_unroll: true,
@@ -1055,11 +1127,12 @@ END
             query: None,
             limit: Some(200),
             root: Some("RootMsg".to_owned()),
-            profile: Some(capped_profile),
+            profile: Some(hybrid_profile),
         },
     )
-    .expect("inspect_ir capped+hot");
+    .expect("inspect_ir hybrid+hot");
 
+    // Priority 1: FixedSeqOf (SIZE 1..32 > 16) manually capped at 8 -> StaticCapVec(8)
     let fixed_seq_of_capped = ir_capped
         .types
         .iter()
@@ -1067,6 +1140,24 @@ END
         .expect("FixedSeqOf capped");
     assert_eq!(fixed_seq_of_capped.storage, "StaticCapVec");
     assert_eq!(fixed_seq_of_capped.static_cap, 8);
+
+    // Priority 2: RootMsg.inlineList (SIZE 1..16 <= 16) auto-staticizes to exact UB 16
+    let inline_list_hybrid = ir_capped
+        .types
+        .iter()
+        .find(|t| t.suggested_cap_path.as_deref() == Some("RootMsg.inlineList"))
+        .expect("RootMsg.inlineList in StaticHybrid mode");
+    assert_eq!(inline_list_hybrid.storage, "StaticCapVec");
+    assert_eq!(inline_list_hybrid.static_cap, 16);
+
+    // Fallback: IntList (SIZE 1..64 > 16, no manual cap) stays PooledSlice(0)
+    let int_list_hybrid = ir_capped
+        .types
+        .iter()
+        .find(|t| t.name == "IntList")
+        .expect("IntList in StaticHybrid mode");
+    assert_eq!(int_list_hybrid.storage, "PooledSlice");
+    assert_eq!(int_list_hybrid.static_cap, 0);
 
     // Promoting MostlyVar as HOT unlocks its blocked FixedBitWindow!
     let promoted = ir_capped
@@ -1078,6 +1169,43 @@ END
     assert!(promoted.is_hot);
     assert!(promoted.blocked_reason.is_none());
     assert!(promoted.active_ops.contains(&"FixedBitWindow".to_owned()));
+
+    // 4. StaticHybrid with auto_static_threshold == 0 disables auto threshold (manual caps only)
+    let hybrid_manual_only = BuildProfileDataDto {
+        schema_version: 1,
+        memory: BuildProfileMemoryDto {
+            mode: MemoryStorageModeDto::StaticHybrid,
+            auto_static_threshold: 0,
+            path_caps: caps,
+        },
+        optimization: BuildProfileOptimizationDto::default(),
+    };
+    let ir_manual_only = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(200),
+            root: Some("RootMsg".to_owned()),
+            profile: Some(hybrid_manual_only),
+        },
+    )
+    .expect("inspect_ir hybrid manual-only");
+    let fixed_seq_of_manual = ir_manual_only
+        .types
+        .iter()
+        .find(|t| t.name == "FixedSeqOf")
+        .expect("FixedSeqOf manual-only");
+    assert_eq!(fixed_seq_of_manual.storage, "StaticCapVec");
+    assert_eq!(fixed_seq_of_manual.static_cap, 8);
+    let inline_list_manual = ir_manual_only
+        .types
+        .iter()
+        .find(|t| t.suggested_cap_path.as_deref() == Some("RootMsg.inlineList"))
+        .expect("RootMsg.inlineList manual-only");
+    assert_eq!(inline_list_manual.storage, "PooledSlice");
+    assert_eq!(inline_list_manual.static_cap, 0);
 
     let _ = fs::remove_dir_all(&user_dir);
 }
@@ -1151,5 +1279,44 @@ fn decode_pdu_returns_partial_tree_and_tolerant_isolation_for_real_s1ap() {
     assert!(tol_dmg.formats.json.contains("v128"));
 
     let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn parse_storage_policy_accepts_static_hybrid_and_legacy_aliases() {
+    use crate::core::workspace::parse_storage_policy;
+    use vasn_compiler::StoragePolicy;
+
+    assert_eq!(parse_storage_policy("pool").unwrap(), StoragePolicy::Pool);
+    assert_eq!(parse_storage_policy("").unwrap(), StoragePolicy::Pool);
+    assert_eq!(
+        parse_storage_policy("static-hybrid=16").unwrap(),
+        StoragePolicy::StaticCap(16)
+    );
+    assert_eq!(
+        parse_storage_policy("static-hybrid:0").unwrap(),
+        StoragePolicy::StaticCap(0)
+    );
+    assert_eq!(
+        parse_storage_policy("static_hybrid=24").unwrap(),
+        StoragePolicy::StaticCap(24)
+    );
+    assert_eq!(
+        parse_storage_policy("static_hybrid:8").unwrap(),
+        StoragePolicy::StaticCap(8)
+    );
+    assert_eq!(
+        parse_storage_policy("static-cap=32").unwrap(),
+        StoragePolicy::StaticCap(32)
+    );
+    assert_eq!(
+        parse_storage_policy("static_cap:4").unwrap(),
+        StoragePolicy::StaticCap(4)
+    );
+    assert_eq!(
+        parse_storage_policy("bogus=1")
+            .expect_err("invalid storage policy")
+            .code,
+        "INVALID_STORAGE_POLICY"
+    );
 }
 

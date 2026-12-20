@@ -537,22 +537,34 @@ const EN_TRANSLATIONS = {
   "compiler.profileTabOpt": "Optimization",
   "compiler.profileTabJson": "JSON",
   "compiler.memoryPolicyLabel": "Container Memory Policy",
-  "compiler.memoryModePool": "Arena Pool (Default)",
-  "compiler.memoryModeStaticCap": "Global Fixed Array",
-  "compiler.memoryStaticCapLabel": "Default Cap",
+  "compiler.memoryModePool": "Full Memory Pool",
+  "compiler.memoryModeStaticHybrid": "Static Hybrid",
+  "compiler.memoryPoolCardTitle":
+    "Zero-heap BumpArena pool slices (&'a [T]) for all lists",
+  "compiler.memoryPoolCardDesc":
+    "All SEQUENCE OF / SET OF containers borrow dynamically from BumpArena with no fixed-capacity cap limits or truncation.",
+  "compiler.memoryAutoThresholdLabel": "Auto-Staticize Threshold",
+  "compiler.memoryAutoThresholdSub": "SIZE UB ≤ N",
+  "compiler.memoryAutoThresholdHint": "0 = manual only",
+  "compiler.memoryAutoThresholdTipTitle":
+    "Auto-Staticize Threshold (SIZE UB ≤ N)",
+  "compiler.memoryAutoThresholdTipLine1":
+    "Non-extensible lists with an ASN.1 SIZE upper bound in 1..=N automatically staticize to FixedVec<T, UB> using their actual spec UB (never truncating larger lists).",
+  "compiler.memoryAutoThresholdTipLine2":
+    "Larger, unbounded, or extensible (...) lists automatically fall back to BumpArena pool slices. Set to 0 to disable automatic staticization and apply manual rules only.",
   "compiler.memoryPolicyTipTitle": "Container Memory Policy",
   "compiler.memoryPolicyTipLine1":
-    "Arena Pool (Default): SEQUENCE OF / SET OF lists borrow slices from BumpArena with zero heap allocations and no fixed element-count truncation.",
+    "Full Memory Pool: Every SEQUENCE OF / SET OF list uses zero-heap BumpArena slices (&'a [T]) with no fixed-capacity cap limits.",
   "compiler.memoryPolicyTipLine2":
-    "Global Fixed Array: Stores every list in inline FixedVec<T, N> (1..=65535) for predictable static footprint without arena indirection.",
-  "compiler.pathCapsLabel": "Per-Path Fixed List Capacity",
-  "compiler.pathCapsTipTitle": "Per-Path Fixed List Capacity (NamedType.member = N)",
+    "Static Hybrid: Staticizes qualifying small bounded lists (SIZE UB ≤ N) and explicitly pinned paths into inline FixedVec<T, N>, falling back to BumpArena pool for all other lists.",
+  "compiler.pathCapsLabel": "Fixed List Capacity Rules (Priority)",
+  "compiler.pathCapsTipTitle": "Fixed List Capacity Rules (Highest Priority)",
   "compiler.pathCapsTipLine1":
-    "Path syntax: Start from the nearest top-level NamedType and join nested inline members with '.' (e.g. S1SetupRequest.protocolIEs = 16). Cross-top-level references start from the target NamedType.",
+    "Overrides the Auto-Staticize Threshold above with highest priority. One rule per line using nearest NamedType / NamedType.member path (e.g. S1SetupRequest.protocolIEs = 16).",
   "compiler.pathCapsTipLine2":
-    "When left empty: All SEQUENCE OF / SET OF lists follow the Container Memory Policy above (default: BumpArena pool slice, zero heap allocation).",
+    "Unconfigured paths follow the Auto-Staticize Threshold above, or fall back to BumpArena pool slices.",
   "compiler.pathCapsTipLine3":
-    "SIMD note: Configuring fixed bounds unlocks inline FixedVec storage and helps UPER BatchInt / BatchStruct SIMD bulk paths on eligible fixed-width lists.",
+    "SIMD note: Staticizing eligible fixed-width lists into inline FixedVec unlocks UPER BatchInt / BatchStruct SIMD bulk paths.",
   "compiler.optSimdAutoLabel": "SIMD Auto-Unroll",
   "compiler.optSimdAutoTipTitle": "SIMD Auto-Unroll",
   "compiler.optSimdAutoTipLine1":
@@ -648,11 +660,13 @@ const EN_TRANSLATIONS = {
     "tzcnt bitmap scan skipping >=8 optional fields",
   "compiler.optRowBatchInt": "BatchInt",
   "compiler.optRowBatchIntDesc": "Vectorized constrained integer array",
-  "compiler.optRowBlocked": "Blocked SIMD Candidates",
+  "compiler.optRowBlocked": "SIMD Not Applied",
   "compiler.optRowBlockedDesc": "Skipped by cold gain gate or SIMD switch",
-  "compiler.optTypesColSource": "Source",
-  "compiler.optTypesJumpHint": "Click any row to jump to generated Rust line",
-  "compiler.optTypesEmpty": "No types match current filter.",
+  "compiler.editSource": "Edit Source",
+  "compiler.doneEditing": "Done Editing",
+  "compiler.asnSearchPlaceholder": "Search ASN.1 source (Enter / Shift+Enter)…",
+  "compiler.asnSearchAria": "Search ASN.1 source code",
+  "compiler.sourceViewerAria": "ASN.1 source viewer for {filename}",
   "compiler.rustSearchPlaceholder":
     "Search generated Rust (Enter / Shift+Enter)…",
   "compiler.rustSearchAria": "Search generated Rust code",
@@ -1180,22 +1194,33 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.profileTabOpt": "展开优化",
   "compiler.profileTabJson": "JSON 配置",
   "compiler.memoryPolicyLabel": "容器内存策略",
-  "compiler.memoryModePool": "Arena 内存池（默认）",
-  "compiler.memoryModeStaticCap": "全局定长数组",
-  "compiler.memoryStaticCapLabel": "默认上限",
+  "compiler.memoryModePool": "全部内存池化",
+  "compiler.memoryModeStaticHybrid": "静态混合方式",
+  "compiler.memoryPoolCardTitle":
+    "全部列表采用零堆分配 BumpArena 内存池切片（&'a [T]）",
+  "compiler.memoryPoolCardDesc":
+    "所有 SEQUENCE OF / SET OF 列表均按需从 BumpArena 内存池动态借用切片，无静态元素上限或截断风险。",
+  "compiler.memoryAutoThresholdLabel": "规格阈值自动静态化",
+  "compiler.memoryAutoThresholdSub": "SIZE 上限 ≤ N",
+  "compiler.memoryAutoThresholdHint": "0 = 仅人工指定",
+  "compiler.memoryAutoThresholdTipTitle": "规格阈值自动静态化（SIZE 上限 ≤ N）",
+  "compiler.memoryAutoThresholdTipLine1":
+    "非可扩展且 ASN.1 SIZE 上限在 1..=N 范围内的列表，将按协议实际规格上限自动静态化为 FixedVec<T, UB>（绝不截断更大列表）。",
+  "compiler.memoryAutoThresholdTipLine2":
+    "更大、无上界或可扩展（...）列表自动回退为内存池切片；设为 0 则关闭自动静态化，仅对下方人工指定路径生效。",
   "compiler.memoryPolicyTipTitle": "容器内存策略说明",
   "compiler.memoryPolicyTipLine1":
-    "Arena 内存池（默认）：所有 SEQUENCE OF / SET OF 列表从 BumpArena 内存池借用切片，零堆分配且不受静态元素数量上限限制。",
+    "全部内存池化：所有 SEQUENCE OF / SET OF 列表均使用 BumpArena 内存池切片（&'a [T]），零堆分配且无固定容量上限。",
   "compiler.memoryPolicyTipLine2":
-    "全局定长数组：所有列表使用内联 FixedVec<T, N>（1..=65535），静态内存布局固定，无池间接访问。",
-  "compiler.pathCapsLabel": "定长列表规格控制",
-  "compiler.pathCapsTipTitle": "定长列表规格控制（NamedType.member = N）",
+    "静态混合方式：将满足阈值的小定界列表（SIZE 上限 ≤ N）及人工指定路径静态化为内联 FixedVec<T, N>，其余列表自动回退内存池。",
+  "compiler.pathCapsLabel": "定长列表规格控制（优先生效）",
+  "compiler.pathCapsTipTitle": "定长列表规格控制（最高优先级）",
   "compiler.pathCapsTipLine1":
-    "路径规则：必须从最近的顶层 NamedType 出发，嵌套内联成员使用 '.' 连接（如 S1SetupRequest.protocolIEs = 16）；跨顶层类型引用时需从目标 NamedType 起算。",
+    "以最高优先级覆盖上方规格阈值。每行一条，支持最近的 NamedType / NamedType.member 路径格式（如 S1SetupRequest.protocolIEs = 16）。",
   "compiler.pathCapsTipLine2":
-    "留空效果：所有 SEQUENCE OF 列表均遵循上方「容器内存策略」（默认采用 BumpArena 内存池切片，零堆分配）。",
+    "未配置的路径遵循上方规格阈值自动静态化规则，不满足时自动回退为 BumpArena 内存池切片。",
   "compiler.pathCapsTipLine3":
-    "SIMD 说明：为符合条件的定宽列表设置固定规格后，可采用内联 FixedVec 并更好地释放 UPER BatchInt / BatchStruct 向量化批处理加速。",
+    "SIMD 说明：将符合条件的定宽列表静态化为内联 FixedVec 后，可更好释放 UPER BatchInt / BatchStruct 向量化批处理加速。",
   "compiler.optSimdAutoLabel": "SIMD 自动识别展开",
   "compiler.optSimdAutoTipTitle": "SIMD 自动识别展开",
   "compiler.optSimdAutoTipLine1":
@@ -1286,11 +1311,13 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.optRowSparsePreambleDesc": "位图 tzcnt 跳过 ≥8 个连续可选字段",
   "compiler.optRowBatchInt": "BatchInt",
   "compiler.optRowBatchIntDesc": "受限整数列表向量化批解包",
-  "compiler.optRowBlocked": "被阈值拦截的 SIMD 候选",
+  "compiler.optRowBlocked": "SIMD 未生效",
   "compiler.optRowBlockedDesc": "因冷路径收益阈值或开关未触发",
-  "compiler.optTypesColSource": "来源",
-  "compiler.optTypesJumpHint": "点击任意行跳转到下方生成的 Rust 代码行",
-  "compiler.optTypesEmpty": "当前筛选下无匹配类型。",
+  "compiler.editSource": "编辑源码",
+  "compiler.doneEditing": "完成编辑",
+  "compiler.asnSearchPlaceholder": "搜索 ASN.1 源码（Enter / Shift+Enter）…",
+  "compiler.asnSearchAria": "搜索 ASN.1 源码",
+  "compiler.sourceViewerAria": "{filename} 的 ASN.1 源码视图",
   "compiler.rustSearchPlaceholder":
     "搜索生成的 Rust 代码（Enter / Shift+Enter）…",
   "compiler.rustSearchAria": "搜索生成的 Rust 代码",

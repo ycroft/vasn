@@ -525,7 +525,7 @@ struct NewWorkspaceParams {
     default_profile: String,
 }
 
-/// Parses a `storagePolicy` string (`"pool"`, `"static-cap=<N>"`, `"static-cap:<N>"`, etc.).
+/// Parses a `storagePolicy` string (`"pool"`, `"static-hybrid=<N>"`, `"static-cap=<N>"`, etc.).
 pub fn parse_storage_policy(raw: &str) -> ApiResult<StoragePolicy> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("pool") {
@@ -533,6 +533,10 @@ pub fn parse_storage_policy(raw: &str) -> ApiResult<StoragePolicy> {
     }
     let lowered = trimmed.to_ascii_lowercase();
     for prefix in [
+        "static-hybrid=",
+        "static-hybrid:",
+        "static_hybrid=",
+        "static_hybrid:",
         "static-cap=",
         "static-cap:",
         "static_cap=",
@@ -544,7 +548,7 @@ pub fn parse_storage_policy(raw: &str) -> ApiResult<StoragePolicy> {
             let cap: u16 = rest.trim().parse().map_err(|_| {
                 ApiError::new(
                     "INVALID_STORAGE_POLICY",
-                    format!("invalid static capacity `{rest}` (expected 0..=65535)"),
+                    format!("invalid static-hybrid threshold `{rest}` (expected 0..=65535)"),
                 )
             })?;
             return Ok(StoragePolicy::StaticCap(cap));
@@ -552,7 +556,9 @@ pub fn parse_storage_policy(raw: &str) -> ApiResult<StoragePolicy> {
     }
     Err(ApiError::new(
         "INVALID_STORAGE_POLICY",
-        format!("invalid storage policy `{raw}` (expected `pool` or `static-cap=<N>`)"),
+        format!(
+            "invalid storage policy `{raw}` (expected `pool`, `static-hybrid=<N>`, or `static-cap=<N>`)"
+        ),
     ))
 }
 

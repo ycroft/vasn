@@ -2092,13 +2092,25 @@ impl<'a> LowerCtx<'a> {
         }
 
         // Apply CompilerConfig storage policy (AGENTS.md §4.1):
-        // Path override > global StoragePolicy!
+        // Priority 1: explicit per-path override (`path_caps`) >
+        // Priority 2: global `StoragePolicy::StaticCap(max_inline_ub)` auto-staticization threshold.
         let (storage_repr, static_cap) = if let Some(cap) = self.current_path_cap() {
             (StorageRepr::StaticCapVec, cap)
         } else {
             match self.config.default_storage {
                 StoragePolicy::Pool => (StorageRepr::PooledSlice, 0),
-                StoragePolicy::StaticCap(cap) => (StorageRepr::StaticCapVec, cap),
+                StoragePolicy::StaticCap(max_inline_ub) => {
+                    if max_inline_ub > 0
+                        && !eff.extensible
+                        && eff.has_size
+                        && ub_u32 >= 1
+                        && ub_u32 <= u32::from(max_inline_ub)
+                    {
+                        (StorageRepr::StaticCapVec, ub_u32 as u16)
+                    } else {
+                        (StorageRepr::PooledSlice, 0)
+                    }
+                }
             }
         };
 

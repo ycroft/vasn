@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   buildLegacyProfileText,
   createDefaultBuildProfile,
+  DEFAULT_AUTO_STATIC_THRESHOLD,
   deriveStoragePolicy,
   formatHotTypesText,
   formatPathCapsText,
+  normalizeBuildProfile,
   parseBuildProfileJson,
   parseHotTypesText,
   parsePathCapsText,
@@ -17,7 +19,11 @@ describe("buildProfile helpers", () => {
     const def = createDefaultBuildProfile();
     expect(def).toEqual({
       schemaVersion: 1,
-      memory: { mode: "pool", staticCap: 32, pathCaps: {} },
+      memory: {
+        mode: "pool",
+        autoStaticThreshold: DEFAULT_AUTO_STATIC_THRESHOLD,
+        pathCaps: {},
+      },
       optimization: {
         simdAutoUnroll: true,
         hotEnabled: false,
@@ -31,13 +37,89 @@ describe("buildProfile helpers", () => {
     expect(parsed.error).toBeUndefined();
     expect(parsed.profile).toEqual(def);
     expect(profilesEqual(def, parsed.profile!)).toBe(true);
+    expect(deriveStoragePolicy(def.memory)).toBe("pool");
   });
 
-  it("rejects unsupported memory mode 'custom' and unsupported forceTier / unrollAll keys", () => {
+  it("supports static_hybrid with autoStaticThreshold = 0 (manual pathCaps only)", () => {
+    const manualOnly = {
+      schemaVersion: 1,
+      memory: {
+        mode: "static_hybrid" as const,
+        autoStaticThreshold: 0,
+        pathCaps: { "S1SetupRequest.protocolIEs": 16 },
+      },
+      optimization: {
+        simdAutoUnroll: true,
+        hotEnabled: false,
+        hotTypes: [],
+        hotDepth: 4,
+      },
+    };
+
+    const json = serializeBuildProfileJson(manualOnly);
+    const parsed = parseBuildProfileJson(json);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.profile).toEqual(manualOnly);
+    expect(deriveStoragePolicy(manualOnly.memory)).toBe("static-hybrid=0");
+
+    const normalized = normalizeBuildProfile(manualOnly);
+    expect(normalized.memory.mode).toBe("static_hybrid");
+    expect(normalized.memory.autoStaticThreshold).toBe(0);
+  });
+
+  it("migrates legacy static_cap / staticCap fields gracefully in normalizeBuildProfile and parseBuildProfileJson", () => {
+    const legacyJson = JSON.stringify({
+      schemaVersion: 1,
+      memory: {
+        mode: "static_cap",
+        staticCap: 48,
+        pathCaps: { "E-RABToBeSetupList.items": 32 },
+      },
+      optimization: {
+        simdAutoUnroll: true,
+        hotEnabled: false,
+        hotTypes: [],
+        hotDepth: 4,
+      },
+    });
+
+    const parsed = parseBuildProfileJson(legacyJson);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.profile?.memory).toEqual({
+      mode: "static_hybrid",
+      autoStaticThreshold: 48,
+      pathCaps: { "E-RABToBeSetupList.items": 32 },
+    });
+
+    const serialized = serializeBuildProfileJson(parsed.profile!);
+    expect(serialized).toContain('"mode": "static_hybrid"');
+    expect(serialized).toContain('"autoStaticThreshold": 48');
+    expect(serialized).not.toContain("static_cap");
+    expect(serialized).not.toContain("staticCap");
+
+    const normalized = normalizeBuildProfile({
+      memory: {
+        mode: "static_cap" as unknown as "static_hybrid",
+        staticCap: 24,
+        pathCaps: {},
+      } as unknown as {
+        mode: "static_hybrid";
+        autoStaticThreshold: number;
+        pathCaps: Record<string, number>;
+      },
+    });
+    expect(normalized.memory).toEqual({
+      mode: "static_hybrid",
+      autoStaticThreshold: 24,
+      pathCaps: {},
+    });
+  });
+
+  it("rejects unsupported memory mode, out-of-range autoStaticThreshold, and forceTier / unrollAll keys", () => {
     const badMode = parseBuildProfileJson(
       JSON.stringify({
         schemaVersion: 1,
-        memory: { mode: "custom", staticCap: 32, pathCaps: {} },
+        memory: { mode: "custom", autoStaticThreshold: 16, pathCaps: {} },
         optimization: {
           simdAutoUnroll: true,
           hotEnabled: false,
@@ -49,10 +131,29 @@ describe("buildProfile helpers", () => {
     expect(badMode.profile).toBeUndefined();
     expect(badMode.error).toContain("memory.mode");
 
+    const badThreshold = parseBuildProfileJson(
+      JSON.stringify({
+        schemaVersion: 1,
+        memory: {
+          mode: "static_hybrid",
+          autoStaticThreshold: -1,
+          pathCaps: {},
+        },
+        optimization: {
+          simdAutoUnroll: true,
+          hotEnabled: false,
+          hotTypes: [],
+          hotDepth: 4,
+        },
+      }),
+    );
+    expect(badThreshold.profile).toBeUndefined();
+    expect(badThreshold.error).toContain("autoStaticThreshold");
+
     const badForceTier = parseBuildProfileJson(
       JSON.stringify({
         schemaVersion: 1,
-        memory: { mode: "pool", staticCap: 32, pathCaps: {} },
+        memory: { mode: "pool", autoStaticThreshold: 16, pathCaps: {} },
         optimization: {
           simdAutoUnroll: true,
           hotEnabled: false,
@@ -68,7 +169,7 @@ describe("buildProfile helpers", () => {
     const badDepth = parseBuildProfileJson(
       JSON.stringify({
         schemaVersion: 1,
-        memory: { mode: "pool", staticCap: 32, pathCaps: {} },
+        memory: { mode: "pool", autoStaticThreshold: 16, pathCaps: {} },
         optimization: {
           simdAutoUnroll: true,
           hotEnabled: true,
@@ -114,7 +215,9 @@ describe("buildProfile helpers", () => {
   });
 
   it("parses hot types from commas or newlines and builds legacy profile text", () => {
-    const parsed = parseHotTypesText("S1AP-PDU, InitiatingMessage\nS1AP-PDU\nS1SetupRequest");
+    const parsed = parseHotTypesText(
+      "S1AP-PDU, InitiatingMessage\nS1AP-PDU\nS1SetupRequest",
+    );
     expect(parsed).toEqual(["S1AP-PDU", "InitiatingMessage", "S1SetupRequest"]);
     expect(formatHotTypesText(parsed)).toBe(
       "S1AP-PDU, InitiatingMessage, S1SetupRequest",
@@ -122,7 +225,11 @@ describe("buildProfile helpers", () => {
 
     const profile = {
       schemaVersion: 1,
-      memory: { mode: "static_cap" as const, staticCap: 48, pathCaps: {} },
+      memory: {
+        mode: "static_hybrid" as const,
+        autoStaticThreshold: 48,
+        pathCaps: {},
+      },
       optimization: {
         simdAutoUnroll: false,
         hotEnabled: true,
@@ -130,7 +237,7 @@ describe("buildProfile helpers", () => {
         hotDepth: 6,
       },
     };
-    expect(deriveStoragePolicy(profile.memory)).toBe("static-cap=48");
+    expect(deriveStoragePolicy(profile.memory)).toBe("static-hybrid=48");
     expect(buildLegacyProfileText(profile)).toBe(
       "hot = S1AP-PDU\nhot_depth = 6\nsimd_auto_unroll = false",
     );

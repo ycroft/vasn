@@ -1525,12 +1525,7 @@ fn validate_and_normalize_profile(mut profile: BuildProfileDataDto) -> ApiResult
     if profile.schema_version == 0 {
         profile.schema_version = 1;
     }
-    if profile.memory.static_cap == 0 {
-        return Err(ApiError::new(
-            "INVALID_PROFILE",
-            "memory.staticCap must be between 1 and 65535",
-        ));
-    }
+    // Note: `auto_static_threshold == 0` is valid (disables auto threshold; manual pathCaps only).
     if !(1..=32).contains(&profile.optimization.hot_depth) {
         return Err(ApiError::new(
             "INVALID_PROFILE",

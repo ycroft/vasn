@@ -69,31 +69,30 @@ fn resolve_profile_and_compiler_config(
             unroll_all: false,
         };
 
-        let mut clean_caps = BTreeMap::new();
-        for (k, &v) in &p.memory.path_caps {
-            let key = k.trim();
-            if !key.is_empty() {
-                clean_caps.insert(key.to_owned(), v.max(1));
-            }
-        }
-
-        let needs_recompile =
-            p.memory.mode != MemoryStorageModeDto::Pool || !clean_caps.is_empty();
-        let comp_cfg = if needs_recompile {
-            let default_storage = match p.memory.mode {
-                MemoryStorageModeDto::Pool => StoragePolicy::Pool,
-                MemoryStorageModeDto::StaticCap => {
-                    StoragePolicy::StaticCap(p.memory.static_cap.max(1))
+        let comp_cfg = match p.memory.mode {
+            // Mode 1 (Pool): every SEQUENCE OF / SET OF uses BumpArena slices;
+            // NEVER apply saved path_caps or auto_static_threshold when in Pool mode.
+            MemoryStorageModeDto::Pool => None,
+            // Mode 2 (StaticHybrid): Priority 1 manual path_caps > Priority 2 auto threshold.
+            MemoryStorageModeDto::StaticHybrid => {
+                let mut clean_caps = BTreeMap::new();
+                for (k, &v) in &p.memory.path_caps {
+                    let key = k.trim();
+                    if !key.is_empty() {
+                        clean_caps.insert(key.to_owned(), v.max(1));
+                    }
                 }
-            };
-            Some(CompilerConfig {
-                emit_debug_meta: true,
-                default_storage,
-                path_caps: clean_caps,
-                ..CompilerConfig::default()
-            })
-        } else {
-            None
+                if p.memory.auto_static_threshold == 0 && clean_caps.is_empty() {
+                    None
+                } else {
+                    Some(CompilerConfig {
+                        emit_debug_meta: true,
+                        default_storage: StoragePolicy::StaticCap(p.memory.auto_static_threshold),
+                        path_caps: clean_caps,
+                        ..CompilerConfig::default()
+                    })
+                }
+            }
         };
 
         return Ok((hot_profile, comp_cfg));

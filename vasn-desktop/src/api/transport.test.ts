@@ -185,7 +185,7 @@ describe("vasnApi transport dispatch", () => {
       schemaVersion: 1,
       memory: {
         mode: "pool" as const,
-        staticCap: 32,
+        autoStaticThreshold: 16,
         pathCaps: { "S1SetupRequest.protocolIEs": 16 },
       },
       optimization: {
@@ -297,7 +297,7 @@ describe("vasnApi transport dispatch", () => {
   it("dispatches list_profiles, save_profile, delete_profile via Tauri invoke and HTTP bridge", async () => {
     const profile = {
       schemaVersion: 1,
-      memory: { mode: "static_cap" as const, staticCap: 64, pathCaps: {} },
+      memory: { mode: "static_hybrid" as const, autoStaticThreshold: 64, pathCaps: {} },
       optimization: {
         simdAutoUnroll: true,
         hotEnabled: false,

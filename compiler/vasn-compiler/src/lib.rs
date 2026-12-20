@@ -1296,4 +1296,144 @@ mod tests {
             Some(vasn_ir::TypeKind::Boolean)
         );
     }
+
+    #[test]
+    fn sema_static_hybrid_threshold_and_path_cap_priority() {
+        let src = r#"
+            Storage-Hybrid-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            SmallList      ::= SEQUENCE (SIZE (1..8)) OF INTEGER (0..255)
+            ExactBoundList ::= SEQUENCE (SIZE (1..16)) OF INTEGER (0..255)
+            BigList        ::= SEQUENCE (SIZE (1..64)) OF INTEGER (0..255)
+            ExtList        ::= SEQUENCE (SIZE (1..8, ...)) OF INTEGER (0..255)
+            UnboundedList  ::= SEQUENCE OF INTEGER (0..255)
+            ZeroBoundList  ::= SEQUENCE (SIZE (0)) OF INTEGER (0..255)
+            SmallSetOf     ::= SET (SIZE (1..6)) OF INTEGER (0..255)
+            END
+        "#;
+
+        let check_storage = |schema: &CompiledSchema,
+                             name: &str,
+                             expected_repr: vasn_ir::StorageRepr,
+                             expected_cap: u16| {
+            let tid = find_type_by_name(schema, name);
+            let aper = schema.tables.aper_types[tid.index()];
+            let uper = schema.tables.uper_types[tid.index()];
+            assert_eq!(
+                aper.storage(),
+                Some(expected_repr),
+                "APER storage mismatch for {name}"
+            );
+            assert_eq!(
+                aper.static_cap, expected_cap,
+                "APER static_cap mismatch for {name}"
+            );
+            assert_eq!(
+                uper.storage(),
+                Some(expected_repr),
+                "UPER storage mismatch for {name}"
+            );
+            assert_eq!(
+                uper.static_cap, expected_cap,
+                "UPER static_cap mismatch for {name}"
+            );
+        };
+
+        // Case a-e: StaticCap(16) auto-staticizes non-extensible 1 <= ub <= 16 to exact spec UB
+        let cfg_thresh = CompilerConfig {
+            default_storage: StoragePolicy::StaticCap(16),
+            ..CompilerConfig::default()
+        };
+        let schema_thresh =
+            compile_sources(&[("hybrid.asn", src)], &cfg_thresh).expect("compile StaticCap(16)");
+        assert_eq!(
+            vasn_ir::IrValidator::validate(&schema_thresh.tables.as_view()),
+            Ok(())
+        );
+        // a) SIZE (1..8) -> StaticCapVec with exact spec UB 8 (NOT 16!)
+        check_storage(&schema_thresh, "SmallList", vasn_ir::StorageRepr::StaticCapVec, 8);
+        // b) SIZE (1..16) -> StaticCapVec with exact spec UB 16
+        check_storage(
+            &schema_thresh,
+            "ExactBoundList",
+            vasn_ir::StorageRepr::StaticCapVec,
+            16,
+        );
+        // c) SIZE (1..64) > 16 -> PooledSlice(0)
+        check_storage(&schema_thresh, "BigList", vasn_ir::StorageRepr::PooledSlice, 0);
+        // d) SIZE (1..8, ...) extensible -> PooledSlice(0)
+        check_storage(&schema_thresh, "ExtList", vasn_ir::StorageRepr::PooledSlice, 0);
+        // e) unbounded SEQUENCE OF -> PooledSlice(0)
+        check_storage(
+            &schema_thresh,
+            "UnboundedList",
+            vasn_ir::StorageRepr::PooledSlice,
+            0,
+        );
+        // Zero upper bound SIZE (0) -> PooledSlice(0)
+        check_storage(
+            &schema_thresh,
+            "ZeroBoundList",
+            vasn_ir::StorageRepr::PooledSlice,
+            0,
+        );
+        // SET OF SIZE (1..6) <= 16 -> StaticCapVec(6)
+        check_storage(
+            &schema_thresh,
+            "SmallSetOf",
+            vasn_ir::StorageRepr::StaticCapVec,
+            6,
+        );
+
+        // Case f: StaticCap(0) disables auto threshold; only explicit path_caps staticize
+        let mut cfg_zero = CompilerConfig {
+            default_storage: StoragePolicy::StaticCap(0),
+            ..CompilerConfig::default()
+        };
+        cfg_zero.path_caps.insert("BigList".to_owned(), 32);
+        let schema_zero =
+            compile_sources(&[("hybrid.asn", src)], &cfg_zero).expect("compile StaticCap(0)");
+        assert_eq!(
+            vasn_ir::IrValidator::validate(&schema_zero.tables.as_view()),
+            Ok(())
+        );
+        check_storage(&schema_zero, "BigList", vasn_ir::StorageRepr::StaticCapVec, 32);
+        check_storage(&schema_zero, "SmallList", vasn_ir::StorageRepr::PooledSlice, 0);
+        check_storage(
+            &schema_zero,
+            "ExactBoundList",
+            vasn_ir::StorageRepr::PooledSlice,
+            0,
+        );
+
+        // Case g: StaticCap(16) + path_caps = { "SmallList": 4 } -> manual priority > auto threshold
+        let mut cfg_override = CompilerConfig {
+            default_storage: StoragePolicy::StaticCap(16),
+            ..CompilerConfig::default()
+        };
+        cfg_override.path_caps.insert("SmallList".to_owned(), 4);
+        let schema_override = compile_sources(&[("hybrid.asn", src)], &cfg_override)
+            .expect("compile StaticCap(16) + path_caps");
+        assert_eq!(
+            vasn_ir::IrValidator::validate(&schema_override.tables.as_view()),
+            Ok(())
+        );
+        check_storage(
+            &schema_override,
+            "SmallList",
+            vasn_ir::StorageRepr::StaticCapVec,
+            4,
+        );
+        check_storage(
+            &schema_override,
+            "ExactBoundList",
+            vasn_ir::StorageRepr::StaticCapVec,
+            16,
+        );
+        check_storage(
+            &schema_override,
+            "BigList",
+            vasn_ir::StorageRepr::PooledSlice,
+            0,
+        );
+    }
 }

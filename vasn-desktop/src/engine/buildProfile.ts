@@ -7,6 +7,9 @@ import type {
 
 export const BUILTIN_DEFAULT_PROFILE_ID = "default";
 export const BUILD_PROFILE_SCHEMA_VERSION = 1;
+export const MIN_AUTO_STATIC_THRESHOLD = 0;
+export const MAX_AUTO_STATIC_THRESHOLD = 65535;
+export const DEFAULT_AUTO_STATIC_THRESHOLD = 16;
 export const MIN_STATIC_CAP = 1;
 export const MAX_STATIC_CAP = 65535;
 export const MIN_HOT_DEPTH = 1;
@@ -17,7 +20,7 @@ export function createDefaultBuildProfile(): BuildProfileDataDto {
     schemaVersion: BUILD_PROFILE_SCHEMA_VERSION,
     memory: {
       mode: "pool",
-      staticCap: 32,
+      autoStaticThreshold: DEFAULT_AUTO_STATIC_THRESHOLD,
       pathCaps: {},
     },
     optimization: {
@@ -50,7 +53,7 @@ export function cloneBuildProfile(
     schemaVersion: profile.schemaVersion,
     memory: {
       mode: profile.memory.mode,
-      staticCap: profile.memory.staticCap,
+      autoStaticThreshold: profile.memory.autoStaticThreshold,
       pathCaps: { ...profile.memory.pathCaps },
     },
     optimization: {
@@ -68,14 +71,25 @@ export function normalizeBuildProfile(
   const def = createDefaultBuildProfile();
   if (!input || typeof input !== "object") return def;
 
-  const rawMem = input.memory;
+  const rawMem = input.memory as
+    | (Omit<Partial<BuildProfileMemoryDto>, "mode"> & {
+        mode?: string;
+        staticCap?: unknown;
+      })
+    | undefined;
   const mode: MemoryStorageMode =
-    rawMem?.mode === "static_cap" ? "static_cap" : "pool";
-  const staticCap = clampInt(
-    rawMem?.staticCap,
-    MIN_STATIC_CAP,
-    MAX_STATIC_CAP,
-    def.memory.staticCap,
+    rawMem?.mode === "static_hybrid" || rawMem?.mode === "static_cap"
+      ? "static_hybrid"
+      : "pool";
+  const rawThreshold =
+    rawMem?.autoStaticThreshold !== undefined
+      ? rawMem.autoStaticThreshold
+      : rawMem?.staticCap;
+  const autoStaticThreshold = clampInt(
+    rawThreshold,
+    MIN_AUTO_STATIC_THRESHOLD,
+    MAX_AUTO_STATIC_THRESHOLD,
+    def.memory.autoStaticThreshold,
   );
   const pathCaps: Record<string, number> = {};
   if (rawMem?.pathCaps && typeof rawMem.pathCaps === "object") {
@@ -121,7 +135,7 @@ export function normalizeBuildProfile(
       input.schemaVersion >= 1
         ? input.schemaVersion
         : BUILD_PROFILE_SCHEMA_VERSION,
-    memory: { mode, staticCap, pathCaps },
+    memory: { mode, autoStaticThreshold, pathCaps },
     optimization: { simdAutoUnroll, hotEnabled, hotTypes, hotDepth },
   };
 }
@@ -133,7 +147,7 @@ export function profilesEqual(
   if (
     a.schemaVersion !== b.schemaVersion ||
     a.memory.mode !== b.memory.mode ||
-    a.memory.staticCap !== b.memory.staticCap ||
+    a.memory.autoStaticThreshold !== b.memory.autoStaticThreshold ||
     a.optimization.simdAutoUnroll !== b.optimization.simdAutoUnroll ||
     a.optimization.hotEnabled !== b.optimization.hotEnabled ||
     a.optimization.hotDepth !== b.optimization.hotDepth
@@ -243,20 +257,32 @@ export function parseBuildProfileJson(raw: string): {
     return { error: "`memory` must be an object" };
   }
   const mem = obj.memory as Record<string, unknown>;
-  if (mem.mode !== "pool" && mem.mode !== "static_cap") {
-    return { error: "`memory.mode` must be \"pool\" or \"static_cap\"" };
+  let mode: MemoryStorageMode;
+  if (mem.mode === "pool") {
+    mode = "pool";
+  } else if (mem.mode === "static_hybrid" || mem.mode === "static_cap") {
+    mode = "static_hybrid";
+  } else {
+    return { error: '`memory.mode` must be "pool" or "static_hybrid"' };
   }
-  const staticCap = mem.staticCap ?? 32;
+
+  const rawThreshold =
+    mem.autoStaticThreshold !== undefined
+      ? mem.autoStaticThreshold
+      : mem.staticCap !== undefined
+        ? mem.staticCap
+        : DEFAULT_AUTO_STATIC_THRESHOLD;
   if (
-    typeof staticCap !== "number" ||
-    !Number.isInteger(staticCap) ||
-    staticCap < MIN_STATIC_CAP ||
-    staticCap > MAX_STATIC_CAP
+    typeof rawThreshold !== "number" ||
+    !Number.isInteger(rawThreshold) ||
+    rawThreshold < MIN_AUTO_STATIC_THRESHOLD ||
+    rawThreshold > MAX_AUTO_STATIC_THRESHOLD
   ) {
     return {
-      error: `\`memory.staticCap\` must be an integer in ${MIN_STATIC_CAP}..=${MAX_STATIC_CAP}`,
+      error: `\`memory.autoStaticThreshold\` must be an integer in ${MIN_AUTO_STATIC_THRESHOLD}..=${MAX_AUTO_STATIC_THRESHOLD}`,
     };
   }
+  const autoStaticThreshold = rawThreshold;
 
   const rawPathCaps = mem.pathCaps ?? {};
   if (typeof rawPathCaps !== "object" || Array.isArray(rawPathCaps) || rawPathCaps === null) {
@@ -329,8 +355,8 @@ export function parseBuildProfileJson(raw: string): {
     profile: {
       schemaVersion,
       memory: {
-        mode: mem.mode,
-        staticCap,
+        mode,
+        autoStaticThreshold,
         pathCaps,
       },
       optimization: {
@@ -344,8 +370,8 @@ export function parseBuildProfileJson(raw: string): {
 }
 
 export function deriveStoragePolicy(memory: BuildProfileMemoryDto): string {
-  return memory.mode === "static_cap"
-    ? `static-cap=${clampInt(memory.staticCap, MIN_STATIC_CAP, MAX_STATIC_CAP, 32)}`
+  return memory.mode === "static_hybrid"
+    ? `static-hybrid=${clampInt(memory.autoStaticThreshold, MIN_AUTO_STATIC_THRESHOLD, MAX_AUTO_STATIC_THRESHOLD, DEFAULT_AUTO_STATIC_THRESHOLD)}`
     : "pool";
 }
 

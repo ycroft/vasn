@@ -326,17 +326,18 @@ impl Default for UserConfigDto {
     }
 }
 
-/// Memory storage mode for variable-length ASN.1 collections (`"pool"` or `"static_cap"`).
+/// Memory storage mode for variable-length ASN.1 collections (`"pool"` or `"static_hybrid"`).
 #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
 pub enum MemoryStorageModeDto {
     #[default]
+    #[serde(rename = "pool")]
     Pool,
-    StaticCap,
+    #[serde(rename = "static_hybrid", alias = "static_cap")]
+    StaticHybrid,
 }
 
-fn default_static_cap() -> u16 {
-    32
+fn default_auto_static_threshold() -> u16 {
+    16
 }
 
 /// Structured memory storage policy in a build profile.
@@ -345,8 +346,8 @@ fn default_static_cap() -> u16 {
 pub struct BuildProfileMemoryDto {
     #[serde(default)]
     pub mode: MemoryStorageModeDto,
-    #[serde(default = "default_static_cap")]
-    pub static_cap: u16,
+    #[serde(default = "default_auto_static_threshold", alias = "staticCap")]
+    pub auto_static_threshold: u16,
     #[serde(default)]
     pub path_caps: BTreeMap<String, u16>,
 }
@@ -355,7 +356,7 @@ impl Default for BuildProfileMemoryDto {
     fn default() -> Self {
         Self {
             mode: MemoryStorageModeDto::Pool,
-            static_cap: default_static_cap(),
+            auto_static_threshold: default_auto_static_threshold(),
             path_caps: BTreeMap::new(),
         }
     }
