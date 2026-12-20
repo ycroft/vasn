@@ -7,12 +7,13 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::core::{
     self, AddCustomProtocolRequest, ApiError, ApiResult, AppState, CompileSourcesRequest,
-    DecodePduRequest, DeleteCustomProtocolRequest, EncodeAndTraceRequest, ExportRustRequest,
-    ExportRustResponse, GenerateRustRequest, GenerateRustResponse, InspectIrRequest,
-    IrInspectResponse, LoadLocalPathsRequest, LoadProtocolRequest, PickDialogRequest,
-    PickDialogResponse, ProtocolEntryDto, ProtocolListResponse, ReadHexFileRequest,
-    ReadHexFileResponse, SaveHexFileRequest, SaveHexFileResponse, TraceResponse, UserConfigDto,
-    WorkspaceLoadedResponse,
+    DecodePduRequest, DeleteCustomProtocolRequest, DeleteProfileRequest, DeleteProfileResponse,
+    EncodeAndTraceRequest, ExportRustRequest, ExportRustResponse, GenerateRustRequest,
+    GenerateRustResponse, InspectIrRequest, IrInspectResponse, LoadLocalPathsRequest,
+    LoadProtocolRequest, PickDialogRequest, PickDialogResponse, ProfileListResponse,
+    ProtocolEntryDto, ProtocolListResponse, ReadHexFileRequest, ReadHexFileResponse,
+    SaveHexFileRequest, SaveHexFileResponse, SaveProfileRequest, SavedProfileDto, TraceResponse,
+    UserConfigDto, WorkspaceLoadedResponse,
 };
 
 #[tauri::command]
@@ -60,6 +61,27 @@ pub fn save_user_config(
     req: UserConfigDto,
 ) -> ApiResult<UserConfigDto> {
     state.save_user_config(req)
+}
+
+#[tauri::command]
+pub fn list_profiles(state: State<'_, AppState>) -> ApiResult<ProfileListResponse> {
+    state.list_profiles()
+}
+
+#[tauri::command]
+pub fn save_profile(
+    state: State<'_, AppState>,
+    req: SaveProfileRequest,
+) -> ApiResult<SavedProfileDto> {
+    state.save_profile(req)
+}
+
+#[tauri::command]
+pub fn delete_profile(
+    state: State<'_, AppState>,
+    req: DeleteProfileRequest,
+) -> ApiResult<DeleteProfileResponse> {
+    state.delete_profile(req)
 }
 
 #[tauri::command]

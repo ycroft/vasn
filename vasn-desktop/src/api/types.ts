@@ -59,6 +59,8 @@ export interface ProtocolListResponse {
   protocolsDir: string;
   streamsDir: string;
   defaultStreamsDir: string;
+  profilesDir?: string;
+  defaultProfilesDir?: string;
   protocols: ProtocolEntryDto[];
 }
 
@@ -69,6 +71,25 @@ export interface UserConfigDto {
   theme: "light" | "dark";
   palette?: PaletteId;
   streamsDir?: string | null;
+  profilesDir?: string | null;
+  lastAsnDir?: string | null;
+  lastHexDir?: string | null;
+  lastExportDir?: string | null;
+}
+
+export interface UserConfigResponse extends UserConfigDto {
+  defaultStreamsDir?: string | null;
+  defaultProfilesDir?: string | null;
+}
+
+export interface UpdateUserConfigRequest {
+  locale?: "zh" | "en";
+  theme?: "light" | "dark";
+  palette?: PaletteId;
+  streamsDir?: string | null;
+  clearStreamsDir?: boolean;
+  profilesDir?: string | null;
+  clearProfilesDir?: boolean;
   lastAsnDir?: string | null;
   lastHexDir?: string | null;
   lastExportDir?: string | null;
@@ -213,6 +234,85 @@ export interface TraceResponse {
   diagnostics: DecodeDiagnosticDto[];
 }
 
+// Build Profile & Optimization Planning DTOs (Wave 2)
+
+export type MemoryStorageMode = "pool" | "static_cap";
+
+export interface BuildProfileMemoryDto {
+  mode: MemoryStorageMode;
+  staticCap: number;
+  pathCaps: Record<string, number>;
+}
+
+export interface BuildProfileOptimizationDto {
+  simdAutoUnroll: boolean;
+  hotEnabled: boolean;
+  hotTypes: string[];
+  hotDepth: number;
+}
+
+export interface BuildProfileDataDto {
+  schemaVersion: number;
+  memory: BuildProfileMemoryDto;
+  optimization: BuildProfileOptimizationDto;
+}
+
+export interface SavedProfileDto {
+  id: string;
+  name: string;
+  description: string;
+  isBuiltin: boolean;
+  filePath?: string | null;
+  profile: BuildProfileDataDto;
+}
+
+export interface ProfileListResponse {
+  profilesDir: string;
+  defaultProfilesDir: string;
+  profiles: SavedProfileDto[];
+}
+
+export interface SaveProfileRequest {
+  id?: string | null;
+  name: string;
+  description?: string;
+  profile: BuildProfileDataDto;
+}
+
+export interface DeleteProfileRequest {
+  id: string;
+}
+
+export interface DeleteProfileResponse {
+  deleted: boolean;
+  id: string;
+}
+
+export interface OptimizationSummaryDto {
+  totalNominalTypes: number;
+  tableCount: number;
+  unrolledCount: number;
+  simdOnlyCount: number;
+  hotOnlyCount: number;
+  hotAndSimdCount: number;
+  fixedBitWindowCount: number;
+  crossLayerWindowCount: number;
+  batchStructCount: number;
+  sparsePreambleCount: number;
+  batchIntCount: number;
+  blockedSimdCount: number;
+}
+
+export interface IrMemberPreviewDto {
+  name: string;
+  typeName: string;
+  kind: string;
+  optional: boolean;
+  isExtension: boolean;
+  fixedBits: number;
+  opTag?: string | null;
+}
+
 export interface IrTypeEntryDto {
   typeId: number;
   module: string;
@@ -230,6 +330,17 @@ export interface IrTypeEntryDto {
   isExtensible: boolean;
   memberCount: number;
   iocSetId: number | null;
+  reachable: boolean;
+  tier: UnrollTierName;
+  isSimd: boolean;
+  isHot: boolean;
+  activeOps: string[];
+  blockedReason?: string | null;
+  decisionReason?: string | null;
+  suggestedCapPath?: string | null;
+  sourceFile?: string | null;
+  sourceLine?: number | null;
+  members: IrMemberPreviewDto[];
 }
 
 export interface IrIocSetDto {
@@ -244,6 +355,8 @@ export interface IrIocSetDto {
 export interface IrInspectResponse {
   rule: EncodingRule;
   totalTypes: number;
+  selectedRoot?: string | null;
+  planSummary?: OptimizationSummaryDto | null;
   types: IrTypeEntryDto[];
   iocSets: IrIocSetDto[];
 }
@@ -251,9 +364,13 @@ export interface IrInspectResponse {
 export interface TypeTierDto {
   typeId: number;
   name: string;
+  kind?: string;
   tier: UnrollTierName;
   isSimd: boolean;
   isHot: boolean;
+  simdHint?: string;
+  activeOps: string[];
+  codeLine?: number | null;
 }
 
 export interface GenerateRustResponse {
@@ -268,6 +385,7 @@ export interface GenerateRustResponse {
   unrolledCount: number;
   simdUnrolledCount: number;
   hotUnrolledCount: number;
+  summary: OptimizationSummaryDto;
   typeTiers: TypeTierDto[];
 }
 
@@ -357,16 +475,18 @@ export interface InspectIrRequest {
   rule: EncodingRule;
   query?: string;
   limit?: number;
+  root?: string | null;
+  profile?: BuildProfileDataDto | null;
 }
 
 export interface GenerateRustRequest {
   workspaceId: string;
   rule: EncodingRule;
   roots: string[];
-  profileText: string;
+  profileText?: string;
   storagePolicy?: string;
   pathCaps?: Record<string, number>;
-  forceTier?: UnrollTierName | null;
+  profile?: BuildProfileDataDto | null;
 }
 
 export interface ExportRustRequest {

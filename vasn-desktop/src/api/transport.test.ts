@@ -180,11 +180,25 @@ describe("vasnApi transport dispatch", () => {
     );
   });
 
-  it("dispatches generate_rust with 2-tier forceTier and parses 2-tier response contract", async () => {
+  it("dispatches generate_rust with structured BuildProfile (no forceTier) and parses OptimizationSummary", async () => {
+    const profile = {
+      schemaVersion: 1,
+      memory: {
+        mode: "pool" as const,
+        staticCap: 32,
+        pathCaps: { "S1SetupRequest.protocolIEs": 16 },
+      },
+      optimization: {
+        simdAutoUnroll: true,
+        hotEnabled: true,
+        hotTypes: ["S1AP-PDU"],
+        hotDepth: 4,
+      },
+    };
     const mockResponse = {
-      code: "// generated rust",
-      byteLen: 17,
-      lineCount: 1,
+      code: "// generated rust\npub struct S1apPdu;",
+      byteLen: 37,
+      lineCount: 2,
       rule: "aper" as const,
       totalTypes: 3,
       structCount: 2,
@@ -193,10 +207,48 @@ describe("vasnApi transport dispatch", () => {
       unrolledCount: 2,
       simdUnrolledCount: 1,
       hotUnrolledCount: 2,
+      summary: {
+        totalNominalTypes: 3,
+        tableCount: 1,
+        unrolledCount: 2,
+        simdOnlyCount: 0,
+        hotOnlyCount: 1,
+        hotAndSimdCount: 1,
+        fixedBitWindowCount: 1,
+        crossLayerWindowCount: 0,
+        batchStructCount: 0,
+        sparsePreambleCount: 0,
+        batchIntCount: 0,
+        blockedSimdCount: 0,
+      },
       typeTiers: [
-        { typeId: 0, name: "S1AP-PDU", tier: "unrolled" as const, isSimd: true, isHot: true },
-        { typeId: 1, name: "InitiatingMessage", tier: "unrolled" as const, isSimd: false, isHot: true },
-        { typeId: 2, name: "ProtocolIE-Field", tier: "table" as const, isSimd: false, isHot: false },
+        {
+          typeId: 0,
+          name: "S1AP-PDU",
+          tier: "unrolled" as const,
+          isSimd: true,
+          isHot: true,
+          activeOps: ["FixedBitWindow"],
+          codeLine: 2,
+        },
+        {
+          typeId: 1,
+          name: "InitiatingMessage",
+          tier: "unrolled" as const,
+          isSimd: false,
+          isHot: true,
+          activeOps: [],
+          codeLine: 45,
+        },
+        {
+          typeId: 2,
+          name: "ProtocolIE-Field",
+          tier: "table" as const,
+          isSimd: false,
+          isHot: false,
+          activeOps: [],
+          codeLine: 90,
+        },
       ],
     };
 
@@ -214,20 +266,19 @@ describe("vasnApi transport dispatch", () => {
       workspaceId: "ws1",
       rule: "aper",
       roots: ["S1AP-PDU"],
-      profileText: "hot = S1AP-PDU\nhot_depth = 4\nsimd_auto_unroll = true",
-      forceTier: "unrolled",
+      profile,
     });
 
-    expect(res.tableCount).toBe(1);
-    expect(res.unrolledCount).toBe(2);
-    expect(res.simdUnrolledCount).toBe(1);
-    expect(res.hotUnrolledCount).toBe(2);
+    expect(res.summary.hotAndSimdCount).toBe(1);
+    expect(res.summary.fixedBitWindowCount).toBe(1);
     expect(res.typeTiers[0]).toEqual({
       typeId: 0,
       name: "S1AP-PDU",
       tier: "unrolled",
       isSimd: true,
       isHot: true,
+      activeOps: ["FixedBitWindow"],
+      codeLine: 2,
     });
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/generate_rust",
@@ -237,9 +288,130 @@ describe("vasnApi transport dispatch", () => {
           workspaceId: "ws1",
           rule: "aper",
           roots: ["S1AP-PDU"],
-          profileText: "hot = S1AP-PDU\nhot_depth = 4\nsimd_auto_unroll = true",
-          forceTier: "unrolled",
+          profile,
         }),
+      }),
+    );
+  });
+
+  it("dispatches list_profiles, save_profile, delete_profile via Tauri invoke and HTTP bridge", async () => {
+    const profile = {
+      schemaVersion: 1,
+      memory: { mode: "static_cap" as const, staticCap: 64, pathCaps: {} },
+      optimization: {
+        simdAutoUnroll: true,
+        hotEnabled: false,
+        hotTypes: [],
+        hotDepth: 4,
+      },
+    };
+    const listResp = {
+      profilesDir: "/home/u/.vasn/profiles",
+      defaultProfilesDir: "/home/u/.vasn/profiles",
+      profiles: [
+        {
+          id: "builtin-default",
+          name: "Default",
+          description: "Built-in",
+          isBuiltin: true,
+          filePath: null,
+          profile,
+        },
+      ],
+    };
+    const savedResp = {
+      id: "uper-fast",
+      name: "UPER Fast",
+      description: "Low latency",
+      isBuiltin: false,
+      filePath: "/home/u/.vasn/profiles/uper-fast.vasn-profile.json",
+      profile,
+    };
+
+    const deletedResp = {
+      deleted: true,
+      id: "uper-fast",
+    };
+
+    const invokeMock = vi
+      .fn()
+      .mockResolvedValueOnce(listResp)
+      .mockResolvedValueOnce(savedResp)
+      .mockResolvedValueOnce(deletedResp);
+
+    vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: { invoke: invokeMock },
+      location: { search: "" },
+    });
+
+    await vasnApi.listProfiles();
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "list_profiles");
+
+    await vasnApi.saveProfile({
+      name: "UPER Fast",
+      description: "Low latency",
+      profile,
+    });
+    expect(invokeMock).toHaveBeenNthCalledWith(2, "save_profile", {
+      req: { name: "UPER Fast", description: "Low latency", profile },
+    });
+
+    const delTauri = await vasnApi.deleteProfile({ id: "uper-fast" });
+    expect(delTauri).toEqual({ deleted: true, id: "uper-fast" });
+    expect(invokeMock).toHaveBeenNthCalledWith(3, "delete_profile", {
+      req: { id: "uper-fast" },
+    });
+
+    // Verify HTTP bridge routes as well
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(listResp), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(savedResp), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(deletedResp), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+    vi.stubGlobal("window", { location: { search: "" } });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await vasnApi.listProfiles();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/list_profiles",
+      expect.objectContaining({ method: "POST", body: "{}" }),
+    );
+
+    await vasnApi.saveProfile({ name: "UPER Fast", profile });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/save_profile",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ name: "UPER Fast", profile }),
+      }),
+    );
+
+    const delHttp = await vasnApi.deleteProfile({ id: "uper-fast" });
+    expect(delHttp).toEqual({ deleted: true, id: "uper-fast" });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/delete_profile",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ id: "uper-fast" }),
       }),
     );
   });

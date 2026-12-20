@@ -26,7 +26,6 @@ pub use planner::{
 pub use rust_common::SparsePreambleRun;
 pub use profile::{
     CodegenConfig, CodegenError, CodegenRule, CodegenStats, GeneratedCode, HotProfile,
-    parse_unroll_tier,
 };
 
 use vasn_ir::IrTables;

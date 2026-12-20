@@ -71,9 +71,10 @@ impl ApiError {
     pub fn http_status(&self) -> u16 {
         match self.code.as_str() {
             "BAD_REQUEST" | "INVALID_HEX" | "INVALID_PATH" | "INVALID_STORAGE_POLICY"
-            | "INVALID_JSON" => 400,
+            | "INVALID_JSON" | "INVALID_PROFILE" => 400,
             "FORBIDDEN_ORIGIN" | "FORBIDDEN_HOST" | "PATH_TRAVERSAL" | "LOCAL_FS_DISABLED" => 403,
-            "NOT_FOUND" | "WORKSPACE_NOT_FOUND" | "PROTOCOL_NOT_FOUND" | "TYPE_NOT_FOUND" => 404,
+            "NOT_FOUND" | "WORKSPACE_NOT_FOUND" | "PROTOCOL_NOT_FOUND" | "PROFILE_NOT_FOUND"
+            | "TYPE_NOT_FOUND" => 404,
             "PROTOCOL_EXISTS" => 409,
             "PAYLOAD_TOO_LARGE" => 413,
             "COMPILE_ERROR" | "DECODE_ERROR" | "ENCODE_ERROR" | "FORMAT_ERROR"
@@ -279,6 +280,10 @@ pub struct ProtocolListResponse {
     pub streams_dir: String,
     /// Default built-in signaling streams directory (`~/.vasn/streams`).
     pub default_streams_dir: String,
+    /// Active build profiles directory (defaults to `~/.vasn/profiles`, customizable in config).
+    pub profiles_dir: String,
+    /// Default built-in build profiles directory (`~/.vasn/profiles`).
+    pub default_profiles_dir: String,
     pub protocols: Vec<ProtocolEntryDto>,
 }
 
@@ -297,6 +302,8 @@ pub struct UserConfigDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streams_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profiles_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_asn_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_hex_dir: Option<String>,
@@ -311,11 +318,154 @@ impl Default for UserConfigDto {
             theme: "light".to_owned(),
             palette: default_palette(),
             streams_dir: None,
+            profiles_dir: None,
             last_asn_dir: None,
             last_hex_dir: None,
             last_export_dir: None,
         }
     }
+}
+
+/// Memory storage mode for variable-length ASN.1 collections (`"pool"` or `"static_cap"`).
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryStorageModeDto {
+    #[default]
+    Pool,
+    StaticCap,
+}
+
+fn default_static_cap() -> u16 {
+    32
+}
+
+/// Structured memory storage policy in a build profile.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildProfileMemoryDto {
+    #[serde(default)]
+    pub mode: MemoryStorageModeDto,
+    #[serde(default = "default_static_cap")]
+    pub static_cap: u16,
+    #[serde(default)]
+    pub path_caps: BTreeMap<String, u16>,
+}
+
+impl Default for BuildProfileMemoryDto {
+    fn default() -> Self {
+        Self {
+            mode: MemoryStorageModeDto::Pool,
+            static_cap: default_static_cap(),
+            path_caps: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_hot_depth() -> u8 {
+    4
+}
+
+/// Structured 2-tier SIMD-first optimization policy in a build profile.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildProfileOptimizationDto {
+    #[serde(default = "default_true")]
+    pub simd_auto_unroll: bool,
+    #[serde(default)]
+    pub hot_enabled: bool,
+    #[serde(default)]
+    pub hot_types: Vec<String>,
+    #[serde(default = "default_hot_depth")]
+    pub hot_depth: u8,
+}
+
+impl Default for BuildProfileOptimizationDto {
+    fn default() -> Self {
+        Self {
+            simd_auto_unroll: true,
+            hot_enabled: false,
+            hot_types: Vec::new(),
+            hot_depth: default_hot_depth(),
+        }
+    }
+}
+
+fn default_profile_schema_version() -> u32 {
+    1
+}
+
+/// Versioned structured Build Profile persisted as `*.vasn-profile.json`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildProfileDataDto {
+    #[serde(default = "default_profile_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub memory: BuildProfileMemoryDto,
+    #[serde(default)]
+    pub optimization: BuildProfileOptimizationDto,
+}
+
+impl Default for BuildProfileDataDto {
+    fn default() -> Self {
+        Self {
+            schema_version: default_profile_schema_version(),
+            memory: BuildProfileMemoryDto::default(),
+            optimization: BuildProfileOptimizationDto::default(),
+        }
+    }
+}
+
+/// Saved build profile descriptor (built-in default preset or user `.vasn-profile.json` file).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedProfileDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub is_builtin: bool,
+    pub file_path: Option<String>,
+    pub profile: BuildProfileDataDto,
+}
+
+/// Response listing all build profiles in `~/.vasn/profiles/` (always starting with `default`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileListResponse {
+    pub profiles_dir: String,
+    pub default_profiles_dir: String,
+    pub profiles: Vec<SavedProfileDto>,
+}
+
+/// Request to create or update a user build profile in `~/.vasn/profiles/`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProfileRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub profile: BuildProfileDataDto,
+}
+
+/// Request to delete a user build profile by ID.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteProfileRequest {
+    pub id: String,
+}
+
+/// Response for `delete_profile`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteProfileResponse {
+    pub deleted: bool,
+    pub id: String,
 }
 
 /// Breakdown of Information Object Set dispatch strategies in compiled IR.
@@ -448,7 +598,38 @@ pub struct TraceResponse {
     pub diagnostics: Vec<DecodeDiagnostic>,
 }
 
-/// Single `vasn-ir` type descriptor entry for the IR Inspector tab.
+/// Unified 2-tier SIMD-first planner optimization summary shared by `inspect_ir` and `generate_rust`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationSummaryDto {
+    pub total_nominal_types: usize,
+    pub table_count: usize,
+    pub unrolled_count: usize,
+    pub simd_only_count: usize,
+    pub hot_only_count: usize,
+    pub hot_and_simd_count: usize,
+    pub fixed_bit_window_count: usize,
+    pub cross_layer_window_count: usize,
+    pub batch_struct_count: usize,
+    pub sparse_preamble_count: usize,
+    pub batch_int_count: usize,
+    pub blocked_simd_count: usize,
+}
+
+/// Lightweight member preview inside an inspected `SEQUENCE`/`SET`/`CHOICE` IR descriptor.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IrMemberPreviewDto {
+    pub name: String,
+    pub type_name: String,
+    pub kind: String,
+    pub optional: bool,
+    pub is_extension: bool,
+    pub fixed_bits: u16,
+    pub op_tag: Option<String>,
+}
+
+/// Single `vasn-ir` type descriptor entry for the IR Inspector tab (with live dry-run plan data).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct IrTypeEntryDto {
@@ -468,6 +649,17 @@ pub struct IrTypeEntryDto {
     pub is_extensible: bool,
     pub member_count: u32,
     pub ioc_set_id: Option<u32>,
+    pub reachable: bool,
+    pub tier: UnrollTierDto,
+    pub is_simd: bool,
+    pub is_hot: bool,
+    pub active_ops: Vec<String>,
+    pub blocked_reason: Option<String>,
+    pub decision_reason: String,
+    pub suggested_cap_path: Option<String>,
+    pub source_file: Option<String>,
+    pub source_line: Option<usize>,
+    pub members: Vec<IrMemberPreviewDto>,
 }
 
 /// Single Information Object Set dispatch entry for the IR Inspector tab.
@@ -490,6 +682,8 @@ pub struct IrInspectResponse {
     pub total_types: usize,
     pub types: Vec<IrTypeEntryDto>,
     pub ioc_sets: Vec<IrIocSetDto>,
+    pub plan_summary: OptimizationSummaryDto,
+    pub selected_root: Option<String>,
 }
 
 /// Per-type 2-tier (`Table` / `Unrolled`) + SIMD-first hybrid unrolling assignment summary.
@@ -503,6 +697,8 @@ pub struct TypeTierDto {
     pub is_simd: bool,
     pub is_hot: bool,
     pub simd_hint: String,
+    pub active_ops: Vec<String>,
+    pub code_line: Option<usize>,
 }
 
 /// Response for `generate_rust`.
@@ -521,6 +717,7 @@ pub struct GenerateRustResponse {
     pub simd_unrolled_count: usize,
     pub hot_unrolled_count: usize,
     pub type_tiers: Vec<TypeTierDto>,
+    pub summary: OptimizationSummaryDto,
 }
 
 /// Response for `export_rust_file`.
@@ -657,6 +854,10 @@ pub struct InspectIrRequest {
     pub query: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub profile: Option<BuildProfileDataDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -667,13 +868,13 @@ pub struct GenerateRustRequest {
     #[serde(default)]
     pub roots: Vec<String>,
     #[serde(default)]
+    pub profile: Option<BuildProfileDataDto>,
+    #[serde(default)]
     pub profile_text: String,
     #[serde(default)]
     pub storage_policy: Option<String>,
     #[serde(default)]
     pub path_caps: BTreeMap<String, u16>,
-    #[serde(default)]
-    pub force_tier: Option<UnrollTierDto>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

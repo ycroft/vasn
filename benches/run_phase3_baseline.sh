@@ -96,30 +96,30 @@ LTE_ASN=("$REPO_ROOT"/.specs/3gpp/lte-rrc/*.asn)
 NR_ASN=("$REPO_ROOT"/.specs/3gpp/nr-rrc/*.asn)
 MINI_ASN=("$REPO_ROOT"/tests/fixtures/rrc_mini.asn)
 
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --force-tier table --out "$BUILD_DIR/gen/s1ap_table.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --no-simd-auto-unroll --out "$BUILD_DIR/gen/s1ap_table.rs"
 "$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --out "$BUILD_DIR/gen/s1ap_simd.rs"
 "$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU \
     --hot S1AP-PDU --hot S1SetupRequest --hot Global-ENB-ID --hot SupportedTAs-Item \
     --out "$BUILD_DIR/gen/s1ap_hybrid.rs"
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --force-tier unrolled --out "$BUILD_DIR/gen/s1ap_unrolled.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --unroll-all --out "$BUILD_DIR/gen/s1ap_unrolled.rs"
 
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier table --out "$BUILD_DIR/gen/lte_table.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --no-simd-auto-unroll --out "$BUILD_DIR/gen/lte_table.rs"
 "$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/lte_simd.rs"
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier unrolled --out "$BUILD_DIR/gen/lte_unrolled.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll-all --out "$BUILD_DIR/gen/lte_unrolled.rs"
 
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier table --out "$BUILD_DIR/gen/nr_table.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --no-simd-auto-unroll --out "$BUILD_DIR/gen/nr_table.rs"
 "$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/nr_simd.rs"
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --force-tier unrolled --out "$BUILD_DIR/gen/nr_unrolled.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll-all --out "$BUILD_DIR/gen/nr_unrolled.rs"
 
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
     --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
-    --force-tier table --out "$BUILD_DIR/gen/mini_table.rs"
+    --no-simd-auto-unroll --out "$BUILD_DIR/gen/mini_table.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
     --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
     --out "$BUILD_DIR/gen/mini_simd.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
     --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
-    --force-tier unrolled --out "$BUILD_DIR/gen/mini_unrolled.rs"
+    --unroll-all --out "$BUILD_DIR/gen/mini_unrolled.rs"
 
 # ------------------------------------------------------------------------------
 # 3. Compile generated codec crates (-C opt-level=3 -C codegen-units=1)

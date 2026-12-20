@@ -23,6 +23,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Removed redundant toolbar `Expand` / `Collapse` buttons from the Trace tab (kept `⊞` / `⊟` controls in the Protocol Tree pane header).
   - Renamed symmetric cross-tab actions to **Create Compile Project** (`创建编译工程`) in Trace tabs and **Open Trace** (`打开跟踪`) in Compiler tabs.
   - Unified Compiler tab **Recompile Schema** and **Generate Rust** toolbar buttons with the flat low-saturation theme button style across all 3 palettes (`Nordic`, `Warm`, `Swiss`) and removed duplicate action buttons from the ASN.1 Modules and Build Config headers.
+- **Compiler Profile & CLI Simplification**:
+  - Replaced `force_tier` / `--force-tier` with orthogonal `simd_auto_unroll` + `hot` + `unroll_all` / `--unroll-all` (CLI/bench blanket unroll escape hatch) and exposed `CodegenPlan::simd_matches()` metadata for tooling and inspection.
+- **VASN Studio Compiler Workbench Redesign**:
+  - Added unified single-file `.vasn-profile.json` Build Profile presets persisted under `~/.vasn/profiles/` (directory configurable in Settings) and a 3-tab Build Profile panel (`Memory` / `Optimization` / `JSON`) with inline `(i)` guidance popovers.
+  - Added live dry-run **Type & Optimization Explorer** with reachable-type filtering, blocked-gate inspection, one-click `hot` / `--cap` toggles, ASN.1 source jump, and a member detail inspector.
+  - Added a collapsible **Optimization Overview** dual-table with click-to-jump to generated Rust lines and a zero-dependency **Virtualized Rust Code Viewer** with syntax highlighting, line numbers, and search.
 
 ## [0.2.0] - 2026-12-19
 

@@ -23,7 +23,7 @@ pub use ast::{
 };
 pub use codegen::{
     BoxEdge, CodegenConfig, CodegenError, CodegenPlan, CodegenRule, CodegenStats, CompactedIr,
-    GeneratedCode, HotProfile, generate_rust, parse_unroll_tier, plan_codegen,
+    GeneratedCode, HotProfile, generate_rust, plan_codegen,
 };
 pub use lexer::{Keyword, LexError, LexErrorKind, Token, TokenKind, lex, line_col};
 pub use parser::{ParseError, ParseErrorKind, parse_module, parse_module_named, parse_modules};

@@ -8,12 +8,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{
-    AddCustomProtocolRequest, AppState, CompileSourcesRequest, DecodePduRequest,
-    DeleteCustomProtocolRequest, EncodeAndTraceRequest, EncodingRuleDto, ExportRustRequest,
-    GenerateRustRequest, InspectIrRequest, LoadLocalPathsRequest, LoadProtocolRequest,
-    PayloadFormatDto, ProtocolSourceKindDto, SaveHexFileRequest, SourceFileDto, UnrollTierDto,
-    UserConfigDto, decode_pdu, encode_and_trace, export_rust_file, generate_rust, inspect_ir,
-    read_hex_file, save_hex_file,
+    AddCustomProtocolRequest, AppState, BuildProfileDataDto, BuildProfileMemoryDto,
+    BuildProfileOptimizationDto, CompileSourcesRequest, DecodePduRequest,
+    DeleteCustomProtocolRequest, DeleteProfileRequest, EncodeAndTraceRequest, EncodingRuleDto,
+    ExportRustRequest, GenerateRustRequest, InspectIrRequest, LoadLocalPathsRequest,
+    LoadProtocolRequest, MemoryStorageModeDto, PayloadFormatDto, ProtocolSourceKindDto,
+    SaveHexFileRequest, SaveProfileRequest, SourceFileDto, UnrollTierDto, UserConfigDto,
+    decode_pdu, encode_and_trace, export_rust_file, generate_rust, inspect_ir, read_hex_file,
+    save_hex_file,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -366,11 +368,13 @@ fn user_config_persists_in_vasn_home_and_binary_hex_reader_works() {
     assert_eq!(def.palette, "nordic");
 
     let custom_streams = user_dir.join("my_custom_streams");
+    let custom_profiles = user_dir.join("my_custom_profiles");
     let updated = UserConfigDto {
         locale: "en".to_owned(),
         theme: "dark".to_owned(),
         palette: "warm".to_owned(),
         streams_dir: Some(custom_streams.to_string_lossy().into_owned()),
+        profiles_dir: Some(custom_profiles.to_string_lossy().into_owned()),
         last_asn_dir: Some("/tmp/asn".to_owned()),
         last_hex_dir: Some("/tmp/hex".to_owned()),
         last_export_dir: Some("/tmp/out".to_owned()),
@@ -383,6 +387,11 @@ fn user_config_persists_in_vasn_home_and_binary_hex_reader_works() {
         state.effective_streams_dir(),
         custom_streams,
         "effective_streams_dir must honor custom streams_dir override"
+    );
+    assert_eq!(
+        state.effective_profiles_dir(),
+        custom_profiles,
+        "effective_profiles_dir must honor custom profiles_dir override"
     );
 
     // Save stream as .hex into custom streams dir & read back with metadata intact
@@ -430,29 +439,73 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
             rule: EncodingRuleDto::Aper,
             query: Some("S1AP-PDU".to_owned()),
             limit: Some(50),
+            root: None,
+            profile: None,
         },
     )
     .expect("inspect_ir");
     assert!(ws.stats.type_count > 500);
     assert!(ir.total_types >= 1);
-    assert!(ir.types.iter().any(|t| t.name == "S1AP-PDU"));
-
+    assert_eq!(ir.selected_root.as_deref(), Some("S1AP-PDU"));
     assert_eq!(
-        ws.default_profile,
-        "# VASN 2-Tier SIMD-First Profile\nhot = S1AP-PDU\nhot_depth = 4\nsimd_auto_unroll = true\n"
+        ir.plan_summary.table_count + ir.plan_summary.unrolled_count,
+        ir.plan_summary.total_nominal_types
+    );
+    assert_eq!(
+        ir.plan_summary.simd_only_count
+            + ir.plan_summary.hot_only_count
+            + ir.plan_summary.hot_and_simd_count,
+        ir.plan_summary.unrolled_count
     );
 
-    // 1. Default 2-tier hybrid profile (hot = S1AP-PDU, simd_auto_unroll = true)
+    let pdu_ir = ir
+        .types
+        .iter()
+        .find(|t| t.name == "S1AP-PDU")
+        .expect("S1AP-PDU must be present in inspect_ir");
+    assert!(pdu_ir.reachable);
+    assert!(
+        pdu_ir.source_file.as_deref().is_some_and(|f| f.ends_with(".asn")),
+        "expected ASN.1 source_file for S1AP-PDU, got {:?}",
+        pdu_ir.source_file
+    );
+    assert!(
+        pdu_ir.source_line.is_some_and(|ln| ln > 0),
+        "expected valid source_line for S1AP-PDU, got {:?}",
+        pdu_ir.source_line
+    );
+    assert!(
+        !pdu_ir.members.is_empty(),
+        "S1AP-PDU CHOICE must expose member previews"
+    );
+
+    // Default profile has NO hardcoded hot types (owner decision #3)
+    assert_eq!(
+        ws.default_profile,
+        "# VASN 2-Tier SIMD-First Profile\nhot_depth = 4\nsimd_auto_unroll = true\n"
+    );
+
+    // 1. Structured profile with hot = S1AP-PDU and simd_auto_unroll = true
+    let hot_profile = BuildProfileDataDto {
+        schema_version: 1,
+        memory: BuildProfileMemoryDto::default(),
+        optimization: BuildProfileOptimizationDto {
+            simd_auto_unroll: true,
+            hot_enabled: true,
+            hot_types: vec!["S1AP-PDU".to_owned()],
+            hot_depth: 4,
+        },
+    };
     let hybrid = generate_rust(
         &state,
         GenerateRustRequest {
             workspace_id: ws.workspace_id.clone(),
             rule: EncodingRuleDto::Aper,
             roots: vec!["S1AP-PDU".to_owned()],
-            profile_text: ws.default_profile.clone(),
-            storage_policy: Some("pool".to_owned()),
+            profile: Some(hot_profile),
+            profile_text: String::new(),
+            storage_policy: None,
             path_caps: BTreeMap::new(),
-            force_tier: None,
         },
     )
     .expect("generate_rust hybrid");
@@ -465,6 +518,15 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         hybrid.table_count + hybrid.unrolled_count,
         hybrid.type_tiers.len()
     );
+    assert_eq!(hybrid.summary.total_nominal_types, hybrid.type_tiers.len());
+    assert_eq!(hybrid.summary.table_count, hybrid.table_count);
+    assert_eq!(hybrid.summary.unrolled_count, hybrid.unrolled_count);
+    assert_eq!(
+        hybrid.summary.simd_only_count
+            + hybrid.summary.hot_only_count
+            + hybrid.summary.hot_and_simd_count,
+        hybrid.summary.unrolled_count
+    );
     assert_eq!(
         hybrid.type_tiers.iter().filter(|t| t.is_simd).count(),
         hybrid.simd_unrolled_count
@@ -473,6 +535,7 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         hybrid.type_tiers.iter().filter(|t| t.is_hot).count(),
         hybrid.hot_unrolled_count
     );
+
     let pdu_tier = hybrid
         .type_tiers
         .iter()
@@ -480,6 +543,18 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         .expect("S1AP-PDU must appear in type_tiers");
     assert_eq!(pdu_tier.tier, UnrollTierDto::Unrolled);
     assert!(pdu_tier.is_hot);
+    let pdu_line_no = pdu_tier
+        .code_line
+        .expect("S1AP-PDU must have exact code_line in generated Rust");
+    let pdu_code_line = hybrid
+        .code
+        .lines()
+        .nth(pdu_line_no - 1)
+        .expect("code_line must be in bounds");
+    assert!(
+        pdu_code_line.contains("pub enum S1apPdu"),
+        "expected S1AP-PDU code_line ({pdu_line_no}) to point to `pub enum S1apPdu`, got `{pdu_code_line}`"
+    );
 
     // Verify exact JSON camelCase/lowercase wire contract
     let json_val = serde_json::to_value(&hybrid).expect("serialize GenerateRustResponse");
@@ -487,6 +562,10 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
     assert_eq!(json_val["unrolledCount"], hybrid.unrolled_count);
     assert_eq!(json_val["simdUnrolledCount"], hybrid.simd_unrolled_count);
     assert_eq!(json_val["hotUnrolledCount"], hybrid.hot_unrolled_count);
+    assert_eq!(
+        json_val["summary"]["totalNominalTypes"],
+        hybrid.summary.total_nominal_types
+    );
     assert!(json_val.get("tier0Count").is_none());
     let pdu_json = json_val["typeTiers"]
         .as_array()
@@ -498,60 +577,48 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
     assert_eq!(pdu_json["tier"], "unrolled");
     assert_eq!(pdu_json["isHot"], true);
     assert_eq!(pdu_json["isSimd"], pdu_tier.is_simd);
+    assert_eq!(pdu_json["codeLine"], pdu_line_no);
+    assert!(pdu_json["activeOps"].is_array());
 
-    // 2. Force Table tier
-    let forced_table = generate_rust(
+    // 2. Pure-Table structured profile (simd_auto_unroll = false, hot_enabled = false)
+    let pure_table_profile = BuildProfileDataDto {
+        schema_version: 1,
+        memory: BuildProfileMemoryDto::default(),
+        optimization: BuildProfileOptimizationDto {
+            simd_auto_unroll: false,
+            hot_enabled: false,
+            hot_types: vec!["S1AP-PDU".to_owned()],
+            hot_depth: 4,
+        },
+    };
+    let pure_table = generate_rust(
         &state,
         GenerateRustRequest {
             workspace_id: ws.workspace_id.clone(),
             rule: EncodingRuleDto::Aper,
             roots: vec!["S1AP-PDU".to_owned()],
-            profile_text: ws.default_profile.clone(),
-            storage_policy: Some("pool".to_owned()),
+            profile: Some(pure_table_profile),
+            profile_text: String::new(),
+            storage_policy: None,
             path_caps: BTreeMap::new(),
-            force_tier: Some(UnrollTierDto::Table),
         },
     )
-    .expect("generate_rust forced table");
-    assert_eq!(forced_table.unrolled_count, 0);
-    assert_eq!(forced_table.simd_unrolled_count, 0);
-    assert_eq!(forced_table.hot_unrolled_count, 0);
-    assert!(forced_table.table_count > 0);
+    .expect("generate_rust pure table");
+    assert_eq!(pure_table.unrolled_count, 0);
+    assert_eq!(pure_table.simd_unrolled_count, 0);
+    assert_eq!(pure_table.hot_unrolled_count, 0);
+    assert!(pure_table.table_count > 0);
     assert!(
-        forced_table
+        pure_table
             .type_tiers
             .iter()
             .all(|t| t.tier == UnrollTierDto::Table && !t.is_simd && !t.is_hot)
     );
 
-    // 3. Force Unrolled tier
-    let forced_unrolled = generate_rust(
-        &state,
-        GenerateRustRequest {
-            workspace_id: ws.workspace_id.clone(),
-            rule: EncodingRuleDto::Aper,
-            roots: vec!["S1AP-PDU".to_owned()],
-            profile_text: ws.default_profile.clone(),
-            storage_policy: Some("pool".to_owned()),
-            path_caps: BTreeMap::new(),
-            force_tier: Some(UnrollTierDto::Unrolled),
-        },
-    )
-    .expect("generate_rust forced unrolled");
-    assert_eq!(forced_unrolled.table_count, 0);
-    assert!(forced_unrolled.unrolled_count > 0);
-    assert_eq!(forced_unrolled.hot_unrolled_count, forced_unrolled.unrolled_count);
-    assert!(
-        forced_unrolled
-            .type_tiers
-            .iter()
-            .all(|t| t.tier == UnrollTierDto::Unrolled && t.is_hot)
-    );
-
     let export_path = user_dir.join("s1ap_out.rs");
     let exported = export_rust_file(ExportRustRequest {
         path: export_path.to_string_lossy().into_owned(),
-        content: forced_table.code,
+        content: pure_table.code,
     })
     .expect("export_rust_file");
     assert!(exported.bytes_written > 100);
@@ -571,6 +638,446 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         .expect("compile_sources");
     assert_eq!(custom_ws.default_root, "Ping");
     assert_eq!(custom_ws.recommended_roots, vec!["Ping".to_owned()]);
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn build_profiles_store_crud_and_custom_profiles_dir_work() {
+    let user_dir = temp_user_dir("profiles_crud");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+
+    // 1. Default listing always starts with immutable built-in "default" preset
+    let initial = state.list_profiles().expect("list_profiles");
+    assert_eq!(
+        initial.profiles_dir,
+        user_dir.join("profiles").to_string_lossy()
+    );
+    assert_eq!(initial.default_profiles_dir, initial.profiles_dir);
+    assert_eq!(initial.profiles.len(), 1);
+    let def = &initial.profiles[0];
+    assert_eq!(def.id, "default");
+    assert_eq!(def.name, "Default");
+    assert!(def.is_builtin);
+    assert!(def.file_path.is_none());
+    assert_eq!(def.profile.schema_version, 1);
+    assert_eq!(def.profile.memory.mode, MemoryStorageModeDto::Pool);
+    assert_eq!(def.profile.memory.static_cap, 32);
+    assert!(def.profile.memory.path_caps.is_empty());
+    assert!(def.profile.optimization.simd_auto_unroll);
+    assert!(!def.profile.optimization.hot_enabled);
+    assert!(def.profile.optimization.hot_types.is_empty());
+    assert_eq!(def.profile.optimization.hot_depth, 4);
+
+    // Verify snake_case / camelCase JSON wire contract on BuildProfileDataDto
+    let def_json = serde_json::to_value(def).expect("serialize default profile");
+    assert_eq!(def_json["isBuiltin"], true);
+    assert_eq!(def_json["profile"]["schemaVersion"], 1);
+    assert_eq!(def_json["profile"]["memory"]["mode"], "pool");
+    assert_eq!(def_json["profile"]["memory"]["staticCap"], 32);
+    assert_eq!(def_json["profile"]["optimization"]["simdAutoUnroll"], true);
+    assert_eq!(def_json["profile"]["optimization"]["hotEnabled"], false);
+
+    // 2. Reject overwriting or deleting built-in "default"
+    let err_overwrite = state
+        .save_profile(SaveProfileRequest {
+            id: Some("default".to_owned()),
+            name: "Hacked".to_owned(),
+            description: String::new(),
+            profile: BuildProfileDataDto::default(),
+        })
+        .expect_err("cannot overwrite built-in default");
+    assert_eq!(err_overwrite.code, "BAD_REQUEST");
+
+    let err_del_default = state
+        .delete_profile(DeleteProfileRequest {
+            id: "default".to_owned(),
+        })
+        .expect_err("cannot delete built-in default");
+    assert_eq!(err_del_default.code, "BAD_REQUEST");
+
+    // 3. Reject invalid profile fields and traversal IDs
+    let mut bad_cap = BuildProfileDataDto::default();
+    bad_cap.memory.static_cap = 0;
+    assert_eq!(
+        state
+            .save_profile(SaveProfileRequest {
+                id: None,
+                name: "Bad Cap".to_owned(),
+                description: String::new(),
+                profile: bad_cap,
+            })
+            .expect_err("static_cap=0 must fail")
+            .code,
+        "INVALID_PROFILE"
+    );
+
+    let mut bad_depth = BuildProfileDataDto::default();
+    bad_depth.optimization.hot_depth = 33;
+    assert_eq!(
+        state
+            .save_profile(SaveProfileRequest {
+                id: None,
+                name: "Bad Depth".to_owned(),
+                description: String::new(),
+                profile: bad_depth,
+            })
+            .expect_err("hot_depth=33 must fail")
+            .code,
+        "INVALID_PROFILE"
+    );
+
+    assert_eq!(
+        state
+            .save_profile(SaveProfileRequest {
+                id: Some("../escape".to_owned()),
+                name: "Escape".to_owned(),
+                description: String::new(),
+                profile: BuildProfileDataDto::default(),
+            })
+            .expect_err("path traversal slug must fail")
+            .code,
+        "INVALID_PATH"
+    );
+
+    // 4. Create two user profiles and verify alphabetical sorting & file persistence
+    let mut path_caps = BTreeMap::new();
+    path_caps.insert("S1SetupRequest.protocolIEs".to_owned(), 16);
+    let mcu_profile = BuildProfileDataDto {
+        schema_version: 1,
+        memory: BuildProfileMemoryDto {
+            mode: MemoryStorageModeDto::StaticCap,
+            static_cap: 16,
+            path_caps,
+        },
+        optimization: BuildProfileOptimizationDto {
+            simd_auto_unroll: true,
+            hot_enabled: true,
+            hot_types: vec!["S1AP-PDU".to_owned(), "S1SetupRequest".to_owned()],
+            hot_depth: 6,
+        },
+    };
+
+    let saved_z = state
+        .save_profile(SaveProfileRequest {
+            id: None,
+            name: "Zeta Static MCU".to_owned(),
+            description: "Zero-heap embedded profile".to_owned(),
+            profile: mcu_profile.clone(),
+        })
+        .expect("save Zeta profile");
+    assert_eq!(saved_z.id, "zeta-static-mcu");
+    assert!(!saved_z.is_builtin);
+    assert!(
+        saved_z
+            .file_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("zeta-static-mcu.vasn-profile.json"))
+    );
+    let z_json = serde_json::to_value(&saved_z).expect("serialize saved profile");
+    assert_eq!(z_json["profile"]["memory"]["mode"], "static_cap");
+
+    let saved_a = state
+        .save_profile(SaveProfileRequest {
+            id: None,
+            name: "Alpha Low-Latency".to_owned(),
+            description: "Hot path tuning".to_owned(),
+            profile: BuildProfileDataDto::default(),
+        })
+        .expect("save Alpha profile");
+    assert_eq!(saved_a.id, "alpha-low-latency");
+
+    // Malformed JSON file in profiles dir must be skipped gracefully
+    fs::write(
+        user_dir.join("profiles/broken.vasn-profile.json"),
+        "{ not valid json",
+    )
+    .expect("write malformed profile");
+
+    let listed = state.list_profiles().expect("list_profiles after saves");
+    let ids: Vec<&str> = listed.profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, vec!["default", "alpha-low-latency", "zeta-static-mcu"]);
+
+    // Update existing profile in-place
+    let updated_a = state
+        .save_profile(SaveProfileRequest {
+            id: Some(saved_a.id.clone()),
+            name: "Alpha Tuned".to_owned(),
+            description: "Updated".to_owned(),
+            profile: mcu_profile,
+        })
+        .expect("update Alpha profile");
+    assert_eq!(updated_a.id, "alpha-low-latency");
+    assert_eq!(updated_a.name, "Alpha Tuned");
+    assert_eq!(
+        updated_a.profile.memory.mode,
+        MemoryStorageModeDto::StaticCap
+    );
+
+    // Delete user profile
+    let del_resp = state
+        .delete_profile(DeleteProfileRequest {
+            id: saved_z.id.clone(),
+        })
+        .expect("delete Zeta profile");
+    assert!(del_resp.deleted);
+    assert_eq!(del_resp.id, "zeta-static-mcu");
+    assert!(!user_dir.join("profiles/zeta-static-mcu.vasn-profile.json").exists());
+
+    // Custom profiles_dir via UserConfigDto isolates profile storage
+    let alt_dir = user_dir.join("team_profiles");
+    let mut cfg = state.get_user_config().expect("get_user_config");
+    cfg.profiles_dir = Some(alt_dir.to_string_lossy().into_owned());
+    state.save_user_config(cfg).expect("save_user_config");
+
+    let alt_list = state.list_profiles().expect("list custom profiles dir");
+    assert_eq!(alt_list.profiles_dir, alt_dir.to_string_lossy());
+    assert_eq!(alt_list.profiles.len(), 1, "new custom dir has only built-in default");
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
+#[test]
+fn inspect_ir_live_dry_run_surfaces_simd_ops_blocked_gate_and_suggested_cap_paths() {
+    let user_dir = temp_user_dir("ir_dry_run");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+
+    // Synthetic UPER schema exercising:
+    // - CrossLayerWindow (`OuterFixed` embedding `InnerFixed`)
+    // - BatchStruct (`FixedSeqOf` of `InnerFixed`)
+    // - BatchInt (`IntList` of constrained 4-bit integers)
+    // - SparsePreamble (`SparseFlags` with 10 optional root fields)
+    // - Blocked FixedBitWindow candidate (`MostlyVar` with 2 fixed + 6 variable fields -> fails cold gain gate)
+    // - Inline SEQUENCE OF member (`Container.items` -> suggested_cap_path)
+    let asn = r#"
+DryRunMod DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+
+InnerFixed ::= SEQUENCE {
+    a INTEGER (0..15),
+    b BOOLEAN,
+    c INTEGER (0..7)
+}
+
+OuterFixed ::= SEQUENCE {
+    hdr InnerFixed,
+    tag INTEGER (0..255),
+    seq INTEGER (0..15)
+}
+
+FixedSeqOf ::= SEQUENCE (SIZE(1..32)) OF InnerFixed
+
+IntList ::= SEQUENCE (SIZE(1..64)) OF INTEGER (0..15)
+
+SparseFlags ::= SEQUENCE {
+    f0 INTEGER (0..7) OPTIONAL,
+    f1 INTEGER (0..7) OPTIONAL,
+    f2 INTEGER (0..7) OPTIONAL,
+    f3 INTEGER (0..7) OPTIONAL,
+    f4 INTEGER (0..7) OPTIONAL,
+    f5 INTEGER (0..7) OPTIONAL,
+    f6 INTEGER (0..7) OPTIONAL,
+    f7 INTEGER (0..7) OPTIONAL,
+    f8 INTEGER (0..7) OPTIONAL,
+    f9 INTEGER (0..7) OPTIONAL
+}
+
+MostlyVar ::= SEQUENCE {
+    x0 INTEGER (0..7),
+    x1 INTEGER (0..7),
+    s0 OCTET STRING,
+    s1 OCTET STRING,
+    s2 OCTET STRING,
+    s3 OCTET STRING,
+    s4 OCTET STRING,
+    s5 OCTET STRING,
+    s6 OCTET STRING,
+    s7 OCTET STRING
+}
+
+RootMsg ::= SEQUENCE {
+    outer OuterFixed,
+    fixedList FixedSeqOf,
+    intList IntList,
+    sparse SparseFlags,
+    coldMostlyVar MostlyVar,
+    inlineList SEQUENCE (SIZE(1..16)) OF INTEGER (0..255)
+}
+
+END
+"#;
+
+    let ws = state
+        .compile_sources(CompileSourcesRequest {
+            name: "DryRunMod".to_owned(),
+            sources: vec![SourceFileDto {
+                filename: "DryRunMod.asn".to_owned(),
+                content: asn.to_owned(),
+            }],
+            storage_policy: None,
+            path_caps: BTreeMap::new(),
+        })
+        .expect("compile DryRunMod");
+
+    // 1. Default profile (Pool, simd_auto_unroll = true, hot_enabled = false)
+    let ir = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(200),
+            root: Some("RootMsg".to_owned()),
+            profile: Some(BuildProfileDataDto::default()),
+        },
+    )
+    .expect("inspect_ir default");
+
+    assert_eq!(ir.selected_root.as_deref(), Some("RootMsg"));
+    assert!(
+        ir.plan_summary.fixed_bit_window_count >= 1,
+        "expected FixedBitWindow runs: {:?}",
+        ir.plan_summary
+    );
+    assert!(
+        ir.plan_summary.cross_layer_window_count >= 1,
+        "expected CrossLayerWindow run on OuterFixed: {:?}",
+        ir.plan_summary
+    );
+    assert!(
+        ir.plan_summary.batch_struct_count >= 1,
+        "expected BatchStruct on FixedSeqOf: {:?}",
+        ir.plan_summary
+    );
+    assert!(
+        ir.plan_summary.sparse_preamble_count >= 1,
+        "expected SparsePreamble on SparseFlags: {:?}",
+        ir.plan_summary
+    );
+    assert!(
+        ir.plan_summary.batch_int_count >= 1,
+        "expected BatchInt on IntList: {:?}",
+        ir.plan_summary
+    );
+    assert!(
+        ir.plan_summary.blocked_simd_count >= 1,
+        "expected blocked SIMD candidate on MostlyVar: {:?}",
+        ir.plan_summary
+    );
+
+    let outer = ir
+        .types
+        .iter()
+        .find(|t| t.name == "OuterFixed")
+        .expect("OuterFixed");
+    assert!(outer.reachable);
+    assert_eq!(outer.tier, UnrollTierDto::Unrolled);
+    assert!(outer.is_simd);
+    assert!(outer.active_ops.contains(&"FixedBitWindow".to_owned()));
+    assert!(outer.active_ops.contains(&"CrossLayerWindow".to_owned()));
+    assert_eq!(outer.source_file.as_deref(), Some("DryRunMod.asn"));
+    assert!(outer.source_line.is_some());
+    assert!(
+        outer
+            .members
+            .iter()
+            .any(|m| m.op_tag.as_deref() == Some("FixedBitWindow #1")),
+        "expected FixedBitWindow #1 member op_tag in {:?}",
+        outer.members
+    );
+
+    let sparse = ir
+        .types
+        .iter()
+        .find(|t| t.name == "SparseFlags")
+        .expect("SparseFlags");
+    assert!(sparse.active_ops.contains(&"SparsePreamble".to_owned()));
+    assert!(
+        sparse
+            .members
+            .iter()
+            .any(|m| m.op_tag.as_deref() == Some("SparsePreamble")),
+        "expected SparsePreamble member op_tag in {:?}",
+        sparse.members
+    );
+
+    let blocked = ir
+        .types
+        .iter()
+        .find(|t| t.name == "MostlyVar")
+        .expect("MostlyVar");
+    assert_eq!(blocked.tier, UnrollTierDto::Table);
+    assert!(
+        blocked
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("FixedBitWindow") && r.contains("gain gate")),
+        "expected gain gate blocked_reason for MostlyVar, got {:?}",
+        blocked.blocked_reason
+    );
+
+    let fixed_seq_of = ir
+        .types
+        .iter()
+        .find(|t| t.name == "FixedSeqOf")
+        .expect("FixedSeqOf");
+    assert_eq!(fixed_seq_of.suggested_cap_path.as_deref(), Some("FixedSeqOf"));
+
+    assert!(
+        ir.types
+            .iter()
+            .any(|t| t.suggested_cap_path.as_deref() == Some("RootMsg.inlineList")),
+        "expected suggested_cap_path `RootMsg.inlineList` for inline SEQUENCE OF"
+    );
+
+    // 2. Live dry-run with path cap override on FixedSeqOf -> storage switches to StaticCapVec(8)
+    let mut caps = BTreeMap::new();
+    caps.insert("FixedSeqOf".to_owned(), 8);
+    let capped_profile = BuildProfileDataDto {
+        schema_version: 1,
+        memory: BuildProfileMemoryDto {
+            mode: MemoryStorageModeDto::Pool,
+            static_cap: 32,
+            path_caps: caps,
+        },
+        optimization: BuildProfileOptimizationDto {
+            simd_auto_unroll: true,
+            hot_enabled: true,
+            hot_types: vec!["MostlyVar".to_owned()],
+            hot_depth: 2,
+        },
+    };
+    let ir_capped = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(200),
+            root: Some("RootMsg".to_owned()),
+            profile: Some(capped_profile),
+        },
+    )
+    .expect("inspect_ir capped+hot");
+
+    let fixed_seq_of_capped = ir_capped
+        .types
+        .iter()
+        .find(|t| t.name == "FixedSeqOf")
+        .expect("FixedSeqOf capped");
+    assert_eq!(fixed_seq_of_capped.storage, "StaticCapVec");
+    assert_eq!(fixed_seq_of_capped.static_cap, 8);
+
+    // Promoting MostlyVar as HOT unlocks its blocked FixedBitWindow!
+    let promoted = ir_capped
+        .types
+        .iter()
+        .find(|t| t.name == "MostlyVar")
+        .expect("MostlyVar promoted");
+    assert_eq!(promoted.tier, UnrollTierDto::Unrolled);
+    assert!(promoted.is_hot);
+    assert!(promoted.blocked_reason.is_none());
+    assert!(promoted.active_ops.contains(&"FixedBitWindow".to_owned()));
 
     let _ = fs::remove_dir_all(&user_dir);
 }

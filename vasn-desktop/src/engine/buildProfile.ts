@@ -1,0 +1,387 @@
+import type {
+  BuildProfileDataDto,
+  BuildProfileMemoryDto,
+  MemoryStorageMode,
+  SavedProfileDto,
+} from "../api/types";
+
+export const BUILTIN_DEFAULT_PROFILE_ID = "default";
+export const BUILD_PROFILE_SCHEMA_VERSION = 1;
+export const MIN_STATIC_CAP = 1;
+export const MAX_STATIC_CAP = 65535;
+export const MIN_HOT_DEPTH = 1;
+export const MAX_HOT_DEPTH = 16;
+
+export function createDefaultBuildProfile(): BuildProfileDataDto {
+  return {
+    schemaVersion: BUILD_PROFILE_SCHEMA_VERSION,
+    memory: {
+      mode: "pool",
+      staticCap: 32,
+      pathCaps: {},
+    },
+    optimization: {
+      simdAutoUnroll: true,
+      hotEnabled: false,
+      hotTypes: [],
+      hotDepth: 4,
+    },
+  };
+}
+
+export function createFallbackBuiltinSavedProfile(
+  name: string,
+  description: string,
+): SavedProfileDto {
+  return {
+    id: BUILTIN_DEFAULT_PROFILE_ID,
+    name,
+    description,
+    isBuiltin: true,
+    filePath: null,
+    profile: createDefaultBuildProfile(),
+  };
+}
+
+export function cloneBuildProfile(
+  profile: BuildProfileDataDto,
+): BuildProfileDataDto {
+  return {
+    schemaVersion: profile.schemaVersion,
+    memory: {
+      mode: profile.memory.mode,
+      staticCap: profile.memory.staticCap,
+      pathCaps: { ...profile.memory.pathCaps },
+    },
+    optimization: {
+      simdAutoUnroll: profile.optimization.simdAutoUnroll,
+      hotEnabled: profile.optimization.hotEnabled,
+      hotTypes: [...profile.optimization.hotTypes],
+      hotDepth: profile.optimization.hotDepth,
+    },
+  };
+}
+
+export function normalizeBuildProfile(
+  input: Partial<BuildProfileDataDto> | null | undefined,
+): BuildProfileDataDto {
+  const def = createDefaultBuildProfile();
+  if (!input || typeof input !== "object") return def;
+
+  const rawMem = input.memory;
+  const mode: MemoryStorageMode =
+    rawMem?.mode === "static_cap" ? "static_cap" : "pool";
+  const staticCap = clampInt(
+    rawMem?.staticCap,
+    MIN_STATIC_CAP,
+    MAX_STATIC_CAP,
+    def.memory.staticCap,
+  );
+  const pathCaps: Record<string, number> = {};
+  if (rawMem?.pathCaps && typeof rawMem.pathCaps === "object") {
+    for (const [k, v] of Object.entries(rawMem.pathCaps)) {
+      const key = k.trim();
+      if (
+        key &&
+        typeof v === "number" &&
+        Number.isInteger(v) &&
+        v >= MIN_STATIC_CAP &&
+        v <= MAX_STATIC_CAP
+      ) {
+        pathCaps[key] = v;
+      }
+    }
+  }
+
+  const rawOpt = input.optimization;
+  const simdAutoUnroll =
+    typeof rawOpt?.simdAutoUnroll === "boolean"
+      ? rawOpt.simdAutoUnroll
+      : def.optimization.simdAutoUnroll;
+  const hotEnabled =
+    typeof rawOpt?.hotEnabled === "boolean"
+      ? rawOpt.hotEnabled
+      : def.optimization.hotEnabled;
+  const hotTypes = Array.isArray(rawOpt?.hotTypes)
+    ? dedupeNonEmptyStrings(
+        rawOpt.hotTypes.filter((item): item is string => typeof item === "string"),
+      )
+    : [];
+  const hotDepth = clampInt(
+    rawOpt?.hotDepth,
+    MIN_HOT_DEPTH,
+    MAX_HOT_DEPTH,
+    def.optimization.hotDepth,
+  );
+
+  return {
+    schemaVersion:
+      typeof input.schemaVersion === "number" &&
+      Number.isInteger(input.schemaVersion) &&
+      input.schemaVersion >= 1
+        ? input.schemaVersion
+        : BUILD_PROFILE_SCHEMA_VERSION,
+    memory: { mode, staticCap, pathCaps },
+    optimization: { simdAutoUnroll, hotEnabled, hotTypes, hotDepth },
+  };
+}
+
+export function profilesEqual(
+  a: BuildProfileDataDto,
+  b: BuildProfileDataDto,
+): boolean {
+  if (
+    a.schemaVersion !== b.schemaVersion ||
+    a.memory.mode !== b.memory.mode ||
+    a.memory.staticCap !== b.memory.staticCap ||
+    a.optimization.simdAutoUnroll !== b.optimization.simdAutoUnroll ||
+    a.optimization.hotEnabled !== b.optimization.hotEnabled ||
+    a.optimization.hotDepth !== b.optimization.hotDepth
+  ) {
+    return false;
+  }
+  const aKeys = Object.keys(a.memory.pathCaps).sort();
+  const bKeys = Object.keys(b.memory.pathCaps).sort();
+  if (aKeys.length !== bKeys.length) return false;
+  for (let i = 0; i < aKeys.length; i++) {
+    if (aKeys[i] !== bKeys[i]) return false;
+    if (a.memory.pathCaps[aKeys[i]] !== b.memory.pathCaps[bKeys[i]]) return false;
+  }
+  if (a.optimization.hotTypes.length !== b.optimization.hotTypes.length) {
+    return false;
+  }
+  for (let i = 0; i < a.optimization.hotTypes.length; i++) {
+    if (a.optimization.hotTypes[i] !== b.optimization.hotTypes[i]) return false;
+  }
+  return true;
+}
+
+export function formatPathCapsText(pathCaps: Record<string, number>): string {
+  const entries = Object.entries(pathCaps);
+  if (entries.length === 0) return "";
+  return entries.map(([key, cap]) => `${key} = ${cap}`).join("\n");
+}
+
+export type PathCapsParseError =
+  | { kind: "format"; line: number; text: string }
+  | { kind: "missingKey"; line: number }
+  | { kind: "notInt"; line: number; key: string; val: string }
+  | { kind: "bounds"; line: number; key: string; val: number };
+
+export function parsePathCapsText(text: string): {
+  pathCaps?: Record<string, number>;
+  error?: PathCapsParseError;
+} {
+  const result: Record<string, number> = {};
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) {
+      return { error: { kind: "format", line: i + 1, text: line } };
+    }
+    const key = line.slice(0, eqIdx).trim();
+    const rawVal = line.slice(eqIdx + 1).trim();
+    if (!key) {
+      return { error: { kind: "missingKey", line: i + 1 } };
+    }
+    if (!/^\d+$/.test(rawVal)) {
+      return { error: { kind: "notInt", line: i + 1, key, val: rawVal } };
+    }
+    const val = Number.parseInt(rawVal, 10);
+    if (!Number.isSafeInteger(val) || val < MIN_STATIC_CAP || val > MAX_STATIC_CAP) {
+      return { error: { kind: "bounds", line: i + 1, key, val } };
+    }
+    result[key] = val;
+  }
+  return { pathCaps: result };
+}
+
+export function formatHotTypesText(hotTypes: string[]): string {
+  return hotTypes.join(", ");
+}
+
+export function parseHotTypesText(text: string): string[] {
+  return dedupeNonEmptyStrings(text.split(/[,\r\n]+/));
+}
+
+export function serializeBuildProfileJson(
+  profile: BuildProfileDataDto,
+): string {
+  return JSON.stringify(profile, null, 2);
+}
+
+export function parseBuildProfileJson(raw: string): {
+  profile?: BuildProfileDataDto;
+  error?: string;
+} {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Invalid JSON syntax",
+    };
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { error: "Profile root must be a JSON object" };
+  }
+  const obj = parsed as Record<string, unknown>;
+
+  const schemaVersion = obj.schemaVersion ?? BUILD_PROFILE_SCHEMA_VERSION;
+  if (
+    typeof schemaVersion !== "number" ||
+    !Number.isInteger(schemaVersion) ||
+    schemaVersion < 1
+  ) {
+    return { error: "`schemaVersion` must be a positive integer" };
+  }
+
+  if (!obj.memory || typeof obj.memory !== "object" || Array.isArray(obj.memory)) {
+    return { error: "`memory` must be an object" };
+  }
+  const mem = obj.memory as Record<string, unknown>;
+  if (mem.mode !== "pool" && mem.mode !== "static_cap") {
+    return { error: "`memory.mode` must be \"pool\" or \"static_cap\"" };
+  }
+  const staticCap = mem.staticCap ?? 32;
+  if (
+    typeof staticCap !== "number" ||
+    !Number.isInteger(staticCap) ||
+    staticCap < MIN_STATIC_CAP ||
+    staticCap > MAX_STATIC_CAP
+  ) {
+    return {
+      error: `\`memory.staticCap\` must be an integer in ${MIN_STATIC_CAP}..=${MAX_STATIC_CAP}`,
+    };
+  }
+
+  const rawPathCaps = mem.pathCaps ?? {};
+  if (typeof rawPathCaps !== "object" || Array.isArray(rawPathCaps) || rawPathCaps === null) {
+    return { error: "`memory.pathCaps` must be a key-value map" };
+  }
+  const pathCaps: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawPathCaps as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key) {
+      return { error: "`memory.pathCaps` contains an empty path key" };
+    }
+    if (
+      typeof v !== "number" ||
+      !Number.isInteger(v) ||
+      v < MIN_STATIC_CAP ||
+      v > MAX_STATIC_CAP
+    ) {
+      return {
+        error: `\`memory.pathCaps["${key}"]\` must be an integer in ${MIN_STATIC_CAP}..=${MAX_STATIC_CAP}`,
+      };
+    }
+    pathCaps[key] = v;
+  }
+
+  if (
+    !obj.optimization ||
+    typeof obj.optimization !== "object" ||
+    Array.isArray(obj.optimization)
+  ) {
+    return { error: "`optimization` must be an object" };
+  }
+  const opt = obj.optimization as Record<string, unknown>;
+  if ("forceTier" in opt || "unrollAll" in opt) {
+    return {
+      error: "`forceTier` / `unrollAll` are not supported in build profiles",
+    };
+  }
+  if (typeof opt.simdAutoUnroll !== "boolean") {
+    return { error: "`optimization.simdAutoUnroll` must be a boolean" };
+  }
+  if (typeof opt.hotEnabled !== "boolean") {
+    return { error: "`optimization.hotEnabled` must be a boolean" };
+  }
+  if (!Array.isArray(opt.hotTypes)) {
+    return { error: "`optimization.hotTypes` must be a string array" };
+  }
+  const hotTypes: string[] = [];
+  for (const item of opt.hotTypes) {
+    if (typeof item !== "string") {
+      return { error: "`optimization.hotTypes` entries must be strings" };
+    }
+    const clean = item.trim();
+    if (clean && !hotTypes.includes(clean)) {
+      hotTypes.push(clean);
+    }
+  }
+  const hotDepth = opt.hotDepth ?? 4;
+  if (
+    typeof hotDepth !== "number" ||
+    !Number.isInteger(hotDepth) ||
+    hotDepth < MIN_HOT_DEPTH ||
+    hotDepth > MAX_HOT_DEPTH
+  ) {
+    return {
+      error: `\`optimization.hotDepth\` must be an integer in ${MIN_HOT_DEPTH}..=${MAX_HOT_DEPTH}`,
+    };
+  }
+
+  return {
+    profile: {
+      schemaVersion,
+      memory: {
+        mode: mem.mode,
+        staticCap,
+        pathCaps,
+      },
+      optimization: {
+        simdAutoUnroll: opt.simdAutoUnroll,
+        hotEnabled: opt.hotEnabled,
+        hotTypes,
+        hotDepth,
+      },
+    },
+  };
+}
+
+export function deriveStoragePolicy(memory: BuildProfileMemoryDto): string {
+  return memory.mode === "static_cap"
+    ? `static-cap=${clampInt(memory.staticCap, MIN_STATIC_CAP, MAX_STATIC_CAP, 32)}`
+    : "pool";
+}
+
+export function buildLegacyProfileText(profile: BuildProfileDataDto): string {
+  const lines: string[] = [];
+  if (
+    profile.optimization.hotEnabled &&
+    profile.optimization.hotTypes.length > 0
+  ) {
+    lines.push(`hot = ${profile.optimization.hotTypes.join(", ")}`);
+  }
+  lines.push(`hot_depth = ${profile.optimization.hotDepth}`);
+  lines.push(
+    `simd_auto_unroll = ${profile.optimization.simdAutoUnroll ? "true" : "false"}`,
+  );
+  return lines.join("\n");
+}
+
+function clampInt(
+  val: unknown,
+  min: number,
+  max: number,
+  fallback: number,
+): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  const rounded = Math.trunc(val);
+  return Math.max(min, Math.min(max, rounded));
+}
+
+function dedupeNonEmptyStrings(items: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of items) {
+    const trimmed = raw.trim();
+    if (trimmed && !out.includes(trimmed)) {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}

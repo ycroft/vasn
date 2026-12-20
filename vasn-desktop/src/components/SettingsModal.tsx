@@ -24,6 +24,8 @@ interface SettingsModalProps {
   protocolsDir: string | null;
   streamsDir: string | null;
   defaultStreamsDir: string | null;
+  profilesDir: string | null;
+  defaultProfilesDir: string | null;
   protocols: ProtocolEntryDto[];
   lastAsnDir: string | null;
   theme: ThemeMode;
@@ -32,6 +34,7 @@ interface SettingsModalProps {
   onSetTheme: (theme: ThemeMode) => void;
   onSetPalette: (palette: PaletteId) => void;
   onUpdateStreamsDir: (nextDir: string | null) => Promise<void>;
+  onUpdateProfilesDir: (nextDir: string | null) => Promise<void>;
   onProtocolsChanged: () => Promise<void>;
   onRememberAsnDir: (dir: string | null | undefined) => void;
 }
@@ -115,6 +118,8 @@ export function SettingsModal({
   protocolsDir,
   streamsDir,
   defaultStreamsDir,
+  profilesDir,
+  defaultProfilesDir,
   protocols,
   lastAsnDir,
   theme,
@@ -123,6 +128,7 @@ export function SettingsModal({
   onSetTheme,
   onSetPalette,
   onUpdateStreamsDir,
+  onUpdateProfilesDir,
   onProtocolsChanged,
   onRememberAsnDir,
 }: SettingsModalProps) {
@@ -157,9 +163,12 @@ export function SettingsModal({
     | null
   >(null);
 
-  // Custom streams dir draft
+  // Custom streams & profiles dir drafts
   const [streamsDraft, setStreamsDraft] = useState<string>(
     streamsDir || defaultStreamsDir || "",
+  );
+  const [profilesDraft, setProfilesDraft] = useState<string>(
+    profilesDir || defaultProfilesDir || "",
   );
 
   // Custom protocol form state
@@ -181,10 +190,18 @@ export function SettingsModal({
       setMaximized(false);
       setRect(computeCenteredRect());
       setStreamsDraft(streamsDir || defaultStreamsDir || "");
+      setProfilesDraft(profilesDir || defaultProfilesDir || "");
       setError(null);
       setNotice(null);
     }
-  }, [open, initialSection, streamsDir, defaultStreamsDir]);
+  }, [
+    open,
+    initialSection,
+    streamsDir,
+    defaultStreamsDir,
+    profilesDir,
+    defaultProfilesDir,
+  ]);
 
   // Close on Escape & clamp on viewport resize
   useEffect(() => {
@@ -949,6 +966,100 @@ export function SettingsModal({
                     </div>
                     <div className="settings-storage-note">
                       {t("settings.storageLayoutNote")}
+                    </div>
+                  </div>
+
+                  {/* Configurable Build Profiles Directory (~/.vasn/profiles) */}
+                  <div className="settings-section">
+                    <div className="settings-section-head">
+                      <h3>{t("settings.profilesHeading")}</h3>
+                      <span className="settings-hint-inline">
+                        {t("settings.profilesDefaultHint")}
+                      </span>
+                    </div>
+                    <div className="settings-streams-edit">
+                      <input
+                        type="text"
+                        className="ui-input mono"
+                        value={profilesDraft}
+                        placeholder={defaultProfilesDir || "~/.vasn/profiles"}
+                        onChange={(e) => setProfilesDraft(e.target.value)}
+                      />
+                      {isTauriRuntime() && (
+                        <button
+                          type="button"
+                          className="ui-btn xs"
+                          disabled={busy}
+                          onClick={() => {
+                            void (async () => {
+                              try {
+                                const picked = await vasnApi.pickDirectory({
+                                  defaultDir:
+                                    profilesDraft || profilesDir || undefined,
+                                });
+                                if (picked.paths[0]) {
+                                  setProfilesDraft(picked.paths[0]);
+                                }
+                              } catch (err) {
+                                setError(parseApiError(err, "DIALOG_ERROR"));
+                              }
+                            })();
+                          }}
+                        >
+                          {t("settings.browseBtn")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="ui-btn xs primary"
+                        disabled={busy || !profilesDraft.trim()}
+                        onClick={() => {
+                          void (async () => {
+                            setBusy(true);
+                            setError(null);
+                            try {
+                              const cleaned = profilesDraft.trim();
+                              const isDefault =
+                                defaultProfilesDir &&
+                                cleaned === defaultProfilesDir;
+                              await onUpdateProfilesDir(
+                                isDefault ? null : cleaned,
+                              );
+                              setNotice(t("settings.profilesSavedNotice"));
+                            } catch (err) {
+                              setError(parseApiError(err, "CONFIG_ERROR"));
+                            } finally {
+                              setBusy(false);
+                            }
+                          })();
+                        }}
+                      >
+                        {t("settings.saveDirBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="ui-btn xs"
+                        disabled={busy}
+                        onClick={() => {
+                          void (async () => {
+                            setBusy(true);
+                            setError(null);
+                            try {
+                              setProfilesDraft(
+                                defaultProfilesDir || "~/.vasn/profiles",
+                              );
+                              await onUpdateProfilesDir(null);
+                              setNotice(t("settings.profilesResetNotice"));
+                            } catch (err) {
+                              setError(parseApiError(err, "CONFIG_ERROR"));
+                            } finally {
+                              setBusy(false);
+                            }
+                          })();
+                        }}
+                      >
+                        {t("common.reset")}
+                      </button>
                     </div>
                   </div>
                 </div>

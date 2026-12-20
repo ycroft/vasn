@@ -6,8 +6,6 @@
 
 use std::fmt;
 
-use vasn_ir::UnrollTier;
-
 /// Target ITU-T X.691 PER encoding rule for code generation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CodegenRule {
@@ -44,6 +42,11 @@ impl CodegenRule {
 /// Declarative `.vasn-profile` configuration controlling the 2-tier (`Table` / `Unrolled`) +
 /// SIMD-first hybrid unrolling planner.
 ///
+/// All 4 fields are orthogonal:
+/// - `hot_types` + `hot_depth` drive explicit hot-path unrolling (`UnrollReason::HOT`);
+/// - `simd_auto_unroll` enables automatic SIMD-first unrolling (`UnrollReason::SIMD`);
+/// - `unroll_all` forces blanket unrolling across all reachable types (for Pareto benchmarking).
+///
 /// Format example:
 /// ```text
 /// # Hot 3GPP S1AP paths
@@ -51,7 +54,7 @@ impl CodegenRule {
 /// hot_depth = 4
 /// simd_auto_unroll = true
 /// # Optional global override for Pareto benchmarking:
-/// # force_tier = unrolled
+/// # unroll_all = true
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HotProfile {
@@ -62,9 +65,9 @@ pub struct HotProfile {
     pub hot_depth: u8,
     /// Enable automatic SIMD-first unrolling for types passing the cold gain gate (default: `true`).
     pub simd_auto_unroll: bool,
-    /// Optional global override forcing every reachable type into a single tier
-    /// (`table` or `unrolled`). Critical for apples-to-apples Pareto benchmarking.
-    pub force_tier: Option<UnrollTier>,
+    /// Force blanket unrolling across every reachable type (`Unrolled | HOT`, activating all
+    /// recognized SIMD patterns). Default: `false`.
+    pub unroll_all: bool,
 }
 
 impl Default for HotProfile {
@@ -73,19 +76,39 @@ impl Default for HotProfile {
             hot_types: Vec::new(),
             hot_depth: 4,
             simd_auto_unroll: true,
-            force_tier: None,
+            unroll_all: false,
         }
     }
 }
 
 impl HotProfile {
+    /// Returns a pure-table profile (`hot_types = []`, `simd_auto_unroll = false`,
+    /// `unroll_all = false`), assigning every reachable type to `UnrollTier::Table`.
+    #[inline]
+    pub fn pure_table() -> Self {
+        Self {
+            simd_auto_unroll: false,
+            unroll_all: false,
+            ..Self::default()
+        }
+    }
+
+    /// Returns a blanket-unrolled profile (`unroll_all = true`) for Pareto benchmarking.
+    #[inline]
+    pub fn unroll_all() -> Self {
+        Self {
+            unroll_all: true,
+            ..Self::default()
+        }
+    }
+
     /// Parses a `.vasn-profile` text document into a [`HotProfile`].
     ///
     /// Supports `#`, `//`, and `--` line comments and `key = value` directives:
     /// - `hot = TypeA, TypeB` (repeatable; appends to [`Self::hot_types`])
     /// - `hot_depth = <u8>`
     /// - `simd_auto_unroll = true | false | 1 | 0 | on | off`
-    /// - `force_tier = table | unrolled | none`
+    /// - `unroll_all = true | false | 1 | 0 | on | off`
     pub fn parse(src: &str) -> Result<Self, CodegenError> {
         let mut profile = Self::default();
 
@@ -122,37 +145,16 @@ impl HotProfile {
                         })?;
                 }
                 "simd_auto_unroll" => {
-                    let normalized = val.to_ascii_lowercase();
-                    profile.simd_auto_unroll = match normalized.as_str() {
-                        "true" | "1" | "on" => true,
-                        "false" | "0" | "off" => false,
-                        _ => {
-                            return Err(CodegenError::ProfileParse {
-                                line: line_no,
-                                message: format!(
-                                    "invalid `simd_auto_unroll` boolean `{val}` (expected true, false, 1, 0, on, or off)"
-                                ),
-                            });
-                        }
-                    };
+                    profile.simd_auto_unroll = parse_profile_bool(key, val, line_no)?;
                 }
-                "force_tier" => {
-                    if val.eq_ignore_ascii_case("none") || val.is_empty() {
-                        profile.force_tier = None;
-                    } else {
-                        profile.force_tier = Some(parse_unroll_tier(val).map_err(|msg| {
-                            CodegenError::ProfileParse {
-                                line: line_no,
-                                message: msg,
-                            }
-                        })?);
-                    }
+                "unroll_all" => {
+                    profile.unroll_all = parse_profile_bool(key, val, line_no)?;
                 }
                 other => {
                     return Err(CodegenError::ProfileParse {
                         line: line_no,
                         message: format!(
-                            "unknown profile directive `{other}` (expected hot, hot_depth, simd_auto_unroll, or force_tier)"
+                            "unknown profile directive `{other}` (expected hot, hot_depth, simd_auto_unroll, or unroll_all)"
                         ),
                     });
                 }
@@ -163,15 +165,18 @@ impl HotProfile {
     }
 }
 
-/// Parses a tier override string (`table`, `0`, `unrolled`, `unroll`, `hot`, `1`).
-pub fn parse_unroll_tier(raw: &str) -> Result<UnrollTier, String> {
-    let normalized = raw.trim().to_ascii_lowercase();
+/// Parses a boolean `.vasn-profile` value (`true|false|1|0|on|off`, case-insensitive).
+fn parse_profile_bool(key: &str, val: &str, line: usize) -> Result<bool, CodegenError> {
+    let normalized = val.to_ascii_lowercase();
     match normalized.as_str() {
-        "table" | "0" => Ok(UnrollTier::Table),
-        "unrolled" | "unroll" | "hot" | "1" => Ok(UnrollTier::Unrolled),
-        _ => Err(format!(
-            "invalid tier `{raw}` (expected `table` or `unrolled`)"
-        )),
+        "true" | "1" | "on" => Ok(true),
+        "false" | "0" | "off" => Ok(false),
+        _ => Err(CodegenError::ProfileParse {
+            line,
+            message: format!(
+                "invalid `{key}` boolean `{val}` (expected true, false, 1, 0, on, or off)"
+            ),
+        }),
     }
 }
 

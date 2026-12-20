@@ -19,7 +19,7 @@ use std::process::Command;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vasn_compiler::codegen::UnrollReason;
+use vasn_compiler::codegen::{SimdPatternKind, UnrollReason};
 use vasn_compiler::{
     CodegenConfig, CodegenRule, CompilerConfig, HotProfile, compile_files, compile_sources,
     generate_rust, plan_codegen,
@@ -237,7 +237,7 @@ fn collect_asn_files(subdir: &str) -> Option<Vec<PathBuf>> {
 
 #[test]
 fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
-    // 1. Verify `.vasn-profile` parsing for 2-Tier + SIMD-First directives.
+    // 1. Verify `.vasn-profile` parsing for 2-Tier + SIMD-First orthogonal directives.
     let profile = HotProfile::parse(
         r#"
         # Hot paths
@@ -245,7 +245,7 @@ fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
         hot = S1SetupRequest -- inline comment
         hot_depth = 5
         simd_auto_unroll = false
-        force_tier = unrolled // Pareto override
+        unroll_all = true // Pareto override
         "#,
     )
     .expect("parse valid .vasn-profile");
@@ -255,7 +255,7 @@ fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
     );
     assert_eq!(profile.hot_depth, 5);
     assert!(!profile.simd_auto_unroll);
-    assert_eq!(profile.force_tier, Some(UnrollTier::Unrolled));
+    assert!(profile.unroll_all);
 
     for (raw, expected) in [
         ("true", true),
@@ -267,21 +267,24 @@ fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
     ] {
         let p = HotProfile::parse(&format!("simd_auto_unroll = {raw}")).expect("parse bool");
         assert_eq!(p.simd_auto_unroll, expected);
+        let u = HotProfile::parse(&format!("unroll_all = {raw}")).expect("parse unroll_all bool");
+        assert_eq!(u.unroll_all, expected);
     }
-    assert_eq!(
-        HotProfile::parse("force_tier = table").unwrap().force_tier,
-        Some(UnrollTier::Table)
-    );
-    assert_eq!(
-        HotProfile::parse("force_tier = none").unwrap().force_tier,
-        None
-    );
 
     assert!(HotProfile::parse("unknown_key = 1").is_err());
     assert!(HotProfile::parse("tier1_budget = 64").is_err());
     assert!(HotProfile::parse("tier1_depth = 2").is_err());
     assert!(HotProfile::parse("simd_auto_unroll = maybe").is_err());
-    assert!(HotProfile::parse("force_tier = tier9").is_err());
+    assert!(HotProfile::parse("unroll_all = maybe").is_err());
+    let legacy_err = HotProfile::parse("force_tier = unrolled")
+        .expect_err("legacy force_tier directive must be rejected");
+    let legacy_msg = legacy_err.to_string();
+    assert!(
+        legacy_msg.contains("unknown profile directive `force_tier`")
+            && legacy_msg.contains("expected hot, hot_depth, simd_auto_unroll, or unroll_all"),
+        "unexpected legacy force_tier error message: {legacy_msg}"
+    );
+    assert!(HotProfile::parse("force_tier = table").is_err());
 
     // 2. Verify recursive ASN.1 types (direct & mutual recursion) compile cleanly and round-trip
     //    via arena-allocated `&'a Node<'a>` across Table and Unrolled!
@@ -304,17 +307,14 @@ fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
     let tmp = TempDir::new("recursive");
 
     let mut built = Vec::new();
-    for (name, tier) in [
-        ("rec_tbl", UnrollTier::Table),
-        ("rec_unr", UnrollTier::Unrolled),
+    for (name, profile) in [
+        ("rec_tbl", HotProfile::pure_table()),
+        ("rec_unr", HotProfile::unroll_all()),
     ] {
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["TreeNode".to_owned()],
-            profile: HotProfile {
-                force_tier: Some(tier),
-                ..HotProfile::default()
-            },
+            profile,
             no_std_header: true,
         };
         let generated = generate_rust(&schema.tables.as_view(), &cfg).expect("generate recursive");
@@ -374,21 +374,25 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
     let tmp = TempDir::new("s1ap");
 
     let specs = [
-        ("s1ap_tbl", Some(UnrollTier::Table)),
-        ("s1ap_hyb", None),
-        ("s1ap_unr", Some(UnrollTier::Unrolled)),
+        ("s1ap_tbl", HotProfile::pure_table()),
+        (
+            "s1ap_hyb",
+            HotProfile {
+                hot_types: vec!["S1AP-PDU".to_owned(), "S1SetupRequest".to_owned()],
+                ..HotProfile::default()
+            },
+        ),
+        ("s1ap_unr", HotProfile::unroll_all()),
     ];
 
     let mut generated_list = Vec::new();
-    for (name, force_tier) in specs {
+    for (name, profile) in specs {
+        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
+        let is_unroll_all = profile.unroll_all;
         let cfg = CodegenConfig {
             rule: CodegenRule::Aper,
             roots: vec!["S1AP-PDU".to_owned()],
-            profile: HotProfile {
-                hot_types: vec!["S1AP-PDU".to_owned(), "S1SetupRequest".to_owned()],
-                force_tier,
-                ..HotProfile::default()
-            },
+            profile,
             no_std_header: true,
         };
         let generated = generate_rust(&schema.tables.as_view(), &cfg).expect("generate S1AP Rust");
@@ -412,11 +416,11 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
                 .contains("FixedVec<ProtocolIeFieldS1SetupRequestIes<'a>, 16>"),
             "S1SetupRequest.protocolIEs cap=16 must emit FixedVec<_, 16>"
         );
-        if force_tier == Some(UnrollTier::Table) {
+        if is_table {
             assert!(generated.source.contains("APER_TABLE_SCHEMA"));
             assert!(generated.stats.table_count > 500);
             assert_eq!(generated.stats.unrolled_count, 0);
-        } else if force_tier.is_none() {
+        } else if !is_unroll_all {
             assert!(generated.source.contains("APER_TABLE_SCHEMA"));
             assert!(generated.stats.table_count > 0);
             assert!(generated.stats.hot_unrolled_count > 0);
@@ -548,19 +552,17 @@ fn e2e_lte_rrc_ul_ccch_across_table_simd_unrolled() {
     let tmp = TempDir::new("lte_rrc");
 
     let mut rlibs = Vec::new();
-    for (name, force_tier) in [
-        ("lte_tbl", Some(UnrollTier::Table)),
-        ("lte_simd", None),
-        ("lte_unr", Some(UnrollTier::Unrolled)),
+    for (name, profile) in [
+        ("lte_tbl", HotProfile::pure_table()),
+        ("lte_simd", HotProfile::default()), // Intentionally empty `hot_types` to prove SIMD-first auto-unrolling fuses S-TMSI!
+        ("lte_unr", HotProfile::unroll_all()),
     ] {
+        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
+        let is_default_simd = !profile.unroll_all && profile.simd_auto_unroll && profile.hot_types.is_empty();
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["UL-CCCH-Message".to_owned()],
-            profile: HotProfile {
-                // Intentionally empty `hot_types` to prove SIMD-first auto-unrolling fuses S-TMSI!
-                force_tier,
-                ..HotProfile::default()
-            },
+            profile,
             no_std_header: true,
         };
         let generated = generate_rust(&schema.tables.as_view(), &cfg).expect("generate LTE RRC");
@@ -568,7 +570,7 @@ fn e2e_lte_rrc_ul_ccch_across_table_simd_unrolled() {
             !generated.source.contains("vasn_codec_aper"),
             "UPER codegen must never reference vasn_codec_aper"
         );
-        if force_tier == Some(UnrollTier::Table) {
+        if is_table {
             assert!(generated.source.contains("UPER_TABLE_SCHEMA"));
             assert!(!generated.source.contains("vasn_simd::ops::bit_window"));
         } else {
@@ -577,7 +579,7 @@ fn e2e_lte_rrc_ul_ccch_across_table_simd_unrolled() {
                 "{name} LTE RRC must fuse S-TMSI 40-bit window via vasn_simd::ops::bit_window"
             );
         }
-        if force_tier.is_none() {
+        if is_default_simd {
             assert!(
                 generated.stats.simd_unrolled_count > 0 && generated.stats.hot_unrolled_count == 0,
                 "default SIMD-first mode without hot must promote SIMD types without HOT"
@@ -645,23 +647,21 @@ fn e2e_nr_rrc_ul_ccch_across_table_simd_unrolled() {
     let tmp = TempDir::new("nr_rrc");
 
     let mut rlibs = Vec::new();
-    for (name, force_tier) in [
-        ("nr_tbl", Some(UnrollTier::Table)),
-        ("nr_simd", None),
-        ("nr_unr", Some(UnrollTier::Unrolled)),
+    for (name, profile) in [
+        ("nr_tbl", HotProfile::pure_table()),
+        ("nr_simd", HotProfile::default()),
+        ("nr_unr", HotProfile::unroll_all()),
     ] {
+        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["UL-CCCH-Message".to_owned()],
-            profile: HotProfile {
-                force_tier,
-                ..HotProfile::default()
-            },
+            profile,
             no_std_header: true,
         };
         let generated = generate_rust(&schema.tables.as_view(), &cfg).expect("generate NR RRC");
         assert!(!generated.source.contains("vasn_codec_aper"));
-        if force_tier == Some(UnrollTier::Table) {
+        if is_table {
             assert!(generated.source.contains("UPER_TABLE_SCHEMA"));
             assert!(!generated.source.contains("vasn_simd::ops::bit_window"));
         } else {
@@ -722,19 +722,23 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
     let tmp = TempDir::new("mini_rrc");
 
     let mut rlibs = Vec::new();
-    for (name, force_tier, hot_types) in [
-        ("mini_tbl", Some(UnrollTier::Table), vec![]),
-        ("mini_simd", None, vec![]),
+    for (name, profile) in [
+        ("mini_tbl", HotProfile::pure_table()),
+        ("mini_simd", HotProfile::default()),
         (
             "mini_unr",
-            Some(UnrollTier::Unrolled),
-            vec![
-                "Mini-DL-DCCH-Message".to_owned(),
-                "MiniFastControlBlock".to_owned(),
-                "MiniCellGroupConfig".to_owned(),
-            ],
+            HotProfile {
+                hot_types: vec![
+                    "Mini-DL-DCCH-Message".to_owned(),
+                    "MiniFastControlBlock".to_owned(),
+                    "MiniCellGroupConfig".to_owned(),
+                ],
+                unroll_all: true,
+                ..HotProfile::default()
+            },
         ),
     ] {
+        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec![
@@ -743,11 +747,7 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
                 "MiniCellGroupConfig".to_owned(),
                 "MiniFastControlBlock".to_owned(),
             ],
-            profile: HotProfile {
-                hot_types,
-                force_tier,
-                ..HotProfile::default()
-            },
+            profile,
             no_std_header: true,
         };
         let generated = generate_rust(&schema.tables.as_view(), &cfg).expect("generate mini_rrc");
@@ -756,7 +756,7 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
                 && generated.source.contains("encode_batch_constrained_u16"),
             "Mini-RRC must lower MiniMeasurementBatch to SIMD batch_int primitives"
         );
-        if force_tier != Some(UnrollTier::Table) {
+        if !is_table {
             assert!(
                 generated.source.contains("vasn_simd::ops::bit_window"),
                 "{name} MiniFastControlBlock must use FixedBitWindow fusion"
@@ -911,18 +911,15 @@ fn e2e_recursive_depth_guard_16kb_0xff_aper_and_uper_all_tiers() {
     for rule in [CodegenRule::Aper, CodegenRule::Uper] {
         let prefix = rule.as_str();
         let mut rlibs = Vec::new();
-        for (suffix, tier) in [
-            ("tbl", UnrollTier::Table),
-            ("unr", UnrollTier::Unrolled),
+        for (suffix, profile) in [
+            ("tbl", HotProfile::pure_table()),
+            ("unr", HotProfile::unroll_all()),
         ] {
             let cname = format!("rec_{prefix}_{suffix}");
             let cfg = CodegenConfig {
                 rule,
                 roots: vec!["RecNode".to_owned()],
-                profile: HotProfile {
-                    force_tier: Some(tier),
-                    ..HotProfile::default()
-                },
+                profile,
                 no_std_header: true,
             };
             let generated =
@@ -1018,21 +1015,19 @@ fn e2e_semi_ext_int_and_wide_i128_uper_all_tiers() {
     let tmp = TempDir::new("wide_uper");
 
     let mut rlibs = Vec::new();
-    for (name, tier) in [
-        ("wide_tbl", UnrollTier::Table),
-        ("wide_unr", UnrollTier::Unrolled),
+    for (name, profile) in [
+        ("wide_tbl", HotProfile::pure_table()),
+        ("wide_unr", HotProfile::unroll_all()),
     ] {
+        let is_unroll_all = profile.unroll_all;
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["SemiExtInt".to_owned(), "WideI128Pdu".to_owned()],
-            profile: HotProfile {
-                force_tier: Some(tier),
-                ..HotProfile::default()
-            },
+            profile,
             no_std_header: true,
         };
         let generated = generate_rust(&schema.tables.as_view(), &cfg).expect("generate wide UPER");
-        if tier != UnrollTier::Table {
+        if is_unroll_all {
             assert!(
                 generated.source.contains("decode_semi_constrained_int_i128")
                     && generated.source.contains("encode_semi_constrained_int_i128")
@@ -1200,12 +1195,22 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["OuterPdu".to_owned()],
-            profile: HotProfile {
-                force_tier: Some(UnrollTier::Table),
-                ..HotProfile::default()
-            },
+            profile: HotProfile::pure_table(),
             no_std_header: true,
         };
+        // Even in pure-Table mode (`simd_auto_unroll == false`), `CodegenPlan::simd_matches()`
+        // exposes recognized SIMD opportunities without activating them!
+        let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan pure table");
+        assert_eq!(tbl_plan.tier_of(mid_tid), UnrollTier::Table);
+        assert!(tbl_plan.fused_runs_of(mid_tid).is_empty());
+        assert!(
+            tbl_plan.simd_matches().iter().any(|m| {
+                m.anchor == mid_tid
+                    && m.passes_cold_gain_gate
+                    && matches!(m.kind, SimdPatternKind::FixedBitWindow { .. })
+            }),
+            "pure-table plan must still expose MidBitBlock FixedBitWindow candidate in simd_matches()"
+        );
         let generated_tbl = generate_rust(&view, &tbl_cfg).expect("generate table baseline");
 
         let prefix = rule.as_str();
@@ -1304,6 +1309,16 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
     assert!(cold_plan.reasons_of(tid).is_empty());
     assert!(cold_plan.fused_runs_of(tid).is_empty());
     assert!(cold_plan.uses_table_engine(tid));
+    // Cold-gain-gate-blocked candidates remain visible in `simd_matches()` with
+    // `passes_cold_gain_gate == false` for Studio / diagnostics!
+    assert!(
+        cold_plan.simd_matches().iter().any(|m| {
+            m.anchor == tid
+                && !m.passes_cold_gain_gate
+                && matches!(m.kind, SimdPatternKind::FixedBitWindow { .. })
+        }),
+        "cold_plan.simd_matches() must report gate-blocked FixedBitWindow candidate on LowCoverageSeq"
+    );
 
     let cold_gen = generate_rust(&view, &cold_cfg).expect("generate cold");
     assert!(!cold_gen.source.contains("vasn_simd::ops::bit_window"));
@@ -1395,10 +1410,7 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["TableExtFreeWin".to_owned()],
-            profile: HotProfile {
-                force_tier: Some(UnrollTier::Table),
-                ..HotProfile::default()
-            },
+            profile: HotProfile::pure_table(),
             no_std_header: true,
         };
         let generated_tbl = generate_rust(&view, &tbl_cfg).expect("generate baseline table");
@@ -1551,7 +1563,7 @@ fn hot_and_simd_monotonic_union_and_extension_outlining_invariant() {
 }
 
 #[test]
-fn force_tier_unrolled_preserves_cold_extension_outlining_on_seq_and_choice() {
+fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
     let asn = r#"
         Forced-Cold-Outlining-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
         ExtChild ::= SEQUENCE {
@@ -1574,15 +1586,12 @@ fn force_tier_unrolled_preserves_cold_extension_outlining_on_seq_and_choice() {
     let view = schema.tables.as_view();
 
     for rule in [CodegenRule::Aper, CodegenRule::Uper] {
-        // 1. Blanket `force_tier = unrolled`: EVERY extensible SEQUENCE & CHOICE with `ext_count > 0`
+        // 1. Blanket `unroll_all = true`: EVERY extensible SEQUENCE & CHOICE with `ext_count > 0`
         //    MUST keep `#[cold] #[inline(never)]` extension outlining (no root-path bloat regression!).
         let forced_cfg = CodegenConfig {
             rule,
             roots: vec!["ExtSeq".to_owned(), "ExtChoice".to_owned()],
-            profile: HotProfile {
-                force_tier: Some(UnrollTier::Unrolled),
-                ..HotProfile::default()
-            },
+            profile: HotProfile::unroll_all(),
             no_std_header: true,
         };
         let forced_plan = plan_codegen(&view, &forced_cfg).expect("forced plan");
@@ -1593,12 +1602,12 @@ fn force_tier_unrolled_preserves_cold_extension_outlining_on_seq_and_choice() {
         assert!(
             seq_impl.contains("__decode_extensions_cold")
                 && seq_impl.contains("__encode_extensions_cold"),
-            "force_tier = unrolled ({rule:?}) must preserve #[cold] extension outlining on ExtSeq:\n{seq_impl}"
+            "unroll_all ({rule:?}) must preserve #[cold] extension outlining on ExtSeq:\n{seq_impl}"
         );
         let choice_impl = extract_impl_block(&forced_gen.source, "ExtChoice");
         assert!(
             choice_impl.contains("__decode_ext_cold") && choice_impl.contains("__encode_ext_cold"),
-            "force_tier = unrolled ({rule:?}) must preserve #[cold] extension outlining on ExtChoice:\n{choice_impl}"
+            "unroll_all ({rule:?}) must preserve #[cold] extension outlining on ExtChoice:\n{choice_impl}"
         );
 
         // 2. Normal hybrid mode with explicit `hot = ExtChild`: Invariant #2 suppresses `#[cold]`
@@ -1836,19 +1845,13 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
         let tbl_cfg = CodegenConfig {
             rule,
             roots: roots.clone(),
-            profile: HotProfile {
-                force_tier: Some(UnrollTier::Table),
-                ..HotProfile::default()
-            },
+            profile: HotProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
             roots,
-            profile: HotProfile {
-                force_tier: Some(UnrollTier::Unrolled),
-                ..HotProfile::default()
-            },
+            profile: HotProfile::unroll_all(),
             no_std_header: true,
         };
         let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
@@ -2244,27 +2247,30 @@ fn e2e_batch_struct_2_layer_simd_uper() {
     let tbl_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots: roots.clone(),
-        profile: HotProfile {
-            force_tier: Some(UnrollTier::Table),
-            ..HotProfile::default()
-        },
+        profile: HotProfile::pure_table(),
         no_std_header: true,
     };
     let unr_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots,
-        profile: HotProfile {
-            force_tier: Some(UnrollTier::Unrolled),
-            ..HotProfile::default()
-        },
+        profile: HotProfile::unroll_all(),
         no_std_header: true,
     };
+    let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan batch_struct pure table");
+    assert!(tbl_plan.batch_structs.is_empty());
+    assert!(
+        tbl_plan
+            .simd_matches()
+            .iter()
+            .any(|m| m.anchor == meas_list_tid && matches!(m.kind, SimdPatternKind::BatchStruct(_))),
+        "pure-table plan must still expose MeasList BatchStruct opportunity in simd_matches()"
+    );
     let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
     let gen_unr = generate_rust(&view, &unr_cfg).expect("generate unrolled");
     assert!(
         !gen_tbl.source.contains("decode_batch_fixed_struct")
             && !gen_tbl.source.contains("encode_batch_fixed_struct"),
-        "force_tier = table must NOT emit BatchStruct SIMD"
+        "pure table mode must NOT emit BatchStruct SIMD"
     );
 
     let rlib_dir = ensure_runtime_rlibs();
@@ -2663,19 +2669,13 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["HybridSparseConfig".to_owned()],
-            profile: HotProfile {
-                force_tier: Some(UnrollTier::Table),
-                ..HotProfile::default()
-            },
+            profile: HotProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
             roots: vec!["HybridSparseConfig".to_owned()],
-            profile: HotProfile {
-                force_tier: Some(UnrollTier::Unrolled),
-                ..HotProfile::default()
-            },
+            profile: HotProfile::unroll_all(),
             no_std_header: true,
         };
         let gen_tbl = generate_rust(&hview, &tbl_cfg).expect("generate table");
@@ -2806,6 +2806,14 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
     let cold_plan = plan_codegen(&wview, &cold_cfg).expect("plan wide cold");
     assert_eq!(cold_plan.tier_of(wtid), UnrollTier::Table);
     assert!(cold_plan.sparse_preamble_runs_of(wtid).is_empty());
+    assert!(
+        cold_plan.simd_matches().iter().any(|m| {
+            m.anchor == wtid
+                && !m.passes_cold_gain_gate
+                && matches!(m.kind, SimdPatternKind::SparsePreamble { opt_count: 72, .. })
+        }),
+        "cold_plan.simd_matches() must report gate-blocked SparsePreamble candidate on WideSparseConfig"
+    );
     let gen_wide_tbl = generate_rust(&wview, &cold_cfg).expect("generate wide table");
     assert!(!gen_wide_tbl.source.contains("extract_set_indices"));
 

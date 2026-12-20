@@ -4,6 +4,8 @@ import type {
   CompileSourcesRequest,
   DecodePduRequest,
   DeleteCustomProtocolRequest,
+  DeleteProfileRequest,
+  DeleteProfileResponse,
   EncodeAndTraceRequest,
   ExportRustRequest,
   ExportRustResponse,
@@ -16,14 +18,19 @@ import type {
   LoadProtocolRequest,
   PickDialogRequest,
   PickDialogResponse,
+  ProfileListResponse,
   ProtocolEntryDto,
   ProtocolListResponse,
   ReadHexFileRequest,
   ReadHexFileResponse,
+  SavedProfileDto,
   SaveHexFileRequest,
   SaveHexFileResponse,
+  SaveProfileRequest,
   TraceResponse,
+  UpdateUserConfigRequest,
   UserConfigDto,
+  UserConfigResponse,
   WorkspaceLoadedResponse,
 } from "./types";
 
@@ -318,12 +325,40 @@ export const vasnApi = {
     return callZeroArg<ProtocolListResponse>("reset_builtin_protocols");
   },
 
-  getUserConfig(): Promise<UserConfigDto> {
-    return callZeroArg<UserConfigDto>("get_user_config");
+  getUserConfig(): Promise<UserConfigResponse> {
+    return callZeroArg<UserConfigResponse>("get_user_config");
   },
 
-  saveUserConfig(req: UserConfigDto): Promise<UserConfigDto> {
-    return callCommand<UserConfigDto, UserConfigDto>("save_user_config", req);
+  saveUserConfig(req: UserConfigDto): Promise<UserConfigResponse> {
+    return callCommand<UserConfigDto, UserConfigResponse>(
+      "save_user_config",
+      req,
+    );
+  },
+
+  updateUserConfig(req: UpdateUserConfigRequest): Promise<UserConfigResponse> {
+    return callCommand<UpdateUserConfigRequest, UserConfigResponse>(
+      "update_user_config",
+      req,
+    );
+  },
+
+  listProfiles(): Promise<ProfileListResponse> {
+    return callZeroArg<ProfileListResponse>("list_profiles");
+  },
+
+  saveProfile(req: SaveProfileRequest): Promise<SavedProfileDto> {
+    return callCommand<SaveProfileRequest, SavedProfileDto>(
+      "save_profile",
+      req,
+    );
+  },
+
+  deleteProfile(req: DeleteProfileRequest): Promise<DeleteProfileResponse> {
+    return callCommand<DeleteProfileRequest, DeleteProfileResponse>(
+      "delete_profile",
+      req,
+    );
   },
 
   compileSources(req: CompileSourcesRequest): Promise<WorkspaceLoadedResponse> {

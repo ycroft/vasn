@@ -79,7 +79,7 @@ cargo run --release -p vasn-compiler-cli -- gen-rust \
   --out /tmp/rrc_uper.rs
 ```
 
-Supported `gen-rust` options include `--rule aper|uper`, `--root <Type>`, `--profile <file.vasn-profile>`, `--hot <Type>`, `--force-tier table|unrolled`, `--no-simd-auto-unroll`, `--storage pool|static-cap=<N>`, and `--cap <Path>=<N>`.
+Supported `gen-rust` options include `--rule aper|uper`, `--root <Type>`, `--profile <file.vasn-profile>`, `--hot <Type>`, `--no-simd-auto-unroll`, `--unroll-all`, `--storage pool|static-cap=<N>`, and `--cap <Path>=<N>`.
 
 ### 3. In-Memory Tracer CLI (`vasn-tracer-cli`)
 
@@ -101,7 +101,7 @@ cargo run --release -p vasn-tracer-cli -- encode --help
 
 ### 4. VASN Studio Desktop Workbench (`vasn-desktop`)
 
-VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust, ships with 6 built-in **3GPP Rel-17 (V17.5.0)** protocols (**S1AP**, **X2AP**, **NGAP**, **XnAP**, **LTE RRC**, **NR RRC**) automatically seeded into `~/.vasn/protocols/builtin/` (`%USERPROFILE%\.vasn\` on Windows) plus Wireshark-verified 3GPP signaling streams seeded into `~/.vasn/streams/`, supports saving custom `.asn` protocols and `.hex` signaling streams, multi-tab Trace/Compiler workbenches, graph-ranked top-level `ROOT` selection, Light/Dark themes (Light by default), and EN/中文 UI switching.
+VASN Studio embeds `vasn-compiler` and `vasn-tracer` directly in Rust, ships with 6 built-in **3GPP Rel-17 (V17.5.0)** protocols (**S1AP**, **X2AP**, **NGAP**, **XnAP**, **LTE RRC**, **NR RRC**) automatically seeded into `~/.vasn/protocols/builtin/` (`%USERPROFILE%\.vasn\` on Windows) plus Wireshark-verified 3GPP signaling streams seeded into `~/.vasn/streams/`, supports saving custom `.asn` protocols and `.hex` signaling streams, multi-tab Trace/Compiler workbenches with structured `~/.vasn/profiles/` Build Profile presets, a live **Type & Optimization Explorer**, a virtualized Rust code viewer, graph-ranked top-level `ROOT` selection, Light/Dark themes (Light by default), and EN/中文 UI switching.
 
 **One-click local launch scripts** (automatically install frontend dependencies if needed, build `dist/`, and start the app):
 

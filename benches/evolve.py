@@ -272,19 +272,19 @@ def _build_isolated_workspace(build_dir: Path, *, include_optional_isa: bool = T
 
     gen_dir = build_dir / "gen"
     gen_jobs: list[list[str]] = [
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--force-tier", "table", "--out", str(gen_dir / "s1ap_table.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--no-simd-auto-unroll", "--out", str(gen_dir / "s1ap_table.rs")],
         [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--out", str(gen_dir / "s1ap_simd.rs")],
         [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--hot", "S1AP-PDU", "--hot", "S1SetupRequest", "--hot", "Global-ENB-ID", "--hot", "SupportedTAs-Item", "--out", str(gen_dir / "s1ap_hybrid.rs")],
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--force-tier", "unrolled", "--out", str(gen_dir / "s1ap_unrolled.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "table", "--out", str(gen_dir / "lte_table.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--unroll-all", "--out", str(gen_dir / "s1ap_unrolled.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--no-simd-auto-unroll", "--out", str(gen_dir / "lte_table.rs")],
         [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "lte_simd.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "unrolled", "--out", str(gen_dir / "lte_unrolled.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "table", "--out", str(gen_dir / "nr_table.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll-all", "--out", str(gen_dir / "lte_unrolled.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--no-simd-auto-unroll", "--out", str(gen_dir / "nr_table.rs")],
         [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "nr_simd.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--force-tier", "unrolled", "--out", str(gen_dir / "nr_unrolled.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--force-tier", "table", "--out", str(gen_dir / "mini_table.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll-all", "--out", str(gen_dir / "nr_unrolled.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--no-simd-auto-unroll", "--out", str(gen_dir / "mini_table.rs")],
         [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--out", str(gen_dir / "mini_simd.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--force-tier", "unrolled", "--out", str(gen_dir / "mini_unrolled.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--unroll-all", "--out", str(gen_dir / "mini_unrolled.rs")],
     ]
 
     max_workers = min(4, os.cpu_count() or 2)

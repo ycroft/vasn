@@ -16,8 +16,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use vasn_desktop_lib::core::{
     self, AddCustomProtocolRequest, ApiError, AppState, CompileSourcesRequest, DecodePduRequest,
-    DeleteCustomProtocolRequest, EncodeAndTraceRequest, GenerateRustRequest, InspectIrRequest,
-    LoadLocalPathsRequest, LoadProtocolRequest, ReadHexFileRequest, UserConfigDto,
+    DeleteCustomProtocolRequest, DeleteProfileRequest, EncodeAndTraceRequest, GenerateRustRequest,
+    InspectIrRequest, LoadLocalPathsRequest, LoadProtocolRequest, ReadHexFileRequest,
+    SaveProfileRequest, UserConfigDto,
 };
 
 const DEFAULT_PORT: u16 = 1421;
@@ -512,6 +513,20 @@ fn dispatch_api_command<W: Write>(
         "save_user_config" => {
             handle_json_cmd(writer, body, allowed_origin, |req: UserConfigDto| {
                 ctx.state.save_user_config(req)
+            })
+        }
+        "list_profiles" => match ctx.state.list_profiles() {
+            Ok(resp) => write_json_ok(writer, &resp, allowed_origin),
+            Err(err) => write_api_error(writer, &err, allowed_origin),
+        },
+        "save_profile" => {
+            handle_json_cmd(writer, body, allowed_origin, |req: SaveProfileRequest| {
+                ctx.state.save_profile(req)
+            })
+        }
+        "delete_profile" => {
+            handle_json_cmd(writer, body, allowed_origin, |req: DeleteProfileRequest| {
+                ctx.state.delete_profile(req)
             })
         }
         "add_custom_protocol" => {
@@ -1179,5 +1194,50 @@ mod tests {
         );
         assert_eq!(mime_for_path(Path::new("icon.svg")), "image/svg+xml");
         assert_eq!(mime_for_path(Path::new("mod.wasm")), "application/wasm");
+    }
+
+    #[test]
+    fn profile_endpoints_roundtrip_over_http() {
+        let user_dir = std::env::temp_dir().join(format!(
+            "vasn_web_bridge_profiles_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&user_dir);
+        fs::create_dir_all(&user_dir).expect("create temp user dir");
+
+        let ctx = ServerContext {
+            state: Arc::new(AppState::with_user_dir(user_dir.clone(), None)),
+            canonical_dist: None,
+            listen_port: 1421,
+            allow_local_fs: false,
+        };
+
+        let list_req =
+            b"POST /api/list_profiles HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nContent-Length: 2\r\n\r\n{}";
+        let list_resp = run_raw_http(list_req, &ctx);
+        assert!(list_resp.starts_with("HTTP/1.1 200 OK"), "{list_resp}");
+        assert!(list_resp.contains("\"id\":\"default\""), "{list_resp}");
+
+        let save_body = r#"{"name":"MCU Static","description":"Embedded","profile":{"schemaVersion":1,"memory":{"mode":"static_cap","staticCap":16,"pathCaps":{}},"optimization":{"simdAutoUnroll":true,"hotEnabled":false,"hotTypes":[],"hotDepth":4}}}"#;
+        let save_req = format!(
+            "POST /api/save_profile HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nContent-Length: {}\r\n\r\n{}",
+            save_body.len(),
+            save_body
+        );
+        let save_resp = run_raw_http(save_req.as_bytes(), &ctx);
+        assert!(save_resp.starts_with("HTTP/1.1 200 OK"), "{save_resp}");
+        assert!(save_resp.contains("\"id\":\"mcu-static\""), "{save_resp}");
+
+        let del_body = r#"{"id":"mcu-static"}"#;
+        let del_req = format!(
+            "POST /api/delete_profile HTTP/1.1\r\nHost: 127.0.0.1:1421\r\nContent-Length: {}\r\n\r\n{}",
+            del_body.len(),
+            del_body
+        );
+        let del_resp = run_raw_http(del_req.as_bytes(), &ctx);
+        assert!(del_resp.starts_with("HTTP/1.1 200 OK"), "{del_resp}");
+        assert!(del_resp.contains("\"deleted\":true"), "{del_resp}");
+
+        let _ = fs::remove_dir_all(&user_dir);
     }
 }

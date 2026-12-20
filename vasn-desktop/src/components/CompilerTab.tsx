@@ -10,6 +10,7 @@ interface CompilerTabProps {
   isActive: boolean;
   initialWorkspace: WorkspaceLoadedResponse;
   defaultExportDir: string | null;
+  profilesVersion?: number;
   resetLayoutSeq: number;
   onTitleChange: (tabId: string, title: string) => void;
   onRememberDir: (dir: string | null | undefined) => void;
@@ -22,6 +23,7 @@ export function CompilerTab({
   isActive,
   initialWorkspace,
   defaultExportDir,
+  profilesVersion = 0,
   resetLayoutSeq,
   onTitleChange,
   onRememberDir,
@@ -197,6 +199,7 @@ export function CompilerTab({
         selectedRoot={selectedRoot}
         defaultExportDir={defaultExportDir}
         showBuildConfig={showBuildConfig}
+        profilesVersion={profilesVersion}
         recompileSeq={recompileSeq}
         generateRustSeq={generateRustSeq}
         addModuleSeq={addModuleSeq}

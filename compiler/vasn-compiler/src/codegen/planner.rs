@@ -25,7 +25,7 @@ impl UnrollReason {
     pub const NONE: Self = Self(0);
     /// Promoted / activated via SIMD pattern gain analysis (e.g. `FixedBitWindow`).
     pub const SIMD: Self = Self(1 << 0);
-    /// Promoted via `.vasn-profile` `hot` path propagation or `force_tier = unrolled`.
+    /// Promoted via `.vasn-profile` `hot` path propagation or `unroll_all = true`.
     pub const HOT: Self = Self(1 << 1);
 
     /// Returns `true` if no reason bits are set.
@@ -170,8 +170,11 @@ pub struct CodegenPlan {
     pub tiers: BTreeMap<TypeId, UnrollTier>,
     /// Monotonic [`UnrollReason`] bitflags explaining why each reachable [`TypeId`] was unrolled.
     pub unroll_reasons: BTreeMap<TypeId, UnrollReason>,
-    /// `true` when `config.profile.force_tier == Some(UnrollTier::Unrolled)` (blanket unrolling).
+    /// `true` when `config.profile.unroll_all` is enabled (blanket unrolling).
     pub forced_unrolled: bool,
+    /// All compiler-recognized SIMD pattern matches discovered during Pass 1
+    /// (including candidates blocked by the cold gain gate or when `simd_auto_unroll == false`).
+    pub simd_matches: Vec<SimdMatch>,
     /// Activated `FixedBitWindow` runs `(start_member_offset, fields, total_bits)` per `SEQUENCE`/`SET`.
     pub fused_runs: BTreeMap<TypeId, Vec<(usize, Vec<FusedBitField>, u32)>>,
     /// Activated UPER 2-layer `BatchStruct` plans keyed by `SEQUENCE OF`/`SET OF` [`TypeId`].
@@ -209,7 +212,7 @@ impl CodegenPlan {
             .unwrap_or(UnrollReason::NONE)
     }
 
-    /// Returns `true` if `tid` was promoted along a `HOT` path (or via `force_tier = unrolled`).
+    /// Returns `true` if `tid` was promoted along a `HOT` path (or via `unroll_all = true`).
     #[inline]
     pub fn is_hot(&self, tid: TypeId) -> bool {
         self.reasons_of(tid).is_hot()
@@ -219,6 +222,13 @@ impl CodegenPlan {
     #[inline]
     pub fn is_simd_unrolled(&self, tid: TypeId) -> bool {
         self.reasons_of(tid).is_simd()
+    }
+
+    /// Returns all compiler-recognized SIMD pattern matches discovered during Pass 1
+    /// (including candidates blocked by the cold gain gate or when `simd_auto_unroll == false`).
+    #[inline]
+    pub fn simd_matches(&self) -> &[SimdMatch] {
+        &self.simd_matches
     }
 
     /// Returns the activated `FixedBitWindow` runs for `tid` (empty slice if none).
@@ -448,10 +458,17 @@ pub fn plan_codegen(
     let boxed_edges = detect_cycles(tables, &roots, &reachable);
     let recursive_types = detect_recursive_types(tables, &reachable);
 
-    // 4. 3-Pass SIMD-First + Monotonic Merge planning into tiers, unroll_reasons, fused_runs,
-    //    batch_structs, and sparse_preambles.
-    let (tiers, unroll_reasons, fused_runs, batch_structs, batch_struct_elems, sparse_preambles) =
-        assign_tiers_and_simd(tables, config, &reachable, &boxed_edges, &recursive_types);
+    // 4. 3-Pass SIMD-First + Monotonic Merge planning into tiers, unroll_reasons, simd_matches,
+    //    fused_runs, batch_structs, and sparse_preambles.
+    let (
+        tiers,
+        unroll_reasons,
+        simd_matches,
+        fused_runs,
+        batch_structs,
+        batch_struct_elems,
+        sparse_preambles,
+    ) = assign_tiers_and_simd(tables, config, &reachable, &boxed_edges, &recursive_types);
 
     // 5. Compute lifetime `'a` fixed-point across reachable types.
     let needs_lifetime = compute_lifetimes(tables, &reachable, &boxed_edges);
@@ -468,7 +485,8 @@ pub fn plan_codegen(
         reachable,
         tiers,
         unroll_reasons,
-        forced_unrolled: config.profile.force_tier == Some(UnrollTier::Unrolled),
+        forced_unrolled: config.profile.unroll_all,
+        simd_matches,
         fused_runs,
         batch_structs,
         batch_struct_elems,
@@ -994,6 +1012,7 @@ fn propagate_hot_paths(
 type TierSimdPlan = (
     BTreeMap<TypeId, UnrollTier>,
     BTreeMap<TypeId, UnrollReason>,
+    Vec<SimdMatch>,
     BTreeMap<TypeId, Vec<(usize, Vec<FusedBitField>, u32)>>,
     BTreeMap<TypeId, BatchStructPlan>,
     BTreeMap<TypeId, (u32, Vec<FusedBitField>)>,
@@ -1001,7 +1020,8 @@ type TierSimdPlan = (
 );
 
 /// Pass 3: Monotonically merges Pass 1 (SIMD) and Pass 2 (HOT) results into final `tiers`,
-/// `unroll_reasons`, activated `fused_runs`, `batch_structs`, and `sparse_preambles`.
+/// `unroll_reasons`, discovered `simd_matches`, and activated `fused_runs`, `batch_structs`,
+/// and `sparse_preambles`.
 fn assign_tiers_and_simd(
     tables: &IrTables<'_>,
     config: &CodegenConfig,
@@ -1016,8 +1036,18 @@ fn assign_tiers_and_simd(
     let mut batch_struct_elems = BTreeMap::new();
     let mut sparse_preambles = BTreeMap::new();
 
-    // Pure table baseline override: zero unrolled types, zero SIMD activations.
-    if config.profile.force_tier == Some(UnrollTier::Table) {
+    // Pass 1: Always analyze SIMD patterns across all reachable SEQUENCE/SET & UPER SEQUENCE OF
+    // types so `CodegenPlan::simd_matches` exposes all recognized opportunities (even when
+    // `simd_auto_unroll == false` or in pure-Table mode).
+    let simd_matches =
+        analyze_simd_patterns(tables, config.rule, reachable, boxed_edges, recursive_types);
+
+    // Pure table configuration (`!unroll_all && !simd_auto_unroll && hot_types.is_empty()`):
+    // zero unrolled types, zero SIMD activations, while still returning `simd_matches` metadata.
+    if !config.profile.unroll_all
+        && !config.profile.simd_auto_unroll
+        && config.profile.hot_types.is_empty()
+    {
         for &tid in reachable {
             tiers.insert(tid, UnrollTier::Table);
             unroll_reasons.insert(tid, UnrollReason::NONE);
@@ -1025,6 +1055,7 @@ fn assign_tiers_and_simd(
         return (
             tiers,
             unroll_reasons,
+            simd_matches,
             fused_runs,
             batch_structs,
             batch_struct_elems,
@@ -1032,17 +1063,14 @@ fn assign_tiers_and_simd(
         );
     }
 
-    // Pass 1: Analyze SIMD patterns across all reachable SEQUENCE/SET & UPER SEQUENCE OF types.
-    let simd_matches =
-        analyze_simd_patterns(tables, config.rule, reachable, boxed_edges, recursive_types);
-
-    // Pure unrolled override: every reachable type is HOT, and every SIMD match activates.
-    if config.profile.force_tier == Some(UnrollTier::Unrolled) {
+    // Blanket unroll mode (`unroll_all == true`): every reachable type is HOT, and every
+    // recognized SIMD match activates.
+    if config.profile.unroll_all {
         for &tid in reachable {
             tiers.insert(tid, UnrollTier::Unrolled);
             unroll_reasons.insert(tid, UnrollReason::HOT);
         }
-        for m in simd_matches {
+        for m in &simd_matches {
             for &t in &m.required_unroll {
                 let prev = unroll_reasons
                     .get(&t)
@@ -1050,18 +1078,18 @@ fn assign_tiers_and_simd(
                     .unwrap_or(UnrollReason::HOT);
                 unroll_reasons.insert(t, prev.union(UnrollReason::SIMD));
             }
-            match m.kind {
+            match &m.kind {
                 SimdPatternKind::FixedBitWindow { runs, .. } => {
-                    fused_runs.insert(m.anchor, runs);
+                    fused_runs.insert(m.anchor, runs.clone());
                 }
                 SimdPatternKind::BatchStruct(plan) => {
                     batch_struct_elems
                         .entry(plan.elem_tid)
                         .or_insert_with(|| (plan.stride_bits, plan.fields.clone()));
-                    batch_structs.insert(m.anchor, plan);
+                    batch_structs.insert(m.anchor, plan.clone());
                 }
                 SimdPatternKind::SparsePreamble { runs, .. } => {
-                    sparse_preambles.insert(m.anchor, runs);
+                    sparse_preambles.insert(m.anchor, runs.clone());
                 }
             }
         }
@@ -1069,6 +1097,7 @@ fn assign_tiers_and_simd(
         return (
             tiers,
             unroll_reasons,
+            simd_matches,
             fused_runs,
             batch_structs,
             batch_struct_elems,
@@ -1076,7 +1105,7 @@ fn assign_tiers_and_simd(
         );
     }
 
-    // Normal 2-tier SIMD-first hybrid mode (`force_tier == None`).
+    // Normal 2-tier SIMD-first hybrid mode (`unroll_all == false`).
     for &tid in reachable {
         tiers.insert(tid, UnrollTier::Table);
         unroll_reasons.insert(tid, UnrollReason::NONE);
@@ -1115,8 +1144,8 @@ fn assign_tiers_and_simd(
     // before `FixedBitWindow` and `SparsePreamble` activation runs (zero TypeId-order dependence!).
     let mut deferred_fbw = Vec::new();
     let mut deferred_sparse = Vec::new();
-    for m in simd_matches {
-        match m.kind {
+    for m in &simd_matches {
+        match &m.kind {
             SimdPatternKind::BatchStruct(plan) => {
                 if tiers.get(&m.anchor).copied() == Some(UnrollTier::Unrolled) {
                     for &t in &m.required_unroll {
@@ -1130,14 +1159,14 @@ fn assign_tiers_and_simd(
                     batch_struct_elems
                         .entry(plan.elem_tid)
                         .or_insert_with(|| (plan.stride_bits, plan.fields.clone()));
-                    batch_structs.insert(m.anchor, plan);
+                    batch_structs.insert(m.anchor, plan.clone());
                 }
             }
             SimdPatternKind::FixedBitWindow { runs, .. } => {
-                deferred_fbw.push((m.anchor, m.required_unroll, runs));
+                deferred_fbw.push((m.anchor, m.required_unroll.as_slice(), runs.as_slice()));
             }
             SimdPatternKind::SparsePreamble { runs, .. } => {
-                deferred_sparse.push((m.anchor, runs));
+                deferred_sparse.push((m.anchor, runs.as_slice()));
             }
         }
     }
@@ -1152,9 +1181,9 @@ fn assign_tiers_and_simd(
         let anchor_free_win = is_naturally_non_table_seq(tables, anchor)
             && (config.profile.simd_auto_unroll || hot_set.contains(&anchor));
         if anchor_unrolled || anchor_free_win {
-            fused_runs.insert(anchor, runs);
+            fused_runs.insert(anchor, runs.to_vec());
             if anchor_unrolled {
-                for &t in &required_unroll {
+                for &t in required_unroll {
                     if config.profile.simd_auto_unroll
                         || tiers.get(&t).copied() == Some(UnrollTier::Unrolled)
                     {
@@ -1176,7 +1205,7 @@ fn assign_tiers_and_simd(
         let anchor_free_win = is_naturally_non_table_seq(tables, anchor)
             && (config.profile.simd_auto_unroll || hot_set.contains(&anchor));
         if anchor_unrolled || anchor_free_win {
-            sparse_preambles.insert(anchor, runs);
+            sparse_preambles.insert(anchor, runs.to_vec());
             if anchor_unrolled {
                 let prev = unroll_reasons
                     .get(&anchor)
@@ -1191,6 +1220,7 @@ fn assign_tiers_and_simd(
     (
         tiers,
         unroll_reasons,
+        simd_matches,
         fused_runs,
         batch_structs,
         batch_struct_elems,

@@ -1,18 +1,21 @@
 //! Cross-platform `~/.vasn/` user directory manager, bundled 3GPP protocol seeder,
 //! custom protocol registry CRUD, user config persistence, and `.hex`/`.bin` file loader.
 
+use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use vasn_compiler::CompilerConfig;
 
 use crate::core::dto::{
-    AddCustomProtocolRequest, ApiError, ApiResult, EncodingRuleDto, ProtocolEntryDto,
-    ProtocolListResponse, ProtocolSourceKindDto, ReadHexFileResponse, SaveHexFileRequest,
-    SaveHexFileResponse, SourceFileDto, UserConfigDto,
+    AddCustomProtocolRequest, ApiError, ApiResult, BuildProfileDataDto, DeleteProfileResponse,
+    EncodingRuleDto, ProfileListResponse, ProtocolEntryDto, ProtocolListResponse,
+    ProtocolSourceKindDto, ReadHexFileResponse, SaveHexFileRequest, SaveHexFileResponse,
+    SaveProfileRequest, SavedProfileDto, SourceFileDto, UserConfigDto,
 };
 use crate::core::workspace::{
     MAX_LOCAL_FILES, MAX_LOCAL_TOTAL_BYTES, collect_modules, collect_root_types,
@@ -25,6 +28,15 @@ const BUILTIN_SEED_VERSION: u32 = 1;
 
 /// Maximum size for a single `.hex` / `.bin` signaling file (4 MiB).
 const MAX_HEX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum size for a single `.vasn-profile.json` file (1 MiB).
+const MAX_PROFILE_FILE_BYTES: usize = 1024 * 1024;
+
+/// Canonical filename suffix for persisted user build profiles.
+const PROFILE_FILE_SUFFIX: &str = ".vasn-profile.json";
+
+/// Monotonic counter ensuring collision-free temporary profile filenames.
+static PROFILE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Copy, Clone)]
 struct BuiltinProtocolSpec {
@@ -107,6 +119,19 @@ struct CustomProtocolRecord {
     files: Vec<String>,
 }
 
+/// On-disk JSON payload stored at `<profiles_dir>/<id>.vasn-profile.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedProfileFile {
+    #[serde(default)]
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    profile: BuildProfileDataDto,
+}
+
 /// Manages `~/.vasn/` seeding (protocols + streams), registry persistence, and user config.
 #[derive(Clone, Debug)]
 pub struct UserStore {
@@ -182,6 +207,21 @@ impl UserStore {
         self.default_streams_dir()
     }
 
+    pub fn default_profiles_dir(&self) -> PathBuf {
+        self.user_dir.join("profiles")
+    }
+
+    /// Returns the active build profiles directory (user override from `config.json`, or `~/.vasn/profiles`).
+    pub fn effective_profiles_dir(&self) -> PathBuf {
+        if let Ok(raw) = fs::read_to_string(self.config_path())
+            && let Ok(cfg) = serde_json::from_str::<UserConfigDto>(&raw)
+            && let Some(custom) = cfg.profiles_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(custom);
+        }
+        self.default_profiles_dir()
+    }
+
     fn registry_path(&self) -> PathBuf {
         self.protocols_dir().join("registry.json")
     }
@@ -190,10 +230,14 @@ impl UserStore {
         self.user_dir.join("config.json")
     }
 
-    /// Ensures `~/.vasn/`, `config.json`, `protocols/builtin/`, `protocols/custom/`, and `streams/`
+    /// Ensures `~/.vasn/`, `config.json`, `protocols/builtin/`, `protocols/custom/`, `streams/`, and `profiles/`
     /// exist and seeds bundled 3GPP protocol modules & signaling `.hex` streams without overwriting user files.
     pub fn ensure_initialized(&mut self) -> ApiResult<()> {
-        if self.initialized && self.registry_path().is_file() && self.default_streams_dir().is_dir() {
+        if self.initialized
+            && self.registry_path().is_file()
+            && self.default_streams_dir().is_dir()
+            && self.default_profiles_dir().is_dir()
+        {
             return Ok(());
         }
 
@@ -223,6 +267,16 @@ impl UserStore {
                 format!(
                     "failed to initialize user streams directory `{}`",
                     self.default_streams_dir().display()
+                ),
+                e.to_string(),
+            )
+        })?;
+        fs::create_dir_all(self.default_profiles_dir()).map_err(|e| {
+            ApiError::with_detail(
+                "IO_ERROR",
+                format!(
+                    "failed to initialize user profiles directory `{}`",
+                    self.default_profiles_dir().display()
                 ),
                 e.to_string(),
             )
@@ -411,6 +465,8 @@ impl UserStore {
             protocols_dir: self.protocols_dir().to_string_lossy().into_owned(),
             streams_dir: self.effective_streams_dir().to_string_lossy().into_owned(),
             default_streams_dir: self.default_streams_dir().to_string_lossy().into_owned(),
+            profiles_dir: self.effective_profiles_dir().to_string_lossy().into_owned(),
+            default_profiles_dir: self.default_profiles_dir().to_string_lossy().into_owned(),
             protocols,
         })
     }
@@ -656,8 +712,242 @@ impl UserStore {
         if !matches!(cfg.palette.as_str(), "nordic" | "warm" | "swiss") {
             cfg.palette = "nordic".to_owned();
         }
+        cfg.streams_dir = normalize_optional_dir(cfg.streams_dir, "streamsDir")?;
+        cfg.profiles_dir = normalize_optional_dir(cfg.profiles_dir, "profilesDir")?;
         write_json_file(&self.config_path(), &cfg)?;
         Ok(cfg)
+    }
+
+    /// Lists the single built-in `default` preset followed by all user `*.vasn-profile.json`
+    /// files in the effective profiles directory (`~/.vasn/profiles` or user override).
+    pub fn list_profiles(&mut self) -> ApiResult<ProfileListResponse> {
+        self.ensure_initialized()?;
+        let profiles_dir = self.effective_profiles_dir();
+        let default_profiles_dir = self.default_profiles_dir();
+
+        let mut profiles = vec![SavedProfileDto {
+            id: "default".to_owned(),
+            name: "Default".to_owned(),
+            description: "Memory pool · No list caps · No hot types · SIMD auto-unroll ON"
+                .to_owned(),
+            is_builtin: true,
+            file_path: None,
+            profile: BuildProfileDataDto::default(),
+        }];
+
+        let mut user_profiles: Vec<SavedProfileDto> = Vec::new();
+        if let Ok(rd) = fs::read_dir(&profiles_dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some(slug) = fname.strip_suffix(PROFILE_FILE_SUFFIX) else {
+                    continue;
+                };
+                if slug.eq_ignore_ascii_case("default") || !is_valid_profile_slug(slug) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    continue;
+                }
+                let Ok(raw) = read_regular_file_bounded(&path, MAX_PROFILE_FILE_BYTES) else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<SavedProfileFile>(&raw) else {
+                    continue;
+                };
+                let name = parsed.name.trim();
+                let display_name = if name.is_empty() {
+                    slug.to_owned()
+                } else {
+                    name.to_owned()
+                };
+                user_profiles.push(SavedProfileDto {
+                    id: slug.to_owned(),
+                    name: display_name,
+                    description: parsed.description.trim().to_owned(),
+                    is_builtin: false,
+                    file_path: Some(path.to_string_lossy().into_owned()),
+                    profile: parsed.profile,
+                });
+            }
+        }
+
+        user_profiles.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        profiles.extend(user_profiles);
+
+        Ok(ProfileListResponse {
+            profiles_dir: profiles_dir.to_string_lossy().into_owned(),
+            default_profiles_dir: default_profiles_dir.to_string_lossy().into_owned(),
+            profiles,
+        })
+    }
+
+    /// Validates and atomically saves (creates or updates) a structured user build profile
+    /// `<id>.vasn-profile.json` under the effective profiles directory.
+    pub fn save_profile(&mut self, req: SaveProfileRequest) -> ApiResult<SavedProfileDto> {
+        self.ensure_initialized()?;
+
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err(ApiError::new(
+                "INVALID_PROFILE",
+                "profile name must not be empty",
+            ));
+        }
+        let description = req.description.trim().to_owned();
+        let profile = validate_and_normalize_profile(req.profile)?;
+
+        let profiles_dir = self.effective_profiles_dir();
+        fs::create_dir_all(&profiles_dir).map_err(|e| {
+            ApiError::with_detail(
+                "IO_ERROR",
+                format!(
+                    "failed to initialize profiles directory `{}`",
+                    profiles_dir.display()
+                ),
+                e.to_string(),
+            )
+        })?;
+
+        let id = if let Some(raw_id) = req
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if raw_id.eq_ignore_ascii_case("default") {
+                return Err(ApiError::new(
+                    "BAD_REQUEST",
+                    "built-in `default` profile is read-only and cannot be overwritten",
+                ));
+            }
+            if !is_valid_profile_slug(raw_id) {
+                return Err(ApiError::new(
+                    "INVALID_PATH",
+                    format!(
+                        "invalid profile id `{raw_id}` (use ASCII letters, digits, `-`, or `_`)"
+                    ),
+                ));
+            }
+            raw_id.to_owned()
+        } else {
+            let mut base = slugify_profile_id(name);
+            if base.eq_ignore_ascii_case("default") {
+                base = "custom-default".to_owned();
+            }
+            let mut candidate = base.clone();
+            let mut idx = 2usize;
+            while profiles_dir
+                .join(format!("{candidate}{PROFILE_FILE_SUFFIX}"))
+                .exists()
+            {
+                candidate = format!("{base}-{idx}");
+                idx += 1;
+            }
+            candidate
+        };
+
+        let target_path = profiles_dir.join(format!("{id}{PROFILE_FILE_SUFFIX}"));
+        if let Ok(meta) = fs::symlink_metadata(&target_path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+        {
+            return Err(ApiError::new(
+                "INVALID_PATH",
+                format!(
+                    "profile target must be a regular file (not symlink): `{}`",
+                    target_path.display()
+                ),
+            ));
+        }
+
+        let payload = SavedProfileFile {
+            id: id.clone(),
+            name: name.to_owned(),
+            description: description.clone(),
+            profile: profile.clone(),
+        };
+        write_json_file_atomic(&target_path, &payload)?;
+
+        Ok(SavedProfileDto {
+            id,
+            name: name.to_owned(),
+            description,
+            is_builtin: false,
+            file_path: Some(target_path.to_string_lossy().into_owned()),
+            profile,
+        })
+    }
+
+    /// Deletes a user build profile `<id>.vasn-profile.json` from the effective profiles directory.
+    pub fn delete_profile(&mut self, id: &str) -> ApiResult<DeleteProfileResponse> {
+        self.ensure_initialized()?;
+        let trimmed = id.trim();
+        if trimmed.eq_ignore_ascii_case("default") {
+            return Err(ApiError::new(
+                "BAD_REQUEST",
+                "built-in `default` profile cannot be deleted",
+            ));
+        }
+        if !is_valid_profile_slug(trimmed) {
+            return Err(ApiError::new(
+                "INVALID_PATH",
+                format!("invalid profile id `{trimmed}`"),
+            ));
+        }
+
+        let target_path = self
+            .effective_profiles_dir()
+            .join(format!("{trimmed}{PROFILE_FILE_SUFFIX}"));
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ApiError::new(
+                        "INVALID_PATH",
+                        format!(
+                            "refusing to delete non-regular profile path `{}`",
+                            target_path.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ApiError::new(
+                    "PROFILE_NOT_FOUND",
+                    format!("build profile `{trimmed}` not found"),
+                ));
+            }
+            Err(e) => {
+                return Err(ApiError::with_detail(
+                    "IO_ERROR",
+                    format!("failed to inspect `{}`", target_path.display()),
+                    e.to_string(),
+                ));
+            }
+        }
+
+        fs::remove_file(&target_path).map_err(|e| {
+            ApiError::with_detail(
+                "IO_ERROR",
+                format!("failed to delete profile `{}`", target_path.display()),
+                e.to_string(),
+            )
+        })?;
+
+        Ok(DeleteProfileResponse {
+            deleted: true,
+            id: trimmed.to_owned(),
+        })
     }
 }
 
@@ -1150,6 +1440,165 @@ fn write_json_file<T: Serialize>(path: &Path, val: &T) -> ApiResult<()> {
             e.to_string(),
         )
     })
+}
+
+fn write_json_file_atomic<T: Serialize>(path: &Path, val: &T) -> ApiResult<()> {
+    let content = serde_json::to_string_pretty(val).map_err(|e| {
+        ApiError::with_detail("INTERNAL_ERROR", "failed to serialize JSON state", e.to_string())
+    })?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir).map_err(|e| {
+            ApiError::with_detail(
+                "IO_ERROR",
+                format!("failed to create directory `{}`", dir.display()),
+                e.to_string(),
+            )
+        })?;
+    }
+    let seq = PROFILE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.vasn-tmp-{}-{seq}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("profile.json"),
+        std::process::id()
+    );
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            ApiError::with_detail(
+                "IO_ERROR",
+                format!("failed to create temporary file `{}`", tmp_path.display()),
+                e.to_string(),
+            )
+        })?;
+    if let Err(e) = tmp_file
+        .write_all(content.as_bytes())
+        .and_then(|()| tmp_file.flush())
+    {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ApiError::with_detail(
+            "IO_ERROR",
+            format!("failed to write temporary file `{}`", tmp_path.display()),
+            e.to_string(),
+        ));
+    }
+    drop(tmp_file);
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ApiError::with_detail(
+            "IO_ERROR",
+            format!("failed to commit `{}`", path.display()),
+            e.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_optional_dir(dir: Option<String>, field: &str) -> ApiResult<Option<String>> {
+    let Some(raw) = dir else {
+        return Ok(None);
+    };
+    if raw.contains('\0') {
+        return Err(ApiError::new(
+            "INVALID_PATH",
+            format!("{field} must not contain NUL bytes"),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+fn validate_and_normalize_profile(mut profile: BuildProfileDataDto) -> ApiResult<BuildProfileDataDto> {
+    if profile.schema_version == 0 {
+        profile.schema_version = 1;
+    }
+    if profile.memory.static_cap == 0 {
+        return Err(ApiError::new(
+            "INVALID_PROFILE",
+            "memory.staticCap must be between 1 and 65535",
+        ));
+    }
+    if !(1..=32).contains(&profile.optimization.hot_depth) {
+        return Err(ApiError::new(
+            "INVALID_PROFILE",
+            format!(
+                "optimization.hotDepth must be between 1 and 32 (got {})",
+                profile.optimization.hot_depth
+            ),
+        ));
+    }
+    let mut clean_caps = BTreeMap::new();
+    for (k, v) in profile.memory.path_caps {
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(ApiError::new(
+                "INVALID_PROFILE",
+                "memory.pathCaps keys must not be empty",
+            ));
+        }
+        if v == 0 {
+            return Err(ApiError::new(
+                "INVALID_PROFILE",
+                format!("memory.pathCaps[`{key}`] must be between 1 and 65535"),
+            ));
+        }
+        clean_caps.insert(key.to_owned(), v);
+    }
+    profile.memory.path_caps = clean_caps;
+
+    let mut clean_hot = Vec::new();
+    for t in profile.optimization.hot_types {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() && !clean_hot.iter().any(|x| x == trimmed) {
+            clean_hot.push(trimmed.to_owned());
+        }
+    }
+    profile.optimization.hot_types = clean_hot;
+    Ok(profile)
+}
+
+fn is_valid_profile_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.contains("..")
+        && !slug.contains('/')
+        && !slug.contains('\\')
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn slugify_profile_id(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "profile".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
 }
 
 fn slugify_id(name: &str) -> String {

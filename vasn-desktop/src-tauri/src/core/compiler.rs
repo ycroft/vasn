@@ -1,22 +1,31 @@
 //! IR table inspection, 2-tier SIMD-first hybrid Rust code generation, and `.rs` export.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vasn_compiler::codegen::planner::ioc_entries;
-use vasn_compiler::codegen::rust_common::is_nominal_type;
-use vasn_compiler::{CodegenConfig, CodegenError, HotProfile, generate_rust as compiler_generate_rust, plan_codegen};
+use vasn_compiler::codegen::planner::{
+    CodegenPlan, SimdPatternKind, ioc_entries, resolve_alias,
+};
+use vasn_compiler::codegen::rust_common::{
+    FusedBitField, FusedBitKind, NameRegistry, is_nominal_type,
+};
+use vasn_compiler::{
+    CodegenConfig, CodegenError, CompilerConfig, HotProfile, StoragePolicy,
+    generate_rust as compiler_generate_rust, plan_codegen,
+};
 use vasn_ir::{
-    AperRegime, DebugMeta, IocDispatchKind, IocSetId, IrTables, NO_PAYLOAD, SimdOpHint,
-    StorageRepr, TypeFlags, TypeId, TypeKind, UperRegime, WideRangeId,
+    AperRegime, DebugMeta, IocDispatchKind, IocSetId, IrTables, MemberId, NO_PAYLOAD, SimdOpHint,
+    StorageRepr, TypeFlags, TypeId, TypeKind, UnrollTier, UperRegime, WideRangeId,
 };
 
 use crate::core::dto::{
-    ApiError, ApiResult, EncodingRuleDto, ExportRustRequest, ExportRustResponse,
-    GenerateRustRequest, GenerateRustResponse, InspectIrRequest, IrInspectResponse, IrIocSetDto,
-    IrTypeEntryDto, TypeTierDto, UnrollTierDto,
+    ApiError, ApiResult, BuildProfileDataDto, EncodingRuleDto, ExportRustRequest,
+    ExportRustResponse, GenerateRustRequest, GenerateRustResponse, InspectIrRequest,
+    IrInspectResponse, IrIocSetDto, IrMemberPreviewDto, IrTypeEntryDto, MemoryStorageModeDto,
+    OptimizationSummaryDto, SourceFileDto, TypeTierDto, UnrollTierDto,
 };
 use crate::core::workspace::{AppState, build_compiler_config, compile_dto_sources};
 
@@ -30,11 +39,130 @@ const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 /// Monotonic counter ensuring collision-free temporary export filenames.
 static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Inspects compiled APER or UPER `vasn-ir` descriptors and IOC dispatch sets.
+/// Resolves structured `BuildProfileDataDto` (or legacy text/storage/cap fallback) into a
+/// [`HotProfile`] and an optional in-memory [`CompilerConfig`] (only returned when non-default
+/// storage policy or path caps require recompiling the workspace IR).
+fn resolve_profile_and_compiler_config(
+    profile: Option<&BuildProfileDataDto>,
+    fallback_text: &str,
+    fallback_storage: Option<&str>,
+    fallback_caps: &BTreeMap<String, u16>,
+) -> ApiResult<(HotProfile, Option<CompilerConfig>)> {
+    if let Some(p) = profile {
+        let hot_types = if p.optimization.hot_enabled {
+            let mut deduped = Vec::new();
+            for raw in &p.optimization.hot_types {
+                let name = raw.trim();
+                if !name.is_empty() && !deduped.iter().any(|x| x == name) {
+                    deduped.push(name.to_owned());
+                }
+            }
+            deduped
+        } else {
+            Vec::new()
+        };
+
+        let hot_profile = HotProfile {
+            simd_auto_unroll: p.optimization.simd_auto_unroll,
+            hot_types,
+            hot_depth: p.optimization.hot_depth.clamp(1, 32),
+            unroll_all: false,
+        };
+
+        let mut clean_caps = BTreeMap::new();
+        for (k, &v) in &p.memory.path_caps {
+            let key = k.trim();
+            if !key.is_empty() {
+                clean_caps.insert(key.to_owned(), v.max(1));
+            }
+        }
+
+        let needs_recompile =
+            p.memory.mode != MemoryStorageModeDto::Pool || !clean_caps.is_empty();
+        let comp_cfg = if needs_recompile {
+            let default_storage = match p.memory.mode {
+                MemoryStorageModeDto::Pool => StoragePolicy::Pool,
+                MemoryStorageModeDto::StaticCap => {
+                    StoragePolicy::StaticCap(p.memory.static_cap.max(1))
+                }
+            };
+            Some(CompilerConfig {
+                emit_debug_meta: true,
+                default_storage,
+                path_caps: clean_caps,
+                ..CompilerConfig::default()
+            })
+        } else {
+            None
+        };
+
+        return Ok((hot_profile, comp_cfg));
+    }
+
+    let hot_profile = if fallback_text.trim().is_empty() {
+        HotProfile::default()
+    } else {
+        HotProfile::parse(fallback_text).map_err(map_codegen_err)?
+    };
+    let comp_cfg = if fallback_storage.is_some() || !fallback_caps.is_empty() {
+        Some(build_compiler_config(fallback_storage, fallback_caps)?)
+    } else {
+        None
+    };
+    Ok((hot_profile, comp_cfg))
+}
+
+/// Inspects compiled APER or UPER `vasn-ir` descriptors, IOC dispatch sets, and live dry-run
+/// 2-tier SIMD-first planner decisions for the selected root & build profile.
 pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspectResponse> {
     let ws = state.get_workspace(&req.workspace_id)?;
-    let tables = ws.session.tables();
-    let meta = ws.session.debug_meta().unwrap_or_else(DebugMeta::empty);
+
+    let empty_caps = BTreeMap::new();
+    let (hot_profile, custom_comp_cfg) =
+        resolve_profile_and_compiler_config(req.profile.as_ref(), "", None, &empty_caps)?;
+    let simd_auto_unroll = hot_profile.simd_auto_unroll;
+
+    let custom_schema = match custom_comp_cfg.as_ref() {
+        Some(cfg) => Some(compile_dto_sources(&ws.sources, cfg)?),
+        None => None,
+    };
+
+    let tables = match custom_schema.as_ref() {
+        Some(s) => s.tables.as_view(),
+        None => ws.session.tables(),
+    };
+    let meta = tables.debug.unwrap_or_else(DebugMeta::empty);
+
+    let selected_root = req
+        .root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if !ws.default_root.is_empty() {
+                Some(ws.default_root.clone())
+            } else {
+                tables
+                    .root_types
+                    .first()
+                    .and_then(|&tid| meta.type_name(tid))
+                    .map(ToOwned::to_owned)
+            }
+        });
+
+    let config = CodegenConfig {
+        rule: req.rule.into(),
+        roots: selected_root.iter().cloned().collect(),
+        profile: hot_profile,
+        no_std_header: true,
+    };
+    let plan = plan_codegen(&tables, &config).map_err(map_codegen_err)?;
+    let plan_summary = build_optimization_summary(&tables, &plan, req.rule);
+
+    let reachable_set: HashSet<TypeId> = plan.reachable.iter().copied().collect();
+    let source_locs = build_source_location_index(&ws.sources);
+    let suggested_caps = build_suggested_cap_paths(&tables, &meta);
 
     let query_lower = req
         .query
@@ -52,14 +180,37 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
 
     for idx in 0..type_count {
         let tid = TypeId::new(idx as u32);
-        let entry = build_ir_type_entry(&tables, &meta, tid, req.rule);
+        let entry = build_ir_type_entry(
+            &tables,
+            &meta,
+            &plan,
+            &reachable_set,
+            &source_locs,
+            &suggested_caps,
+            tid,
+            req.rule,
+            simd_auto_unroll,
+        );
         if let Some(ref q) = query_lower {
             let matches = entry.name.to_ascii_lowercase().contains(q)
                 || entry.module.to_ascii_lowercase().contains(q)
                 || entry.kind.to_ascii_lowercase().contains(q)
                 || entry.regime.to_ascii_lowercase().contains(q)
                 || entry.simd_hint.to_ascii_lowercase().contains(q)
-                || entry.storage.to_ascii_lowercase().contains(q);
+                || entry.storage.to_ascii_lowercase().contains(q)
+                || entry
+                    .active_ops
+                    .iter()
+                    .any(|op| op.to_ascii_lowercase().contains(q))
+                || entry.decision_reason.to_ascii_lowercase().contains(q)
+                || entry
+                    .blocked_reason
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains(q))
+                || entry
+                    .suggested_cap_path
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(q));
             if !matches {
                 continue;
             }
@@ -70,7 +221,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
     if let Some(ref q) = query_lower {
         matched.sort_by_key(|e| {
             let name_l = e.name.to_ascii_lowercase();
-            if name_l == *q {
+            let rank = if name_l == *q {
                 0u8
             } else if name_l.starts_with(q) {
                 1u8
@@ -78,8 +229,11 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
                 2u8
             } else {
                 3u8
-            }
+            };
+            (rank, !e.reachable, e.type_id)
         });
+    } else {
+        matched.sort_by_key(|e| (!e.reachable, e.type_id));
     }
 
     let total_types = matched.len();
@@ -92,6 +246,8 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         total_types,
         types: matched,
         ioc_sets,
+        plan_summary,
+        selected_root,
     })
 }
 
@@ -99,14 +255,12 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
 pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<GenerateRustResponse> {
     let ws = state.get_workspace(&req.workspace_id)?;
 
-    let mut profile = if req.profile_text.trim().is_empty() {
-        HotProfile::default()
-    } else {
-        HotProfile::parse(&req.profile_text).map_err(map_codegen_err)?
-    };
-    if let Some(forced) = req.force_tier {
-        profile.force_tier = Some(forced.into());
-    }
+    let (profile, custom_comp_cfg) = resolve_profile_and_compiler_config(
+        req.profile.as_ref(),
+        &req.profile_text,
+        req.storage_policy.as_deref(),
+        &req.path_caps,
+    )?;
 
     let config = CodegenConfig {
         rule: req.rule.into(),
@@ -116,11 +270,9 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
     };
 
     // Recompile in-memory if custom storage policy or path caps were supplied for this codegen run.
-    let custom_schema = if req.storage_policy.is_some() || !req.path_caps.is_empty() {
-        let comp_cfg = build_compiler_config(req.storage_policy.as_deref(), &req.path_caps)?;
-        Some(compile_dto_sources(&ws.sources, &comp_cfg)?)
-    } else {
-        None
+    let custom_schema = match custom_comp_cfg.as_ref() {
+        Some(cfg) => Some(compile_dto_sources(&ws.sources, cfg)?),
+        None => None,
     };
 
     let tables = match custom_schema.as_ref() {
@@ -131,6 +283,9 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
 
     let plan = plan_codegen(&tables, &config).map_err(map_codegen_err)?;
     let generated = compiler_generate_rust(&tables, &config).map_err(map_codegen_err)?;
+    let summary = build_optimization_summary(&tables, &plan, req.rule);
+    let names = NameRegistry::build(&tables, &plan);
+    let code_lines = build_code_line_index(&generated.source);
 
     let mut type_tiers = Vec::new();
     for &tid in &plan.reachable {
@@ -151,6 +306,10 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
                 .map(|d| (d.type_kind(), d.simd_hint()))
                 .unwrap_or((None, None)),
         };
+        let rust_name = names.type_name(tid);
+        let code_line = code_lines.get(rust_name).copied();
+        let active_ops = collect_active_ops(&tables, &plan, req.rule, tid);
+
         type_tiers.push(TypeTierDto {
             type_id: tid.as_u32(),
             name,
@@ -159,6 +318,8 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
             is_simd: plan.is_simd_unrolled(tid),
             is_hot: plan.is_hot(tid),
             simd_hint: hint_opt.map(simd_hint_name).unwrap_or("None").to_owned(),
+            active_ops,
+            code_line,
         });
     }
 
@@ -178,6 +339,7 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         simd_unrolled_count: generated.stats.simd_unrolled_count,
         hot_unrolled_count: generated.stats.hot_unrolled_count,
         type_tiers,
+        summary,
     })
 }
 
@@ -320,17 +482,608 @@ pub fn export_rust_file(req: ExportRustRequest) -> ApiResult<ExportRustResponse>
     })
 }
 
+fn run_is_cross_layer(fields: &[FusedBitField]) -> bool {
+    fields
+        .iter()
+        .any(|f| matches!(f.kind, FusedBitKind::NestedSeq { .. }))
+}
+
+fn is_active_batch_int(tables: &IrTables<'_>, rule: EncodingRuleDto, tid: TypeId) -> bool {
+    if rule != EncodingRuleDto::Uper {
+        return false;
+    }
+    let Some(desc) = tables.uper_type(tid) else {
+        return false;
+    };
+    matches!(desc.type_kind(), Some(TypeKind::SequenceOf | TypeKind::SetOf))
+        && desc.simd_hint() == Some(SimdOpHint::BatchConstrainedInt)
+        && desc.storage() == Some(StorageRepr::PooledSlice)
+}
+
+fn build_optimization_summary(
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    rule: EncodingRuleDto,
+) -> OptimizationSummaryDto {
+    let mut summary = OptimizationSummaryDto::default();
+
+    for &tid in &plan.reachable {
+        if is_nominal_type(tables, tid) {
+            summary.total_nominal_types += 1;
+            match plan.tier_of(tid) {
+                UnrollTier::Table => summary.table_count += 1,
+                UnrollTier::Unrolled => {
+                    summary.unrolled_count += 1;
+                    match (plan.is_simd_unrolled(tid), plan.is_hot(tid)) {
+                        (true, true) => summary.hot_and_simd_count += 1,
+                        (true, false) => summary.simd_only_count += 1,
+                        (false, true) => summary.hot_only_count += 1,
+                        (false, false) => {}
+                    }
+                }
+            }
+        }
+        if is_active_batch_int(tables, rule, tid) {
+            summary.batch_int_count += 1;
+        }
+    }
+
+    for runs in plan.fused_runs.values() {
+        summary.fixed_bit_window_count += runs.len();
+        for (_, fields, _) in runs {
+            if run_is_cross_layer(fields) {
+                summary.cross_layer_window_count += 1;
+            }
+        }
+    }
+    summary.batch_struct_count = plan.batch_structs.len();
+    summary.sparse_preamble_count = plan.sparse_preambles.values().map(Vec::len).sum();
+
+    let mut blocked_anchors = BTreeSet::new();
+    for m in plan.simd_matches() {
+        if !m.passes_cold_gain_gate && plan.tier_of(m.anchor) == UnrollTier::Table {
+            blocked_anchors.insert(m.anchor);
+        }
+    }
+    summary.blocked_simd_count = blocked_anchors.len();
+
+    summary
+}
+
+fn collect_active_ops(
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    rule: EncodingRuleDto,
+    tid: TypeId,
+) -> Vec<String> {
+    let mut ops = Vec::new();
+    let fused = plan.fused_runs_of(tid);
+    if !fused.is_empty() {
+        ops.push("FixedBitWindow".to_owned());
+        if fused.iter().any(|(_, fields, _)| run_is_cross_layer(fields)) {
+            ops.push("CrossLayerWindow".to_owned());
+        }
+    }
+    if plan.batch_struct_of(tid).is_some() || plan.batch_struct_elem_of(tid).is_some() {
+        ops.push("BatchStruct".to_owned());
+    }
+    if !plan.sparse_preamble_runs_of(tid).is_empty() {
+        ops.push("SparsePreamble".to_owned());
+    }
+    if is_active_batch_int(tables, rule, tid) {
+        ops.push("BatchInt".to_owned());
+    }
+    let hint = match rule {
+        EncodingRuleDto::Aper => tables.aper_type(tid).and_then(|d| d.simd_hint()),
+        EncodingRuleDto::Uper => tables.uper_type(tid).and_then(|d| d.simd_hint()),
+    };
+    match hint {
+        Some(SimdOpHint::SimdIocU16) => ops.push("SimdIocU16".to_owned()),
+        Some(SimdOpHint::RestrictedStringPack) => ops.push("RestrictedStringPack".to_owned()),
+        _ => {}
+    }
+    ops
+}
+
+fn build_blocked_reason(
+    plan: &CodegenPlan,
+    tid: TypeId,
+    simd_auto_unroll: bool,
+) -> Option<String> {
+    if plan.tier_of(tid) != UnrollTier::Table {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for m in plan.simd_matches() {
+        if m.anchor != tid {
+            continue;
+        }
+        let suffix = if !m.passes_cold_gain_gate {
+            "below auto-unroll gain gate"
+        } else if !simd_auto_unroll {
+            "disabled (simd_auto_unroll = false)"
+        } else {
+            continue;
+        };
+        let desc = match &m.kind {
+            SimdPatternKind::FixedBitWindow {
+                runs,
+                fused_fields,
+                fused_leaf_fields,
+                saved_reads,
+                root_cnt,
+            } => {
+                let read_word = if *saved_reads == 1 { "read" } else { "reads" };
+                if runs.iter().any(|(_, fields, _)| run_is_cross_layer(fields)) {
+                    format!(
+                        "FixedBitWindow (cross-layer): {fused_fields}/{root_cnt} fields ({fused_leaf_fields} leaves, saved {saved_reads} {read_word}), {suffix}"
+                    )
+                } else {
+                    format!(
+                        "FixedBitWindow: {fused_fields}/{root_cnt} fields (saved {saved_reads} {read_word}), {suffix}"
+                    )
+                }
+            }
+            SimdPatternKind::BatchStruct(bs) => {
+                format!("BatchStruct ({}-bit stride): {suffix}", bs.stride_bits)
+            }
+            SimdPatternKind::SparsePreamble {
+                runs,
+                opt_count,
+                root_cnt,
+            } => {
+                let covered: usize = runs.iter().map(|r| r.member_count).sum();
+                format!(
+                    "SparsePreamble: {covered}/{root_cnt} fields ({opt_count} opt bits), {suffix}"
+                )
+            }
+        };
+        parts.push(desc);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+fn build_decision_reason(
+    reachable: bool,
+    tier: UnrollTierDto,
+    is_simd: bool,
+    is_hot: bool,
+    active_ops: &[String],
+    blocked_reason: Option<&str>,
+) -> String {
+    if !reachable {
+        return "Unreachable from selected root".to_owned();
+    }
+    match tier {
+        UnrollTierDto::Unrolled => {
+            let base = match (is_hot, is_simd) {
+                (true, true) => "Hot + SIMD Unrolled",
+                (false, true) => "SIMD Auto-Unrolled",
+                (true, false) => "Hot-path Unrolled",
+                (false, false) => "Unrolled",
+            };
+            if active_ops.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base} ({})", active_ops.join(", "))
+            }
+        }
+        UnrollTierDto::Table => {
+            if let Some(reason) = blocked_reason {
+                if reason.contains("simd_auto_unroll = false") {
+                    "Table (SIMD auto-unroll disabled)".to_owned()
+                } else {
+                    "Table (SIMD candidate below gain gate)".to_owned()
+                }
+            } else if !active_ops.is_empty() {
+                format!("Table ({})", active_ops.join(", "))
+            } else {
+                "Table (compact IR engine)".to_owned()
+            }
+        }
+    }
+}
+
+struct SourceLocationIndex {
+    by_module_and_name: HashMap<(String, String), (String, usize)>,
+    by_name: HashMap<String, (String, usize)>,
+}
+
+impl SourceLocationIndex {
+    fn get(&self, module: &str, name: &str) -> Option<&(String, usize)> {
+        if !module.is_empty()
+            && let Some(hit) = self
+                .by_module_and_name
+                .get(&(module.to_owned(), name.to_owned()))
+        {
+            return Some(hit);
+        }
+        self.by_name.get(name)
+    }
+}
+
+fn is_asn_type_ref(tok: &str) -> bool {
+    let mut chars = tok.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase()
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !matches!(
+            tok,
+            "DEFINITIONS"
+                | "BEGIN"
+                | "END"
+                | "IMPORTS"
+                | "EXPORTS"
+                | "FROM"
+                | "AUTOMATIC"
+                | "IMPLICIT"
+                | "EXPLICIT"
+                | "TAGS"
+        )
+}
+
+fn strip_asn_line_comments(line: &str, block_depth: &mut usize) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if *block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                *block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *block_depth += 1;
+            out.push(' ');
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            // ASN.1 `--` ends at another `--` on the same line or at end of line.
+            i += 2;
+            while i < bytes.len() {
+                if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn build_source_location_index(sources: &[SourceFileDto]) -> SourceLocationIndex {
+    let mut by_module_and_name: HashMap<(String, String), (String, usize)> = HashMap::new();
+    let mut by_name: HashMap<String, (String, usize)> = HashMap::new();
+
+    for src in sources {
+        let mut block_depth = 0usize;
+        let mut current_module: Option<String> = None;
+
+        for (idx, raw_line) in src.content.lines().enumerate() {
+            let line_no = idx + 1;
+            let clean = strip_asn_line_comments(raw_line, &mut block_depth);
+            let trimmed = clean.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some(def_pos) = tokens.iter().position(|&t| t == "DEFINITIONS")
+                && def_pos > 0
+            {
+                let mut i = def_pos;
+                while i > 0 {
+                    i -= 1;
+                    let candidate = tokens[i].trim_matches(|c: char| c == '{' || c == '}' || c == ';');
+                    if candidate == "}" || candidate.ends_with('}') {
+                        while i > 0 && !tokens[i].contains('{') {
+                            i -= 1;
+                        }
+                        continue;
+                    }
+                    if is_asn_type_ref(candidate) {
+                        current_module = Some(candidate.to_owned());
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if let Some(assign_pos) = trimmed.find("::=") {
+                let before = trimmed[..assign_pos].trim();
+                if before.is_empty() || before.contains("DEFINITIONS") {
+                    continue;
+                }
+                let lhs_tokens: Vec<&str> = before.split_whitespace().collect();
+                let Some(&first_tok) = lhs_tokens.first() else {
+                    continue;
+                };
+                if !is_asn_type_ref(first_tok) {
+                    continue;
+                }
+                // Accept `TypeName ::=` and parameterized `TypeName { ... } ::=`,
+                // while rejecting value assignments (`foo TypeName ::=`) or class bindings.
+                let is_type_def = lhs_tokens.len() == 1
+                    || lhs_tokens.get(1).is_some_and(|t| t.starts_with('{'));
+                if !is_type_def {
+                    continue;
+                }
+                if let Some(ref m) = current_module {
+                    by_module_and_name
+                        .entry((m.clone(), first_tok.to_owned()))
+                        .or_insert_with(|| (src.filename.clone(), line_no));
+                }
+                by_name
+                    .entry(first_tok.to_owned())
+                    .or_insert_with(|| (src.filename.clone(), line_no));
+            }
+        }
+    }
+
+    SourceLocationIndex {
+        by_module_and_name,
+        by_name,
+    }
+}
+
+fn build_suggested_cap_paths(
+    tables: &IrTables<'_>,
+    meta: &DebugMeta<'_>,
+) -> HashMap<TypeId, String> {
+    let root_set: HashSet<TypeId> = tables.root_types.iter().copied().collect();
+    let mut parent_member_map: HashMap<TypeId, String> = HashMap::new();
+
+    for (idx, desc) in tables.aper_types.iter().enumerate() {
+        if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
+            continue;
+        }
+        if desc.payload_start == NO_PAYLOAD {
+            continue;
+        }
+        let parent_tid = TypeId::new(idx as u32);
+        let Some(parent_name) = meta.type_name(parent_tid) else {
+            continue;
+        };
+        if parent_name.is_empty() || parent_name.starts_with('<') {
+            continue;
+        }
+        let start = desc.payload_start as usize;
+        let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+        let end = start.saturating_add(total).min(tables.members.len());
+        for (offset, m) in tables.members[start..end].iter().enumerate() {
+            if !m.type_id.is_valid() {
+                continue;
+            }
+            let resolved = resolve_alias(tables, m.type_id);
+            let is_seq_of = tables
+                .aper_type(resolved)
+                .is_some_and(|d| matches!(d.type_kind(), Some(TypeKind::SequenceOf | TypeKind::SetOf)));
+            if !is_seq_of {
+                continue;
+            }
+            let mid = MemberId::new((start + offset) as u32);
+            if let Some(mname) = meta.member_name(mid)
+                && !mname.is_empty()
+            {
+                let path = format!("{parent_name}.{mname}");
+                parent_member_map
+                    .entry(m.type_id)
+                    .or_insert_with(|| path.clone());
+                if resolved != m.type_id {
+                    parent_member_map.entry(resolved).or_insert(path);
+                }
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (idx, desc) in tables.aper_types.iter().enumerate() {
+        if !matches!(desc.type_kind(), Some(TypeKind::SequenceOf | TypeKind::SetOf)) {
+            continue;
+        }
+        let tid = TypeId::new(idx as u32);
+        let raw_name = meta.type_name(tid).unwrap_or("");
+        let clean_name = (!raw_name.is_empty() && !raw_name.starts_with('<')).then_some(raw_name);
+        let chosen = if root_set.contains(&tid) {
+            clean_name
+                .map(str::to_owned)
+                .or_else(|| parent_member_map.get(&tid).cloned())
+        } else if let Some(n) = clean_name.filter(|s| s.contains('.')) {
+            Some(n.to_owned())
+        } else if let Some(derived) = parent_member_map.get(&tid) {
+            Some(derived.clone())
+        } else {
+            clean_name.map(str::to_owned)
+        };
+        if let Some(path) = chosen {
+            out.insert(tid, path);
+        }
+    }
+    out
+}
+
+fn build_member_previews(
+    tables: &IrTables<'_>,
+    meta: &DebugMeta<'_>,
+    plan: &CodegenPlan,
+    tid: TypeId,
+    rule: EncodingRuleDto,
+    reachable: bool,
+) -> Vec<IrMemberPreviewDto> {
+    let Some(aper_desc) = tables.aper_type(tid) else {
+        return Vec::new();
+    };
+    if !matches!(
+        aper_desc.type_kind(),
+        Some(TypeKind::Sequence | TypeKind::Set | TypeKind::Choice)
+    ) || aper_desc.payload_start == NO_PAYLOAD
+    {
+        return Vec::new();
+    }
+
+    let start = aper_desc.payload_start as usize;
+    let total = usize::from(aper_desc.payload_count) + usize::from(aper_desc.ext_count);
+    let end = start.saturating_add(total).min(tables.members.len());
+    let fused_runs = if reachable {
+        plan.fused_runs_of(tid)
+    } else {
+        &[]
+    };
+    let sparse_runs = if reachable {
+        plan.sparse_preamble_runs_of(tid)
+    } else {
+        &[]
+    };
+
+    let mut members = Vec::with_capacity(end.saturating_sub(start));
+    for (offset, m) in tables.members[start..end].iter().enumerate() {
+        let mid = MemberId::new((start + offset) as u32);
+        let name = meta
+            .member_name(mid)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("field_{offset}"));
+        let type_name = meta
+            .type_name(m.type_id)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("<anon:{}>", m.type_id.as_u32()));
+        let concrete = resolve_alias(tables, m.type_id);
+        let (kind_opt, fixed_bits) = match rule {
+            EncodingRuleDto::Aper => tables
+                .aper_type(concrete)
+                .map(|d| (d.type_kind(), d.fixed_bit_width))
+                .unwrap_or((None, 0)),
+            EncodingRuleDto::Uper => tables
+                .uper_type(concrete)
+                .map(|d| (d.type_kind(), d.fixed_bit_width))
+                .unwrap_or((None, 0)),
+        };
+
+        let mut op_tag = None;
+        for (run_idx, (_, fields, _)) in fused_runs.iter().enumerate() {
+            if fields.iter().any(|f| f.member_offset == offset) {
+                op_tag = Some(format!("FixedBitWindow #{}", run_idx + 1));
+                break;
+            }
+        }
+        if op_tag.is_none() {
+            for (run_idx, srun) in sparse_runs.iter().enumerate() {
+                if offset >= srun.member_start && offset < srun.member_start + srun.member_count {
+                    op_tag = Some(if sparse_runs.len() > 1 {
+                        format!("SparsePreamble #{}", run_idx + 1)
+                    } else {
+                        "SparsePreamble".to_owned()
+                    });
+                    break;
+                }
+            }
+        }
+
+        members.push(IrMemberPreviewDto {
+            name,
+            type_name,
+            kind: kind_opt.map(type_kind_name).unwrap_or("Unknown").to_owned(),
+            optional: m.has_preamble_bit(),
+            is_extension: m.is_extension(),
+            fixed_bits,
+            op_tag,
+        });
+    }
+    members
+}
+
+fn build_code_line_index(source: &str) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for (idx, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let rest = trimmed
+            .strip_prefix("pub struct ")
+            .or_else(|| trimmed.strip_prefix("pub enum "))
+            .or_else(|| trimmed.strip_prefix("pub type "));
+        if let Some(after) = rest {
+            let ident: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !ident.is_empty() {
+                map.entry(ident).or_insert(idx + 1);
+            }
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_ir_type_entry(
     tables: &IrTables<'_>,
     meta: &DebugMeta<'_>,
+    plan: &CodegenPlan,
+    reachable_set: &HashSet<TypeId>,
+    source_locs: &SourceLocationIndex,
+    suggested_caps: &HashMap<TypeId, String>,
     tid: TypeId,
     rule: EncodingRuleDto,
+    simd_auto_unroll: bool,
 ) -> IrTypeEntryDto {
     let module = meta.type_module(tid).unwrap_or("").to_owned();
     let name = meta
         .type_name(tid)
         .map(str::to_owned)
         .unwrap_or_else(|| format!("<anon:{}>", tid.as_u32()));
+    let reachable = reachable_set.contains(&tid);
+    let tier = if reachable {
+        UnrollTierDto::from(plan.tier_of(tid))
+    } else {
+        UnrollTierDto::Table
+    };
+    let is_simd = reachable && plan.is_simd_unrolled(tid);
+    let is_hot = reachable && plan.is_hot(tid);
+    let active_ops = if reachable {
+        collect_active_ops(tables, plan, rule, tid)
+    } else {
+        Vec::new()
+    };
+    let blocked_reason = if reachable {
+        build_blocked_reason(plan, tid, simd_auto_unroll)
+    } else {
+        None
+    };
+    let decision_reason = build_decision_reason(
+        reachable,
+        tier,
+        is_simd,
+        is_hot,
+        &active_ops,
+        blocked_reason.as_deref(),
+    );
+    let suggested_cap_path = suggested_caps.get(&tid).cloned();
+    let (source_file, source_line) = match source_locs.get(&module, &name) {
+        Some((file, line)) => (Some(file.clone()), Some(*line)),
+        None => (None, None),
+    };
+    let members = build_member_previews(tables, meta, plan, tid, rule, reachable);
 
     match rule {
         EncodingRuleDto::Aper => {
@@ -370,6 +1123,17 @@ fn build_ir_type_entry(
                 is_extensible: d.is_extensible(),
                 member_count,
                 ioc_set_id,
+                reachable,
+                tier,
+                is_simd,
+                is_hot,
+                active_ops,
+                blocked_reason,
+                decision_reason,
+                suggested_cap_path,
+                source_file,
+                source_line,
+                members,
             }
         }
         EncodingRuleDto::Uper => {
@@ -409,6 +1173,17 @@ fn build_ir_type_entry(
                 is_extensible: d.is_extensible(),
                 member_count,
                 ioc_set_id,
+                reachable,
+                tier,
+                is_simd,
+                is_hot,
+                active_ops,
+                blocked_reason,
+                decision_reason,
+                suggested_cap_path,
+                source_file,
+                source_line,
+                members,
             }
         }
     }

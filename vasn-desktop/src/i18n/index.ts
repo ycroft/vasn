@@ -169,7 +169,6 @@ const EN_TRANSLATIONS = {
   "compiler.storageStaticCap32": "static-cap=32 (FixedVec)",
   "compiler.storageCustom": "Custom policy…",
   "compiler.policyString": "Policy String",
-  "compiler.forceTier": "Force-Tier Override",
   "compiler.tierAuto": "Auto Hybrid (2-Tier SIMD-First)",
   "compiler.tierTableOpt": "Table (Shared T/M)",
   "compiler.tierUnrolledOpt": "Unrolled (HOT + SIMD)",
@@ -519,6 +518,154 @@ const EN_TRANSLATIONS = {
   "diag.statusBarPartial": "✕ Partial {consumed}/{total}b",
   "diag.statusBarWarnings": "⚠ {warnings} warning(s)",
   "payload.statusPartial": "Partial decode (edit before re-encoding)",
+
+  // Wave 2 — Compiler Workbench Redesign (Build Profiles, Type Explorer, Optimization Summary, VirtualRustViewer)
+  "compiler.profilePanelTitle": "Build Profile",
+  "compiler.profileBuiltinDefault": "Default · Arena Pool / SIMD On / No Hot",
+  "compiler.profileBuiltinDesc":
+    "Built-in default strategy: BumpArena pool, automatic SIMD unrolling, no hot-path pinning.",
+  "compiler.profileSelectAria": "Select build profile preset",
+  "compiler.profileSave": "Save",
+  "compiler.profileSaveAs": "Save As",
+  "compiler.profileDelete": "Delete",
+  "compiler.profileSaveAsNamePlaceholder": "Profile name (e.g. UPER-LowLatency)",
+  "compiler.profileSaveAsDescPlaceholder": "Short description (optional)",
+  "compiler.profileConfirmSave": "Save Profile",
+  "compiler.profileSavedNotice": "Saved profile '{name}'",
+  "compiler.profileDeletedNotice": "Deleted profile '{name}'",
+  "compiler.profileTabMemory": "Memory",
+  "compiler.profileTabOpt": "Optimization",
+  "compiler.profileTabJson": "JSON",
+  "compiler.memoryPolicyLabel": "Container Memory Policy",
+  "compiler.memoryModePool": "Arena Pool (Default)",
+  "compiler.memoryModeStaticCap": "Global Fixed Array",
+  "compiler.memoryStaticCapLabel": "Default Cap",
+  "compiler.memoryPolicyTipTitle": "Container Memory Policy",
+  "compiler.memoryPolicyTipLine1":
+    "Arena Pool (Default): SEQUENCE OF / SET OF lists borrow slices from BumpArena with zero heap allocations and no fixed element-count truncation.",
+  "compiler.memoryPolicyTipLine2":
+    "Global Fixed Array: Stores every list in inline FixedVec<T, N> (1..=65535) for predictable static footprint without arena indirection.",
+  "compiler.pathCapsLabel": "Per-Path Fixed List Capacity",
+  "compiler.pathCapsTipTitle": "Per-Path Fixed List Capacity (NamedType.member = N)",
+  "compiler.pathCapsTipLine1":
+    "Path syntax: Start from the nearest top-level NamedType and join nested inline members with '.' (e.g. S1SetupRequest.protocolIEs = 16). Cross-top-level references start from the target NamedType.",
+  "compiler.pathCapsTipLine2":
+    "When left empty: All SEQUENCE OF / SET OF lists follow the Container Memory Policy above (default: BumpArena pool slice, zero heap allocation).",
+  "compiler.pathCapsTipLine3":
+    "SIMD note: Configuring fixed bounds unlocks inline FixedVec storage and helps UPER BatchInt / BatchStruct SIMD bulk paths on eligible fixed-width lists.",
+  "compiler.optSimdAutoLabel": "SIMD Auto-Unroll",
+  "compiler.optSimdAutoTipTitle": "SIMD Auto-Unroll",
+  "compiler.optSimdAutoTipLine1":
+    "Automatically recognizes high-gain SIMD patterns (FixedBitWindow, Cross-Layer Window, BatchStruct, SparsePreamble, BatchInt) and unrolls qualifying types.",
+  "compiler.optSimdAutoTipLine2":
+    "Non-qualifying cold types stay on shared Table-driven descriptors to keep generated code compact.",
+  "compiler.optHotEnableLabel": "Enable Hot-Path Unroll",
+  "compiler.optHotTipTitle": "Hot-Path Specialization",
+  "compiler.optHotTipLine1":
+    "Unrolls listed ASN.1 types and their mandatory/hot child paths up to Unroll Depth (1..=16) for straight-line codec execution.",
+  "compiler.optHotTipLine2":
+    "Rare OPTIONAL and extension (...) branches remain cold/Table unless explicitly listed.",
+  "compiler.optHotTypesLabel": "Hot Types",
+  "compiler.optHotTypesPlaceholder":
+    "Comma or newline separated, e.g. S1AP-PDU, InitiatingMessage",
+  "compiler.optHotDepthLabel": "Depth",
+  "compiler.optStatusPureTable":
+    "No unrolling enabled — all types use shared Table-driven descriptors (minimal code size).",
+  "compiler.optStatusSimdOnly":
+    "Auto-unrolling high-gain SIMD operators; remaining types stay Table-driven.",
+  "compiler.optStatusHotOnly":
+    "Unrolling {count} hot type(s) (depth {depth}); SIMD auto-unroll is off.",
+  "compiler.optStatusHotNoTypes":
+    "Hot-path unroll is enabled, but no hot types are listed yet (falling back to Table).",
+  "compiler.optStatusBoth":
+    "Auto-unrolling SIMD operators + {count} hot type(s) (depth {depth}); remaining types stay Table-driven.",
+  "compiler.optStatusSimdHotEmpty":
+    "Auto-unrolling high-gain SIMD operators (hot-path enabled with 0 hot types).",
+  "compiler.jsonErrorPrefix": "JSON validation error: {error}",
+  "compiler.jsonFormatBtn": "Format JSON",
+  "compiler.asnJumpIndicator": "Located {file}:{line}",
+
+  "compiler.tabExplorer": "Type & Optimization Explorer",
+  "compiler.explorerSearchPlaceholder":
+    "Search type name, module, operator, reason…",
+  "compiler.explorerReachableOnly": "Reachable from root only",
+  "compiler.filterAll": "All",
+  "compiler.filterUnrolled": "Unrolled",
+  "compiler.filterSimd": "SIMD Hit",
+  "compiler.filterHot": "Hot Path",
+  "compiler.filterBlocked": "Threshold Blocked",
+  "compiler.filterSeqOf": "Lists (SEQ OF)",
+  "compiler.filterIoc": "IOC Tables",
+  "compiler.colTypeName": "Type",
+  "compiler.colKindBits": "Kind / Width",
+  "compiler.colStrategy": "Strategy",
+  "compiler.colOpsStatus": "Active Ops / Status",
+  "compiler.colActions": "Actions",
+  "compiler.colIocDispatch": "Dispatch",
+  "compiler.colIocCount": "Entries",
+  "compiler.colIocStatus": "Status",
+  "compiler.colIocSampleKeys": "Sample Keys",
+  "compiler.actionPinHot": "Add to Hot Path",
+  "compiler.actionUnpinHot": "Remove from Hot Path",
+  "compiler.actionSetCap": "+ Set Cap",
+  "compiler.actionCapAdded": "✓ Cap Set",
+  "compiler.actionCapSetTitle":
+    "Add '{path} = 16' to per-path list capacity overrides",
+  "compiler.jumpToAsnTitle": "Jump to ASN.1 definition at {file}:{line}",
+  "compiler.unreachableTag": "unreachable",
+  "compiler.blockedTag": "Blocked",
+  "compiler.detailTitle": "Type Detail Inspector",
+  "compiler.detailDecision": "Decision",
+  "compiler.detailBlocked": "Blocked",
+  "compiler.detailMembers": "Members ({count})",
+  "compiler.detailNoMembers": "Primitive or alias type without composite members.",
+  "compiler.colMemberName": "Member",
+  "compiler.colMemberType": "Type",
+  "compiler.colMemberAttrs": "Attrs",
+  "compiler.colMemberBits": "Bits",
+  "compiler.colMemberOp": "Operator",
+  "compiler.noIocMatch": "No IOC dispatch tables match filter.",
+
+  "compiler.optSummaryTitle": "Optimization Summary",
+  "compiler.optSummaryCompact":
+    "{total} types (Unrolled {unrolled} / Table {table}) · {simd} SIMD hits",
+  "compiler.optSummaryColItem": "Optimization",
+  "compiler.optSummaryColCount": "Count",
+  "compiler.optSummaryColDesc": "Notes",
+  "compiler.optRowTable": "Shared Table-Driven (Table)",
+  "compiler.optRowTableDesc": "Compact shared runtime descriptors",
+  "compiler.optRowUnrolled": "Specialized Unrolled",
+  "compiler.optRowUnrolledDesc":
+    "HOT only {hotOnly} / SIMD only {simdOnly} / HOT+SIMD {both}",
+  "compiler.optRowFixedWin": "FixedBitWindow",
+  "compiler.optRowFixedWinDesc":
+    "Fused fixed-width bitfield packing (incl. {cross} cross-layer)",
+  "compiler.optRowBatchStruct": "BatchStruct",
+  "compiler.optRowBatchStructDesc":
+    "UPER fixed-stride struct list bulk SIMD",
+  "compiler.optRowSparsePreamble": "SparsePreamble",
+  "compiler.optRowSparsePreambleDesc":
+    "tzcnt bitmap scan skipping >=8 optional fields",
+  "compiler.optRowBatchInt": "BatchInt",
+  "compiler.optRowBatchIntDesc": "Vectorized constrained integer array",
+  "compiler.optRowBlocked": "Blocked SIMD Candidates",
+  "compiler.optRowBlockedDesc": "Skipped by cold gain gate or SIMD switch",
+  "compiler.optTypesColSource": "Source",
+  "compiler.optTypesJumpHint": "Click any row to jump to generated Rust line",
+  "compiler.optTypesEmpty": "No types match current filter.",
+  "compiler.rustSearchPlaceholder":
+    "Search generated Rust (Enter / Shift+Enter)…",
+  "compiler.rustSearchAria": "Search generated Rust code",
+  "compiler.rustSearchPrev": "Previous match (Shift+Enter)",
+  "compiler.rustSearchNext": "Next match (Enter)",
+  "compiler.rustSearchClear": "Clear search",
+
+  "settings.profilesHeading": "Build Profiles Directory",
+  "settings.profilesDefaultHint": "Default: ~/.vasn/profiles",
+  "settings.profilesSavedNotice":
+    "Build profiles directory updated in ~/.vasn/config.json.",
+  "settings.profilesResetNotice":
+    "Restored default build profiles directory (~/.vasn/profiles).",
 } as const;
 
 export type TranslationKey = keyof typeof EN_TRANSLATIONS;
@@ -671,7 +818,6 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.storageStaticCap32": "static-cap=32（固定容量 FixedVec）",
   "compiler.storageCustom": "自定义策略…",
   "compiler.policyString": "策略字符串",
-  "compiler.forceTier": "强制层级覆盖",
   "compiler.tierAuto": "自动混合（两层 SIMD 优先）",
   "compiler.tierTableOpt": "查表（共享 T/M 表驱动）",
   "compiler.tierUnrolledOpt": "展开（HOT + SIMD）",
@@ -1015,6 +1161,149 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "diag.statusBarPartial": "✕ 部分解码 {consumed}/{total}b",
   "diag.statusBarWarnings": "⚠ 容错告警（{warnings}）",
   "payload.statusPartial": "部分解码结果（编辑修正后可重编码）",
+
+  // Wave 2 — 编译工作台重构（编译配置方案、类型与优化分析、优化情况一览、虚拟化 Rust 视图）
+  "compiler.profilePanelTitle": "编译配置",
+  "compiler.profileBuiltinDefault": "默认 · 内存池化 / 开 SIMD / 无热点",
+  "compiler.profileBuiltinDesc":
+    "内置默认策略：BumpArena 内存池，开启 SIMD 自动展开，不额外固定热点类型。",
+  "compiler.profileSelectAria": "选择编译配置方案",
+  "compiler.profileSave": "保存",
+  "compiler.profileSaveAs": "另存为",
+  "compiler.profileDelete": "删除",
+  "compiler.profileSaveAsNamePlaceholder": "配置方案名称（如 UPER-低时延）",
+  "compiler.profileSaveAsDescPlaceholder": "方案说明（可选）",
+  "compiler.profileConfirmSave": "确认保存",
+  "compiler.profileSavedNotice": "已保存配置方案「{name}」",
+  "compiler.profileDeletedNotice": "已删除配置方案「{name}」",
+  "compiler.profileTabMemory": "内存分配",
+  "compiler.profileTabOpt": "展开优化",
+  "compiler.profileTabJson": "JSON 配置",
+  "compiler.memoryPolicyLabel": "容器内存策略",
+  "compiler.memoryModePool": "Arena 内存池（默认）",
+  "compiler.memoryModeStaticCap": "全局定长数组",
+  "compiler.memoryStaticCapLabel": "默认上限",
+  "compiler.memoryPolicyTipTitle": "容器内存策略说明",
+  "compiler.memoryPolicyTipLine1":
+    "Arena 内存池（默认）：所有 SEQUENCE OF / SET OF 列表从 BumpArena 内存池借用切片，零堆分配且不受静态元素数量上限限制。",
+  "compiler.memoryPolicyTipLine2":
+    "全局定长数组：所有列表使用内联 FixedVec<T, N>（1..=65535），静态内存布局固定，无池间接访问。",
+  "compiler.pathCapsLabel": "定长列表规格控制",
+  "compiler.pathCapsTipTitle": "定长列表规格控制（NamedType.member = N）",
+  "compiler.pathCapsTipLine1":
+    "路径规则：必须从最近的顶层 NamedType 出发，嵌套内联成员使用 '.' 连接（如 S1SetupRequest.protocolIEs = 16）；跨顶层类型引用时需从目标 NamedType 起算。",
+  "compiler.pathCapsTipLine2":
+    "留空效果：所有 SEQUENCE OF 列表均遵循上方「容器内存策略」（默认采用 BumpArena 内存池切片，零堆分配）。",
+  "compiler.pathCapsTipLine3":
+    "SIMD 说明：为符合条件的定宽列表设置固定规格后，可采用内联 FixedVec 并更好地释放 UPER BatchInt / BatchStruct 向量化批处理加速。",
+  "compiler.optSimdAutoLabel": "SIMD 自动识别展开",
+  "compiler.optSimdAutoTipTitle": "SIMD 自动识别展开",
+  "compiler.optSimdAutoTipLine1":
+    "自动扫描协议结构中的高收益 SIMD 算子（FixedBitWindow、跨层窗口、BatchStruct、SparsePreamble、BatchInt），仅对满足收益阈值的类型自动特化展开。",
+  "compiler.optSimdAutoTipLine2":
+    "未命中或冷路径收益不足的类型保持共享码表驱动，控制生成代码体积。",
+  "compiler.optHotEnableLabel": "启用热点路径展开",
+  "compiler.optHotTipTitle": "热点路径特化展开",
+  "compiler.optHotTipLine1":
+    "从指定的核心 ASN.1 类型出发，沿必选/热路径向下展开至设定深度（1..=16），消除表驱动调度开销。",
+  "compiler.optHotTipLine2":
+    "罕见的 OPTIONAL 与扩展（...）分支默认保持冷路径/查表，避免代码体积膨胀。",
+  "compiler.optHotTypesLabel": "热点类型",
+  "compiler.optHotTypesPlaceholder":
+    "逗号或换行分隔，例如：S1AP-PDU, InitiatingMessage",
+  "compiler.optHotDepthLabel": "展开深度",
+  "compiler.optStatusPureTable":
+    "当前未启用任何展开，将全量采用共享码表驱动（极小代码体积）",
+  "compiler.optStatusSimdOnly":
+    "自动识别并展开高收益 SIMD 算子，其余类型保持共享码表驱动",
+  "compiler.optStatusHotOnly":
+    "仅对 {count} 个热点类型（深度 {depth}）特化展开，SIMD 自动识别已关闭",
+  "compiler.optStatusHotNoTypes":
+    "已启用热点路径展开，但尚未填写热点类型（当前退化为共享码表驱动）",
+  "compiler.optStatusBoth":
+    "自动展开高收益 SIMD 算子 + {count} 个热点类型（深度 {depth}），其余共享码表",
+  "compiler.optStatusSimdHotEmpty":
+    "自动展开高收益 SIMD 算子（热点路径已启用，尚未添加热点类型）",
+  "compiler.jsonErrorPrefix": "JSON 校验失败：{error}",
+  "compiler.jsonFormatBtn": "格式化 JSON",
+  "compiler.asnJumpIndicator": "已定位 {file}:{line}",
+
+  "compiler.tabExplorer": "类型与优化分析",
+  "compiler.explorerSearchPlaceholder": "搜索类型名、模块、算子、决策原因…",
+  "compiler.explorerReachableOnly": "仅当前根可达",
+  "compiler.filterAll": "全部",
+  "compiler.filterUnrolled": "已展开",
+  "compiler.filterSimd": "命中 SIMD",
+  "compiler.filterHot": "热点路径",
+  "compiler.filterBlocked": "被阈值拦截",
+  "compiler.filterSeqOf": "列表 (SEQ OF)",
+  "compiler.filterIoc": "IOC 分发表",
+  "compiler.colTypeName": "类型名",
+  "compiler.colKindBits": "类别 / 位宽",
+  "compiler.colStrategy": "执行策略",
+  "compiler.colOpsStatus": "命中算子 / 状态",
+  "compiler.colActions": "操作",
+  "compiler.colIocDispatch": "分发方式",
+  "compiler.colIocCount": "条目数",
+  "compiler.colIocStatus": "状态",
+  "compiler.colIocSampleKeys": "示例键",
+  "compiler.actionPinHot": "加入热点路径",
+  "compiler.actionUnpinHot": "移出热点路径",
+  "compiler.actionSetCap": "+ 设规格",
+  "compiler.actionCapAdded": "✓ 已设规格",
+  "compiler.actionCapSetTitle": "将「{path} = 16」添加到定长列表规格控制",
+  "compiler.jumpToAsnTitle": "跳转到 ASN.1 源码定义 {file}:{line}",
+  "compiler.unreachableTag": "未可达",
+  "compiler.blockedTag": "已拦截",
+  "compiler.detailTitle": "类型详情透视",
+  "compiler.detailDecision": "决策说明",
+  "compiler.detailBlocked": "拦截原因",
+  "compiler.detailMembers": "成员结构（{count}）",
+  "compiler.detailNoMembers": "基础类型或别名，无复合子成员。",
+  "compiler.colMemberName": "成员名",
+  "compiler.colMemberType": "类型",
+  "compiler.colMemberAttrs": "属性",
+  "compiler.colMemberBits": "位宽",
+  "compiler.colMemberOp": "归属算子",
+  "compiler.noIocMatch": "没有匹配筛选条件的 IOC 分发表。",
+
+  "compiler.optSummaryTitle": "优化情况一览",
+  "compiler.optSummaryCompact":
+    "{total} 类型（展开 {unrolled} / 查表 {table}）· 命中 {simd} 处 SIMD",
+  "compiler.optSummaryColItem": "优化项",
+  "compiler.optSummaryColCount": "数量",
+  "compiler.optSummaryColDesc": "说明",
+  "compiler.optRowTable": "共享码表驱动 (Table)",
+  "compiler.optRowTableDesc": "紧凑共享运行时码表，极小代码体积",
+  "compiler.optRowUnrolled": "特化展开 (Unrolled)",
+  "compiler.optRowUnrolledDesc":
+    "仅 HOT {hotOnly} / 仅 SIMD {simdOnly} / HOT+SIMD {both}",
+  "compiler.optRowFixedWin": "FixedBitWindow",
+  "compiler.optRowFixedWinDesc": "定宽字段融合窗口（含跨层 {cross} 处）",
+  "compiler.optRowBatchStruct": "BatchStruct",
+  "compiler.optRowBatchStructDesc": "UPER 定宽结构体列表 SIMD 批处理",
+  "compiler.optRowSparsePreamble": "SparsePreamble",
+  "compiler.optRowSparsePreambleDesc": "位图 tzcnt 跳过 ≥8 个连续可选字段",
+  "compiler.optRowBatchInt": "BatchInt",
+  "compiler.optRowBatchIntDesc": "受限整数列表向量化批解包",
+  "compiler.optRowBlocked": "被阈值拦截的 SIMD 候选",
+  "compiler.optRowBlockedDesc": "因冷路径收益阈值或开关未触发",
+  "compiler.optTypesColSource": "来源",
+  "compiler.optTypesJumpHint": "点击任意行跳转到下方生成的 Rust 代码行",
+  "compiler.optTypesEmpty": "当前筛选下无匹配类型。",
+  "compiler.rustSearchPlaceholder":
+    "搜索生成的 Rust 代码（Enter / Shift+Enter）…",
+  "compiler.rustSearchAria": "搜索生成的 Rust 代码",
+  "compiler.rustSearchPrev": "上一处匹配 (Shift+Enter)",
+  "compiler.rustSearchNext": "下一处匹配 (Enter)",
+  "compiler.rustSearchClear": "清空搜索",
+
+  "settings.profilesHeading": "编译配置方案目录",
+  "settings.profilesDefaultHint": "默认：~/.vasn/profiles",
+  "settings.profilesSavedNotice":
+    "已更新编译配置方案目录并保存至 ~/.vasn/config.json。",
+  "settings.profilesResetNotice":
+    "已恢复默认编译配置方案目录（~/.vasn/profiles）。",
 };
 
 export const TRANSLATIONS: Record<Locale, Record<TranslationKey, string>> = {

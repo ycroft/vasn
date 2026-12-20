@@ -14,8 +14,9 @@ use vasn_tracer::TracerSession;
 
 use crate::core::dto::{
     AddCustomProtocolRequest, ApiError, ApiResult, CompileSourcesRequest,
-    DeleteCustomProtocolRequest, EncodingRuleDto, IocKindCountsDto, LoadLocalPathsRequest,
-    LoadProtocolRequest, ProtocolEntryDto, ProtocolListResponse, SchemaStatsDto,
+    DeleteCustomProtocolRequest, DeleteProfileRequest, DeleteProfileResponse, EncodingRuleDto,
+    IocKindCountsDto, LoadLocalPathsRequest, LoadProtocolRequest, ProfileListResponse,
+    ProtocolEntryDto, ProtocolListResponse, SaveProfileRequest, SavedProfileDto, SchemaStatsDto,
     SimdHintCountsDto, SourceFileDto, UserConfigDto, WorkspaceLoadedResponse,
 };
 use crate::core::user_store::UserStore;
@@ -142,6 +143,39 @@ impl AppState {
             return store.effective_streams_dir();
         }
         crate::core::resolve_user_dir().join("streams")
+    }
+
+    /// Returns the active build profiles directory (user override or `~/.vasn/profiles`).
+    pub fn effective_profiles_dir(&self) -> PathBuf {
+        if let Ok(mut store) = self.user_store.lock() {
+            let _ = store.ensure_initialized();
+            return store.effective_profiles_dir();
+        }
+        crate::core::resolve_user_dir().join("profiles")
+    }
+
+    /// Lists built-in `default` preset + user `*.vasn-profile.json` profiles.
+    pub fn list_profiles(&self) -> ApiResult<ProfileListResponse> {
+        let mut store = self.user_store.lock().map_err(|_| {
+            ApiError::new("INTERNAL_ERROR", "user store mutex poisoned")
+        })?;
+        store.list_profiles()
+    }
+
+    /// Validates and saves (creates or updates) a user build profile `.vasn-profile.json`.
+    pub fn save_profile(&self, req: SaveProfileRequest) -> ApiResult<SavedProfileDto> {
+        let mut store = self.user_store.lock().map_err(|_| {
+            ApiError::new("INTERNAL_ERROR", "user store mutex poisoned")
+        })?;
+        store.save_profile(req)
+    }
+
+    /// Deletes a user build profile by ID.
+    pub fn delete_profile(&self, req: DeleteProfileRequest) -> ApiResult<DeleteProfileResponse> {
+        let mut store = self.user_store.lock().map_err(|_| {
+            ApiError::new("INTERNAL_ERROR", "user store mutex poisoned")
+        })?;
+        store.delete_profile(&req.id)
     }
 
     /// Looks up a workspace by ID and updates its LRU recency.
@@ -1077,14 +1111,8 @@ pub fn infer_default_rule(name: &str, modules: &[String], root_types: &[String])
     }
 }
 
-fn build_default_profile(default_root: &str) -> String {
-    if default_root.is_empty() {
-        "# VASN 2-Tier SIMD-First Profile\nhot_depth = 4\nsimd_auto_unroll = true\n".to_owned()
-    } else {
-        format!(
-            "# VASN 2-Tier SIMD-First Profile\nhot = {default_root}\nhot_depth = 4\nsimd_auto_unroll = true\n"
-        )
-    }
+fn build_default_profile(_default_root: &str) -> String {
+    "# VASN 2-Tier SIMD-First Profile\nhot_depth = 4\nsimd_auto_unroll = true\n".to_owned()
 }
 
 fn compute_schema_stats(schema: &CompiledSchema, rule: EncodingRuleDto) -> SchemaStatsDto {

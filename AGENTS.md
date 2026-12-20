@@ -88,7 +88,7 @@ To balance **peak throughput** against **binary `.text` size & L1i cache hit rat
     ```
   - Already-unrolled types (`HOT`, or structurally unrolled types with `ext_count > 0` / keyed `OpenType`) unconditionally activate all recognized SIMD operators.
 - **Pass 2 (`HotPathPass`) — Declarative `.vasn-profile` Hot-Path Propagation**:
-  - Driven by declarative `.vasn-profile` directives (`hot = ...`, `hot_depth = 4`, `simd_auto_unroll = true`, `force_tier = table | unrolled`), running bounded BFS along mandatory root paths from marked PDUs / S1AP ProcedureCodes / RRC branches.
+  - Driven by orthogonal declarative `.vasn-profile` directives (`simd_auto_unroll = true`, `hot = ...`, `hot_depth = 4`, and `unroll_all = false` for CLI/bench only), running bounded BFS along mandatory root paths from marked PDUs / S1AP ProcedureCodes / RRC branches.
 - **Pass 3 (Monotonic Merge) — Two Execution Tiers (`Table` vs `Unrolled`) & `UnrollReason` Bitflags**:
   - Merges Pass 1 and Pass 2 monotonically into two execution tiers (`Table` vs `Unrolled`) annotated with monotonic `UnrollReason` bitflags (`SIMD | HOT`):
     - **`Table`**: Cold / rare types emit zero per-type generated codec functions and execute via compact `#[repr(C)]` `TypeTable` (`T`) and `MemberTable` (`M`) static tables in `.rodata`, minimizing binary size and keeping cold paths out of L1i cache.

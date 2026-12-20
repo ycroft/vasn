@@ -132,12 +132,16 @@ function AppContent() {
     Record<string, TabStatusReport>
   >({});
 
-  // ~/.vasn/ protocol & streams store + persisted directories
+  // ~/.vasn/ protocol, streams & profiles store + persisted directories
   const [userDir, setUserDir] = useState<string | null>(null);
   const [protocolsDir, setProtocolsDir] = useState<string | null>(null);
   const [streamsDir, setStreamsDir] = useState<string | null>(null);
   const [defaultStreamsDir, setDefaultStreamsDir] = useState<string | null>(null);
   const [customStreamsDir, setCustomStreamsDir] = useState<string | null>(null);
+  const [profilesDir, setProfilesDir] = useState<string | null>(null);
+  const [defaultProfilesDir, setDefaultProfilesDir] = useState<string | null>(null);
+  const [customProfilesDir, setCustomProfilesDir] = useState<string | null>(null);
+  const [profilesVersion, setProfilesVersion] = useState(0);
   const [protocols, setProtocols] = useState<ProtocolEntryDto[]>([]);
 
   const [lastAsnDir, setLastAsnDir] = useState<string | null>(() =>
@@ -183,6 +187,8 @@ function AppContent() {
         palette: patch.palette ?? palette,
         streamsDir:
           patch.streamsDir !== undefined ? patch.streamsDir : customStreamsDir,
+        profilesDir:
+          patch.profilesDir !== undefined ? patch.profilesDir : customProfilesDir,
         lastAsnDir:
           patch.lastAsnDir !== undefined ? patch.lastAsnDir : lastAsnDir,
         lastHexDir:
@@ -192,7 +198,15 @@ function AppContent() {
       };
       await vasnApi.saveUserConfig(payload);
     },
-    [locale, theme, palette, customStreamsDir, lastAsnDir, lastHexDir],
+    [
+      locale,
+      theme,
+      palette,
+      customStreamsDir,
+      customProfilesDir,
+      lastAsnDir,
+      lastHexDir,
+    ],
   );
 
   // Sync theme attribute on <html>
@@ -235,17 +249,29 @@ function AppContent() {
       setProtocolsDir(info.protocolsDir);
       setStreamsDir(info.streamsDir);
       setDefaultStreamsDir(info.defaultStreamsDir);
+      if (info.profilesDir) setProfilesDir(info.profilesDir);
+      if (info.defaultProfilesDir) setDefaultProfilesDir(info.defaultProfilesDir);
       setProtocols(info.protocols);
     } catch {
       // ignore on transient disconnect
     }
   }, []);
 
-  // Load ~/.vasn/ protocols, streams dir & persisted user config on startup
+  const refreshProfiles = useCallback(async () => {
+    try {
+      const info = await vasnApi.listProfiles();
+      if (info.profilesDir) setProfilesDir(info.profilesDir);
+      if (info.defaultProfilesDir) setDefaultProfilesDir(info.defaultProfilesDir);
+    } catch {
+      // ignore if profiles endpoint unavailable during early boot
+    }
+  }, []);
+
+  // Load ~/.vasn/ protocols, streams, profiles & persisted user config on startup
   useEffect(() => {
     let cancelled = false;
     async function initStore() {
-      await refreshProtocols();
+      await Promise.all([refreshProtocols(), refreshProfiles()]);
       try {
         const cfg = await vasnApi.getUserConfig();
         if (cancelled) return;
@@ -263,6 +289,13 @@ function AppContent() {
           setLocale(cfg.locale);
         }
         setCustomStreamsDir(cfg.streamsDir ?? null);
+        setCustomProfilesDir(cfg.profilesDir ?? null);
+        if (cfg.defaultProfilesDir) {
+          setDefaultProfilesDir(cfg.defaultProfilesDir);
+        }
+        if (cfg.profilesDir) {
+          setProfilesDir(cfg.profilesDir);
+        }
         if (cfg.lastAsnDir) {
           setLastAsnDir(cfg.lastAsnDir);
         }
@@ -281,7 +314,7 @@ function AppContent() {
     return () => {
       cancelled = true;
     };
-  }, [refreshProtocols, setLocale]);
+  }, [refreshProtocols, refreshProfiles, setLocale]);
 
   const handleUpdateStreamsDir = useCallback(
     async (nextDir: string | null) => {
@@ -292,6 +325,18 @@ function AppContent() {
       await refreshProtocols();
     },
     [defaultStreamsDir, persistUserConfig, refreshProtocols],
+  );
+
+  const handleUpdateProfilesDir = useCallback(
+    async (nextDir: string | null) => {
+      const cleaned = nextDir?.trim() || null;
+      setCustomProfilesDir(cleaned);
+      setProfilesDir(cleaned || defaultProfilesDir);
+      await persistUserConfig({ profilesDir: cleaned });
+      await refreshProfiles();
+      setProfilesVersion((v) => v + 1);
+    },
+    [defaultProfilesDir, persistUserConfig, refreshProfiles],
   );
 
   const rememberAsnDir = useCallback(
@@ -825,6 +870,7 @@ function AppContent() {
                   isActive={isActive}
                   initialWorkspace={tab.initialWorkspace}
                   defaultExportDir={lastAsnDir}
+                  profilesVersion={profilesVersion}
                   resetLayoutSeq={resetLayoutSeq}
                   onTitleChange={handleTitleChange}
                   onRememberDir={rememberAsnDir}
@@ -879,6 +925,8 @@ function AppContent() {
         protocolsDir={protocolsDir}
         streamsDir={streamsDir}
         defaultStreamsDir={defaultStreamsDir}
+        profilesDir={profilesDir}
+        defaultProfilesDir={defaultProfilesDir}
         protocols={protocols}
         lastAsnDir={lastAsnDir}
         theme={theme}
@@ -887,6 +935,7 @@ function AppContent() {
         onSetTheme={setTheme}
         onSetPalette={setPalette}
         onUpdateStreamsDir={handleUpdateStreamsDir}
+        onUpdateProfilesDir={handleUpdateProfilesDir}
         onProtocolsChanged={refreshProtocols}
         onRememberAsnDir={rememberAsnDir}
       />

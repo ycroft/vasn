@@ -828,8 +828,8 @@ pub fn compute_stats(
 /// a `#[cold] #[inline(never)]` helper.
 ///
 /// Enabled when `tid` is `HOT`:
-/// - Under blanket `force_tier = unrolled` (`plan.forced_unrolled == true`), always returns `true`
-///   so root-path hot code keeps cold extension branches out-of-line (matching legacy Tier 2).
+/// - Under blanket `unroll_all = true` (`plan.forced_unrolled == true`), always returns `true`
+///   so root-path hot code keeps cold extension branches out-of-line.
 /// - Under normal hybrid planning (`plan.forced_unrolled == false`), returns `false` if any
 ///   extension member/alternative itself has `HOT` or `SIMD` unrolling (preserving explicit
 ///   hot/SIMD extension branches from being forced `#[cold]`).
