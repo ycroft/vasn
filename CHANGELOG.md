@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+
+## [0.3.0] - 2026-12-20
+
 ### Added
 - **SIMD-First Auto-Unrolling & Cross-Layer Vectorized Passes**:
   - Added global SIMD pattern recognition with a cold gain gate (`SimdAnalysisPass`) that automatically promotes qualifying types to `Unrolled` with gentle `#[inline]`, configurable via `.vasn-profile` (`simd_auto_unroll = true|false`) and `vasn-compiler-cli gen-rust --no-simd-auto-unroll`.
