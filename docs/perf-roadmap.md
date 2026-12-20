@@ -166,10 +166,18 @@
 
 ---
 
-## 4. 建议推进路线（待讨论确认）
+## 4. 推进状态与待优化清单
 
-1. **Track 1（最高业务吞吐 ROI）**：方向 1 — 消除 `AsnOpt` `Drop` + 大/稀疏可选子结构 `Option<&'a T>` 间接化（解决 275× Arena 放大与 `CellGroupConfig`/`UE-NR-Capability` `0.10~0.23 Gbps` 瓶颈）。
-2. **Track 2（真实 RRC 提速 + SIMD 落地）**：方向 2 + 方向 3（`extract_set_indices`、`bit_copy`、`BatchBool`、半定长 `BatchStruct`、`batch_int` 零双拷贝）。
-3. **Track 3（S1/X2/Uu 最小库 `.text` & 编译速度瘦身）**：方向 4（Extensible `SEQUENCE`/`CHOICE` 真表驱动 + 消灭 thunk 函数指针重定位 + IOC 表驱动收口）。
-4. **Track 4（S1AP APER & UPER Decode SROA 精修）**：方向 5。
+- **已完成 — Track 3（Tier 0 真·纯表驱动与极限降 BIN，Stage 1 → 3A → 3B）**：
+  - 完整数据见 [`docs/tier0-refactor-results.md`](tier0-refactor-results.md)。严格默认 `-O3`（未动编译选项）下，最小 `.so` 体积下降 **-84.4% ~ -87.2%（6.4×–7.8×）**：S1 `197.4 KB`、X2 `269.4 KB`、LTE-Uu `354.4 KB`、NR-Uu `346.2 KB`；`AsnOpt<T>` 已切为 `#[repr(C, u8)]` 零 `Drop` 枚举；纯 Tier 0 在 NR-RRC 上已反超原 `v0.3.0 Hybrid`（`nr_cell_group_611b` 解码 `21.3 µs` vs 原 `49.8 µs`）。
+- **进行中 — Track 4（S1AP/X2AP `KeyedOpenType` 表引擎热路径精修）**：
+  - 消除 APER `KeyedOpenType` 编解码中的 `dyn FnMut` 虚调用与未继承尾部 padding 的子 `BitReader` 回退，补齐 S1AP 小包与编码缺口。
+- **待优化（现阶段暂不做） — 收紧 `simd_auto_unroll` 冷膨胀门控**：
+  - **实测依据（Stage 3B）**：开启 `simd_auto_unroll = true` 后，大量巨型稀疏 NR-RRC 结构体被自动展开，导致 `nr_uu_simd` 从 `346 KB` 膨胀到 `1,012 KB`，且 **`nr_cell_group_611b` 解码反而从 `21.3 µs` 退化到 `33.5 µs`（+57.5% 负优化）**；而 LTE `UE-EUTRA-Capability` 的 `-70%` 红利主要来自紧凑的 `BatchStruct` / `FixedBitWindow`。
+  - **后续方向**：将 `simd_auto_unroll` 的冷门控收敛至高收益紧凑算子（`BatchStruct`、小而密的 `FixedBitWindow`，排除大稀疏结构体），目标在保持 LTE `UE-EUTRA-Capability` SIMD 收益的同时将 `lte_uu_simd` / `nr_uu_simd` 从 `~1 MB` 压回 `~450–550 KB`，并消除 `CellGroupConfig` 负优化。
+- **暂缓 / 挂起 — Track 1（大结构体冷扩展 `Option<&'a T>` 外置）**：
+  - 按 owner 决策当前挂起，后续针对 `CellGroupConfig` (`26.8 KB`, `275.7×` Arena 放大) 专项优化时重启。
+- **待规划 — 代码模块化拆分（降低单文件体量，提升 AI 与人工可读性）**：
+  - 见对话中提出的 `table.rs`（`const TRUSTED: bool` 去重 + 按 `schema`/`sequence`/`choice`/`ioc`/`fields` 拆目录）与 `rust_{aper,uper}.rs` 分模块方案，待 owner 确认后实施。
+
 

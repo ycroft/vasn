@@ -23,15 +23,16 @@ use crate::primitives::{
     decode_bit_string_slice, decode_bool, decode_constrained_int, decode_enumerated,
     decode_extensible_int, decode_known_multiplier_string, decode_length_constrained,
     decode_length_unconstrained, decode_normally_small_length, decode_normally_small_nonneg_int,
-    decode_octet_string_slice, decode_open_type_slice, decode_semi_constrained_int_i128,
-    decode_unconstrained_int_i128, decode_utf8_string, decode_wide_constrained_int,
-    decode_wide_extensible_int, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
-    encode_bit_string_slice, encode_bool, encode_constrained_int, encode_enumerated,
-    encode_extensible_int, encode_known_multiplier_string, encode_length_constrained,
-    encode_length_unconstrained, encode_normally_small_length, encode_normally_small_nonneg_int,
-    encode_octet_string_slice, encode_open_type_empty, encode_open_type_predicted_dyn,
-    encode_open_type_raw, encode_semi_constrained_int_i128, encode_unconstrained_int_i128,
-    encode_utf8_string, encode_wide_constrained_int, encode_wide_extensible_int, skip_open_type,
+    decode_octet_string_slice, decode_open_type_reader, decode_open_type_slice,
+    decode_semi_constrained_int_i128, decode_unconstrained_int_i128, decode_utf8_string,
+    decode_wide_constrained_int, decode_wide_extensible_int, encode_bit_string_fixed_u64,
+    encode_bit_string_fixed_u128, encode_bit_string_slice, encode_bool, encode_constrained_int,
+    encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
+    encode_length_constrained, encode_length_unconstrained, encode_normally_small_length,
+    encode_normally_small_nonneg_int, encode_octet_string_slice, encode_open_type_empty,
+    encode_open_type_predicted_dyn, encode_open_type_predicted_in_place, encode_open_type_raw,
+    encode_semi_constrained_int_i128, encode_unconstrained_int_i128, encode_utf8_string,
+    encode_wide_constrained_int, encode_wide_extensible_int, skip_open_type,
     skip_unknown_extensions,
 };
 
@@ -1553,7 +1554,7 @@ unsafe fn decode_field_value<'a>(
             let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, esize, ealign)? };
             // SAFETY: `dst` spans `struct_size` bytes with sibling key already decoded; `p` is validated.
             return unsafe {
-                decode_keyed_open_type(
+                decode_keyed_open_type::<false>(
                     reader,
                     arena,
                     schema,
@@ -1562,7 +1563,6 @@ unsafe fn decode_field_value<'a>(
                     struct_size,
                     p,
                     depth,
-                    false,
                 )
             };
         }
@@ -2098,7 +2098,7 @@ unsafe fn encode_field_value(
             let p = unsafe { checked_const_ptr(src, struct_size, val_off, esize, ealign)? };
             // SAFETY: `p` points to an initialized `#[repr(C, u16)]` `OpenTypeEnum`.
             return unsafe {
-                encode_keyed_open_type(writer, predictor, schema, ioc_idx, p, depth, false)
+                encode_keyed_open_type::<false>(writer, predictor, schema, ioc_idx, p, depth)
             };
         }
         FieldStorageKind::NestedSeq => {
@@ -2377,7 +2377,10 @@ pub unsafe fn decode_struct_into_trusted<'a>(
     // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
     let fields = unsafe { schema.fields.get_unchecked(start..end) };
 
-    let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
+    debug_assert!(layout.type_id.index() < schema.ir.aper_types.len());
+    // SAFETY: Caller guarantees `layout.type_id` is a valid non-alias `AperTypeDesc` index.
+    let type_desc = unsafe { schema.ir.aper_types.get_unchecked(layout.type_id.index()) };
+    debug_assert!(type_desc.type_kind() != Some(TypeKind::Alias));
     let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
         type_desc.preamble_bits as usize
     } else {
@@ -2604,7 +2607,10 @@ pub unsafe fn encode_struct_from_trusted(
     // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
     let fields = unsafe { schema.fields.get_unchecked(start..end) };
 
-    let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
+    debug_assert!(layout.type_id.index() < schema.ir.aper_types.len());
+    // SAFETY: Caller guarantees `layout.type_id` is a valid non-alias `AperTypeDesc` index.
+    let type_desc = unsafe { schema.ir.aper_types.get_unchecked(layout.type_id.index()) };
+    debug_assert!(type_desc.type_kind() != Some(TypeKind::Alias));
     let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
         type_desc.preamble_bits as usize
     } else {
@@ -2882,7 +2888,7 @@ unsafe fn decode_field_trusted<'a>(
             debug_assert!(field.aux <= u16::MAX as u32);
             // SAFETY: Caller guarantees `dst` has sibling key at `key_offset` and `p` matches `ioc_tables[aux]`.
             unsafe {
-                decode_keyed_open_type(
+                decode_keyed_open_type::<true>(
                     reader,
                     arena,
                     schema,
@@ -2891,7 +2897,6 @@ unsafe fn decode_field_trusted<'a>(
                     struct_size,
                     p,
                     depth,
-                    true,
                 )
             }
         }
@@ -3021,14 +3026,13 @@ unsafe fn encode_field_trusted(
             debug_assert!(field.aux <= u16::MAX as u32);
             // SAFETY: Caller guarantees `p` matches `schema.ioc_tables[field.aux]`.
             unsafe {
-                encode_keyed_open_type(
+                encode_keyed_open_type::<true>(
                     writer,
                     predictor,
                     schema,
                     field.aux as u16,
                     p,
                     depth,
-                    true,
                 )
             }
         }
@@ -5099,7 +5103,7 @@ pub unsafe fn encode_choice_from_trusted(
                 return encode_open_type_empty(writer);
             }
             let pred_id = (choice_idx.wrapping_mul(37) ^ (ext_rel as u32)) & 1023;
-            encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
+            encode_open_type_predicted_in_place(writer, pred_id, predictor, |sub, pred| {
                 // SAFETY: `tag` identifies the active initialized extension variant.
                 unsafe {
                     encode_field_trusted(
@@ -5192,7 +5196,7 @@ unsafe fn read_sibling_ioc_key(
 ///   at `ioc.key_offset`.
 /// - `dst` must point to writable, properly aligned storage for the `#[repr(C, u16)]` `OpenTypeEnum`.
 #[allow(clippy::too_many_arguments)]
-unsafe fn decode_keyed_open_type<'a>(
+unsafe fn decode_keyed_open_type<'a, const TRUSTED: bool>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     schema: &AperTableSchema<'_>,
@@ -5201,15 +5205,20 @@ unsafe fn decode_keyed_open_type<'a>(
     struct_size: usize,
     dst: *mut u8,
     depth: usize,
-    trusted: bool,
 ) -> Result<(), CodecError> {
-    let ioc = schema
-        .ioc_tables
-        .get(ioc_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
+    let ioc = if TRUSTED {
+        debug_assert!((ioc_idx as usize) < schema.ioc_tables.len());
+        // SAFETY: Caller guarantees `ioc_idx < schema.ioc_tables.len()`.
+        unsafe { schema.ioc_tables.get_unchecked(ioc_idx as usize) }
+    } else {
+        schema
+            .ioc_tables
+            .get(ioc_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     let key_kind = IocKeyKind::try_from_u8(ioc.key_kind).ok_or(CodecError::InvalidLayout)?;
     let key_off = ioc.key_offset as usize;
-    if !trusted {
+    if !TRUSTED {
         let (ksz, kalign) = key_kind.size_align();
         // SAFETY: `struct_base` spans `struct_size` readable bytes.
         let _ = unsafe { checked_const_ptr(struct_base, struct_size, key_off, ksz, kalign)? };
@@ -5217,41 +5226,75 @@ unsafe fn decode_keyed_open_type<'a>(
     // SAFETY: Sibling key at `struct_base + key_off` was decoded earlier in this struct.
     let key = unsafe { read_sibling_ioc_key(struct_base, key_off, key_kind) };
 
-    let raw = decode_open_type_slice(reader, arena)?;
+    // Use `decode_open_type_reader` to inherit outer tail-padding & recursion depth on `< 128B`
+    // and `128..16383B` open types (avoiding the unpadded slow refill path on S1AP/X2AP IEs).
+    let (mut sub, raw) = decode_open_type_reader(reader, arena)?;
     let entry_count = ioc.entry_count as usize;
     let kstart = ioc.keys_start as usize;
-    let kend = kstart
-        .checked_add(entry_count)
-        .ok_or(CodecError::InvalidLayout)?;
     let found = if (ioc.flags & IocTableFlags::KEYS_I64) == 0 {
-        let keys = schema
-            .ioc_keys_u16
-            .get(kstart..kend)
-            .ok_or(CodecError::InvalidLayout)?;
+        let keys = if TRUSTED {
+            debug_assert!(kstart + entry_count <= schema.ioc_keys_u16.len());
+            // SAFETY: Caller guarantees `kstart..kstart + entry_count` is in bounds.
+            unsafe { schema.ioc_keys_u16.get_unchecked(kstart..kstart + entry_count) }
+        } else {
+            let kend = kstart
+                .checked_add(entry_count)
+                .ok_or(CodecError::InvalidLayout)?;
+            schema
+                .ioc_keys_u16
+                .get(kstart..kend)
+                .ok_or(CodecError::InvalidLayout)?
+        };
         u16::try_from(key)
             .ok()
             .and_then(|k16| find_u16_sorted(keys, k16))
     } else {
-        let keys = schema
-            .ioc_keys_i64
-            .get(kstart..kend)
-            .ok_or(CodecError::InvalidLayout)?;
+        let keys = if TRUSTED {
+            debug_assert!(kstart + entry_count <= schema.ioc_keys_i64.len());
+            // SAFETY: Caller guarantees `kstart..kstart + entry_count` is in bounds.
+            unsafe { schema.ioc_keys_i64.get_unchecked(kstart..kstart + entry_count) }
+        } else {
+            let kend = kstart
+                .checked_add(entry_count)
+                .ok_or(CodecError::InvalidLayout)?;
+            schema
+                .ioc_keys_i64
+                .get(kstart..kend)
+                .ok_or(CodecError::InvalidLayout)?
+        };
         keys.binary_search(&key).ok()
     };
 
     let enum_size = ioc.enum_size as usize;
     if let Some(idx) = found {
         let vstart = ioc.variants_start as usize;
-        let variant = schema
-            .fields
-            .get(vstart.checked_add(idx).ok_or(CodecError::InvalidLayout)?)
-            .ok_or(CodecError::InvalidLayout)?;
-        let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
-            .ok_or(CodecError::InvalidLayout)?;
-        if skind != FieldStorageKind::Null {
-            let mut sub = BitReader::new_with_depth(raw, reader.depth());
+        let variant = if TRUSTED {
+            debug_assert!(vstart + idx < schema.fields.len());
+            // SAFETY: Caller guarantees `vstart + idx < schema.fields.len()`.
+            unsafe { schema.fields.get_unchecked(vstart + idx) }
+        } else {
+            schema
+                .fields
+                .get(vstart.checked_add(idx).ok_or(CodecError::InvalidLayout)?)
+                .ok_or(CodecError::InvalidLayout)?
+        };
+        if TRUSTED {
             let off = variant.offset as usize;
-            if trusted {
+            if variant.storage_kind == FieldStorageKind::NestedSeq.as_u8() {
+                // Fast path: ~85% of S1AP/X2AP IOC entries are nested `SEQUENCE`s — bypass the
+                // 42-arm `decode_field_trusted` switch directly.
+                // SAFETY: Caller guarantees `dst.add(off)` matches `schema.structs[variant.aux]`.
+                unsafe {
+                    decode_struct_into_trusted(
+                        &mut sub,
+                        arena,
+                        schema,
+                        variant.aux,
+                        dst.add(off),
+                        depth + 1,
+                    )?;
+                }
+            } else if variant.storage_kind != FieldStorageKind::Null.as_u8() {
                 // SAFETY: Caller guarantees `dst.add(off)` is aligned and writable for `variant`.
                 unsafe {
                     decode_field_trusted(
@@ -5265,7 +5308,12 @@ unsafe fn decode_keyed_open_type<'a>(
                         depth,
                     )?;
                 }
-            } else {
+            }
+        } else {
+            let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+                .ok_or(CodecError::InvalidLayout)?;
+            if skind != FieldStorageKind::Null {
+                let off = variant.offset as usize;
                 if off < 2 || off > enum_size {
                     return Err(CodecError::InvalidLayout);
                 }
@@ -5291,7 +5339,7 @@ unsafe fn decode_keyed_open_type<'a>(
         let payload_base = ioc.enum_align();
         let key_field_off = payload_base + mem::offset_of!(OpenTypeUnknownPayload<'static>, key);
         let raw_field_off = payload_base + mem::offset_of!(OpenTypeUnknownPayload<'static>, raw);
-        if !trusted {
+        if !TRUSTED {
             let end = raw_field_off
                 .checked_add(mem::size_of::<&[u8]>())
                 .ok_or(CodecError::InvalidLayout)?;
@@ -5314,46 +5362,83 @@ unsafe fn decode_keyed_open_type<'a>(
 ///
 /// # Safety
 /// `src` must point to an initialized `#[repr(C, u16)]` `OpenTypeEnum` matching `schema.ioc_tables[ioc_idx]`.
-unsafe fn encode_keyed_open_type(
+unsafe fn encode_keyed_open_type<const TRUSTED: bool>(
     writer: &mut BitWriter<'_>,
     predictor: &mut OpenTypeLenPredictor,
     schema: &AperTableSchema<'_>,
     ioc_idx: u16,
     src: *const u8,
     depth: usize,
-    trusted: bool,
 ) -> Result<(), CodecError> {
-    let ioc = schema
-        .ioc_tables
-        .get(ioc_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
+    let ioc = if TRUSTED {
+        debug_assert!((ioc_idx as usize) < schema.ioc_tables.len());
+        // SAFETY: Caller guarantees `ioc_idx < schema.ioc_tables.len()`.
+        unsafe { schema.ioc_tables.get_unchecked(ioc_idx as usize) }
+    } else {
+        schema
+            .ioc_tables
+            .get(ioc_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     let enum_size = ioc.enum_size as usize;
     // SAFETY: `src` points to an initialized `#[repr(C, u16)]` enum with tag at offset 0.
     let tag = unsafe { src.cast::<u16>().read() };
 
     if tag < ioc.entry_count {
         let vstart = ioc.variants_start as usize;
-        let variant = schema
-            .fields
-            .get(vstart.checked_add(tag as usize).ok_or(CodecError::InvalidLayout)?)
-            .ok_or(CodecError::InvalidLayout)?;
-        let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
-            .ok_or(CodecError::InvalidLayout)?;
-        if skind == FieldStorageKind::Null {
-            return encode_open_type_empty(writer);
-        }
+        let variant = if TRUSTED {
+            debug_assert!(vstart + (tag as usize) < schema.fields.len());
+            // SAFETY: Caller guarantees `vstart + tag < schema.fields.len()`.
+            unsafe { schema.fields.get_unchecked(vstart + (tag as usize)) }
+        } else {
+            schema
+                .fields
+                .get(
+                    vstart
+                        .checked_add(tag as usize)
+                        .ok_or(CodecError::InvalidLayout)?,
+                )
+                .ok_or(CodecError::InvalidLayout)?
+        };
         let off = variant.offset as usize;
-        if !trusted && (off < 2 || off > enum_size) {
-            return Err(CodecError::InvalidLayout);
-        }
         let pred_id = ((ioc_idx as u32).wrapping_mul(41) ^ (tag as u32)) & 1023;
-        encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
-            if trusted {
-                // SAFETY: `tag` identifies the active initialized variant at `src + off`.
-                unsafe {
-                    encode_field_trusted(sub, pred, schema, variant, src, enum_size, off, depth)
-                }
+        if TRUSTED {
+            if variant.storage_kind == FieldStorageKind::NestedSeq.as_u8() {
+                // Fast path: monomorphized in-place OpenType + direct `encode_struct_from_trusted`
+                // (zero `dyn FnMut` vtable overhead, bypassing the 42-arm field switch).
+                encode_open_type_predicted_in_place(writer, pred_id, predictor, |sub, pred| {
+                    // SAFETY: `tag` identifies the active initialized `NestedSeq` variant at `src + off`.
+                    unsafe {
+                        encode_struct_from_trusted(
+                            sub,
+                            pred,
+                            schema,
+                            variant.aux,
+                            src.add(off),
+                            depth + 1,
+                        )
+                    }
+                })
+            } else if variant.storage_kind == FieldStorageKind::Null.as_u8() {
+                encode_open_type_empty(writer)
             } else {
+                encode_open_type_predicted_in_place(writer, pred_id, predictor, |sub, pred| {
+                    // SAFETY: `tag` identifies the active initialized variant at `src + off`.
+                    unsafe {
+                        encode_field_trusted(sub, pred, schema, variant, src, enum_size, off, depth)
+                    }
+                })
+            }
+        } else {
+            let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+                .ok_or(CodecError::InvalidLayout)?;
+            if skind == FieldStorageKind::Null {
+                return encode_open_type_empty(writer);
+            }
+            if off < 2 || off > enum_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
                 // SAFETY: `tag` identifies the active initialized variant; `encode_field_value` checks bounds/align.
                 unsafe {
                     encode_field_value(
@@ -5368,12 +5453,12 @@ unsafe fn encode_keyed_open_type(
                         depth,
                     )
                 }
-            }
-        })
+            })
+        }
     } else if tag == ioc.entry_count {
         let payload_base = ioc.enum_align();
         let raw_field_off = payload_base + mem::offset_of!(OpenTypeUnknownPayload<'static>, raw);
-        if !trusted {
+        if !TRUSTED {
             let end = raw_field_off
                 .checked_add(mem::size_of::<&[u8]>())
                 .ok_or(CodecError::InvalidLayout)?;
