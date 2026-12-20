@@ -1,0 +1,1029 @@
+#![allow(unused_imports)]
+use crate::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use vasn_compiler::codegen::{SimdPatternKind, UnrollReason};
+use vasn_compiler::{
+    CodegenConfig, CodegenRule, CompilerConfig, HotProfile, compile_files, compile_sources,
+    generate_rust, plan_codegen,
+};
+use vasn_ir::UnrollTier;
+
+
+#[test]
+fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() {
+    // Mid-level struct reached via an OPTIONAL member (so HOT wouldn't even need to be set),
+    // with consecutive fixed-width scalars + an optional field + extensibility.
+    let asn = r#"
+        Simd-Auto-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        OuterPdu ::= SEQUENCE {
+            tag     INTEGER (0..15),
+            payload MidBitBlock OPTIONAL
+        }
+        MidBitBlock ::= SEQUENCE {
+            ver     INTEGER (0..7),
+            flag    BOOLEAN,
+            code    INTEGER (0..63),
+            optNote OCTET STRING (SIZE(1..8)) OPTIONAL,
+            ...
+        }
+        END
+    "#;
+    let schema =
+        compile_sources(&[("simd_auto.asn", asn)], &CompilerConfig::default()).expect("compile");
+    let view = schema.tables.as_view();
+    let outer_tid = find_tid_by_name(&view, "OuterPdu");
+    let mid_tid = find_tid_by_name(&view, "MidBitBlock");
+
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("simd_auto_mid");
+
+    for rule in [CodegenRule::Uper, CodegenRule::Aper] {
+        let cfg = CodegenConfig {
+            rule,
+            roots: vec!["OuterPdu".to_owned()],
+            profile: HotProfile::default(), // simd_auto_unroll = true, hot_types = []
+            no_std_header: true,
+        };
+        let plan = plan_codegen(&view, &cfg).expect("plan");
+        assert_eq!(plan.tier_of(outer_tid), UnrollTier::Table);
+        assert_eq!(plan.tier_of(mid_tid), UnrollTier::Unrolled);
+        assert!(plan.is_simd_unrolled(mid_tid));
+        assert!(!plan.is_hot(mid_tid));
+        assert!(!plan.fused_runs_of(mid_tid).is_empty());
+
+        let generated = generate_rust(&view, &cfg).expect("generate");
+        let mid_impl = extract_impl_block(&generated.source, "MidBitBlock");
+        assert!(
+            mid_impl.contains("vasn_simd::ops::bit_window::extract_field")
+                && mid_impl.contains("vasn_simd::ops::bit_window::pack_field"),
+            "MidBitBlock ({rule:?}) must emit FixedBitWindow automatically without hot:\n{mid_impl}"
+        );
+        assert!(
+            mid_impl.contains("#[inline]\n    pub fn decode")
+                && !mid_impl.contains("#[inline(always)]"),
+            "Pure SIMD-triggered MidBitBlock ({rule:?}) must use gentle #[inline], NOT #[inline(always)]:\n{mid_impl}"
+        );
+
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: vec!["OuterPdu".to_owned()],
+            profile: HotProfile::pure_table(),
+            no_std_header: true,
+        };
+        // Even in pure-Table mode (`simd_auto_unroll == false`), `CodegenPlan::simd_matches()`
+        // exposes recognized SIMD opportunities without activating them!
+        let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan pure table");
+        assert_eq!(tbl_plan.tier_of(mid_tid), UnrollTier::Table);
+        assert!(tbl_plan.fused_runs_of(mid_tid).is_empty());
+        assert!(
+            tbl_plan.simd_matches().iter().any(|m| {
+                m.anchor == mid_tid
+                    && m.passes_cold_gain_gate
+                    && matches!(m.kind, SimdPatternKind::FixedBitWindow { .. })
+            }),
+            "pure-table plan must still expose MidBitBlock FixedBitWindow candidate in simd_matches()"
+        );
+        let generated_tbl = generate_rust(&view, &tbl_cfg).expect("generate table baseline");
+
+        let prefix = rule.as_str();
+        let cname_auto = format!("mid_auto_{prefix}");
+        let cname_tbl = format!("mid_tbl_{prefix}");
+        let lib_auto =
+            compile_generated_lib(&tmp.path, &cname_auto, &generated.source, rule, &rlib_dir);
+        let lib_tbl = compile_generated_lib(
+            &tmp.path,
+            &cname_tbl,
+            &generated_tbl.source,
+            rule,
+            &rlib_dir,
+        );
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let driver = format!(
+            r#"
+            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor}};
+
+            fn main() {{
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut buf_auto = [0u8; 64];
+                let mut buf_tbl = [0u8; 64];
+                let mut a_auto_mem = [0u8; 1024];
+                let mut a_tbl_mem = [0u8; 1024];
+
+                let msg_auto = {cname_auto}::OuterPdu {{
+                    tag: 9,
+                    payload: AsnOpt::some({cname_auto}::MidBitBlock {{
+                        ver: 5,
+                        flag: true,
+                        code: 42,
+                        opt_note: Some(&[0xDE, 0xAD, 0xBE]),
+                    }}),
+                }};
+                let wire_auto = msg_auto.encode_pdu(&mut buf_auto, &mut pred).unwrap();
+                let mut a_auto = BumpArena::new(&mut a_auto_mem);
+                assert_eq!({cname_auto}::OuterPdu::decode_pdu(wire_auto, &mut a_auto).unwrap(), msg_auto);
+
+                let mut a_tbl = BumpArena::new(&mut a_tbl_mem);
+                let dec_tbl = {cname_tbl}::OuterPdu::decode_pdu(wire_auto, &mut a_tbl).unwrap();
+                let wire_tbl = dec_tbl.encode_pdu(&mut buf_tbl, &mut pred).unwrap();
+                assert_eq!(wire_tbl, wire_auto);
+            }}
+            "#
+        );
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_mid_{prefix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (cname_auto.as_str(), lib_auto.as_path()),
+                (cname_tbl.as_str(), lib_tbl.as_path()),
+            ],
+        );
+    }
+}
+
+#[test]
+fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
+    // 7 root fields, only 2 consecutive fixed-width fields (`a`, `b`):
+    // fused_fields = 2, saved_reads = 1 (< 2), fused_fields * 3 = 6 < root_cnt = 7 -> blocked!
+    let asn = r#"
+        Cold-Gate-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        LowCoverageSeq ::= SEQUENCE {
+            a  BOOLEAN,
+            b  INTEGER (0..7),
+            s1 OCTET STRING (SIZE(1..16)),
+            s2 OCTET STRING (SIZE(1..16)),
+            s3 OCTET STRING (SIZE(1..16)),
+            s4 OCTET STRING (SIZE(1..16)),
+            s5 OCTET STRING (SIZE(1..16))
+        }
+        END
+    "#;
+    let schema =
+        compile_sources(&[("cold_gate.asn", asn)], &CompilerConfig::default()).expect("compile");
+    let view = schema.tables.as_view();
+    let tid = find_tid_by_name(&view, "LowCoverageSeq");
+
+    // 1. Default `simd_auto_unroll = true` without `hot`: filtered out -> stays Table, no bit_window!
+    let cold_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["LowCoverageSeq".to_owned()],
+        profile: HotProfile::default(),
+        no_std_header: true,
+    };
+    let cold_plan = plan_codegen(&view, &cold_cfg).expect("cold plan");
+    assert_eq!(cold_plan.tier_of(tid), UnrollTier::Table);
+    assert!(cold_plan.reasons_of(tid).is_empty());
+    assert!(cold_plan.fused_runs_of(tid).is_empty());
+    assert!(cold_plan.uses_table_engine(tid));
+    // Cold-gain-gate-blocked candidates remain visible in `simd_matches()` with
+    // `passes_cold_gain_gate == false` for Studio / diagnostics!
+    assert!(
+        cold_plan.simd_matches().iter().any(|m| {
+            m.anchor == tid
+                && !m.passes_cold_gain_gate
+                && matches!(m.kind, SimdPatternKind::FixedBitWindow { .. })
+        }),
+        "cold_plan.simd_matches() must report gate-blocked FixedBitWindow candidate on LowCoverageSeq"
+    );
+
+    let cold_gen = generate_rust(&view, &cold_cfg).expect("generate cold");
+    assert!(!cold_gen.source.contains("vasn_simd::ops::bit_window"));
+    assert!(cold_gen.source.contains("UPER_TABLE_SCHEMA"));
+
+    // 2. Added to `hot`: unconditionally gets FixedBitWindow AND #[inline(always)] (root_cnt = 7 <= 8)!
+    let hot_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["LowCoverageSeq".to_owned()],
+        profile: HotProfile {
+            hot_types: vec!["LowCoverageSeq".to_owned()],
+            ..HotProfile::default()
+        },
+        no_std_header: true,
+    };
+    let hot_plan = plan_codegen(&view, &hot_cfg).expect("hot plan");
+    assert_eq!(hot_plan.tier_of(tid), UnrollTier::Unrolled);
+    assert!(hot_plan.is_hot(tid));
+    assert!(hot_plan.is_simd_unrolled(tid));
+    assert!(!hot_plan.fused_runs_of(tid).is_empty());
+
+    let hot_gen = generate_rust(&view, &hot_cfg).expect("generate hot");
+    let hot_impl = extract_impl_block(&hot_gen.source, "LowCoverageSeq");
+    assert!(
+        hot_impl.contains("vasn_simd::ops::bit_window::extract_field")
+            && hot_impl.contains("vasn_simd::ops::bit_window::pack_field"),
+        "Hot LowCoverageSeq must unconditionally activate FixedBitWindow:\n{hot_impl}"
+    );
+    assert!(
+        hot_impl.contains("#[inline(always)]\n    pub fn decode"),
+        "Hot small LowCoverageSeq (root=7, ext=0) must get #[inline(always)] on decode:\n{hot_impl}"
+    );
+}
+
+#[test]
+fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_compiles() {
+    // 7 root fields with only 2 consecutive fixed-width fields (`a`, `b`) -> fails cold gain gate
+    // so it STAYS `UnrollTier::Table` (with `AsnOpt<T>` for optional & extension fields!),
+    // YET because `ext_count > 0` makes it naturally non-table-eligible, it gets `FixedBitWindow`
+    // as a free win!
+    let asn = r#"
+        Free-Win-Ext-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        TableExtFreeWin ::= SEQUENCE {
+            a    BOOLEAN,
+            b    INTEGER (0..15),
+            s1   OCTET STRING (SIZE(1..8)),
+            s2   OCTET STRING (SIZE(1..8)),
+            s3   OCTET STRING (SIZE(1..8)),
+            s4   OCTET STRING (SIZE(1..8)),
+            opt1 INTEGER (0..255) OPTIONAL,
+            ...,
+            ext1 INTEGER (0..255) OPTIONAL
+        }
+        END
+    "#;
+    let schema =
+        compile_sources(&[("free_win.asn", asn)], &CompilerConfig::default()).expect("compile");
+    let view = schema.tables.as_view();
+    let tid = find_tid_by_name(&view, "TableExtFreeWin");
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("free_win_ext");
+
+    for rule in [CodegenRule::Uper, CodegenRule::Aper] {
+        let cfg = CodegenConfig {
+            rule,
+            roots: vec!["TableExtFreeWin".to_owned()],
+            profile: HotProfile::default(), // simd_auto_unroll = true, hot_types = []
+            no_std_header: true,
+        };
+        let plan = plan_codegen(&view, &cfg).expect("plan");
+        assert_eq!(plan.tier_of(tid), UnrollTier::Table);
+        // Stage 3B: `ext_count > 0` structs are now natively handled by the Tier 0 table VM
+        // (with `BitWindowRun` + `StructExtDesc`) instead of falling back to unrolled codegen!
+        assert!(plan.uses_table_engine(tid));
+
+        let generated = generate_rust(&view, &cfg).expect("generate");
+        assert!(
+            generated.source.contains("pub ext1: AsnOpt<u8>,"),
+            "Table struct with ext_count > 0 must keep AsnOpt<T> extension fields"
+        );
+        assert!(
+            generated.source.contains("FieldStorageKind::BitWindowRun")
+                && generated.source.contains("StructExtDesc"),
+            "Table struct with ext_count > 0 must use Stage 3A/3B BitWindowRun + StructExtDesc ({rule:?})"
+        );
+
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: vec!["TableExtFreeWin".to_owned()],
+            profile: HotProfile::pure_table(),
+            no_std_header: true,
+        };
+        let generated_tbl = generate_rust(&view, &tbl_cfg).expect("generate baseline table");
+        assert!(generated_tbl.source.contains("FieldStorageKind::BitWindowRun"));
+        assert!(generated_tbl.source.contains("StructExtDesc"));
+
+        let prefix = rule.as_str();
+        let cname_fw = format!("fw_ext_{prefix}");
+        let cname_base = format!("base_ext_{prefix}");
+        let lib_fw =
+            compile_generated_lib(&tmp.path, &cname_fw, &generated.source, rule, &rlib_dir);
+        let lib_base =
+            compile_generated_lib(&tmp.path, &cname_base, &generated_tbl.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let driver = format!(
+            r#"
+            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor}};
+
+            fn main() {{
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut b_fw = [0u8; 128];
+                let mut b_base = [0u8; 128];
+                let mut a_fw_mem = [0u8; 2048];
+                let mut a_base_mem = [0u8; 2048];
+
+                let val = {cname_fw}::TableExtFreeWin {{
+                    a: true,
+                    b: 11,
+                    s1: &[1],
+                    s2: &[2, 3],
+                    s3: &[4],
+                    s4: &[5, 6],
+                    opt1: AsnOpt::some(77),
+                    ext1: AsnOpt::some(200),
+                }};
+                let wire_fw = val.encode_pdu(&mut b_fw, &mut pred).unwrap();
+                let mut a_fw = BumpArena::new(&mut a_fw_mem);
+                assert_eq!({cname_fw}::TableExtFreeWin::decode_pdu(wire_fw, &mut a_fw).unwrap(), val);
+
+                let mut a_base = BumpArena::new(&mut a_base_mem);
+                let dec_base = {cname_base}::TableExtFreeWin::decode_pdu(wire_fw, &mut a_base).unwrap();
+                assert_eq!(dec_base.ext1, AsnOpt::some(200));
+                let wire_base = dec_base.encode_pdu(&mut b_base, &mut pred).unwrap();
+                assert_eq!(wire_base, wire_fw);
+            }}
+            "#
+        );
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_fw_ext_{prefix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (cname_fw.as_str(), lib_fw.as_path()),
+                (cname_base.as_str(), lib_base.as_path()),
+            ],
+        );
+    }
+}
+
+#[test]
+fn hot_and_simd_monotonic_union_and_extension_outlining_invariant() {
+    // `DualHit` passes the SIMD cold gain gate AND is also marked HOT.
+    // `ParentWithSimdExt` is HOT and has an extension member `DualHit` (which is SIMD/HOT) ->
+    //   must NOT outline extensions into `#[cold]` (future-proof invariant #2!).
+    // `ParentWithColdExt` is HOT and has a cold extension member `ColdLeaf` ->
+    //   MUST outline extensions into `#[cold]`.
+    let asn = r#"
+        Union-Invariant-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        DualHit ::= SEQUENCE {
+            f0 BOOLEAN,
+            f1 INTEGER (0..15),
+            f2 INTEGER (0..31)
+        }
+        ColdLeaf ::= SEQUENCE {
+            blob OCTET STRING (SIZE(1..16))
+        }
+        ParentWithSimdExt ::= SEQUENCE {
+            hdr INTEGER (0..255),
+            ...,
+            extSimd DualHit OPTIONAL
+        }
+        ParentWithColdExt ::= SEQUENCE {
+            hdr INTEGER (0..255),
+            ...,
+            extCold ColdLeaf OPTIONAL
+        }
+        END
+    "#;
+    let schema = compile_sources(&[("union.asn", asn)], &CompilerConfig::default()).expect("compile");
+    let view = schema.tables.as_view();
+    let dual_tid = find_tid_by_name(&view, "DualHit");
+    let cold_leaf_tid = find_tid_by_name(&view, "ColdLeaf");
+    let p_simd_tid = find_tid_by_name(&view, "ParentWithSimdExt");
+    let p_cold_tid = find_tid_by_name(&view, "ParentWithColdExt");
+
+    let cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec![
+            "DualHit".to_owned(),
+            "ParentWithSimdExt".to_owned(),
+            "ParentWithColdExt".to_owned(),
+        ],
+        profile: HotProfile {
+            hot_types: vec![
+                "DualHit".to_owned(),
+                "ParentWithSimdExt".to_owned(),
+                "ParentWithColdExt".to_owned(),
+            ],
+            ..HotProfile::default()
+        },
+        no_std_header: true,
+    };
+
+    let plan = plan_codegen(&view, &cfg).expect("plan");
+    // Monotonic union: DualHit has BOTH HOT and SIMD!
+    assert_eq!(plan.tier_of(dual_tid), UnrollTier::Unrolled);
+    assert!(plan.is_hot(dual_tid));
+    assert!(plan.is_simd_unrolled(dual_tid));
+    assert_eq!(
+        plan.reasons_of(dual_tid),
+        UnrollReason::SIMD.union(UnrollReason::HOT)
+    );
+    assert_eq!(plan.tier_of(cold_leaf_tid), UnrollTier::Table);
+    assert!(plan.is_hot(p_simd_tid));
+    assert!(plan.is_hot(p_cold_tid));
+
+    let generated = generate_rust(&view, &cfg).expect("generate");
+    assert!(generated.stats.simd_unrolled_count >= 1);
+    assert!(generated.stats.hot_unrolled_count >= 3);
+    assert!(generated.source.contains("table=1, unrolled=3 [simd=1, hot=3]"));
+
+    let simd_ext_impl = extract_impl_block(&generated.source, "ParentWithSimdExt");
+    assert!(
+        !simd_ext_impl.contains("__decode_extensions_cold")
+            && !simd_ext_impl.contains("__encode_extensions_cold"),
+        "ParentWithSimdExt has a HOT|SIMD extension member and must NOT mark extensions #[cold]:\n{simd_ext_impl}"
+    );
+
+    let cold_ext_impl = extract_impl_block(&generated.source, "ParentWithColdExt");
+    assert!(
+        cold_ext_impl.contains("__decode_extensions_cold")
+            && cold_ext_impl.contains("__encode_extensions_cold"),
+        "ParentWithColdExt has only cold extension members and MUST outline extensions #[cold]:\n{cold_ext_impl}"
+    );
+}
+
+#[test]
+fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
+    let asn = r#"
+        Forced-Cold-Outlining-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        ExtChild ::= SEQUENCE {
+            payload OCTET STRING (SIZE(1..16))
+        }
+        ExtSeq ::= SEQUENCE {
+            hdr INTEGER (0..255),
+            ...,
+            extField ExtChild OPTIONAL
+        }
+        ExtChoice ::= CHOICE {
+            rootAlt INTEGER (0..15),
+            ...,
+            extAlt  ExtChild
+        }
+        END
+    "#;
+    let schema =
+        compile_sources(&[("forced_cold.asn", asn)], &CompilerConfig::default()).expect("compile");
+    let view = schema.tables.as_view();
+
+    for rule in [CodegenRule::Aper, CodegenRule::Uper] {
+        // 1. Blanket `unroll_all = true`: EVERY extensible SEQUENCE & CHOICE with `ext_count > 0`
+        //    MUST keep `#[cold] #[inline(never)]` extension outlining (no root-path bloat regression!).
+        let forced_cfg = CodegenConfig {
+            rule,
+            roots: vec!["ExtSeq".to_owned(), "ExtChoice".to_owned()],
+            profile: HotProfile::unroll_all(),
+            no_std_header: true,
+        };
+        let forced_plan = plan_codegen(&view, &forced_cfg).expect("forced plan");
+        assert!(forced_plan.forced_unrolled);
+
+        let forced_gen = generate_rust(&view, &forced_cfg).expect("generate forced");
+        let seq_impl = extract_impl_block(&forced_gen.source, "ExtSeq");
+        assert!(
+            seq_impl.contains("__decode_extensions_cold")
+                && seq_impl.contains("__encode_extensions_cold"),
+            "unroll_all ({rule:?}) must preserve #[cold] extension outlining on ExtSeq:\n{seq_impl}"
+        );
+        let choice_impl = extract_impl_block(&forced_gen.source, "ExtChoice");
+        assert!(
+            choice_impl.contains("__decode_ext_cold") && choice_impl.contains("__encode_ext_cold"),
+            "unroll_all ({rule:?}) must preserve #[cold] extension outlining on ExtChoice:\n{choice_impl}"
+        );
+
+        // 2. Normal hybrid mode with explicit `hot = ExtChild`: Invariant #2 suppresses `#[cold]`
+        //    outlining on both `ExtSeq` and `ExtChoice` because their extension child is explicitly HOT!
+        let hybrid_cfg = CodegenConfig {
+            rule,
+            roots: vec!["ExtSeq".to_owned(), "ExtChoice".to_owned()],
+            profile: HotProfile {
+                hot_types: vec![
+                    "ExtSeq".to_owned(),
+                    "ExtChoice".to_owned(),
+                    "ExtChild".to_owned(),
+                ],
+                ..HotProfile::default()
+            },
+            no_std_header: true,
+        };
+        let hybrid_plan = plan_codegen(&view, &hybrid_cfg).expect("hybrid plan");
+        assert!(!hybrid_plan.forced_unrolled);
+
+        let hybrid_gen = generate_rust(&view, &hybrid_cfg).expect("generate hybrid");
+        let seq_hyb = extract_impl_block(&hybrid_gen.source, "ExtSeq");
+        assert!(
+            !seq_hyb.contains("__decode_extensions_cold")
+                && !seq_hyb.contains("__encode_extensions_cold"),
+            "Hybrid mode with explicit hot = ExtChild ({rule:?}) must suppress #[cold] on ExtSeq:\n{seq_hyb}"
+        );
+        let choice_hyb = extract_impl_block(&hybrid_gen.source, "ExtChoice");
+        assert!(
+            !choice_hyb.contains("__decode_ext_cold") && !choice_hyb.contains("__encode_ext_cold"),
+            "Hybrid mode with explicit hot = ExtChild ({rule:?}) must suppress #[cold] on ExtChoice:\n{choice_hyb}"
+        );
+    }
+}
+
+fn compile_generated_lib_opt3(
+    dir: &Path,
+    crate_name: &str,
+    source: &str,
+    rule: CodegenRule,
+    rlib_dir: &Path,
+) -> PathBuf {
+    let src_path = dir.join(format!("{crate_name}.rs"));
+    let out_path = dir.join(format!("lib{crate_name}.rlib"));
+    fs::write(&src_path, source).expect("write generated .rs");
+
+    let mut cmd = Command::new("rustc");
+    cmd.args([
+        "--edition",
+        "2024",
+        "--crate-type",
+        "lib",
+        "--crate-name",
+        crate_name,
+        "-C",
+        "opt-level=3",
+        "-D",
+        "warnings",
+        "-L",
+    ])
+    .arg(format!("dependency={}", rlib_dir.display()))
+    .arg("--extern")
+    .arg(format!(
+        "vasn_ir={}",
+        rlib_dir.join("libvasn_ir.rlib").display()
+    ))
+    .arg("--extern")
+    .arg(format!(
+        "vasn_simd={}",
+        rlib_dir.join("libvasn_simd.rlib").display()
+    ));
+
+    match rule {
+        CodegenRule::Aper => {
+            cmd.arg("--extern").arg(format!(
+                "vasn_codec_aper={}",
+                rlib_dir.join("libvasn_codec_aper.rlib").display()
+            ));
+        }
+        CodegenRule::Uper => {
+            cmd.arg("--extern").arg(format!(
+                "vasn_codec_uper={}",
+                rlib_dir.join("libvasn_codec_uper.rlib").display()
+            ));
+        }
+    }
+
+    cmd.arg(&src_path).arg("-o").arg(&out_path);
+
+    let output = cmd.output().expect("spawn rustc -O3 for generated lib");
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!(
+            "rustc -C opt-level=3 -D warnings failed compiling `{crate_name}` ({rule:?}):\n{stderr}"
+        );
+    }
+    out_path
+}
+
+#[test]
+fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
+    use vasn_compiler::codegen::rust_common::FusedBitKind;
+
+    let asn = r#"
+        Cross-Layer-Fbw-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        TagEnum ::= ENUMERATED { alpha, beta, gamma }
+
+        InnerSeq ::= SEQUENCE {
+            flag BOOLEAN,
+            code INTEGER (-3..3)
+        }
+
+        MidSeq ::= SEQUENCE {
+            inner InnerSeq,
+            tag   TagEnum
+        }
+
+        Parent3 ::= SEQUENCE {
+            hdr  INTEGER (0..7),
+            mid  MidSeq,
+            tail BIT STRING (SIZE(5))
+        }
+
+        Parent2 ::= SEQUENCE {
+            child   InnerSeq,
+            count   INTEGER (1..10),
+            optNote OCTET STRING (SIZE(1..4)) OPTIONAL
+        }
+
+        NullChild ::= SEQUENCE {
+            n NULL,
+            b BOOLEAN
+        }
+
+        ParentNoFuseNull ::= SEQUENCE {
+            nc  NullChild,
+            hdr INTEGER (0..7)
+        }
+        END
+    "#;
+
+    let schema = compile_sources(&[("cross_layer.asn", asn)], &CompilerConfig::default())
+        .expect("compile cross_layer schema");
+    let view = schema.tables.as_view();
+    let parent3_tid = find_tid_by_name(&view, "Parent3");
+    let mid_tid = find_tid_by_name(&view, "MidSeq");
+    let inner_tid = find_tid_by_name(&view, "InnerSeq");
+    let parent2_tid = find_tid_by_name(&view, "Parent2");
+    let parent_null_tid = find_tid_by_name(&view, "ParentNoFuseNull");
+
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("cross_layer_fbw");
+
+    for rule in [CodegenRule::Uper, CodegenRule::Aper] {
+        let prefix = rule.as_str();
+        let roots = vec![
+            "Parent3".to_owned(),
+            "Parent2".to_owned(),
+            "ParentNoFuseNull".to_owned(),
+        ];
+
+        // 1. Default SIMD-first (`simd_auto_unroll = true`, empty `hot_types`):
+        //    Parent3 + MidSeq + InnerSeq + Parent2 must ALL be promoted to Unrolled (SIMD)!
+        let simd_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: HotProfile::default(),
+            no_std_header: true,
+        };
+        let plan = plan_codegen(&view, &simd_cfg).expect("plan cross_layer");
+        for &(label, tid) in &[
+            ("Parent3", parent3_tid),
+            ("MidSeq", mid_tid),
+            ("InnerSeq", inner_tid),
+            ("Parent2", parent2_tid),
+        ] {
+            assert_eq!(
+                plan.tier_of(tid),
+                UnrollTier::Unrolled,
+                "{label} ({rule:?}) must be promoted to Unrolled via cross-layer SIMD"
+            );
+            assert!(
+                plan.is_simd_unrolled(tid) && !plan.is_hot(tid),
+                "{label} ({rule:?}) must have UnrollReason::SIMD without HOT"
+            );
+        }
+
+        // Parent3 must fuse all 3 root slots (hdr=3b + mid=(1+3+2)=6b + tail=5b = 14b) in 1 run.
+        let p3_runs = plan.fused_runs_of(parent3_tid);
+        assert_eq!(p3_runs.len(), 1);
+        assert_eq!(p3_runs[0].0, 0);
+        assert_eq!(p3_runs[0].1.len(), 3);
+        assert_eq!(p3_runs[0].2, 14);
+        assert!(matches!(p3_runs[0].1[1].kind, FusedBitKind::NestedSeq { .. }));
+
+        // Parent2 must fuse child (4b) + count (4b) = 8b in 1 run.
+        let p2_runs = plan.fused_runs_of(parent2_tid);
+        assert_eq!(p2_runs.len(), 1);
+        assert_eq!(p2_runs[0].0, 0);
+        assert_eq!(p2_runs[0].1.len(), 2);
+        assert_eq!(p2_runs[0].2, 8);
+        assert!(matches!(p2_runs[0].1[0].kind, FusedBitKind::NestedSeq { .. }));
+
+        // NullChild contains a 0-bit NULL member -> ParentNoFuseNull must NOT fuse across it!
+        assert!(plan.fused_runs_of(parent_null_tid).is_empty());
+
+        let gen_simd = generate_rust(&view, &simd_cfg).expect("generate simd");
+        let p3_impl = extract_impl_block(&gen_simd.source, "Parent3");
+        assert!(
+            p3_impl.contains("reader.read_bits(14)?")
+                && p3_impl.contains("vasn_simd::ops::bit_window::extract_field")
+                && p3_impl.contains("vasn_simd::ops::bit_window::pack_field")
+                && p3_impl.contains("MidSeq {")
+                && p3_impl.contains("InnerSeq {"),
+            "Parent3 ({rule:?}) must construct MidSeq/InnerSeq directly from 1 read_bits(14):\n{p3_impl}"
+        );
+        assert!(
+            !p3_impl.contains("MidSeq::decode")
+                && !p3_impl.contains("InnerSeq::decode")
+                && !p3_impl.contains("MidSeq::encode")
+                && !p3_impl.contains("InnerSeq::encode"),
+            "Parent3 ({rule:?}) must NOT call MidSeq/InnerSeq decode/encode:\n{p3_impl}"
+        );
+
+        let p2_impl = extract_impl_block(&gen_simd.source, "Parent2");
+        assert!(
+            p2_impl.contains("reader.read_bits(8)?")
+                && p2_impl.contains("InnerSeq {")
+                && !p2_impl.contains("InnerSeq::decode")
+                && !p2_impl.contains("InnerSeq::encode"),
+            "Parent2 ({rule:?}) must construct InnerSeq directly from 1 read_bits(8):\n{p2_impl}"
+        );
+
+        // 2. Also generate Table baseline and forced Unrolled for 3-way equivalence!
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: HotProfile::pure_table(),
+            no_std_header: true,
+        };
+        let unr_cfg = CodegenConfig {
+            rule,
+            roots,
+            profile: HotProfile::unroll_all(),
+            no_std_header: true,
+        };
+        let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
+        let gen_unr = generate_rust(&view, &unr_cfg).expect("generate unrolled");
+        assert!(!gen_tbl.source.contains("vasn_simd::ops::bit_window"));
+
+        let c_tbl = format!("xlayer_tbl_{prefix}");
+        let c_simd = format!("xlayer_simd_{prefix}");
+        let c_unr = format!("xlayer_unr_{prefix}");
+        let lib_tbl = compile_generated_lib(&tmp.path, &c_tbl, &gen_tbl.source, rule, &rlib_dir);
+        let lib_simd =
+            compile_generated_lib(&tmp.path, &c_simd, &gen_simd.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &c_unr, &gen_unr.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let driver = format!(
+            r#"
+            use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor}};
+
+            fn main() {{
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut b_tbl = [0u8; 64];
+                let mut b_simd = [0u8; 64];
+                let mut b_unr = [0u8; 64];
+                let mut a0_mem = [0u8; 1024];
+                let mut a1_mem = [0u8; 1024];
+                let mut a2_mem = [0u8; 1024];
+
+                // 1. 3-layer Parent3 bit-for-bit round-trip across Table / SIMD-auto / Unrolled
+                let p3_cases = [
+                    (0u8, false, -3i8, 0u8, 0b00000u8),
+                    (5u8, true,  0i8,  1u8, 0b10101u8),
+                    (7u8, true,  3i8,  2u8, 0b11111u8),
+                    (3u8, false, -1i8, 2u8, 0b01010u8),
+                ];
+                for &(hdr, flag, code, tag_idx, tail) in &p3_cases {{
+                    let mk_tag_tbl = |i| match i {{
+                        0 => {c_tbl}::TagEnum::Alpha,
+                        1 => {c_tbl}::TagEnum::Beta,
+                        _ => {c_tbl}::TagEnum::Gamma,
+                    }};
+                    let mk_tag_simd = |i| match i {{
+                        0 => {c_simd}::TagEnum::Alpha,
+                        1 => {c_simd}::TagEnum::Beta,
+                        _ => {c_simd}::TagEnum::Gamma,
+                    }};
+                    let mk_tag_unr = |i| match i {{
+                        0 => {c_unr}::TagEnum::Alpha,
+                        1 => {c_unr}::TagEnum::Beta,
+                        _ => {c_unr}::TagEnum::Gamma,
+                    }};
+
+                    let v_tbl = {c_tbl}::Parent3 {{
+                        hdr,
+                        mid: {c_tbl}::MidSeq {{
+                            inner: {c_tbl}::InnerSeq {{ flag, code }},
+                            tag: mk_tag_tbl(tag_idx),
+                        }},
+                        tail,
+                    }};
+                    let v_simd = {c_simd}::Parent3 {{
+                        hdr,
+                        mid: {c_simd}::MidSeq {{
+                            inner: {c_simd}::InnerSeq {{ flag, code }},
+                            tag: mk_tag_simd(tag_idx),
+                        }},
+                        tail,
+                    }};
+                    let v_unr = {c_unr}::Parent3 {{
+                        hdr,
+                        mid: {c_unr}::MidSeq {{
+                            inner: {c_unr}::InnerSeq {{ flag, code }},
+                            tag: mk_tag_unr(tag_idx),
+                        }},
+                        tail,
+                    }};
+
+                    let w_tbl = v_tbl.encode_pdu(&mut b_tbl, &mut pred).unwrap();
+                    let w_simd = v_simd.encode_pdu(&mut b_simd, &mut pred).unwrap();
+                    let w_unr = v_unr.encode_pdu(&mut b_unr, &mut pred).unwrap();
+                    assert_eq!(w_tbl, w_simd);
+                    assert_eq!(w_simd, w_unr);
+
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    let mut a2 = BumpArena::new(&mut a2_mem);
+                    assert_eq!({c_tbl}::Parent3::decode_pdu(w_tbl, &mut a0).unwrap(), v_tbl);
+                    assert_eq!({c_simd}::Parent3::decode_pdu(w_simd, &mut a1).unwrap(), v_simd);
+                    assert_eq!({c_unr}::Parent3::decode_pdu(w_unr, &mut a2).unwrap(), v_unr);
+                }}
+
+                // 2. 2-layer Parent2 (with OPTIONAL trailing field) round-trip
+                for opt in [None, Some(&[0xABu8, 0xCDu8][..])] {{
+                    let v_tbl = {c_tbl}::Parent2 {{
+                        child: {c_tbl}::InnerSeq {{ flag: true, code: -2 }},
+                        count: 10,
+                        opt_note: match opt {{ Some(s) => AsnOpt::some(s), None => AsnOpt::none() }},
+                    }};
+                    let v_simd = {c_simd}::Parent2 {{
+                        child: {c_simd}::InnerSeq {{ flag: true, code: -2 }},
+                        count: 10,
+                        opt_note: opt,
+                    }};
+                    let v_unr = {c_unr}::Parent2 {{
+                        child: {c_unr}::InnerSeq {{ flag: true, code: -2 }},
+                        count: 10,
+                        opt_note: opt,
+                    }};
+                    let w_tbl = v_tbl.encode_pdu(&mut b_tbl, &mut pred).unwrap();
+                    let w_simd = v_simd.encode_pdu(&mut b_simd, &mut pred).unwrap();
+                    let w_unr = v_unr.encode_pdu(&mut b_unr, &mut pred).unwrap();
+                    assert_eq!(w_tbl, w_simd);
+                    assert_eq!(w_simd, w_unr);
+
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    let mut a2 = BumpArena::new(&mut a2_mem);
+                    assert_eq!({c_tbl}::Parent2::decode_pdu(w_tbl, &mut a0).unwrap(), v_tbl);
+                    assert_eq!({c_simd}::Parent2::decode_pdu(w_simd, &mut a1).unwrap(), v_simd);
+                    assert_eq!({c_unr}::Parent2::decode_pdu(w_unr, &mut a2).unwrap(), v_unr);
+                }}
+
+                // 3. Nested out-of-range integer rejection on BOTH decode and encode!
+                // Parent3 wire layout (14 bits MSB-first):
+                //   hdr[0..3] = 0b000, flag[3] = 0, code_off[4..7] = 0b111 (7 >= range 7 -> INVALID!),
+                //   tag[7..9] = 0b00, tail[9..14] = 0b00000
+                let bad_int_wire: [u8; 2] = [0b0000_1110, 0b0000_0000];
+                {{
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    let mut a2 = BumpArena::new(&mut a2_mem);
+                    assert_eq!({c_tbl}::Parent3::decode_pdu(&bad_int_wire, &mut a0), Err(CodecError::InvalidConstraint));
+                    assert_eq!({c_simd}::Parent3::decode_pdu(&bad_int_wire, &mut a1), Err(CodecError::InvalidConstraint));
+                    assert_eq!({c_unr}::Parent3::decode_pdu(&bad_int_wire, &mut a2), Err(CodecError::InvalidConstraint));
+                }}
+                for bad_code in [-4i8, 4i8] {{
+                    let bad_tbl = {c_tbl}::Parent3 {{
+                        hdr: 1,
+                        mid: {c_tbl}::MidSeq {{
+                            inner: {c_tbl}::InnerSeq {{ flag: false, code: bad_code }},
+                            tag: {c_tbl}::TagEnum::Alpha,
+                        }},
+                        tail: 0,
+                    }};
+                    let bad_simd = {c_simd}::Parent3 {{
+                        hdr: 1,
+                        mid: {c_simd}::MidSeq {{
+                            inner: {c_simd}::InnerSeq {{ flag: false, code: bad_code }},
+                            tag: {c_simd}::TagEnum::Alpha,
+                        }},
+                        tail: 0,
+                    }};
+                    let bad_unr = {c_unr}::Parent3 {{
+                        hdr: 1,
+                        mid: {c_unr}::MidSeq {{
+                            inner: {c_unr}::InnerSeq {{ flag: false, code: bad_code }},
+                            tag: {c_unr}::TagEnum::Alpha,
+                        }},
+                        tail: 0,
+                    }};
+                    assert_eq!(bad_tbl.encode_pdu(&mut b_tbl, &mut pred), Err(CodecError::InvalidConstraint));
+                    assert_eq!(bad_simd.encode_pdu(&mut b_simd, &mut pred), Err(CodecError::InvalidConstraint));
+                    assert_eq!(bad_unr.encode_pdu(&mut b_unr, &mut pred), Err(CodecError::InvalidConstraint));
+                }}
+
+                // 4. Nested invalid ENUMERATED index rejection on decode!
+                //   hdr[0..3]=0, flag[3]=0, code_off[4..7]=0b000, tag[7..9]=0b11 (3 >= 3 variants -> INVALID!)
+                let bad_enum_wire: [u8; 2] = [0b0000_0001, 0b1000_0000];
+                {{
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    let mut a2 = BumpArena::new(&mut a2_mem);
+                    assert!(matches!(
+                        {c_tbl}::Parent3::decode_pdu(&bad_enum_wire, &mut a0),
+                        Err(CodecError::InvalidEnumIndex | CodecError::InvalidConstraint)
+                    ));
+                    assert_eq!({c_simd}::Parent3::decode_pdu(&bad_enum_wire, &mut a1), Err(CodecError::InvalidEnumIndex));
+                    assert_eq!({c_unr}::Parent3::decode_pdu(&bad_enum_wire, &mut a2), Err(CodecError::InvalidEnumIndex));
+                }}
+            }}
+            "#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_xlayer_{prefix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (c_tbl.as_str(), lib_tbl.as_path()),
+                (c_simd.as_str(), lib_simd.as_path()),
+                (c_unr.as_str(), lib_unr.as_path()),
+            ],
+        );
+    }
+}
+
+#[test]
+fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
+    use vasn_compiler::codegen::rust_common::{FusedBitField, FusedBitKind};
+
+    fn max_depth(field: &FusedBitField) -> usize {
+        match &field.kind {
+            FusedBitKind::Scalar { .. } => 1,
+            FusedBitKind::NestedSeq { children, .. } => {
+                1 + children.iter().map(max_depth).max().unwrap_or(0)
+            }
+        }
+    }
+
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("xlayer_rrc_opt3");
+
+    for (subdir, crate_name) in [
+        ("nr-rrc", "nr_dl_dcch_xlayer"),
+        ("lte-rrc", "lte_dl_dcch_xlayer"),
+    ] {
+        let Some(files) = collect_asn_files(subdir) else {
+            continue;
+        };
+        let schema = compile_files(&files, &CompilerConfig::default())
+            .unwrap_or_else(|e| panic!("compile {subdir}: {e}"));
+        let view = schema.tables.as_view();
+        let cfg = CodegenConfig {
+            rule: CodegenRule::Uper,
+            roots: vec!["DL-DCCH-Message".to_owned()],
+            profile: HotProfile::default(), // simd_auto_unroll = true, hot_types = []
+            no_std_header: true,
+        };
+        let plan = plan_codegen(&view, &cfg).expect("plan DL-DCCH-Message");
+
+        let mut total_runs = 0usize;
+        let mut cross_layer_runs = 0usize;
+        let mut cross_layer_structs = 0usize;
+        let mut deepest = 1usize;
+        for runs in plan.fused_runs.values() {
+            let mut has_nested = false;
+            for (_, run, _) in runs {
+                total_runs += 1;
+                let run_depth = run.iter().map(max_depth).max().unwrap_or(1);
+                if run_depth > 1 {
+                    cross_layer_runs += 1;
+                    has_nested = true;
+                }
+                deepest = deepest.max(run_depth);
+            }
+            if has_nested {
+                cross_layer_structs += 1;
+            }
+        }
+        let batch_struct_count = plan.batch_structs.len();
+        let batch_struct_elem_count = plan.batch_struct_elems.len();
+        let batch_struct_fast_k = plan
+            .batch_structs
+            .values()
+            .filter(|b| matches!(b.stride_bits, 4 | 8 | 10 | 12 | 16))
+            .count();
+        let sparse_structs = plan.sparse_preambles.len();
+        let sparse_runs_total: usize = plan.sparse_preambles.values().map(Vec::len).sum();
+        eprintln!(
+            "[{subdir} DL-DCCH-Message] fused_runs={total_runs} (cross_layer={cross_layer_runs} in {cross_layer_structs} structs, max_depth={deepest}), batch_structs={batch_struct_count} (elem_structs={batch_struct_elem_count}, simd_4_8_10_12_16={batch_struct_fast_k}), sparse_preambles={sparse_runs_total} (structs={sparse_structs})"
+        );
+        assert!(
+            cross_layer_runs > 0,
+            "{subdir} DL-DCCH-Message should trigger cross-layer FixedBitWindow fusion"
+        );
+        assert!(
+            batch_struct_count > 0,
+            "{subdir} DL-DCCH-Message should trigger 2-layer BatchStruct SIMD"
+        );
+        assert!(
+            sparse_structs > 0,
+            "{subdir} DL-DCCH-Message should trigger 1-layer SparsePreamble SIMD"
+        );
+
+        let generated = generate_rust(&view, &cfg).expect("generate DL-DCCH-Message");
+        assert!(
+            generated.source.contains("decode_batch_fixed_struct::<")
+                && generated.source.contains("encode_batch_fixed_struct::<"),
+            "{subdir} DL-DCCH-Message must emit decode/encode_batch_fixed_struct"
+        );
+        assert!(
+            generated.source.contains("__rem.leading_zeros()"),
+            "{subdir} DL-DCCH-Message must emit sparse preamble leading_zeros() scan"
+        );
+        let _rlib = compile_generated_lib_opt3(
+            &tmp.path,
+            crate_name,
+            &generated.source,
+            CodegenRule::Uper,
+            &rlib_dir,
+        );
+    }
+}
+
