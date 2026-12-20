@@ -39,9 +39,15 @@ GENERATED_MODS: tuple[tuple[str, str], ...] = (
     ("lte_table", "uper"),
     ("lte_simd", "uper"),
     ("lte_unrolled", "uper"),
+    ("lte_biz_table", "uper"),
+    ("lte_biz_simd", "uper"),
+    ("lte_biz_hybrid", "uper"),
     ("nr_table", "uper"),
     ("nr_simd", "uper"),
     ("nr_unrolled", "uper"),
+    ("nr_biz_table", "uper"),
+    ("nr_biz_simd", "uper"),
+    ("nr_biz_hybrid", "uper"),
     ("mini_table", "uper"),
     ("mini_simd", "uper"),
     ("mini_unrolled", "uper"),
@@ -102,6 +108,12 @@ TRACKED_HOT_FUNCTIONS: tuple[tuple[str, str, str], ...] = (
     ("s1ap_hybrid::S1apPdu::encode_pdu", "s1ap_hybrid", "S1apPdu::encode_pdu"),
     ("s1ap_unrolled::S1apPdu::decode_pdu", "s1ap_unrolled", "S1apPdu::decode_pdu"),
     ("s1ap_unrolled::S1apPdu::encode_pdu", "s1ap_unrolled", "S1apPdu::encode_pdu"),
+    ("lte_biz_hybrid::DlDcchMessage::decode_pdu", "lte_biz_hybrid", "DlDcchMessage::decode_pdu"),
+    ("lte_biz_hybrid::DlDcchMessage::encode_pdu", "lte_biz_hybrid", "DlDcchMessage::encode_pdu"),
+    ("nr_biz_hybrid::DlDcchMessage::decode_pdu", "nr_biz_hybrid", "DlDcchMessage::decode_pdu"),
+    ("nr_biz_hybrid::DlDcchMessage::encode_pdu", "nr_biz_hybrid", "DlDcchMessage::encode_pdu"),
+    ("nr_biz_hybrid::UeNrCapability::decode_pdu", "nr_biz_hybrid", "UeNrCapability::decode_pdu"),
+    ("nr_biz_hybrid::UeNrCapability::encode_pdu", "nr_biz_hybrid", "UeNrCapability::encode_pdu"),
 )
 
 # Regexes for instruction classification (consistent with Entry #0 baseline audit).
@@ -222,6 +234,8 @@ def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
         "s1ap_simd": [],
         "s1ap_hybrid": [],
         "s1ap_unrolled": [],
+        "lte_biz_hybrid": [],
+        "nr_biz_hybrid": [],
     }
     all_text_syms: list[tuple[int, int, str]] = []
     for line in proc_dem.stdout.splitlines():

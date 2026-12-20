@@ -15,6 +15,8 @@
 //! collects **11 timed rounds** reporting `median_ns`, `min_ns`, `max_ns`, `p5_ns`, `p95_ns`,
 //! `iqr_pct` (`(p75 - p25) / median * 100`), `mpps`, `gbps`, and `noisy` (`iqr_pct > 5.0`).
 
+#![recursion_limit = "512"]
+
 use std::env;
 use std::hint::black_box;
 use std::time::Instant;
@@ -31,43 +33,7 @@ const ROUNDS: usize = 11;
 /// IQR noise threshold (`(p75 - p25) / median * 100 > 5.0` flags the benchmark as noisy).
 const NOISY_IQR_PCT: f64 = 5.0;
 
-/// 35-byte `tshark 4.2.2`-verified S1AP `S1SetupRequest` APER PDU (3 IEs, 1-byte OpenType len).
-const S1AP_35B: [u8; 35] = [
-    0x00, 0x11, 0x00, 0x1f, 0x00, 0x00, 0x03, 0x00, 0x3b, 0x00, 0x08, 0x00, 0x00, 0xf1, 0x10, 0x00,
-    0x00, 0x01, 0x90, 0x00, 0x40, 0x00, 0x07, 0x00, 0x00, 0x00, 0x40, 0x00, 0xf1, 0x10, 0x00, 0x89,
-    0x40, 0x01, 0x40,
-];
-
-/// 55-byte `tshark 4.2.2`-verified S1AP `S1SetupRequest` APER PDU (4 IEs: `eNBname` + 2 PLMNs).
-const S1AP_55B: [u8; 55] = [
-    0x00, 0x11, 0x00, 0x33, 0x00, 0x00, 0x04, 0x00, 0x3b, 0x00, 0x08, 0x00, 0x02, 0xf8, 0x39, 0x00,
-    0x12, 0x34, 0x50, 0x00, 0x3c, 0x40, 0x0d, 0x05, 0x00, 0x76, 0x61, 0x73, 0x6e, 0x2d, 0x65, 0x4e,
-    0x42, 0x2d, 0x34, 0x32, 0x00, 0x40, 0x00, 0x0a, 0x00, 0x04, 0x8d, 0x08, 0x02, 0xf8, 0x39, 0x00,
-    0xf1, 0x10, 0x00, 0x89, 0x40, 0x01, 0x60,
-];
-
-/// 186-byte `tshark 4.2.2`-verified S1AP `S1SetupRequest` APER PDU (2-byte `0x80 0xb5` >=128B
-/// OpenType length determinant, 78-char `eNBname`, 8 `SupportedTAs` x 2 Broadcast PLMNs).
-const S1AP_186B: [u8; 186] = [
-    0x00, 0x11, 0x00, 0x80, 0xb5, 0x00, 0x00, 0x04, 0x00, 0x3b, 0x00, 0x08, 0x00, 0x02, 0xf8, 0x39,
-    0x00, 0x12, 0x34, 0x50, 0x00, 0x3c, 0x40, 0x50, 0x26, 0x80, 0x76, 0x61, 0x73, 0x6e, 0x2d, 0x35,
-    0x67, 0x2d, 0x6d, 0x65, 0x74, 0x72, 0x6f, 0x2d, 0x63, 0x6f, 0x72, 0x65, 0x2d, 0x72, 0x61, 0x6e,
-    0x2d, 0x65, 0x6e, 0x62, 0x2d, 0x73, 0x69, 0x74, 0x65, 0x2d, 0x77, 0x65, 0x73, 0x74, 0x2d, 0x30,
-    0x34, 0x32, 0x2d, 0x73, 0x65, 0x63, 0x74, 0x6f, 0x72, 0x2d, 0x61, 0x6c, 0x70, 0x68, 0x61, 0x2d,
-    0x63, 0x61, 0x72, 0x72, 0x69, 0x65, 0x72, 0x2d, 0x62, 0x61, 0x6e, 0x64, 0x2d, 0x6e, 0x37, 0x38,
-    0x2d, 0x63, 0x65, 0x6c, 0x6c, 0x2d, 0x30, 0x31, 0x00, 0x40, 0x00, 0x49, 0x07, 0x04, 0x00, 0x48,
-    0x02, 0xf8, 0x39, 0x00, 0xf1, 0x10, 0x04, 0x00, 0x88, 0x02, 0xf8, 0x39, 0x00, 0xf1, 0x11, 0x04,
-    0x00, 0xc8, 0x02, 0xf8, 0x39, 0x00, 0xf1, 0x12, 0x04, 0x01, 0x08, 0x02, 0xf8, 0x39, 0x00, 0xf1,
-    0x13, 0x04, 0x01, 0x48, 0x02, 0xf8, 0x39, 0x00, 0xf1, 0x14, 0x04, 0x01, 0x88, 0x02, 0xf8, 0x39,
-    0x00, 0xf1, 0x15, 0x04, 0x01, 0xc8, 0x02, 0xf8, 0x39, 0x00, 0xf1, 0x16, 0x04, 0x02, 0x08, 0x02,
-    0xf8, 0x39, 0x00, 0xf1, 0x17, 0x00, 0x89, 0x40, 0x01, 0x60,
-];
-
-/// 6-byte LTE RRC `UL-CCCH-Message` (`RRCConnectionRequest`, S-TMSI `0x12 / 0xDEADBEEF`, UPER).
-const LTE_UL_CCCH_6B: [u8; 6] = [0x41, 0x2d, 0xea, 0xdb, 0xee, 0xf6];
-
-/// 6-byte NR RRC `UL-CCCH-Message` (`RRCSetupRequest`, `mo-Data`, UPER).
-const NR_UL_CCCH_6B: [u8; 6] = [0x15, 0x4a, 0xac, 0xce, 0xf1, 0x08];
+include!("corpus_data.rs");
 
 #[derive(Clone, Copy)]
 struct TimingStats {
@@ -407,15 +373,15 @@ fn print_entry(e: &BenchEntry) {
 }
 
 // ============================================================================
-// 1. 3GPP S1AP APER Benchmarks (35B, 55B, 186B, and Multi-Message L1i Mix)
+// 1. 3GPP S1AP APER Benchmarks (35B..1148B and 6-PDU Multi-Procedure L1i Mix)
 // ============================================================================
 
 macro_rules! bench_s1ap_tier {
-    ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $payload:expr, $iters:expr) => {{
+    ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $payload:expr, $expected_proc:expr, $iters:expr) => {{
         if $cfg.should_run($key) {
             let wire: &[u8] = &$payload;
-            let mut arena_mem = [0u8; 16384];
-            let mut out_buf = [0u8; 512];
+            let mut arena_mem = vec![0u8; 65_536];
+            let mut out_buf = vec![0u8; 4096];
             let mut pred = AperPred::new();
 
             // Strict bit-for-bit round-trip & semantic sanity check before timing.
@@ -426,7 +392,7 @@ macro_rules! bench_s1ap_tier {
                 let $mod_name::S1apPdu::InitiatingMessage(ref init) = pdu else {
                     panic!("expected InitiatingMessage for {}", $label);
                 };
-                assert_eq!(init.procedure_code, 17);
+                assert_eq!(init.procedure_code, $expected_proc);
                 let reenc = pdu
                     .encode_pdu(&mut out_buf, &mut pred)
                     .expect(concat!("encode failed for ", $label));
@@ -444,7 +410,7 @@ macro_rules! bench_s1ap_tier {
                 black_box(&pdu);
             });
 
-            let mut encode_arena_mem = [0u8; 16384];
+            let mut encode_arena_mem = vec![0u8; 65_536];
             let mut encode_arena = AperArena::new(&mut encode_arena_mem);
             let pdu = $mod_name::S1apPdu::decode_pdu(wire, &mut encode_arena).unwrap();
             let _ = pdu.encode_pdu(&mut out_buf, &mut pred).unwrap();
@@ -470,14 +436,22 @@ macro_rules! bench_s1ap_tier {
     }};
 }
 
-/// Multi-Message S1AP L1i Pressure Mix: rotating batch of 35B + 55B + 186B PDUs (avg 92B/msg).
+/// Multi-Message S1AP L1i Pressure Mix: rotating 6 real S1AP procedures (35B..1148B).
 macro_rules! bench_s1ap_mix_tier {
     ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $cycles:expr) => {{
         if $cfg.should_run($key) {
-            let wires: [&[u8]; 3] = [&S1AP_35B, &S1AP_55B, &S1AP_186B];
-            let avg_bytes = (S1AP_35B.len() + S1AP_55B.len() + S1AP_186B.len()) as f64 / 3.0;
-            let mut arena_mem = [0u8; 16384];
-            let mut out_buf = [0u8; 512];
+            let wires: [&[u8]; 6] = [
+                &S1AP_35B,
+                &S1AP_55B,
+                &S1AP_INIT_UE,
+                &S1AP_186B,
+                &S1AP_INIT_CTX_SETUP,
+                &S1AP_HANDOVER_REQ,
+            ];
+            let total_bytes: usize = wires.iter().map(|w| w.len()).sum();
+            let avg_bytes = total_bytes as f64 / wires.len() as f64;
+            let mut arena_mem = vec![0u8; 65_536];
+            let mut out_buf = vec![0u8; 4096];
             let mut pred = AperPred::new();
 
             // Verify bit-exact round-trip for every PDU in the rotating mix.
@@ -491,7 +465,7 @@ macro_rules! bench_s1ap_mix_tier {
                 assert_eq!(reenc, wire, "mix round-trip mismatch for {}", $label);
             }
 
-            let dec_stats = measure_ops($cycles / 10, $cycles, 3, avg_bytes, || {
+            let dec_stats = measure_ops($cycles / 10, $cycles, wires.len(), avg_bytes, || {
                 for &w in &wires {
                     let mut arena = AperArena::new(&mut arena_mem);
                     let pdu = $mod_name::S1apPdu::decode_pdu(black_box(w), &mut arena).unwrap();
@@ -499,23 +473,32 @@ macro_rules! bench_s1ap_mix_tier {
                 }
             });
 
-            let mut enc_mem0 = [0u8; 16384];
-            let mut enc_mem1 = [0u8; 16384];
-            let mut enc_mem2 = [0u8; 16384];
+            let mut enc_mem0 = vec![0u8; 65_536];
+            let mut enc_mem1 = vec![0u8; 65_536];
+            let mut enc_mem2 = vec![0u8; 65_536];
+            let mut enc_mem3 = vec![0u8; 65_536];
+            let mut enc_mem4 = vec![0u8; 65_536];
+            let mut enc_mem5 = vec![0u8; 65_536];
             let mut a0 = AperArena::new(&mut enc_mem0);
             let mut a1 = AperArena::new(&mut enc_mem1);
             let mut a2 = AperArena::new(&mut enc_mem2);
+            let mut a3 = AperArena::new(&mut enc_mem3);
+            let mut a4 = AperArena::new(&mut enc_mem4);
+            let mut a5 = AperArena::new(&mut enc_mem5);
             let pdu0 = $mod_name::S1apPdu::decode_pdu(wires[0], &mut a0).unwrap();
             let pdu1 = $mod_name::S1apPdu::decode_pdu(wires[1], &mut a1).unwrap();
             let pdu2 = $mod_name::S1apPdu::decode_pdu(wires[2], &mut a2).unwrap();
-            let pdus = [&pdu0, &pdu1, &pdu2];
+            let pdu3 = $mod_name::S1apPdu::decode_pdu(wires[3], &mut a3).unwrap();
+            let pdu4 = $mod_name::S1apPdu::decode_pdu(wires[4], &mut a4).unwrap();
+            let pdu5 = $mod_name::S1apPdu::decode_pdu(wires[5], &mut a5).unwrap();
+            let pdus = [&pdu0, &pdu1, &pdu2, &pdu3, &pdu4, &pdu5];
 
-            // Prime predictor across all 3 sizes.
+            // Prime predictor across all 6 procedures/sizes.
             for p in pdus {
                 let _ = p.encode_pdu(&mut out_buf, &mut pred).unwrap();
             }
 
-            let enc_stats = measure_ops($cycles / 10, $cycles, 3, avg_bytes, || {
+            let enc_stats = measure_ops($cycles / 10, $cycles, wires.len(), avg_bytes, || {
                 for p in pdus {
                     let encoded = black_box(p)
                         .encode_pdu(black_box(&mut out_buf), &mut pred)
@@ -529,6 +512,262 @@ macro_rules! bench_s1ap_mix_tier {
                 key: $key.to_owned(),
                 label: $label.to_owned(),
                 category: "s1ap_mix",
+                wire_bytes: avg_bytes,
+                dec_op: "decode",
+                enc_op: Some("encode"),
+                dec: dec_stats,
+                enc: Some(enc_stats),
+            });
+        }
+    }};
+}
+
+/// Generic realistic UPER PDU benchmark macro (handles medium/large 3GPP LTE/NR RRC messages).
+macro_rules! bench_uper_pdu_tier {
+    ($cfg:expr, $mod_name:ident, $ty_name:ident, $category:expr, $key:expr, $label:expr, $payload:expr, $iters:expr) => {{
+        if $cfg.should_run($key) {
+            let wire: &[u8] = &$payload;
+            let mut arena_mem = vec![0u8; 262_144];
+            let mut out_buf = vec![0u8; 4096];
+            let mut pred = UperPred::new();
+
+            // Strict bit-for-bit round-trip check before timing.
+            {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let msg = $mod_name::$ty_name::decode_pdu(wire, &mut arena)
+                    .expect(concat!("decode failed for ", $label));
+                let reenc = msg
+                    .encode_pdu(&mut out_buf, &mut pred)
+                    .expect(concat!("encode failed for ", $label));
+                assert_eq!(
+                    reenc, wire,
+                    "round-trip mismatch for {} ({}B)",
+                    $label,
+                    wire.len()
+                );
+            }
+
+            let dec_stats = measure($iters / 10, $iters, wire.len(), || {
+                let mut arena = UperArena::new(&mut arena_mem);
+                let msg = $mod_name::$ty_name::decode_pdu(black_box(wire), &mut arena).unwrap();
+                black_box(&msg);
+            });
+
+            let mut encode_arena_mem = vec![0u8; 262_144];
+            let mut encode_arena = UperArena::new(&mut encode_arena_mem);
+            let msg = $mod_name::$ty_name::decode_pdu(wire, &mut encode_arena).unwrap();
+            let _ = msg.encode_pdu(&mut out_buf, &mut pred).unwrap();
+            let enc_stats = measure($iters / 10, $iters, wire.len(), || {
+                let encoded = black_box(&msg)
+                    .encode_pdu(black_box(&mut out_buf), &mut pred)
+                    .unwrap();
+                black_box(encoded.len());
+                black_box(encoded.as_ptr());
+            });
+
+            $cfg.record(BenchEntry {
+                key: $key.to_owned(),
+                label: $label.to_owned(),
+                category: $category,
+                wire_bytes: wire.len() as f64,
+                dec_op: "decode",
+                enc_op: Some("encode"),
+                dec: dec_stats,
+                enc: Some(enc_stats),
+            });
+        }
+    }};
+}
+
+/// Realistic LTE RRC multi-channel business mix: SIB1 (31B), MeasReport (77B), UE-Cap (250B), Reconfig (452B).
+macro_rules! bench_lte_biz_mix_tier {
+    ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $cycles:expr) => {{
+        if $cfg.should_run($key) {
+            let w0: &[u8] = &LTE_BCCH_SIB1;
+            let w1: &[u8] = &LTE_ULDCCH_MEAS_RPT;
+            let w2: &[u8] = &LTE_UE_CAP;
+            let w3: &[u8] = &LTE_DLDCCH_RECONFIG;
+            let avg_bytes = (w0.len() + w1.len() + w2.len() + w3.len()) as f64 / 4.0;
+            let mut arena_mem = vec![0u8; 262_144];
+            let mut out_buf = vec![0u8; 4096];
+            let mut pred = UperPred::new();
+
+            // Verify bit-exact round-trip across all 4 channels.
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::BcchDlSchMessage::decode_pdu(w0, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w0);
+            }
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::UlDcchMessage::decode_pdu(w1, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w1);
+            }
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::UeEutraCapability::decode_pdu(w2, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w2);
+            }
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::DlDcchMessage::decode_pdu(w3, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w3);
+            }
+
+            let dec_stats = measure_ops($cycles / 10, $cycles, 4, avg_bytes, || {
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::BcchDlSchMessage::decode_pdu(black_box(w0), &mut a).unwrap();
+                    black_box(&m);
+                }
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::UlDcchMessage::decode_pdu(black_box(w1), &mut a).unwrap();
+                    black_box(&m);
+                }
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::UeEutraCapability::decode_pdu(black_box(w2), &mut a).unwrap();
+                    black_box(&m);
+                }
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::DlDcchMessage::decode_pdu(black_box(w3), &mut a).unwrap();
+                    black_box(&m);
+                }
+            });
+
+            let mut em0 = vec![0u8; 262_144];
+            let mut em1 = vec![0u8; 262_144];
+            let mut em2 = vec![0u8; 524_288];
+            let mut em3 = vec![0u8; 524_288];
+            let mut a0 = UperArena::new(&mut em0);
+            let mut a1 = UperArena::new(&mut em1);
+            let mut a2 = UperArena::new(&mut em2);
+            let mut a3 = UperArena::new(&mut em3);
+            let m0 = $mod_name::BcchDlSchMessage::decode_pdu(w0, &mut a0).unwrap();
+            let m1 = $mod_name::UlDcchMessage::decode_pdu(w1, &mut a1).unwrap();
+            let m2 = $mod_name::UeEutraCapability::decode_pdu(w2, &mut a2).unwrap();
+            let m3 = $mod_name::DlDcchMessage::decode_pdu(w3, &mut a3).unwrap();
+
+            let enc_stats = measure_ops($cycles / 10, $cycles, 4, avg_bytes, || {
+                black_box(black_box(&m0).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+                black_box(black_box(&m1).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+                black_box(black_box(&m2).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+                black_box(black_box(&m3).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+            });
+
+            $cfg.record(BenchEntry {
+                key: $key.to_owned(),
+                label: $label.to_owned(),
+                category: "lte_biz_mix",
+                wire_bytes: avg_bytes,
+                dec_op: "decode",
+                enc_op: Some("encode"),
+                dec: dec_stats,
+                enc: Some(enc_stats),
+            });
+        }
+    }};
+}
+
+/// Realistic NR RRC multi-channel business mix: SIB1 (75B), MeasReport (321B), CellGroup (611B), Reconfig (908B), UE-Cap (1323B).
+macro_rules! bench_nr_biz_mix_tier {
+    ($cfg:expr, $mod_name:ident, $key:expr, $label:expr, $cycles:expr) => {{
+        if $cfg.should_run($key) {
+            let w0: &[u8] = &NR_BCCH_SIB1;
+            let w1: &[u8] = &NR_ULDCCH_MEAS_RPT;
+            let w2: &[u8] = &NR_CELL_GROUP_CFG;
+            let w3: &[u8] = &NR_DLDCCH_RECONFIG;
+            let w4: &[u8] = &NR_UE_CAP;
+            let avg_bytes = (w0.len() + w1.len() + w2.len() + w3.len() + w4.len()) as f64 / 5.0;
+            let mut arena_mem = vec![0u8; 524_288];
+            let mut out_buf = vec![0u8; 4096];
+            let mut pred = UperPred::new();
+
+            // Verify bit-exact round-trip across all 5 channels.
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::BcchDlSchMessage::decode_pdu(w0, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w0);
+            }
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::UlDcchMessage::decode_pdu(w1, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w1);
+            }
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::CellGroupConfig::decode_pdu(w2, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w2);
+            }
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::DlDcchMessage::decode_pdu(w3, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w3);
+            }
+            {
+                let mut a = UperArena::new(&mut arena_mem);
+                let m = $mod_name::UeNrCapability::decode_pdu(w4, &mut a).unwrap();
+                assert_eq!(m.encode_pdu(&mut out_buf, &mut pred).unwrap(), w4);
+            }
+
+            let dec_stats = measure_ops($cycles / 10, $cycles, 5, avg_bytes, || {
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::BcchDlSchMessage::decode_pdu(black_box(w0), &mut a).unwrap();
+                    black_box(&m);
+                }
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::UlDcchMessage::decode_pdu(black_box(w1), &mut a).unwrap();
+                    black_box(&m);
+                }
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::CellGroupConfig::decode_pdu(black_box(w2), &mut a).unwrap();
+                    black_box(&m);
+                }
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::DlDcchMessage::decode_pdu(black_box(w3), &mut a).unwrap();
+                    black_box(&m);
+                }
+                {
+                    let mut a = UperArena::new(&mut arena_mem);
+                    let m = $mod_name::UeNrCapability::decode_pdu(black_box(w4), &mut a).unwrap();
+                    black_box(&m);
+                }
+            });
+
+            let mut em0 = vec![0u8; 262_144];
+            let mut em1 = vec![0u8; 262_144];
+            let mut em2 = vec![0u8; 524_288];
+            let mut em3 = vec![0u8; 524_288];
+            let mut em4 = vec![0u8; 524_288];
+            let mut a0 = UperArena::new(&mut em0);
+            let mut a1 = UperArena::new(&mut em1);
+            let mut a2 = UperArena::new(&mut em2);
+            let mut a3 = UperArena::new(&mut em3);
+            let mut a4 = UperArena::new(&mut em4);
+            let m0 = $mod_name::BcchDlSchMessage::decode_pdu(w0, &mut a0).unwrap();
+            let m1 = $mod_name::UlDcchMessage::decode_pdu(w1, &mut a1).unwrap();
+            let m2 = $mod_name::CellGroupConfig::decode_pdu(w2, &mut a2).unwrap();
+            let m3 = $mod_name::DlDcchMessage::decode_pdu(w3, &mut a3).unwrap();
+            let m4 = $mod_name::UeNrCapability::decode_pdu(w4, &mut a4).unwrap();
+
+            let enc_stats = measure_ops($cycles / 10, $cycles, 5, avg_bytes, || {
+                black_box(black_box(&m0).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+                black_box(black_box(&m1).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+                black_box(black_box(&m2).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+                black_box(black_box(&m3).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+                black_box(black_box(&m4).encode_pdu(black_box(&mut out_buf), &mut pred).unwrap().len());
+            });
+
+            $cfg.record(BenchEntry {
+                key: $key.to_owned(),
+                label: $label.to_owned(),
+                category: "nr_biz_mix",
                 wire_bytes: avg_bytes,
                 dec_op: "decode",
                 enc_op: Some("encode"),
@@ -1360,36 +1599,95 @@ fn bench_simd_microkernels(cfg: &mut RunConfig) {
 fn main() {
     let mut cfg = RunConfig::from_args();
 
-    // 1. 3GPP S1AP `S1AP-PDU` (APER): 35B, 55B, 186B, and Rotating Multi-Message Mix
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_35b_table", "S1AP 35B (Table)", S1AP_35B, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_35b_simd", "S1AP 35B (SIMD-First)", S1AP_35B, 60_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_35b_hybrid", "S1AP 35B (Hybrid hot)", S1AP_35B, 60_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_35b_unrolled", "S1AP 35B (Unrolled)", S1AP_35B, 60_000);
+    // 1. 3GPP S1AP `S1AP-PDU` (APER): 35B..1148B across 4 Procedures + 6-PDU Multi-Procedure L1i Mix
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_35b_table", "S1AP S1Setup 35B (Table)", S1AP_35B, 17, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_35b_simd", "S1AP S1Setup 35B (SIMD-First)", S1AP_35B, 17, 60_000);
+    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_35b_hybrid", "S1AP S1Setup 35B (Hybrid hot)", S1AP_35B, 17, 60_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_35b_unrolled", "S1AP S1Setup 35B (Unrolled)", S1AP_35B, 17, 60_000);
 
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_55b_table", "S1AP 55B (Table)", S1AP_55B, 40_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_55b_simd", "S1AP 55B (SIMD-First)", S1AP_55B, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_55b_hybrid", "S1AP 55B (Hybrid hot)", S1AP_55B, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_55b_unrolled", "S1AP 55B (Unrolled)", S1AP_55B, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_55b_table", "S1AP S1Setup 55B (Table)", S1AP_55B, 17, 40_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_55b_simd", "S1AP S1Setup 55B (SIMD-First)", S1AP_55B, 17, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_55b_hybrid", "S1AP S1Setup 55B (Hybrid hot)", S1AP_55B, 17, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_55b_unrolled", "S1AP S1Setup 55B (Unrolled)", S1AP_55B, 17, 50_000);
 
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_186b_table", "S1AP 186B (Table)", S1AP_186B, 20_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_186b_simd", "S1AP 186B (SIMD-First)", S1AP_186B, 25_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_186b_hybrid", "S1AP 186B (Hybrid hot)", S1AP_186B, 25_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_186b_unrolled", "S1AP 186B (Unrolled)", S1AP_186B, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_117b_init_ue_table", "S1AP InitialUE 117B (Table)", S1AP_INIT_UE, 12, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_117b_init_ue_simd", "S1AP InitialUE 117B (SIMD-First)", S1AP_INIT_UE, 12, 30_000);
+    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_117b_init_ue_hybrid", "S1AP InitialUE 117B (Hybrid hot)", S1AP_INIT_UE, 12, 35_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_117b_init_ue_unrolled", "S1AP InitialUE 117B (Unrolled)", S1AP_INIT_UE, 12, 35_000);
 
-    bench_s1ap_mix_tier!(cfg, s1ap_table, "s1ap_mix_table", "S1AP Mix 35/55/186B (Table)", 12_000);
-    bench_s1ap_mix_tier!(cfg, s1ap_simd, "s1ap_mix_simd", "S1AP Mix 35/55/186B (SIMD-First)", 15_000);
-    bench_s1ap_mix_tier!(cfg, s1ap_hybrid, "s1ap_mix_hybrid", "S1AP Mix 35/55/186B (Hybrid)", 15_000);
-    bench_s1ap_mix_tier!(cfg, s1ap_unrolled, "s1ap_mix_unrolled", "S1AP Mix 35/55/186B (Unrolled)", 15_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_186b_table", "S1AP S1Setup 186B (Table)", S1AP_186B, 17, 20_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_186b_simd", "S1AP S1Setup 186B (SIMD-First)", S1AP_186B, 17, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_186b_hybrid", "S1AP S1Setup 186B (Hybrid hot)", S1AP_186B, 17, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_186b_unrolled", "S1AP S1Setup 186B (Unrolled)", S1AP_186B, 17, 25_000);
 
-    // 2. 3GPP LTE RRC `UL-CCCH-Message` (UPER): 6B across Table / SIMD-First / Unrolled
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_546b_init_ctx_table", "S1AP InitCtxSetup 546B (Table)", S1AP_INIT_CTX_SETUP, 9, 8_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_546b_init_ctx_simd", "S1AP InitCtxSetup 546B (SIMD-First)", S1AP_INIT_CTX_SETUP, 9, 10_000);
+    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_546b_init_ctx_hybrid", "S1AP InitCtxSetup 546B (Hybrid hot)", S1AP_INIT_CTX_SETUP, 9, 12_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_546b_init_ctx_unrolled", "S1AP InitCtxSetup 546B (Unrolled)", S1AP_INIT_CTX_SETUP, 9, 12_000);
+
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_1148b_ho_req_table", "S1AP HandoverReq 1148B (Table)", S1AP_HANDOVER_REQ, 1, 5_000);
+    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_1148b_ho_req_simd", "S1AP HandoverReq 1148B (SIMD-First)", S1AP_HANDOVER_REQ, 1, 6_000);
+    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_1148b_ho_req_hybrid", "S1AP HandoverReq 1148B (Hybrid hot)", S1AP_HANDOVER_REQ, 1, 8_000);
+    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_1148b_ho_req_unrolled", "S1AP HandoverReq 1148B (Unrolled)", S1AP_HANDOVER_REQ, 1, 8_000);
+
+    bench_s1ap_mix_tier!(cfg, s1ap_table, "s1ap_mix_table", "S1AP Mix 6-PDU 35..1148B (Table)", 2_500);
+    bench_s1ap_mix_tier!(cfg, s1ap_simd, "s1ap_mix_simd", "S1AP Mix 6-PDU 35..1148B (SIMD-First)", 3_000);
+    bench_s1ap_mix_tier!(cfg, s1ap_hybrid, "s1ap_mix_hybrid", "S1AP Mix 6-PDU 35..1148B (Hybrid)", 3_500);
+    bench_s1ap_mix_tier!(cfg, s1ap_unrolled, "s1ap_mix_unrolled", "S1AP Mix 6-PDU 35..1148B (Unrolled)", 3_500);
+
+    // 2. 3GPP LTE RRC (UPER): Short UL-CCCH (6B) + Full Business Channels (SIB1, MeasReport, UE-Cap, Reconfig, Mix)
     bench_lte_rrc_tier!(cfg, lte_table, "lte_ulccch_6b_table", "LTE RRC UL-CCCH 6B (Table)", 120_000);
     bench_lte_rrc_tier!(cfg, lte_simd, "lte_ulccch_6b_simd", "LTE RRC UL-CCCH 6B (SIMD-First)", 300_000);
     bench_lte_rrc_tier!(cfg, lte_unrolled, "lte_ulccch_6b_unrolled", "LTE RRC UL-CCCH 6B (Unrolled)", 300_000);
 
-    // 3. 3GPP NR RRC `UL-CCCH-Message` (UPER): 6B across Table / SIMD-First / Unrolled
+    bench_uper_pdu_tier!(cfg, lte_biz_table, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_table", "LTE SIB1 31B (Table)", LTE_BCCH_SIB1, 25_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_simd, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_simd", "LTE SIB1 31B (SIMD-First)", LTE_BCCH_SIB1, 30_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_hybrid", "LTE SIB1 31B (Hybrid)", LTE_BCCH_SIB1, 40_000);
+
+    bench_uper_pdu_tier!(cfg, lte_biz_table, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_table", "LTE MeasReport 77B (Table)", LTE_ULDCCH_MEAS_RPT, 15_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_simd, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_simd", "LTE MeasReport 77B (SIMD-First)", LTE_ULDCCH_MEAS_RPT, 20_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_hybrid", "LTE MeasReport 77B (Hybrid)", LTE_ULDCCH_MEAS_RPT, 30_000);
+
+    bench_uper_pdu_tier!(cfg, lte_biz_table, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_table", "LTE UE-Cap 250B (Table)", LTE_UE_CAP, 3_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_simd, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_simd", "LTE UE-Cap 250B (SIMD-First)", LTE_UE_CAP, 4_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_hybrid", "LTE UE-Cap 250B (Hybrid)", LTE_UE_CAP, 5_000);
+
+    bench_uper_pdu_tier!(cfg, lte_biz_table, DlDcchMessage, "lte_biz", "lte_reconfig_452b_table", "LTE Reconfig 452B (Table)", LTE_DLDCCH_RECONFIG, 3_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_simd, DlDcchMessage, "lte_biz", "lte_reconfig_452b_simd", "LTE Reconfig 452B (SIMD-First)", LTE_DLDCCH_RECONFIG, 4_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, DlDcchMessage, "lte_biz", "lte_reconfig_452b_hybrid", "LTE Reconfig 452B (Hybrid)", LTE_DLDCCH_RECONFIG, 6_000);
+
+    bench_lte_biz_mix_tier!(cfg, lte_biz_table, "lte_biz_mix_table", "LTE Biz Mix 4-PDU 31..452B (Table)", 1_500);
+    bench_lte_biz_mix_tier!(cfg, lte_biz_simd, "lte_biz_mix_simd", "LTE Biz Mix 4-PDU 31..452B (SIMD-First)", 2_000);
+    bench_lte_biz_mix_tier!(cfg, lte_biz_hybrid, "lte_biz_mix_hybrid", "LTE Biz Mix 4-PDU 31..452B (Hybrid)", 2_500);
+
+    // 3. 3GPP NR RRC (UPER): Short UL-CCCH (6B) + Full Business Channels (SIB1, MeasReport, CellGroup, Reconfig, UE-Cap, Mix)
     bench_nr_rrc_tier!(cfg, nr_table, "nr_ulccch_6b_table", "NR RRC UL-CCCH 6B (Table)", 150_000);
     bench_nr_rrc_tier!(cfg, nr_simd, "nr_ulccch_6b_simd", "NR RRC UL-CCCH 6B (SIMD-First)", 400_000);
     bench_nr_rrc_tier!(cfg, nr_unrolled, "nr_ulccch_6b_unrolled", "NR RRC UL-CCCH 6B (Unrolled)", 400_000);
+
+    bench_uper_pdu_tier!(cfg, nr_biz_table, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_table", "NR SIB1 75B (Table)", NR_BCCH_SIB1, 15_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_simd, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_simd", "NR SIB1 75B (SIMD-First)", NR_BCCH_SIB1, 20_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_hybrid", "NR SIB1 75B (Hybrid)", NR_BCCH_SIB1, 30_000);
+
+    bench_uper_pdu_tier!(cfg, nr_biz_table, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_table", "NR MeasReport 321B (Table)", NR_ULDCCH_MEAS_RPT, 4_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_simd, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_simd", "NR MeasReport 321B (SIMD-First)", NR_ULDCCH_MEAS_RPT, 6_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_hybrid", "NR MeasReport 321B (Hybrid)", NR_ULDCCH_MEAS_RPT, 10_000);
+
+    bench_uper_pdu_tier!(cfg, nr_biz_table, CellGroupConfig, "nr_biz", "nr_cell_group_611b_table", "NR CellGroupCfg 611B (Table)", NR_CELL_GROUP_CFG, 2_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_simd, CellGroupConfig, "nr_biz", "nr_cell_group_611b_simd", "NR CellGroupCfg 611B (SIMD-First)", NR_CELL_GROUP_CFG, 3_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, CellGroupConfig, "nr_biz", "nr_cell_group_611b_hybrid", "NR CellGroupCfg 611B (Hybrid)", NR_CELL_GROUP_CFG, 5_000);
+
+    bench_uper_pdu_tier!(cfg, nr_biz_table, DlDcchMessage, "nr_biz", "nr_reconfig_908b_table", "NR Reconfig 908B (Table)", NR_DLDCCH_RECONFIG, 2_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_simd, DlDcchMessage, "nr_biz", "nr_reconfig_908b_simd", "NR Reconfig 908B (SIMD-First)", NR_DLDCCH_RECONFIG, 3_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, DlDcchMessage, "nr_biz", "nr_reconfig_908b_hybrid", "NR Reconfig 908B (Hybrid)", NR_DLDCCH_RECONFIG, 5_000);
+
+    bench_uper_pdu_tier!(cfg, nr_biz_table, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_table", "NR UE-Cap 1323B (Table)", NR_UE_CAP, 1_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_simd, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_simd", "NR UE-Cap 1323B (SIMD-First)", NR_UE_CAP, 2_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_hybrid", "NR UE-Cap 1323B (Hybrid)", NR_UE_CAP, 3_000);
+
+    bench_nr_biz_mix_tier!(cfg, nr_biz_table, "nr_biz_mix_table", "NR Biz Mix 5-PDU 75..1323B (Table)", 600);
+    bench_nr_biz_mix_tier!(cfg, nr_biz_simd, "nr_biz_mix_simd", "NR Biz Mix 5-PDU 75..1323B (SIMD-First)", 800);
+    bench_nr_biz_mix_tier!(cfg, nr_biz_hybrid, "nr_biz_mix_hybrid", "NR Biz Mix 5-PDU 75..1323B (Hybrid)", 1_000);
 
     // 4. Mini-RRC `MiniMeasurementBatch` (32x10-bit UPER, 41B) & `MiniFastControlBlock` (2B)
     let batch_samples: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 33) & 0x3FF);

@@ -128,9 +128,14 @@ def _has_rust_target(target_triple: str) -> bool:
     return any(line.strip() == target_triple for line in proc.stdout.splitlines())
 
 
-def _build_isolated_workspace(build_dir: Path, *, include_optional_isa: bool = True) -> dict[str, Any]:
-    """Compile runtimes, generate all 13 codecs, compile crates, and link bench binaries."""
-    if build_dir.exists():
+def _build_isolated_workspace(
+    build_dir: Path,
+    *,
+    include_optional_isa: bool = True,
+    resume_build: bool = False,
+) -> dict[str, Any]:
+    """Compile runtimes, generate all 19 codecs, compile crates, and link bench binaries."""
+    if build_dir.exists() and not resume_build:
         shutil.rmtree(build_dir)
     for sub in ("gen", "swar_mods", "avx2_mods"):
         (build_dir / sub).mkdir(parents=True, exist_ok=True)
@@ -270,31 +275,96 @@ def _build_isolated_workspace(build_dir: Path, *, include_optional_isa: bool = T
             "Ensure local specs are fetched before running evolve.py."
         )
 
+    lte_biz_roots = [
+        "--root", "BCCH-DL-SCH-Message",
+        "--root", "UL-DCCH-Message",
+        "--root", "DL-DCCH-Message",
+        "--root", "UE-EUTRA-Capability",
+    ]
+    lte_biz_hot = [
+        "--hot", "BCCH-DL-SCH-Message",
+        "--hot", "SystemInformationBlockType1",
+        "--hot", "UL-DCCH-Message",
+        "--hot", "MeasurementReport",
+        "--hot", "MeasResults",
+        "--hot", "MeasResultEUTRA",
+        "--hot", "DL-DCCH-Message",
+        "--hot", "RRCConnectionReconfiguration",
+        "--hot", "MeasConfig",
+        "--hot", "RadioResourceConfigDedicated",
+        "--hot", "UE-EUTRA-Capability",
+    ]
+    nr_biz_roots = [
+        "--root", "BCCH-DL-SCH-Message",
+        "--root", "UL-DCCH-Message",
+        "--root", "DL-DCCH-Message",
+        "--root", "CellGroupConfig",
+        "--root", "UE-NR-Capability",
+    ]
+    nr_biz_hot = [
+        "--hot", "BCCH-DL-SCH-Message",
+        "--hot", "SIB1",
+        "--hot", "UL-DCCH-Message",
+        "--hot", "MeasurementReport",
+        "--hot", "MeasResults",
+        "--hot", "MeasResultNR",
+        "--hot", "ResultsPerSSB-Index",
+        "--hot", "DL-DCCH-Message",
+        "--hot", "RRCReconfiguration",
+        "--hot", "RadioBearerConfig",
+        "--hot", "MeasConfig",
+        "--hot", "CellGroupConfig",
+        "--hot", "RLC-BearerConfig",
+        "--hot", "ServingCellConfig",
+        "--hot", "UE-NR-Capability",
+        "--hot", "BandNR",
+        "--hot", "BandCombination",
+    ]
+
     gen_dir = build_dir / "gen"
     gen_jobs: list[list[str]] = [
         [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--no-simd-auto-unroll", "--out", str(gen_dir / "s1ap_table.rs")],
         [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--out", str(gen_dir / "s1ap_simd.rs")],
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--hot", "S1AP-PDU", "--hot", "S1SetupRequest", "--hot", "Global-ENB-ID", "--hot", "SupportedTAs-Item", "--out", str(gen_dir / "s1ap_hybrid.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU",
+         "--hot", "S1AP-PDU", "--hot", "S1SetupRequest", "--hot", "Global-ENB-ID", "--hot", "SupportedTAs-Item",
+         "--hot", "InitialUEMessage", "--hot", "InitialContextSetupRequest", "--hot", "HandoverRequest",
+         "--hot", "E-RABToBeSetupItemCtxtSUReq", "--hot", "E-RABToBeSetupItemHOReq", "--hot", "E-RABLevelQoSParameters",
+         "--out", str(gen_dir / "s1ap_hybrid.rs")],
         [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--unroll-all", "--out", str(gen_dir / "s1ap_unrolled.rs")],
         [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--no-simd-auto-unroll", "--out", str(gen_dir / "lte_table.rs")],
         [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "lte_simd.rs")],
         [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll-all", "--out", str(gen_dir / "lte_unrolled.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, "--no-simd-auto-unroll", "--out", str(gen_dir / "lte_biz_table.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, "--out", str(gen_dir / "lte_biz_simd.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, *lte_biz_hot, "--out", str(gen_dir / "lte_biz_hybrid.rs")],
         [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--no-simd-auto-unroll", "--out", str(gen_dir / "nr_table.rs")],
         [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "nr_simd.rs")],
         [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll-all", "--out", str(gen_dir / "nr_unrolled.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, "--no-simd-auto-unroll", "--out", str(gen_dir / "nr_biz_table.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, "--out", str(gen_dir / "nr_biz_simd.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, *nr_biz_hot, "--out", str(gen_dir / "nr_biz_hybrid.rs")],
         [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--no-simd-auto-unroll", "--out", str(gen_dir / "mini_table.rs")],
         [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--out", str(gen_dir / "mini_simd.rs")],
         [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--unroll-all", "--out", str(gen_dir / "mini_unrolled.rs")],
     ]
 
     max_workers = min(4, os.cpu_count() or 2)
-    _log(f"[3/6] Generating 13 Rust codec modules via vasn-compiler-cli (workers={max_workers})...")
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = [pool.submit(_run, cmd) for cmd in gen_jobs]
-        for f in as_completed(futs):
-            f.result()
+    gen_todo = [
+        cmd for cmd in gen_jobs
+        if not (resume_build and Path(cmd[-1]).exists() and Path(cmd[-1]).stat().st_size > 0)
+    ]
+    if gen_todo:
+        _log(f"[3/6] Generating {len(gen_todo)}/{len(gen_jobs)} Rust codec modules via vasn-compiler-cli (workers={max_workers})...")
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_run, cmd) for cmd in gen_todo]
+            for f in as_completed(futs):
+                f.result()
+    else:
+        _log(f"[3/6] Reusing {len(gen_jobs)} generated Rust codec modules (--resume-build)...")
 
-    _log(f"[4/6] Compiling 26 generated codec crates (-C opt-level=3 -D warnings, workers={max_workers})...")
+    # Schedule largest generated crates first across up to 4 workers with bounded CGUs per rustc
+    # so single-threaded rustc frontends overlap across cores without RAM swap pressure.
+    compile_workers = min(4, os.cpu_count() or 2)
 
     def compile_mod_cmd(profile: str, name: str, rule: str) -> list[str]:
         deps = swar_deps if profile == "swar" else avx2_deps
@@ -309,6 +379,8 @@ def _build_isolated_workspace(build_dir: Path, *, include_optional_isa: bool = T
             name,
             "-C",
             "opt-level=3",
+            "-C",
+            "codegen-units=8",
             "-D",
             "warnings",
         ]
@@ -332,12 +404,28 @@ def _build_isolated_workspace(build_dir: Path, *, include_optional_isa: bool = T
         )
         return cmd
 
+    def _is_rlib_fresh(profile: str, name: str) -> bool:
+        if not resume_build:
+            return False
+        out_dir = build_dir / ("swar_mods" if profile == "swar" else "avx2_mods")
+        rlib = out_dir / f"lib{name}.rlib"
+        rs = gen_dir / f"{name}.rs"
+        return rlib.exists() and rlib.stat().st_size > 0 and rlib.stat().st_mtime >= rs.stat().st_mtime
+
+    sized_mods = sorted(
+        asm_profile.GENERATED_MODS,
+        key=lambda item: (gen_dir / f"{item[0]}.rs").stat().st_size,
+        reverse=True,
+    )
     compile_jobs = [
         compile_mod_cmd(profile, name, rule)
-        for name, rule in asm_profile.GENERATED_MODS
+        for name, rule in sized_mods
         for profile in ("swar", "avx2")
+        if not _is_rlib_fresh(profile, name)
     ]
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    total_crates = len(asm_profile.GENERATED_MODS) * 2
+    _log(f"[4/6] Compiling {len(compile_jobs)}/{total_crates} generated codec crates (-C opt-level=3 -D warnings, workers={compile_workers})...")
+    with ThreadPoolExecutor(max_workers=compile_workers) as pool:
         futs = [pool.submit(_run, cmd) for cmd in compile_jobs]
         for f in as_completed(futs):
             f.result()
@@ -440,12 +528,17 @@ def collect_snapshot(
     build_dir: Path,
     keep_tmp: bool = False,
     include_optional_isa: bool = True,
+    resume_build: bool = False,
 ) -> dict[str, Any]:
     """Execute full isolated build, benchmark run, and ASM profile -> snapshot dict."""
     t0 = time.monotonic()
     meta = collect_metadata()
     try:
-        isa_status = _build_isolated_workspace(build_dir, include_optional_isa=include_optional_isa)
+        isa_status = _build_isolated_workspace(
+            build_dir,
+            include_optional_isa=include_optional_isa,
+            resume_build=resume_build,
+        )
         _log("[6/6] Executing SWAR & AVX2+BMI2 benchmarks + Deep ASM Profiler...")
         swar_res = _run_bench_binary(build_dir / "bench_swar", "bench_swar")
         avx2_res = _run_bench_binary(build_dir / "bench_avx2", "bench_avx2")
@@ -911,31 +1004,34 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
 
     key_highlights = [
         "s1ap_35b_hybrid",
-        "s1ap_55b_hybrid",
+        "s1ap_117b_init_ue_hybrid",
         "s1ap_186b_hybrid",
+        "s1ap_546b_init_ctx_hybrid",
+        "s1ap_1148b_ho_req_hybrid",
         "s1ap_mix_hybrid",
-        "lte_ulccch_6b_simd",
         "lte_ulccch_6b_unrolled",
-        "nr_ulccch_6b_simd",
+        "lte_sib1_31b_hybrid",
+        "lte_meas_rpt_77b_hybrid",
+        "lte_ue_cap_250b_hybrid",
+        "lte_reconfig_452b_hybrid",
+        "lte_biz_mix_hybrid",
         "nr_ulccch_6b_unrolled",
-        "mini_batch_32x10b_simd",
+        "nr_sib1_75b_hybrid",
+        "nr_meas_rpt_321b_hybrid",
+        "nr_cell_group_611b_hybrid",
+        "nr_reconfig_908b_hybrid",
+        "nr_ue_cap_1323b_hybrid",
+        "nr_biz_mix_hybrid",
         "mini_batch_32x10b_unrolled",
-        "mini_xlayer_hdr_4b_simd",
         "mini_batch_struct_32x24b_simd",
         "mini_sparse_opt16_simd",
-        "rrc_mix_simd",
-        "rrc_mix_unrolled",
         "simd_batch_int_32x10b_off5",
-        "simd_batch_int_32x12b_off0",
-        "simd_batch_int_32x16b_off0",
-        "simd_ioc_u16_32keys",
         "simd_bit_copy_64b_unaligned",
-        "simd_char_str_printable_64b",
         "simd_preamble_64b",
     ]
     lines.append("")
-    lines.append(f"{'Key (AVX2+BMI2)':<30} {'Dec ns':>9} {'Dec Gbps':>9} {'Enc ns':>9} {'Enc Gbps':>9} {'IQR%':>6}")
-    lines.append("-" * 78)
+    lines.append(f"{'Key (AVX2+BMI2)':<32} {'Dec ns':>9} {'Dec Gbps':>9} {'Enc ns':>9} {'Enc Gbps':>9} {'IQR%':>6}")
+    lines.append("-" * 80)
     for k in key_highlights:
         e = avx2_b.get(k)
         if not e:
@@ -945,7 +1041,7 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
         enc_ns = f"{enc['median_ns']:.2f}" if isinstance(enc, dict) else "-"
         enc_gbps = f"{enc['gbps']:.2f}" if isinstance(enc, dict) else "-"
         lines.append(
-            f"{k:<30} {dec['median_ns']:>9.2f} {dec['gbps']:>9.2f} {enc_ns:>9} {enc_gbps:>9} {_max_entry_iqr(e):>5.1f}%"
+            f"{k:<32} {dec['median_ns']:>9.2f} {dec['gbps']:>9.2f} {enc_ns:>9} {enc_gbps:>9} {_max_entry_iqr(e):>5.1f}%"
         )
 
     mods = snap["asm_profile"]["linked_avx2"]["modules"]
@@ -954,7 +1050,11 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
         "Linked AVX2 .T (bytes): "
         + ", ".join(
             f"{m}={mods[m]['text']:,}"
-            for m in ("s1ap_table", "s1ap_simd", "s1ap_hybrid", "s1ap_unrolled", "nr_simd", "nr_unrolled")
+            for m in (
+                "s1ap_table", "s1ap_hybrid", "s1ap_unrolled",
+                "lte_biz_table", "lte_biz_simd", "lte_biz_hybrid",
+                "nr_biz_table", "nr_biz_simd", "nr_biz_hybrid",
+            )
             if m in mods
         )
     )
@@ -1076,6 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
     p_base.add_argument("--out", type=Path, default=DEFAULT_BASELINE_PATH, help="Output JSON snapshot path.")
     p_base.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD_DIR, help="Isolated build dir.")
     p_base.add_argument("--keep-tmp", action="store_true", help="Keep isolated build directory after run.")
+    p_base.add_argument("--resume-build", action="store_true", help="Reuse up-to-date generated .rs/.rlib artifacts in --build-dir.")
     p_base.add_argument("--skip-optional-isa", action="store_true", help="Skip SVE & AVX-512 ISA audits.")
 
     # 2. run
@@ -1089,6 +1190,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--out", type=Path, help="Optional candidate snapshot JSON output path.")
     p_run.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD_DIR, help="Isolated build dir.")
     p_run.add_argument("--keep-tmp", action="store_true", help="Keep isolated build directory after run.")
+    p_run.add_argument("--resume-build", action="store_true", help="Reuse up-to-date generated .rs/.rlib artifacts in --build-dir.")
     p_run.add_argument("--skip-optional-isa", action="store_true", help="Skip SVE & AVX-512 ISA audits.")
     conf_grp = p_run.add_mutually_exclusive_group()
     conf_grp.add_argument("--conformance", dest="conformance", action="store_true", default=True, help="Run full conformance gate (default).")
@@ -1120,6 +1222,7 @@ def main(argv: list[str] | None = None) -> int:
             build_dir=args.build_dir,
             keep_tmp=args.keep_tmp,
             include_optional_isa=not args.skip_optional_isa,
+            resume_build=args.resume_build,
         )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
@@ -1135,6 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
             build_dir=args.build_dir,
             keep_tmp=args.keep_tmp,
             include_optional_isa=not args.skip_optional_isa,
+            resume_build=args.resume_build,
         )
         if args.conformance:
             conformance_res = run_conformance_gate()
