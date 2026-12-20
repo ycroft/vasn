@@ -69,6 +69,12 @@ pub fn generate_uper_rust(
         uses_custom_slice_helper: false,
         uses_boxed_table_helper: false,
         uses_boxed_custom_helper: false,
+        bit_window_runs: Vec::new(),
+        bit_window_slots: Vec::new(),
+        seq_of_tables: Vec::new(),
+        seq_of_table_dedup: BTreeMap::new(),
+        batch_ints: Vec::new(),
+        batch_int_dedup: BTreeMap::new(),
         runtime_ir: RuntimeIrTables {
             alphabets: plan.compact.alphabets.clone(),
             alphabet_chars: plan.compact.alphabet_chars.clone(),
@@ -135,6 +141,7 @@ struct UperCustomEntry {
 }
 
 type UperTypeDedupKey = (i64, u32, u32, u16, u8, u8, u8);
+type BatchIntDedupKey = (i32, i32, u32, u32, u8, u8, u8);
 
 struct UperEmitCtx<'t, 'p, 'n> {
     tables: &'t IrTables<'t>,
@@ -151,12 +158,89 @@ struct UperEmitCtx<'t, 'p, 'n> {
     uses_custom_slice_helper: bool,
     uses_boxed_table_helper: bool,
     uses_boxed_custom_helper: bool,
+    bit_window_runs: Vec<String>,
+    bit_window_slots: Vec<String>,
+    seq_of_tables: Vec<String>,
+    seq_of_table_dedup: BTreeMap<(u16, u8, u32, u32), u16>,
+    batch_ints: Vec<String>,
+    batch_int_dedup: BTreeMap<BatchIntDedupKey, u16>,
     runtime_ir: RuntimeIrTables,
     uper_type_dedup: BTreeMap<UperTypeDedupKey, TypeId>,
     wide_range_dedup: BTreeMap<(i128, i128), u32>,
 }
 
 impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
+    /// Registers a deduplicated [`SeqOfTableDesc`] in `UPER_SEQ_OF_TABLES`.
+    fn register_seq_of_table(
+        &mut self,
+        elem_struct_idx: u16,
+        flags: u8,
+        lb: u32,
+        ub: u32,
+    ) -> Option<u16> {
+        let key = (elem_struct_idx, flags, lb, ub);
+        if let Some(&existing) = self.seq_of_table_dedup.get(&key) {
+            return Some(existing);
+        }
+        let idx = u16::try_from(self.seq_of_tables.len()).ok()?;
+        let flags_expr = match flags {
+            0 => "SeqOfTableFlags::NONE",
+            1 => "SeqOfTableFlags::EXTENSIBLE",
+            2 => "SeqOfTableFlags::ELEM_RECURSIVE",
+            _ => "SeqOfTableFlags::EXTENSIBLE | SeqOfTableFlags::ELEM_RECURSIVE",
+        };
+        let ub_expr = if ub == u32::MAX {
+            "u32::MAX".to_owned()
+        } else {
+            format!("{ub}")
+        };
+        self.seq_of_tables.push(format!(
+            "    SeqOfTableDesc {{ elem_struct_idx: {elem_struct_idx}, flags: {flags_expr}, _pad: 0, lb: {lb}, ub: {ub_expr} }},",
+        ));
+        self.seq_of_table_dedup.insert(key, idx);
+        Some(idx)
+    }
+
+    /// Registers a deduplicated [`BatchIntDesc`] in `UPER_BATCH_INTS`.
+    #[allow(clippy::too_many_arguments)]
+    fn register_batch_int(
+        &mut self,
+        lb: i32,
+        ub: i32,
+        size_lb: u32,
+        size_ub: u32,
+        elem_bits: u8,
+        elem_kind: u8,
+        flags: u8,
+    ) -> Option<u16> {
+        let key = (lb, ub, size_lb, size_ub, elem_bits, elem_kind, flags);
+        if let Some(&existing) = self.batch_int_dedup.get(&key) {
+            return Some(existing);
+        }
+        let idx = u16::try_from(self.batch_ints.len()).ok()?;
+        let ek_expr = match elem_kind {
+            0 => "BatchIntElemKind::U8",
+            1 => "BatchIntElemKind::U16",
+            2 => "BatchIntElemKind::I8",
+            _ => "BatchIntElemKind::I16",
+        };
+        let flags_expr = if flags == 0 {
+            "BatchIntFlags::NONE"
+        } else {
+            "BatchIntFlags::SIZE_EXTENSIBLE"
+        };
+        let ub_expr = if size_ub == u32::MAX {
+            "u32::MAX".to_owned()
+        } else {
+            format!("{size_ub}")
+        };
+        self.batch_ints.push(format!(
+            "    BatchIntDesc {{ lb: {lb}, ub: {ub}, size_lb: {size_lb}, size_ub: {ub_expr}, elem_bits: {elem_bits}, elem_kind: {ek_expr}.as_u8(), flags: {flags_expr}, _pad: 0 }},",
+        ));
+        self.batch_int_dedup.insert(key, idx);
+        Some(idx)
+    }
+
     /// Builds the body of one `__uper_t0_custom_decode` match arm that writes directly into `dst`
     /// without materializing large by-value temporaries on the dispatcher's stack frame.
     fn build_custom_decode_arm(&mut self, field_tid: TypeId, boxed: bool) -> String {
@@ -190,11 +274,11 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                     if let Some(&sidx) = self.struct_indices.get(&concrete) {
                         if self.plan.is_recursive(concrete) {
                             return format!(
-                                "reader.enter_depth()?;\n            // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
+                                "reader.enter_depth()?;\n            // SAFETY: Tier 0 `UperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into_trusted(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
                             );
                         }
                         return format!(
-                            "// SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
+                            "// SAFETY: Tier 0 `UperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into_trusted(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
                         );
                     }
                     self.decode_into_targets.insert(concrete);
@@ -472,11 +556,162 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     }
 }
 
+/// Descriptor metadata for one mandatory UPER scalar slot inside a `BitWindowRun`.
+struct UperBitWindowSlotInfo {
+    lb: i32,
+    max_raw: u32,
+    bit_width: u8,
+    slot_kind: &'static str,
+    flags: &'static str,
+}
+
+/// Checks whether a mandatory, non-boxed root field qualifies for a Tier 0 UPER `BitWindowRun`
+/// (`1..=64`-bit unaligned scalar).
+fn classify_uper_bit_window_slot(
+    ctx: &UperEmitCtx<'_, '_, '_>,
+    field_tid: TypeId,
+) -> Option<UperBitWindowSlotInfo> {
+    let concrete = resolve_alias(ctx.tables, field_tid);
+    let d = ctx.tables.uper_type(concrete)?;
+    if d.is_extensible() {
+        return None;
+    }
+    match d.type_kind()? {
+        TypeKind::Boolean => Some(UperBitWindowSlotInfo {
+            lb: 0,
+            max_raw: 1,
+            bit_width: 1,
+            slot_kind: "BitWindowSlotKind::Bool",
+            flags: "BitWindowSlotFlags::NONE",
+        }),
+        TypeKind::Integer => {
+            if d.regime() != Some(UperRegime::ConstrainedBitField)
+                || !(1..=64).contains(&d.bit_width)
+                || d.payload_start != NO_PAYLOAD
+            {
+                return None;
+            }
+            let (lb128, ub128) = int_constrained_bounds(ctx.tables, concrete)?;
+            let lb = i32::try_from(lb128).ok()?;
+            let range = ub128.checked_sub(lb128)?.checked_add(1)?;
+            if range < 2 {
+                return None;
+            }
+            let w = d.bit_width;
+            let domain = 1u128 << w;
+            let max_raw_u128 = (range - 1) as u128;
+            let (flags, max_raw) = if (range as u128) < domain {
+                let mr = u32::try_from(max_raw_u128).ok()?;
+                ("BitWindowSlotFlags::CHECK_RANGE", mr)
+            } else {
+                let mr = if max_raw_u128 > u32::MAX as u128 {
+                    u32::MAX
+                } else {
+                    max_raw_u128 as u32
+                };
+                ("BitWindowSlotFlags::NONE", mr)
+            };
+            let slot_kind = match int_scalar_for(ctx.tables, concrete) {
+                IntScalar::U8 => "BitWindowSlotKind::U8",
+                IntScalar::U16 => "BitWindowSlotKind::U16",
+                IntScalar::U32 => "BitWindowSlotKind::U32",
+                IntScalar::U64 => "BitWindowSlotKind::U64",
+                IntScalar::I8 => "BitWindowSlotKind::I8",
+                IntScalar::I16 => "BitWindowSlotKind::I16",
+                IntScalar::I32 => "BitWindowSlotKind::I32",
+                IntScalar::I64 => "BitWindowSlotKind::I64",
+                IntScalar::I128 => return None,
+            };
+            Some(UperBitWindowSlotInfo {
+                lb,
+                max_raw,
+                bit_width: w,
+                slot_kind,
+                flags,
+            })
+        }
+        TypeKind::Enumerated => {
+            if d.regime() != Some(UperRegime::ConstrainedBitField)
+                || !(1..=32).contains(&d.bit_width)
+                || d.payload_count < 2
+            {
+                return None;
+            }
+            let w = d.bit_width;
+            let domain = 1u64 << w;
+            let root_cnt = u64::from(d.payload_count);
+            let max_raw = (root_cnt - 1) as u32;
+            let flags = if root_cnt < domain {
+                "BitWindowSlotFlags::CHECK_RANGE"
+            } else {
+                "BitWindowSlotFlags::NONE"
+            };
+            Some(UperBitWindowSlotInfo {
+                lb: 0,
+                max_raw,
+                bit_width: w,
+                slot_kind: "BitWindowSlotKind::U32",
+                flags,
+            })
+        }
+        TypeKind::BitString => {
+            let bits = is_inline_bit_string(ctx.tables, concrete)?;
+            if !(1..=64).contains(&bits) {
+                return None;
+            }
+            let slot_kind = if bits <= 8 {
+                "BitWindowSlotKind::U8"
+            } else if bits <= 16 {
+                "BitWindowSlotKind::U16"
+            } else if bits <= 32 {
+                "BitWindowSlotKind::U32"
+            } else {
+                "BitWindowSlotKind::U64"
+            };
+            let max_raw = if bits >= 32 {
+                u32::MAX
+            } else {
+                ((1u64 << bits) - 1) as u32
+            };
+            Some(UperBitWindowSlotInfo {
+                lb: 0,
+                max_raw,
+                bit_width: bits as u8,
+                slot_kind,
+                flags: "BitWindowSlotFlags::NONE",
+            })
+        }
+        _ => None,
+    }
+}
+
 enum UperFieldMapping {
-    Direct { storage_kind: &'static str, aux: u16 },
+    /// Inline zero-IR primitive (`Bool`, `InlineBytes`, `FastRootEnumU32`, `FastFixedBits*`, `FastConstrained*`).
+    FastInline {
+        storage_kind: &'static str,
+        aux: u16,
+        type_id_expr: String,
+    },
+    /// Rare primitive requiring a pruned `IR_UPER_TYPES` descriptor lookup.
+    DirectIr { storage_kind: &'static str, aux: u16 },
     Null,
     OpenTypeSlice,
     NestedStruct { struct_idx: u16 },
+    SeqOfTableStruct {
+        elem_struct_idx: u16,
+        flags: u8,
+        lb: u32,
+        ub: u32,
+    },
+    BatchConstrainedInt {
+        lb: i32,
+        ub: i32,
+        size_lb: u32,
+        size_ub: u32,
+        elem_bits: u8,
+        elem_kind: u8,
+        flags: u8,
+    },
     Custom,
 }
 
@@ -496,13 +731,42 @@ fn classify_uper_table_field(
         return UperFieldMapping::Custom;
     };
     match kind {
-        TypeKind::Boolean => UperFieldMapping::Direct {
+        TypeKind::Boolean => UperFieldMapping::FastInline {
             storage_kind: "FieldStorageKind::Bool",
             aux: 0,
+            type_id_expr: "TypeId::INVALID".to_owned(),
         },
         TypeKind::Null => UperFieldMapping::Null,
         TypeKind::Integer => {
-            let sk = match int_scalar_for(ctx.tables, concrete) {
+            let scalar = int_scalar_for(ctx.tables, concrete);
+            if !desc.is_extensible() && desc.payload_start == NO_PAYLOAD {
+                if let Some((lb128, ub128)) = int_constrained_bounds(ctx.tables, concrete) {
+                    if let (Ok(lb16), Some(range128)) = (
+                        i16::try_from(lb128),
+                        ub128.checked_sub(lb128).and_then(|d| d.checked_add(1)),
+                    ) {
+                        if (1..=u32::MAX as i128).contains(&range128) {
+                            let fast_sk = match scalar {
+                                IntScalar::U8 => Some("FieldStorageKind::FastConstrainedU8"),
+                                IntScalar::U16 => Some("FieldStorageKind::FastConstrainedU16"),
+                                IntScalar::U32 => Some("FieldStorageKind::FastConstrainedU32"),
+                                IntScalar::I8 => Some("FieldStorageKind::FastConstrainedI8"),
+                                IntScalar::I16 => Some("FieldStorageKind::FastConstrainedI16"),
+                                IntScalar::I32 => Some("FieldStorageKind::FastConstrainedI32"),
+                                IntScalar::U64 | IntScalar::I64 | IntScalar::I128 => None,
+                            };
+                            if let Some(sk) = fast_sk {
+                                return UperFieldMapping::FastInline {
+                                    storage_kind: sk,
+                                    aux: lb16 as u16,
+                                    type_id_expr: format!("TypeId::new({})", range128 as u32),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            let sk = match scalar {
                 IntScalar::U8 => "FieldStorageKind::U8",
                 IntScalar::U16 => "FieldStorageKind::U16",
                 IntScalar::U32 => "FieldStorageKind::U32",
@@ -513,16 +777,24 @@ fn classify_uper_table_field(
                 IntScalar::I64 => "FieldStorageKind::I64",
                 IntScalar::I128 => "FieldStorageKind::I128",
             };
-            UperFieldMapping::Direct {
+            UperFieldMapping::DirectIr {
                 storage_kind: sk,
                 aux: 0,
             }
         }
         TypeKind::Enumerated => {
+            // Non-extensible enums are `#[repr(u32)]` with valid discriminants `0..root_count`.
             if !desc.is_extensible() {
-                UperFieldMapping::Direct {
-                    storage_kind: "FieldStorageKind::U32",
-                    aux: 0,
+                let root_cnt = u32::from(desc.payload_count);
+                let (aux, type_id_expr) = if root_cnt > 0 && root_cnt <= u16::MAX as u32 {
+                    (root_cnt as u16, format!("TypeId::new({root_cnt})"))
+                } else {
+                    (0, format!("TypeId::new({root_cnt})"))
+                };
+                UperFieldMapping::FastInline {
+                    storage_kind: "FieldStorageKind::FastRootEnumU32",
+                    aux,
+                    type_id_expr,
                 }
             } else {
                 UperFieldMapping::Custom
@@ -530,23 +802,29 @@ fn classify_uper_table_field(
         }
         TypeKind::BitString => {
             if let Some(bits) = is_inline_bit_string(ctx.tables, concrete) {
-                let sk = if bits <= 8 {
-                    "FieldStorageKind::U8"
-                } else if bits <= 16 {
-                    "FieldStorageKind::U16"
-                } else if bits <= 32 {
-                    "FieldStorageKind::U32"
-                } else if bits <= 64 {
-                    "FieldStorageKind::U64"
+                if bits <= 64 {
+                    let sk = if bits <= 8 {
+                        "FieldStorageKind::FastFixedBitsU8"
+                    } else if bits <= 16 {
+                        "FieldStorageKind::FastFixedBitsU16"
+                    } else if bits <= 32 {
+                        "FieldStorageKind::FastFixedBitsU32"
+                    } else {
+                        "FieldStorageKind::FastFixedBitsU64"
+                    };
+                    UperFieldMapping::FastInline {
+                        storage_kind: sk,
+                        aux: bits as u16,
+                        type_id_expr: "TypeId::INVALID".to_owned(),
+                    }
                 } else {
-                    "FieldStorageKind::U128"
-                };
-                UperFieldMapping::Direct {
-                    storage_kind: sk,
-                    aux: 0,
+                    UperFieldMapping::DirectIr {
+                        storage_kind: "FieldStorageKind::U128",
+                        aux: 0,
+                    }
                 }
             } else {
-                UperFieldMapping::Direct {
+                UperFieldMapping::DirectIr {
                     storage_kind: "FieldStorageKind::BitSlice",
                     aux: 0,
                 }
@@ -554,12 +832,13 @@ fn classify_uper_table_field(
         }
         TypeKind::OctetString => {
             if let Some(n) = is_inline_octet_string(ctx.tables, concrete) {
-                UperFieldMapping::Direct {
+                UperFieldMapping::FastInline {
                     storage_kind: "FieldStorageKind::InlineBytes",
                     aux: n as u16,
+                    type_id_expr: "TypeId::INVALID".to_owned(),
                 }
             } else {
-                UperFieldMapping::Direct {
+                UperFieldMapping::DirectIr {
                     storage_kind: "FieldStorageKind::ByteSlice",
                     aux: 0,
                 }
@@ -569,7 +848,7 @@ fn classify_uper_table_field(
         | TypeKind::PrintableString
         | TypeKind::VisibleString
         | TypeKind::IA5String
-        | TypeKind::Utf8String => UperFieldMapping::Direct {
+        | TypeKind::Utf8String => UperFieldMapping::DirectIr {
             storage_kind: "FieldStorageKind::StrSlice",
             aux: 0,
         },
@@ -585,6 +864,76 @@ fn classify_uper_table_field(
                 UperFieldMapping::Custom
             }
         }
+        TypeKind::SequenceOf | TypeKind::SetOf => {
+            let is_static_cap =
+                desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
+            let elem_tid = TypeId::new(desc.payload_start);
+            let elem_boxed = ctx.plan.is_boxed(concrete, BoxEdge::SeqOfElem);
+            if !is_static_cap && !elem_boxed {
+                let elem_concrete = resolve_alias(ctx.tables, elem_tid);
+                let (size_lb, size_ub_opt, size_ext) = size_bounds_of(ctx.tables, concrete);
+                if size_ub_opt != Some(u32::MAX) {
+                    let size_ub = size_ub_opt.unwrap_or(u32::MAX);
+                    // 1. Direct 6-ISA SIMD `BatchConstrainedInt` for `&'a [u8|u16|i8|i16]`!
+                    if let Some(edesc) = ctx.tables.uper_type(elem_concrete) {
+                        if edesc.type_kind() == Some(TypeKind::Integer)
+                            && !edesc.is_extensible()
+                            && edesc.payload_start == NO_PAYLOAD
+                            && edesc.regime() == Some(UperRegime::ConstrainedBitField)
+                            && (1..=16).contains(&edesc.bit_width)
+                        {
+                            let elem_kind = match int_scalar_for(ctx.tables, elem_concrete) {
+                                IntScalar::U8 => Some(0u8),
+                                IntScalar::U16 => Some(1u8),
+                                IntScalar::I8 => Some(2u8),
+                                IntScalar::I16 => Some(3u8),
+                                _ => None,
+                            };
+                            if let (Some(ek), Some((elb128, eub128))) =
+                                (elem_kind, int_constrained_bounds(ctx.tables, elem_concrete))
+                            {
+                                if let (Ok(elb), Ok(eub)) =
+                                    (i32::try_from(elb128), i32::try_from(eub128))
+                                {
+                                    let flags = if size_ext { 1u8 } else { 0u8 };
+                                    return UperFieldMapping::BatchConstrainedInt {
+                                        lb: elb,
+                                        ub: eub,
+                                        size_lb,
+                                        size_ub,
+                                        elem_bits: edesc.bit_width,
+                                        elem_kind: ek,
+                                        flags,
+                                    };
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Direct `SeqOfTableStruct` for `&'a [TableStruct]` (zero custom thunk)!
+                    if ctx.plan.batch_struct_of(concrete).is_none() {
+                        if let Some(&elem_sidx) = ctx.struct_indices.get(&elem_concrete) {
+                            if let Ok(elem_u16) = u16::try_from(elem_sidx) {
+                                let mut flags = 0u8;
+                                if size_ext {
+                                    flags |= 1 << 0;
+                                }
+                                if ctx.plan.is_recursive(elem_concrete) {
+                                    flags |= 1 << 1;
+                                }
+                                return UperFieldMapping::SeqOfTableStruct {
+                                    elem_struct_idx: elem_u16,
+                                    flags,
+                                    lb: size_lb,
+                                    ub: size_ub,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            UperFieldMapping::Custom
+        }
         _ => UperFieldMapping::Custom,
     }
 }
@@ -593,18 +942,67 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
     let mut out = String::new();
     let mut field_entries: Vec<String> = Vec::new();
     let mut struct_entries: Vec<String> = Vec::new();
+    let mut struct_static_types: Vec<String> = Vec::new();
 
     let table_structs = ctx.table_structs.clone();
     for tid in table_structs {
         let desc = ctx.tables.uper_types[tid.index()];
         let sname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        struct_static_types.push(sname_static.clone());
         let fields_start = field_entries.len() as u32;
         let root_cnt = usize::from(desc.payload_count);
         let orig_member_start = desc.payload_start as usize;
         let field_names = ctx.names.field_names[&tid].clone();
         let mut preamble_bits = 0u16;
 
-        for (offset, fname) in field_names.iter().enumerate().take(root_cnt) {
+        let mut offset = 0usize;
+        while offset < root_cnt {
+            // Try fusing >= 2 consecutive mandatory scalars (<= 64b) into ONE BitWindowRun!
+            let mut run_slots = Vec::new();
+            let mut total_bits = 0u32;
+            let mut j = offset;
+            while j < root_cnt {
+                let m = ctx.tables.members[orig_member_start + j];
+                if m.has_preamble_bit() || ctx.plan.is_boxed(tid, BoxEdge::Member(j)) {
+                    break;
+                }
+                let Some(slot_info) = classify_uper_bit_window_slot(ctx, m.type_id) else {
+                    break;
+                };
+                if total_bits + u32::from(slot_info.bit_width) > 64 {
+                    break;
+                }
+                total_bits += u32::from(slot_info.bit_width);
+                run_slots.push((j, slot_info));
+                j += 1;
+            }
+            if run_slots.len() >= 2
+                && total_bits >= 2
+                && ctx.bit_window_runs.len() < u16::MAX as usize
+            {
+                let slots_start = ctx.bit_window_slots.len() as u32;
+                let mut bit_cursor = total_bits;
+                for (m_off, info) in &run_slots {
+                    bit_cursor -= u32::from(info.bit_width);
+                    let fname = &field_names[*m_off];
+                    ctx.bit_window_slots.push(format!(
+                        "    BitWindowSlot {{ byte_offset: core::mem::offset_of!({sname_static}, {fname}) as u32, lb: {}, max_raw: {}, bit_shift: {bit_cursor}, bit_width: {}, storage_kind: {}.as_u8(), flags: {} }},",
+                        info.lb, info.max_raw, info.bit_width, info.slot_kind, info.flags
+                    ));
+                }
+                let run_idx = ctx.bit_window_runs.len() as u16;
+                ctx.bit_window_runs.push(format!(
+                    "    BitWindowRunDesc {{ slots_start: {slots_start}, slot_count: {}, total_bits: {total_bits}, _pad: 0 }},",
+                    run_slots.len()
+                ));
+                field_entries.push(format!(
+                    "    FieldLayoutEntry::mandatory(0, TypeId::INVALID, FieldStorageKind::BitWindowRun, 1, {run_idx}),",
+                ));
+                offset = j;
+                continue;
+            }
+
+            let fname = &field_names[offset];
             let m = ctx.tables.members[orig_member_start + offset];
             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
             let is_opt = m.has_preamble_bit();
@@ -616,7 +1014,12 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
 
             let (sk_str, aux, type_id_expr) = match classify_uper_table_field(ctx, m.type_id, boxed)
             {
-                UperFieldMapping::Direct { storage_kind, aux } => {
+                UperFieldMapping::FastInline {
+                    storage_kind,
+                    aux,
+                    type_id_expr,
+                } => (storage_kind, aux, type_id_expr),
+                UperFieldMapping::DirectIr { storage_kind, aux } => {
                     let rt_tid = ctx.register_runtime_uper_type(m.type_id);
                     (storage_kind, aux, format!("TypeId::new({})", rt_tid.as_u32()))
                 }
@@ -633,6 +1036,55 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
                     struct_idx,
                     "TypeId::INVALID".to_owned(),
                 ),
+                UperFieldMapping::SeqOfTableStruct {
+                    elem_struct_idx,
+                    flags,
+                    lb,
+                    ub,
+                } => {
+                    if let Some(desc_idx) =
+                        ctx.register_seq_of_table(elem_struct_idx, flags, lb, ub)
+                    {
+                        (
+                            "FieldStorageKind::SeqOfTableStruct",
+                            desc_idx,
+                            "TypeId::INVALID".to_owned(),
+                        )
+                    } else {
+                        let cb_idx = ctx.register_custom_entry(m.type_id, boxed);
+                        (
+                            "FieldStorageKind::Custom",
+                            cb_idx,
+                            "TypeId::INVALID".to_owned(),
+                        )
+                    }
+                }
+                UperFieldMapping::BatchConstrainedInt {
+                    lb,
+                    ub,
+                    size_lb,
+                    size_ub,
+                    elem_bits,
+                    elem_kind,
+                    flags,
+                } => {
+                    if let Some(desc_idx) =
+                        ctx.register_batch_int(lb, ub, size_lb, size_ub, elem_bits, elem_kind, flags)
+                    {
+                        (
+                            "FieldStorageKind::BatchConstrainedInt",
+                            desc_idx,
+                            "TypeId::INVALID".to_owned(),
+                        )
+                    } else {
+                        let cb_idx = ctx.register_custom_entry(m.type_id, boxed);
+                        (
+                            "FieldStorageKind::Custom",
+                            cb_idx,
+                            "TypeId::INVALID".to_owned(),
+                        )
+                    }
+                }
                 UperFieldMapping::Custom => {
                     let cb_idx = ctx.register_custom_entry(m.type_id, boxed);
                     (
@@ -652,6 +1104,7 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
                     "    FieldLayoutEntry::mandatory(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),",
                 ));
             }
+            offset += 1;
         }
 
         let sflags = if desc.is_extensible() {
@@ -659,10 +1112,11 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
         } else {
             "StructLayoutFlags::NONE"
         };
+        let emitted_field_count = (field_entries.len() as u32) - fields_start;
         // `vasn_codec_uper::table` reads extensibility and `preamble_bits` directly from
         // `StructLayout`, so `type_id` is `TypeId::INVALID` (avoiding dead struct IR entries).
         struct_entries.push(format!(
-            "    StructLayout {{ type_id: TypeId::INVALID, fields_start: {fields_start}, root_field_count: {root_cnt}, preamble_bits: {preamble_bits}, struct_size: core::mem::size_of::<{sname_static}>() as u16, struct_align: core::mem::align_of::<{sname_static}>() as u8, flags: {sflags} }},",
+            "    StructLayout {{ type_id: TypeId::INVALID, fields_start: {fields_start}, root_field_count: {emitted_field_count}, preamble_bits: {preamble_bits}, struct_size: core::mem::size_of::<{sname_static}>() as u16, struct_align: core::mem::align_of::<{sname_static}>() as u8, flags: {sflags} }},",
         ));
     }
 
@@ -672,7 +1126,7 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
     );
     let _ = writeln!(
         out,
-        "// Tier 0 UPER Table-Driven Struct Layouts & Index-Dispatched Custom Codecs"
+        "// Tier 0 UPER Fast Table VM Layouts & Index-Dispatched Custom Codecs"
     );
     let _ = writeln!(
         out,
@@ -700,11 +1154,11 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
         let _ = writeln!(out, "        if recursive {{ reader.enter_depth()?; }}");
         let _ = writeln!(
             out,
-            "        // SAFETY: `alloc_raw` reserved `len * elem_size` aligned bytes matching `UPER_TABLE_SCHEMA.structs[struct_idx]`."
+            "        // SAFETY: `alloc_raw` reserved `len * elem_size` aligned bytes matching compile-time verified `UPER_TABLE_SCHEMA.structs[struct_idx]`."
         );
         let _ = writeln!(
             out,
-            "        let res = unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, struct_idx, raw.add(i * elem_size), 0) }};"
+            "        let res = unsafe {{ decode_struct_into_trusted(reader, arena, &UPER_TABLE_SCHEMA, struct_idx, raw.add(i * elem_size), 0) }};"
         );
         let _ = writeln!(out, "        if recursive {{ reader.exit_depth(); }}");
         let _ = writeln!(out, "        res?;");
@@ -761,11 +1215,11 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
         let _ = writeln!(out, "    if recursive {{ reader.enter_depth()?; }}");
         let _ = writeln!(
             out,
-            "    // SAFETY: `alloc_raw` reserved aligned storage matching `UPER_TABLE_SCHEMA.structs[struct_idx]`."
+            "    // SAFETY: `alloc_raw` reserved aligned storage matching compile-time verified `UPER_TABLE_SCHEMA.structs[struct_idx]`."
         );
         let _ = writeln!(
             out,
-            "    let res = unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, struct_idx, raw, 0) }};"
+            "    let res = unsafe {{ decode_struct_into_trusted(reader, arena, &UPER_TABLE_SCHEMA, struct_idx, raw, 0) }};"
         );
         let _ = writeln!(out, "    if recursive {{ reader.exit_depth(); }}");
         let _ = writeln!(out, "    res?;");
@@ -875,6 +1329,66 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
         ("&[]", "None", "None")
     };
 
+    let bw_slots_ref = if !ctx.bit_window_slots.is_empty() {
+        let _ = writeln!(
+            out,
+            "static UPER_BIT_WINDOW_SLOTS: [BitWindowSlot; {}] = [",
+            ctx.bit_window_slots.len()
+        );
+        for line in &ctx.bit_window_slots {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&UPER_BIT_WINDOW_SLOTS"
+    } else {
+        "&[]"
+    };
+
+    let bw_runs_ref = if !ctx.bit_window_runs.is_empty() {
+        let _ = writeln!(
+            out,
+            "static UPER_BIT_WINDOW_RUNS: [BitWindowRunDesc; {}] = [",
+            ctx.bit_window_runs.len()
+        );
+        for line in &ctx.bit_window_runs {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&UPER_BIT_WINDOW_RUNS"
+    } else {
+        "&[]"
+    };
+
+    let seq_of_ref = if !ctx.seq_of_tables.is_empty() {
+        let _ = writeln!(
+            out,
+            "static UPER_SEQ_OF_TABLES: [SeqOfTableDesc; {}] = [",
+            ctx.seq_of_tables.len()
+        );
+        for line in &ctx.seq_of_tables {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&UPER_SEQ_OF_TABLES"
+    } else {
+        "&[]"
+    };
+
+    let batch_ints_ref = if !ctx.batch_ints.is_empty() {
+        let _ = writeln!(
+            out,
+            "static UPER_BATCH_INTS: [BatchIntDesc; {}] = [",
+            ctx.batch_ints.len()
+        );
+        for line in &ctx.batch_ints {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&UPER_BATCH_INTS"
+    } else {
+        "&[]"
+    };
+
     let fields_ref = if !field_entries.is_empty() {
         let _ = writeln!(
             out,
@@ -900,6 +1414,24 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
     }
     let _ = writeln!(out, "];\n");
 
+    // Compile-time layout assertions proving `decode_struct_trusted` / `encode_struct_trusted`
+    // size and alignment preconditions without any runtime checks.
+    let _ = writeln!(out, "const _: () = {{");
+    for sname in &struct_static_types {
+        let _ = writeln!(
+            out,
+            "    assert!(core::mem::size_of::<{sname}>() <= u16::MAX as usize && core::mem::align_of::<{sname}>().is_power_of_two() && core::mem::align_of::<{sname}>() <= u8::MAX as usize);"
+        );
+    }
+    for entry in &ctx.custom_entries {
+        let _ = writeln!(
+            out,
+            "    assert!(core::mem::size_of::<{}>() <= u16::MAX as usize && core::mem::align_of::<{}>().is_power_of_two() && core::mem::align_of::<{}>() <= u16::MAX as usize);",
+            entry.field_ty_static, entry.field_ty_static, entry.field_ty_static
+        );
+    }
+    let _ = writeln!(out, "}};\n");
+
     let _ = writeln!(
         out,
         "pub static UPER_TABLE_SCHEMA: UperTableSchema<'static> = UperTableSchema {{"
@@ -911,6 +1443,10 @@ fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
     let _ = writeln!(out, "    custom_meta: {custom_meta_ref},");
     let _ = writeln!(out, "    custom_decode_dispatch: {custom_dec_opt},");
     let _ = writeln!(out, "    custom_encode_dispatch: {custom_enc_opt},");
+    let _ = writeln!(out, "    bit_window_runs: {bw_runs_ref},");
+    let _ = writeln!(out, "    bit_window_slots: {bw_slots_ref},");
+    let _ = writeln!(out, "    seq_of_tables: {seq_of_ref},");
+    let _ = writeln!(out, "    batch_ints: {batch_ints_ref},");
     let _ = writeln!(out, "}};\n");
     out
 }
@@ -1022,7 +1558,7 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
 
     let is_recursive = ctx.plan.is_recursive(tid);
 
-    // Tier 0 table-eligible: 1-line delegation to `vasn_codec_uper::decode_struct` / `encode_struct`!
+    // Tier 0 table-eligible: 1-line delegation to trusted `decode_struct_trusted` / `encode_struct_trusted`!
     if let Some(&struct_idx) = ctx.struct_indices.get(&tid) {
         let is_root = ctx
             .plan
@@ -1049,11 +1585,11 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
             );
             let _ = writeln!(
                 out,
-                "        // generated in lockstep by `vasn-compiler`."
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
             );
             let _ = writeln!(
                 out,
-                "        let __res = unsafe {{ decode_struct(reader, arena, &UPER_TABLE_SCHEMA, {struct_idx}) }};"
+                "        let __res = unsafe {{ decode_struct_trusted(reader, arena, &UPER_TABLE_SCHEMA, {struct_idx}) }};"
             );
             let _ = writeln!(out, "        reader.exit_depth();");
             let _ = writeln!(out, "        __res");
@@ -1068,11 +1604,11 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
             );
             let _ = writeln!(
                 out,
-                "        // generated in lockstep by `vasn-compiler`."
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
             );
             let _ = writeln!(
                 out,
-                "        unsafe {{ decode_struct(reader, arena, &UPER_TABLE_SCHEMA, {struct_idx}) }}"
+                "        unsafe {{ decode_struct_trusted(reader, arena, &UPER_TABLE_SCHEMA, {struct_idx}) }}"
             );
         }
         let _ = writeln!(out, "    }}\n");
@@ -1092,11 +1628,11 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
         );
         let _ = writeln!(
             out,
-            "        // lockstep by `vasn-compiler`."
+            "        // lockstep and compile-time asserted by `vasn-compiler`."
         );
         let _ = writeln!(
             out,
-            "        unsafe {{ encode_struct(writer, predictor, &UPER_TABLE_SCHEMA, {struct_idx}, self) }}"
+            "        unsafe {{ encode_struct_trusted(writer, predictor, &UPER_TABLE_SCHEMA, {struct_idx}, self) }}"
         );
         let _ = writeln!(out, "    }}");
         emit_pdu_convenience_methods(out, has_lt);

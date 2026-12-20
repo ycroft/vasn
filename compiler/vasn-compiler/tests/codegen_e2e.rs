@@ -3122,6 +3122,284 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
     }
 }
 
+#[test]
+fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
+    let asn = r#"
+        Stage3aVmTest DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            ModeEnum ::= ENUMERATED { alpha, beta, gamma }
+
+            ItemRec ::= SEQUENCE {
+                flag BOOLEAN,
+                negSmall INTEGER (-10..15),
+                mode ModeEnum,
+                bits5 BIT STRING (SIZE(5))
+            }
+
+            VmPdu ::= SEQUENCE {
+                -- Consecutive mandatory unaligned scalars -> BitWindowRun (1 + 5 + 2 + 5 = 13b)
+                b0 BOOLEAN,
+                iRange INTEGER (-3..9),
+                eMode ModeEnum,
+                fBits BIT STRING (SIZE(5)),
+                -- Inline fixed OCTET STRINGs (<= 2B unaligned & >= 3B aligned in APER)
+                tac OCTET STRING (SIZE(2)),
+                plmn OCTET STRING (SIZE(3)),
+                -- Optional standalone Fast* inline primitives
+                optFastU16 INTEGER (10..500) OPTIONAL,
+                optFastI16 INTEGER (-200..200) OPTIONAL,
+                optFastEnum ModeEnum OPTIONAL,
+                optFastBits20 BIT STRING (SIZE(20)) OPTIONAL,
+                -- SeqOfTableStruct (zero custom thunk!)
+                items SEQUENCE (SIZE(0..8)) OF ItemRec,
+                -- UPER BatchConstrainedInt (u8, u16, i8, i16; APER uses Custom cleanly)
+                batchU8 SEQUENCE (SIZE(0..16)) OF INTEGER (0..12),
+                batchU16 SEQUENCE (SIZE(0..16)) OF INTEGER (100..1123),
+                batchI8 SEQUENCE (SIZE(0..16)) OF INTEGER (-20..20),
+                batchI16 SEQUENCE (SIZE(0..16)) OF INTEGER (-500..500)
+            }
+        END
+    "#;
+
+    let schema = compile_sources(&[("stage3a.asn", asn)], &CompilerConfig::default())
+        .expect("compile Stage3aVmTest");
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("stage3a_vm");
+
+    for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: vec!["VmPdu".to_owned()],
+            profile: HotProfile::pure_table(),
+            no_std_header: true,
+        };
+        let unr_cfg = CodegenConfig {
+            rule,
+            roots: vec!["VmPdu".to_owned()],
+            profile: HotProfile::unroll_all(),
+            no_std_header: true,
+        };
+        let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
+        let unr_gen = generate_rust(&schema.tables.as_view(), &unr_cfg).expect("gen unrolled");
+
+        // Verify Stage 3A trusted entrypoints + compile-time layout assertions + micro-ops.
+        assert!(
+            tbl_gen.source.contains("decode_struct_trusted")
+                && tbl_gen.source.contains("encode_struct_trusted")
+                && tbl_gen.source.contains("const _: () = {"),
+            "{suffix}: expected trusted entrypoints and const layout assertions"
+        );
+        assert!(
+            tbl_gen.source.contains("FieldStorageKind::BitWindowRun")
+                && tbl_gen.source.contains("BitWindowSlotFlags::CHECK_RANGE")
+                && tbl_gen.source.contains("FieldStorageKind::InlineBytes")
+                && tbl_gen.source.contains("FieldStorageKind::FastConstrainedU16")
+                && tbl_gen.source.contains("FieldStorageKind::FastConstrainedI16")
+                && tbl_gen.source.contains("FieldStorageKind::FastRootEnumU32")
+                && tbl_gen.source.contains("FieldStorageKind::FastFixedBitsU32")
+                && tbl_gen.source.contains("FieldStorageKind::SeqOfTableStruct"),
+            "{suffix}: missing expected Stage 3A VM opcodes in:\n{}",
+            tbl_gen.source
+        );
+        if rule == CodegenRule::Uper {
+            assert!(
+                tbl_gen.source.contains("FieldStorageKind::BatchConstrainedInt")
+                    && tbl_gen.source.contains("UPER_BATCH_INTS")
+                    && !tbl_gen.source.contains("UPER_CUSTOM_META")
+                    && !tbl_gen.source.contains("IR_UPER_TYPES"),
+                "uper: entire VmPdu must execute with ZERO Custom thunks and ZERO IR_UPER_TYPES!"
+            );
+        }
+
+        let tbl_crate = format!("s3a_{suffix}_tbl");
+        let unr_crate = format!("s3a_{suffix}_unr");
+        let lib_tbl = compile_generated_lib(&tmp.path, &tbl_crate, &tbl_gen.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &unr_crate, &unr_gen.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let driver = format!(
+            r#"
+            use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor}};
+
+            fn main() {{
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut b0 = [0u8; 512];
+                let mut b1 = [0u8; 512];
+                let mut a0_mem = [0u8; 8192];
+                let mut a1_mem = [0u8; 8192];
+
+                let items_tbl = [
+                    {tbl_crate}::ItemRec {{
+                        flag: true,
+                        neg_small: -10,
+                        mode: {tbl_crate}::ModeEnum::Alpha,
+                        bits5: 0b10101,
+                    }},
+                    {tbl_crate}::ItemRec {{
+                        flag: false,
+                        neg_small: 15,
+                        mode: {tbl_crate}::ModeEnum::Gamma,
+                        bits5: 0b01110,
+                    }},
+                ];
+                let items_unr = [
+                    {unr_crate}::ItemRec {{
+                        flag: true,
+                        neg_small: -10,
+                        mode: {unr_crate}::ModeEnum::Alpha,
+                        bits5: 0b10101,
+                    }},
+                    {unr_crate}::ItemRec {{
+                        flag: false,
+                        neg_small: 15,
+                        mode: {unr_crate}::ModeEnum::Gamma,
+                        bits5: 0b01110,
+                    }},
+                ];
+
+                // 1. Populated roundtrip + exact Table == Unrolled wire parity
+                let v0 = {tbl_crate}::VmPdu {{
+                    b0: true,
+                    i_range: -3,
+                    e_mode: {tbl_crate}::ModeEnum::Beta,
+                    f_bits: 0b11001,
+                    tac: [0x12, 0x34],
+                    plmn: [0x00, 0xF1, 0x10],
+                    opt_fast_u16: AsnOpt::some(499),
+                    opt_fast_i16: AsnOpt::some(-177),
+                    opt_fast_enum: AsnOpt::some({tbl_crate}::ModeEnum::Gamma),
+                    opt_fast_bits20: AsnOpt::some(0xA_BCDE),
+                    items: &items_tbl,
+                    batch_u8: &[0, 5, 12, 1, 9, 11],
+                    batch_u16: &[100, 512, 1123],
+                    batch_i8: &[-20, -1, 0, 1, 20],
+                    batch_i16: &[-500, 0, 123, 500],
+                }};
+                let v1 = {unr_crate}::VmPdu {{
+                    b0: true,
+                    i_range: -3,
+                    e_mode: {unr_crate}::ModeEnum::Beta,
+                    f_bits: 0b11001,
+                    tac: [0x12, 0x34],
+                    plmn: [0x00, 0xF1, 0x10],
+                    opt_fast_u16: Some(499),
+                    opt_fast_i16: Some(-177),
+                    opt_fast_enum: Some({unr_crate}::ModeEnum::Gamma),
+                    opt_fast_bits20: Some(0xA_BCDE),
+                    items: &items_unr,
+                    batch_u8: &[0, 5, 12, 1, 9, 11],
+                    batch_u16: &[100, 512, 1123],
+                    batch_i8: &[-20, -1, 0, 1, 20],
+                    batch_i16: &[-500, 0, 123, 500],
+                }};
+
+                {{
+                    let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: populated Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!({tbl_crate}::VmPdu::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!({unr_crate}::VmPdu::decode_pdu(w1, &mut a1).unwrap(), v1);
+                }}
+
+                // 2. All-absent optionals + empty slices roundtrip
+                let e0 = {tbl_crate}::VmPdu {{
+                    b0: false,
+                    i_range: 9,
+                    e_mode: {tbl_crate}::ModeEnum::Gamma,
+                    f_bits: 0,
+                    tac: [0xAA, 0xBB],
+                    plmn: [0x11, 0x22, 0x33],
+                    opt_fast_u16: AsnOpt::none(),
+                    opt_fast_i16: AsnOpt::none(),
+                    opt_fast_enum: AsnOpt::none(),
+                    opt_fast_bits20: AsnOpt::none(),
+                    items: &[],
+                    batch_u8: &[],
+                    batch_u16: &[],
+                    batch_i8: &[],
+                    batch_i16: &[],
+                }};
+                let e1 = {unr_crate}::VmPdu {{
+                    b0: false,
+                    i_range: 9,
+                    e_mode: {unr_crate}::ModeEnum::Gamma,
+                    f_bits: 0,
+                    tac: [0xAA, 0xBB],
+                    plmn: [0x11, 0x22, 0x33],
+                    opt_fast_u16: None,
+                    opt_fast_i16: None,
+                    opt_fast_enum: None,
+                    opt_fast_bits20: None,
+                    items: &[],
+                    batch_u8: &[],
+                    batch_u16: &[],
+                    batch_i8: &[],
+                    batch_i16: &[],
+                }};
+                let mut bad_wire = [0u8; 64];
+                let bad_len;
+                {{
+                    let we0 = e0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let we1 = e1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(we0, we1, "{suffix}: empty Table vs Unrolled wire mismatch");
+                    bad_len = we0.len();
+                    bad_wire[..bad_len].copy_from_slice(we0);
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!({tbl_crate}::VmPdu::decode_pdu(we0, &mut a0).unwrap(), e0);
+                    assert_eq!({unr_crate}::VmPdu::decode_pdu(we1, &mut a1).unwrap(), e1);
+                }}
+
+                // 3. Negative out-of-range checks inside BitWindowRun (encode & decode)
+                let mut bad_bw = e0.clone();
+                bad_bw.i_range = 10; // max is 9 (range=13 < 16)
+                assert_eq!(bad_bw.encode_pdu(&mut b0, &mut pred), Err(CodecError::InvalidConstraint));
+                bad_bw.i_range = -4; // min is -3
+                assert_eq!(bad_bw.encode_pdu(&mut b0, &mut pred), Err(CodecError::InvalidConstraint));
+
+                // Corrupt BitWindowRun iRange wire bits (4-bit preamble + 1-bit b0 -> next 4 bits = 0b1111 = 15 > 12)
+                bad_wire[0] |= 0b0000_0111;
+                bad_wire[1] |= 0b1000_0000;
+                {{
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    assert_eq!(
+                        {tbl_crate}::VmPdu::decode_pdu(&bad_wire[..bad_len], &mut a0),
+                        Err(CodecError::InvalidConstraint)
+                    );
+                }}
+
+                // 4. Negative out-of-range checks inside FastConstrainedU16 & FastConstrainedI16 (encode)
+                let mut bad_fast = e0.clone();
+                bad_fast.opt_fast_u16 = AsnOpt::some(501); // max is 500
+                assert_eq!(bad_fast.encode_pdu(&mut b0, &mut pred), Err(CodecError::InvalidConstraint));
+                bad_fast.opt_fast_u16 = AsnOpt::some(9); // min is 10
+                assert_eq!(bad_fast.encode_pdu(&mut b0, &mut pred), Err(CodecError::InvalidConstraint));
+                bad_fast.opt_fast_u16 = AsnOpt::none();
+                bad_fast.opt_fast_i16 = AsnOpt::some(-201); // min is -200
+                assert_eq!(bad_fast.encode_pdu(&mut b0, &mut pred), Err(CodecError::InvalidConstraint));
+            }}
+            "#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_s3a_{suffix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (&tbl_crate, lib_tbl.as_path()),
+                (&unr_crate, lib_unr.as_path()),
+            ],
+        );
+    }
+}
+
+
 
 
 

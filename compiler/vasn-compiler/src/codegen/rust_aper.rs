@@ -69,6 +69,10 @@ pub fn generate_aper_rust(
         uses_custom_slice_helper: false,
         uses_boxed_table_helper: false,
         uses_boxed_custom_helper: false,
+        bit_window_runs: Vec::new(),
+        bit_window_slots: Vec::new(),
+        seq_of_tables: Vec::new(),
+        seq_of_table_dedup: BTreeMap::new(),
         runtime_ir: RuntimeIrTables {
             alphabets: plan.compact.alphabets.clone(),
             alphabet_chars: plan.compact.alphabet_chars.clone(),
@@ -151,12 +155,47 @@ struct AperEmitCtx<'t, 'p, 'n> {
     uses_custom_slice_helper: bool,
     uses_boxed_table_helper: bool,
     uses_boxed_custom_helper: bool,
+    bit_window_runs: Vec<String>,
+    bit_window_slots: Vec<String>,
+    seq_of_tables: Vec<String>,
+    seq_of_table_dedup: BTreeMap<(u16, u8, u32, u32), u16>,
     runtime_ir: RuntimeIrTables,
     aper_type_dedup: BTreeMap<AperTypeDedupKey, TypeId>,
     wide_range_dedup: BTreeMap<(i128, i128), u32>,
 }
 
 impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
+    /// Registers a deduplicated [`SeqOfTableDesc`] in `APER_SEQ_OF_TABLES`.
+    fn register_seq_of_table(
+        &mut self,
+        elem_struct_idx: u16,
+        flags: u8,
+        lb: u32,
+        ub: u32,
+    ) -> Option<u16> {
+        let key = (elem_struct_idx, flags, lb, ub);
+        if let Some(&existing) = self.seq_of_table_dedup.get(&key) {
+            return Some(existing);
+        }
+        let idx = u16::try_from(self.seq_of_tables.len()).ok()?;
+        let flags_expr = match flags {
+            0 => "SeqOfTableFlags::NONE",
+            1 => "SeqOfTableFlags::EXTENSIBLE",
+            2 => "SeqOfTableFlags::ELEM_RECURSIVE",
+            _ => "SeqOfTableFlags::EXTENSIBLE | SeqOfTableFlags::ELEM_RECURSIVE",
+        };
+        let ub_expr = if ub == u32::MAX {
+            "u32::MAX".to_owned()
+        } else {
+            format!("{ub}")
+        };
+        self.seq_of_tables.push(format!(
+            "    SeqOfTableDesc {{ elem_struct_idx: {elem_struct_idx}, flags: {flags_expr}, _pad: 0, lb: {lb}, ub: {ub_expr} }},",
+        ));
+        self.seq_of_table_dedup.insert(key, idx);
+        Some(idx)
+    }
+
     /// Builds the body of one `__aper_t0_custom_decode` match arm that writes directly into `dst`
     /// without materializing large by-value temporaries on the dispatcher's stack frame.
     fn build_custom_decode_arm(&mut self, field_tid: TypeId, boxed: bool) -> String {
@@ -190,11 +229,11 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                     if let Some(&sidx) = self.struct_indices.get(&concrete) {
                         if self.plan.is_recursive(concrete) {
                             return format!(
-                                "reader.enter_depth()?;\n            // SAFETY: Tier 0 `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
+                                "reader.enter_depth()?;\n            // SAFETY: Tier 0 `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
                             );
                         }
                         return format!(
-                            "// SAFETY: Tier 0 `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
+                            "// SAFETY: Tier 0 `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
                         );
                     }
                     self.decode_into_targets.insert(concrete);
@@ -467,11 +506,141 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
     }
 }
 
+/// Descriptor metadata for one mandatory unaligned APER scalar slot inside a `BitWindowRun`.
+struct AperBitWindowSlotInfo {
+    lb: i32,
+    max_raw: u32,
+    bit_width: u8,
+    slot_kind: &'static str,
+    flags: &'static str,
+}
+
+/// Checks whether a mandatory, non-boxed root field qualifies for a Tier 0 APER `BitWindowRun`
+/// (`1..=64`-bit unaligned scalar with zero APER octet-alignment padding).
+fn classify_aper_bit_window_slot(
+    ctx: &AperEmitCtx<'_, '_, '_>,
+    field_tid: TypeId,
+) -> Option<AperBitWindowSlotInfo> {
+    let concrete = resolve_alias(ctx.tables, field_tid);
+    let d = ctx.tables.aper_type(concrete)?;
+    if d.is_extensible()
+        || TypeFlags::has(d.flags, TypeFlags::ALIGN_BEFORE)
+        || TypeFlags::has(d.flags, TypeFlags::ALIGN_PAYLOAD)
+    {
+        return None;
+    }
+    match d.type_kind()? {
+        TypeKind::Boolean => Some(AperBitWindowSlotInfo {
+            lb: 0,
+            max_raw: 1,
+            bit_width: 1,
+            slot_kind: "BitWindowSlotKind::Bool",
+            flags: "BitWindowSlotFlags::NONE",
+        }),
+        TypeKind::Integer => {
+            if d.regime() != Some(AperRegime::ConstrainedBitField)
+                || !(1..=8).contains(&d.bit_width)
+                || d.payload_start != NO_PAYLOAD
+            {
+                return None;
+            }
+            let (lb128, ub128) = int_constrained_bounds(ctx.tables, concrete)?;
+            let lb = i32::try_from(lb128).ok()?;
+            let range = ub128.checked_sub(lb128)?.checked_add(1)?;
+            if range < 2 {
+                return None;
+            }
+            let w = d.bit_width;
+            let domain = 1u128 << w;
+            let max_raw = u32::try_from(range - 1).ok()?;
+            let flags = if (range as u128) < domain {
+                "BitWindowSlotFlags::CHECK_RANGE"
+            } else {
+                "BitWindowSlotFlags::NONE"
+            };
+            let slot_kind = match int_scalar_for(ctx.tables, concrete) {
+                IntScalar::U8 => "BitWindowSlotKind::U8",
+                IntScalar::U16 => "BitWindowSlotKind::U16",
+                IntScalar::U32 => "BitWindowSlotKind::U32",
+                IntScalar::U64 => "BitWindowSlotKind::U64",
+                IntScalar::I8 => "BitWindowSlotKind::I8",
+                IntScalar::I16 => "BitWindowSlotKind::I16",
+                IntScalar::I32 => "BitWindowSlotKind::I32",
+                IntScalar::I64 => "BitWindowSlotKind::I64",
+                IntScalar::I128 => return None,
+            };
+            Some(AperBitWindowSlotInfo {
+                lb,
+                max_raw,
+                bit_width: w,
+                slot_kind,
+                flags,
+            })
+        }
+        TypeKind::Enumerated => {
+            if d.regime() != Some(AperRegime::ConstrainedBitField)
+                || !(1..=8).contains(&d.bit_width)
+                || d.payload_count < 2
+            {
+                return None;
+            }
+            let w = d.bit_width;
+            let domain = 1u32 << w;
+            let root_cnt = u32::from(d.payload_count);
+            let max_raw = root_cnt - 1;
+            let flags = if root_cnt < domain {
+                "BitWindowSlotFlags::CHECK_RANGE"
+            } else {
+                "BitWindowSlotFlags::NONE"
+            };
+            Some(AperBitWindowSlotInfo {
+                lb: 0,
+                max_raw,
+                bit_width: w,
+                slot_kind: "BitWindowSlotKind::U32",
+                flags,
+            })
+        }
+        TypeKind::BitString => {
+            let bits = is_inline_bit_string(ctx.tables, concrete)?;
+            if !(1..=16).contains(&bits) {
+                return None;
+            }
+            let slot_kind = if bits <= 8 {
+                "BitWindowSlotKind::U8"
+            } else {
+                "BitWindowSlotKind::U16"
+            };
+            Some(AperBitWindowSlotInfo {
+                lb: 0,
+                max_raw: ((1u64 << bits) - 1) as u32,
+                bit_width: bits as u8,
+                slot_kind,
+                flags: "BitWindowSlotFlags::NONE",
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Classifies a root field of a Tier 0 `#[repr(C)]` APER struct for `FieldLayoutEntry`.
 enum AperFieldMapping {
-    Direct { storage_kind: &'static str, aux: u32 },
+    /// Inline zero-IR primitive (`Bool`, `InlineBytes`, `FastRootEnumU32`, `FastFixedBits*`, `FastConstrained*`).
+    FastInline {
+        storage_kind: &'static str,
+        aux: u32,
+        type_id_expr: String,
+    },
+    /// Rare primitive requiring a pruned `IR_APER_TYPES` descriptor lookup.
+    DirectIr { storage_kind: &'static str, aux: u32 },
     OpenTypeSlice,
     NestedSeq { struct_idx: u32 },
+    SeqOfTableStruct {
+        elem_struct_idx: u16,
+        flags: u8,
+        lb: u32,
+        ub: u32,
+    },
     Custom,
 }
 
@@ -491,12 +660,41 @@ fn classify_aper_table_field(
         return AperFieldMapping::Custom;
     };
     match kind {
-        TypeKind::Boolean => AperFieldMapping::Direct {
+        TypeKind::Boolean => AperFieldMapping::FastInline {
             storage_kind: "FieldStorageKind::Bool",
             aux: 0,
+            type_id_expr: "TypeId::INVALID".to_owned(),
         },
         TypeKind::Integer => {
-            let sk = match int_scalar_for(ctx.tables, concrete) {
+            let scalar = int_scalar_for(ctx.tables, concrete);
+            if !desc.is_extensible() && desc.payload_start == NO_PAYLOAD {
+                if let Some((lb128, ub128)) = int_constrained_bounds(ctx.tables, concrete) {
+                    if let (Ok(lb32), Some(range128)) = (
+                        i32::try_from(lb128),
+                        ub128.checked_sub(lb128).and_then(|d| d.checked_add(1)),
+                    ) {
+                        if (1..=u32::MAX as i128).contains(&range128) {
+                            let fast_sk = match scalar {
+                                IntScalar::U8 => Some("FieldStorageKind::FastConstrainedU8"),
+                                IntScalar::U16 => Some("FieldStorageKind::FastConstrainedU16"),
+                                IntScalar::U32 => Some("FieldStorageKind::FastConstrainedU32"),
+                                IntScalar::I8 => Some("FieldStorageKind::FastConstrainedI8"),
+                                IntScalar::I16 => Some("FieldStorageKind::FastConstrainedI16"),
+                                IntScalar::I32 => Some("FieldStorageKind::FastConstrainedI32"),
+                                IntScalar::U64 | IntScalar::I64 | IntScalar::I128 => None,
+                            };
+                            if let Some(sk) = fast_sk {
+                                return AperFieldMapping::FastInline {
+                                    storage_kind: sk,
+                                    aux: lb32 as u32,
+                                    type_id_expr: format!("TypeId::new({})", range128 as u32),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            let sk = match scalar {
                 IntScalar::U8 => "FieldStorageKind::IntU8",
                 IntScalar::U16 => "FieldStorageKind::IntU16",
                 IntScalar::U32 => "FieldStorageKind::IntU32",
@@ -507,7 +705,7 @@ fn classify_aper_table_field(
                 IntScalar::I64 => "FieldStorageKind::IntI64",
                 IntScalar::I128 => "FieldStorageKind::IntI128",
             };
-            AperFieldMapping::Direct {
+            AperFieldMapping::DirectIr {
                 storage_kind: sk,
                 aux: 0,
             }
@@ -516,9 +714,10 @@ fn classify_aper_table_field(
             // Non-extensible enums are `#[repr(u32)]` with valid discriminants `0..root_count`.
             // Extensible enums carry `UnknownExt(u32)` and MUST use a custom dispatch arm.
             if !desc.is_extensible() {
-                AperFieldMapping::Direct {
-                    storage_kind: "FieldStorageKind::EnumU32",
-                    aux: 0,
+                AperFieldMapping::FastInline {
+                    storage_kind: "FieldStorageKind::FastRootEnumU32",
+                    aux: u32::from(desc.payload_count),
+                    type_id_expr: "TypeId::INVALID".to_owned(),
                 }
             } else {
                 AperFieldMapping::Custom
@@ -526,23 +725,29 @@ fn classify_aper_table_field(
         }
         TypeKind::BitString => {
             if let Some(bits) = is_inline_bit_string(ctx.tables, concrete) {
-                let sk = if bits <= 8 {
-                    "FieldStorageKind::FixedBitsU8"
-                } else if bits <= 16 {
-                    "FieldStorageKind::FixedBitsU16"
-                } else if bits <= 32 {
-                    "FieldStorageKind::FixedBitsU32"
-                } else if bits <= 64 {
-                    "FieldStorageKind::FixedBitsU64"
+                if bits <= 64 {
+                    let sk = if bits <= 8 {
+                        "FieldStorageKind::FastFixedBitsU8"
+                    } else if bits <= 16 {
+                        "FieldStorageKind::FastFixedBitsU16"
+                    } else if bits <= 32 {
+                        "FieldStorageKind::FastFixedBitsU32"
+                    } else {
+                        "FieldStorageKind::FastFixedBitsU64"
+                    };
+                    AperFieldMapping::FastInline {
+                        storage_kind: sk,
+                        aux: bits,
+                        type_id_expr: "TypeId::INVALID".to_owned(),
+                    }
                 } else {
-                    "FieldStorageKind::FixedBitsU128"
-                };
-                AperFieldMapping::Direct {
-                    storage_kind: sk,
-                    aux: bits,
+                    AperFieldMapping::DirectIr {
+                        storage_kind: "FieldStorageKind::FixedBitsU128",
+                        aux: bits,
+                    }
                 }
             } else {
-                AperFieldMapping::Direct {
+                AperFieldMapping::DirectIr {
                     storage_kind: "FieldStorageKind::BitSlice",
                     aux: 0,
                 }
@@ -550,18 +755,19 @@ fn classify_aper_table_field(
         }
         TypeKind::OctetString => {
             if let Some(n) = is_inline_octet_string(ctx.tables, concrete) {
-                AperFieldMapping::Direct {
-                    storage_kind: "FieldStorageKind::FixedBytes",
+                AperFieldMapping::FastInline {
+                    storage_kind: "FieldStorageKind::InlineBytes",
                     aux: n as u32,
+                    type_id_expr: "TypeId::INVALID".to_owned(),
                 }
             } else {
-                AperFieldMapping::Direct {
+                AperFieldMapping::DirectIr {
                     storage_kind: "FieldStorageKind::OctetSlice",
                     aux: 0,
                 }
             }
         }
-        k if k.is_character_string() => AperFieldMapping::Direct {
+        k if k.is_character_string() => AperFieldMapping::DirectIr {
             storage_kind: "FieldStorageKind::StrSlice",
             aux: 0,
         },
@@ -577,6 +783,37 @@ fn classify_aper_table_field(
                 AperFieldMapping::Custom
             }
         }
+        TypeKind::SequenceOf | TypeKind::SetOf => {
+            let is_static_cap =
+                desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
+            let elem_tid = TypeId::new(desc.payload_start);
+            let elem_boxed = ctx.plan.is_boxed(concrete, BoxEdge::SeqOfElem);
+            if !is_static_cap && !elem_boxed {
+                let elem_concrete = resolve_alias(ctx.tables, elem_tid);
+                if let Some(&elem_sidx) = ctx.struct_indices.get(&elem_concrete) {
+                    if let Ok(elem_u16) = u16::try_from(elem_sidx) {
+                        let (lb, ub_opt, ext) = size_bounds_of(ctx.tables, concrete);
+                        if ub_opt != Some(u32::MAX) {
+                            let ub = ub_opt.unwrap_or(u32::MAX);
+                            let mut flags = 0u8;
+                            if ext {
+                                flags |= 1 << 0;
+                            }
+                            if ctx.plan.is_recursive(elem_concrete) {
+                                flags |= 1 << 1;
+                            }
+                            return AperFieldMapping::SeqOfTableStruct {
+                                elem_struct_idx: elem_u16,
+                                flags,
+                                lb,
+                                ub,
+                            };
+                        }
+                    }
+                }
+            }
+            AperFieldMapping::Custom
+        }
         _ => AperFieldMapping::Custom,
     }
 }
@@ -585,18 +822,67 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
     let mut out = String::new();
     let mut field_entries: Vec<String> = Vec::new();
     let mut struct_entries: Vec<String> = Vec::new();
+    let mut struct_static_types: Vec<String> = Vec::new();
 
     let table_structs = ctx.table_structs.clone();
     for tid in table_structs {
         let desc = ctx.tables.aper_types[tid.index()];
         let runtime_struct_tid = ctx.register_runtime_aper_type(tid);
         let sname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        struct_static_types.push(sname_static.clone());
         let fields_start = field_entries.len() as u32;
         let root_cnt = usize::from(desc.payload_count);
         let orig_member_start = desc.payload_start as usize;
         let field_names = ctx.names.field_names[&tid].clone();
 
-        for (offset, fname) in field_names.iter().enumerate().take(root_cnt) {
+        let mut offset = 0usize;
+        while offset < root_cnt {
+            // Try fusing >= 2 consecutive mandatory unaligned scalars (<= 64b) into ONE BitWindowRun!
+            let mut run_slots = Vec::new();
+            let mut total_bits = 0u32;
+            let mut j = offset;
+            while j < root_cnt {
+                let m = ctx.tables.members[orig_member_start + j];
+                if m.has_preamble_bit() || ctx.plan.is_boxed(tid, BoxEdge::Member(j)) {
+                    break;
+                }
+                let Some(slot_info) = classify_aper_bit_window_slot(ctx, m.type_id) else {
+                    break;
+                };
+                if total_bits + u32::from(slot_info.bit_width) > 64 {
+                    break;
+                }
+                total_bits += u32::from(slot_info.bit_width);
+                run_slots.push((j, slot_info));
+                j += 1;
+            }
+            if run_slots.len() >= 2
+                && total_bits >= 2
+                && ctx.bit_window_runs.len() < u16::MAX as usize
+            {
+                let slots_start = ctx.bit_window_slots.len() as u32;
+                let mut bit_cursor = total_bits;
+                for (m_off, info) in &run_slots {
+                    bit_cursor -= u32::from(info.bit_width);
+                    let fname = &field_names[*m_off];
+                    ctx.bit_window_slots.push(format!(
+                        "    BitWindowSlot {{ byte_offset: core::mem::offset_of!({sname_static}, {fname}) as u32, lb: {}, max_raw: {}, bit_shift: {bit_cursor}, bit_width: {}, storage_kind: {}.as_u8(), flags: {} }},",
+                        info.lb, info.max_raw, info.bit_width, info.slot_kind, info.flags
+                    ));
+                }
+                let run_idx = ctx.bit_window_runs.len() as u32;
+                ctx.bit_window_runs.push(format!(
+                    "    BitWindowRunDesc {{ slots_start: {slots_start}, slot_count: {}, total_bits: {total_bits}, _pad: 0 }},",
+                    run_slots.len()
+                ));
+                field_entries.push(format!(
+                    "    FieldLayoutEntry {{ offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::BitWindowRun.as_u8(), is_optional: 0, opt_value_offset: 0, aux: {run_idx} }},",
+                ));
+                offset = j;
+                continue;
+            }
+
+            let fname = &field_names[offset];
             let m = ctx.tables.members[orig_member_start + offset];
             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
             let is_opt = m.has_preamble_bit();
@@ -605,7 +891,12 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
 
             let (sk_str, aux, type_id_expr) = match classify_aper_table_field(ctx, m.type_id, boxed)
             {
-                AperFieldMapping::Direct { storage_kind, aux } => {
+                AperFieldMapping::FastInline {
+                    storage_kind,
+                    aux,
+                    type_id_expr,
+                } => (storage_kind, aux, type_id_expr),
+                AperFieldMapping::DirectIr { storage_kind, aux } => {
                     let rt_tid = ctx.register_runtime_aper_type(m.type_id);
                     (storage_kind, aux, format!("TypeId::new({})", rt_tid.as_u32()))
                 }
@@ -619,6 +910,29 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
                     struct_idx,
                     "TypeId::INVALID".to_owned(),
                 ),
+                AperFieldMapping::SeqOfTableStruct {
+                    elem_struct_idx,
+                    flags,
+                    lb,
+                    ub,
+                } => {
+                    if let Some(desc_idx) =
+                        ctx.register_seq_of_table(elem_struct_idx, flags, lb, ub)
+                    {
+                        (
+                            "FieldStorageKind::SeqOfTableStruct",
+                            u32::from(desc_idx),
+                            "TypeId::INVALID".to_owned(),
+                        )
+                    } else {
+                        let cb_idx = ctx.register_custom_entry(m.type_id, boxed);
+                        (
+                            "FieldStorageKind::Custom",
+                            u32::from(cb_idx),
+                            "TypeId::INVALID".to_owned(),
+                        )
+                    }
+                }
                 AperFieldMapping::Custom => {
                     let cb_idx = ctx.register_custom_entry(m.type_id, boxed);
                     (
@@ -639,10 +953,12 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
             field_entries.push(format!(
                 "    FieldLayoutEntry {{ offset: core::mem::offset_of!({sname_static}, {fname}) as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_flag}, opt_value_offset: {opt_val_off}, aux: {aux} }},",
             ));
+            offset += 1;
         }
 
+        let emitted_field_count = (field_entries.len() as u32) - fields_start;
         struct_entries.push(format!(
-            "    StructLayout {{ type_id: TypeId::new({}), fields_start: {fields_start}, field_count: {root_cnt}, struct_align: core::mem::align_of::<{sname_static}>() as u16, struct_size: core::mem::size_of::<{sname_static}>() as u32 }},",
+            "    StructLayout {{ type_id: TypeId::new({}), fields_start: {fields_start}, field_count: {emitted_field_count}, struct_align: core::mem::align_of::<{sname_static}>() as u16, struct_size: core::mem::size_of::<{sname_static}>() as u32 }},",
             runtime_struct_tid.as_u32()
         ));
     }
@@ -653,7 +969,7 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
     );
     let _ = writeln!(
         out,
-        "// Tier 0 APER Table-Driven Struct Layouts & Index-Dispatched Custom Codecs"
+        "// Tier 0 APER Fast Table VM Layouts & Index-Dispatched Custom Codecs"
     );
     let _ = writeln!(
         out,
@@ -681,11 +997,11 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
         let _ = writeln!(out, "        if recursive {{ reader.enter_depth()?; }}");
         let _ = writeln!(
             out,
-            "        // SAFETY: `alloc_raw` reserved `len * elem_size` aligned bytes matching `APER_TABLE_SCHEMA.structs[struct_idx]`."
+            "        // SAFETY: `alloc_raw` reserved `len * elem_size` aligned bytes matching compile-time verified `APER_TABLE_SCHEMA.structs[struct_idx]`."
         );
         let _ = writeln!(
             out,
-            "        let res = unsafe {{ decode_struct_into(reader, arena, &APER_TABLE_SCHEMA, struct_idx, raw.add(i * elem_size), 0) }};"
+            "        let res = unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, struct_idx, raw.add(i * elem_size), 0) }};"
         );
         let _ = writeln!(out, "        if recursive {{ reader.exit_depth(); }}");
         let _ = writeln!(out, "        res?;");
@@ -742,11 +1058,11 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
         let _ = writeln!(out, "    if recursive {{ reader.enter_depth()?; }}");
         let _ = writeln!(
             out,
-            "    // SAFETY: `alloc_raw` reserved aligned storage matching `APER_TABLE_SCHEMA.structs[struct_idx]`."
+            "    // SAFETY: `alloc_raw` reserved aligned storage matching compile-time verified `APER_TABLE_SCHEMA.structs[struct_idx]`."
         );
         let _ = writeln!(
             out,
-            "    let res = unsafe {{ decode_struct_into(reader, arena, &APER_TABLE_SCHEMA, struct_idx, raw, 0) }};"
+            "    let res = unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, struct_idx, raw, 0) }};"
         );
         let _ = writeln!(out, "    if recursive {{ reader.exit_depth(); }}");
         let _ = writeln!(out, "    res?;");
@@ -856,6 +1172,51 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
         ("&[]", "None", "None")
     };
 
+    let bw_slots_ref = if !ctx.bit_window_slots.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_BIT_WINDOW_SLOTS: [BitWindowSlot; {}] = [",
+            ctx.bit_window_slots.len()
+        );
+        for line in &ctx.bit_window_slots {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_BIT_WINDOW_SLOTS"
+    } else {
+        "&[]"
+    };
+
+    let bw_runs_ref = if !ctx.bit_window_runs.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_BIT_WINDOW_RUNS: [BitWindowRunDesc; {}] = [",
+            ctx.bit_window_runs.len()
+        );
+        for line in &ctx.bit_window_runs {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_BIT_WINDOW_RUNS"
+    } else {
+        "&[]"
+    };
+
+    let seq_of_ref = if !ctx.seq_of_tables.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_SEQ_OF_TABLES: [SeqOfTableDesc; {}] = [",
+            ctx.seq_of_tables.len()
+        );
+        for line in &ctx.seq_of_tables {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_SEQ_OF_TABLES"
+    } else {
+        "&[]"
+    };
+
     let fields_ref = if !field_entries.is_empty() {
         let _ = writeln!(
             out,
@@ -881,6 +1242,24 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
     }
     let _ = writeln!(out, "];\n");
 
+    // Compile-time layout assertions proving `decode_struct_trusted` / `encode_struct_trusted`
+    // size and alignment preconditions without any runtime checks.
+    let _ = writeln!(out, "const _: () = {{");
+    for sname in &struct_static_types {
+        let _ = writeln!(
+            out,
+            "    assert!((core::mem::size_of::<{sname}>() as u64) <= u32::MAX as u64 && core::mem::align_of::<{sname}>().is_power_of_two() && core::mem::align_of::<{sname}>() <= u16::MAX as usize);"
+        );
+    }
+    for entry in &ctx.custom_entries {
+        let _ = writeln!(
+            out,
+            "    assert!(core::mem::size_of::<{}>() <= u16::MAX as usize && core::mem::align_of::<{}>().is_power_of_two() && core::mem::align_of::<{}>() <= u16::MAX as usize);",
+            entry.field_ty_static, entry.field_ty_static, entry.field_ty_static
+        );
+    }
+    let _ = writeln!(out, "}};\n");
+
     let _ = writeln!(
         out,
         "pub static APER_TABLE_SCHEMA: AperTableSchema<'static> = AperTableSchema {{"
@@ -892,6 +1271,9 @@ fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
     let _ = writeln!(out, "    custom_meta: {custom_meta_ref},");
     let _ = writeln!(out, "    custom_decode_dispatch: {custom_dec_opt},");
     let _ = writeln!(out, "    custom_encode_dispatch: {custom_enc_opt},");
+    let _ = writeln!(out, "    bit_window_runs: {bw_runs_ref},");
+    let _ = writeln!(out, "    bit_window_slots: {bw_slots_ref},");
+    let _ = writeln!(out, "    seq_of_tables: {seq_of_ref},");
     let _ = writeln!(out, "}};\n");
     out
 }
@@ -1003,7 +1385,7 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
 
     let is_recursive = ctx.plan.is_recursive(tid);
 
-    // Tier 0 table-eligible: 1-line delegation to `vasn_codec_aper::decode_struct` / `encode_struct`!
+    // Tier 0 table-eligible: 1-line delegation to trusted `decode_struct_trusted` / `encode_struct_trusted`!
     if let Some(&struct_idx) = ctx.struct_indices.get(&tid) {
         let is_root = ctx
             .plan
@@ -1030,11 +1412,11 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
             );
             let _ = writeln!(
                 out,
-                "        // generated in lockstep by `vasn-compiler`."
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
             );
             let _ = writeln!(
                 out,
-                "        let __res = unsafe {{ decode_struct(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}) }};"
+                "        let __res = unsafe {{ decode_struct_trusted(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}) }};"
             );
             let _ = writeln!(out, "        reader.exit_depth();");
             let _ = writeln!(out, "        __res");
@@ -1049,11 +1431,11 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
             );
             let _ = writeln!(
                 out,
-                "        // generated in lockstep by `vasn-compiler`."
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
             );
             let _ = writeln!(
                 out,
-                "        unsafe {{ decode_struct(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}) }}"
+                "        unsafe {{ decode_struct_trusted(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}) }}"
             );
         }
         let _ = writeln!(out, "    }}\n");
@@ -1073,11 +1455,11 @@ fn emit_seq_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) 
         );
         let _ = writeln!(
             out,
-            "        // lockstep by `vasn-compiler`."
+            "        // lockstep and compile-time asserted by `vasn-compiler`."
         );
         let _ = writeln!(
             out,
-            "        unsafe {{ encode_struct(writer, predictor, &APER_TABLE_SCHEMA, {struct_idx}, self) }}"
+            "        unsafe {{ encode_struct_trusted(writer, predictor, &APER_TABLE_SCHEMA, {struct_idx}, self) }}"
         );
         let _ = writeln!(out, "    }}");
         emit_pdu_convenience_methods(out, has_lt);

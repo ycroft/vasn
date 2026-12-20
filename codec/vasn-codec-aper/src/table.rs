@@ -18,16 +18,18 @@ use vasn_simd::{
 };
 
 use crate::primitives::{
-    EnumIndex, decode_bit_string_fixed_u64, decode_bit_string_fixed_u128, decode_bit_string_slice,
-    decode_bool, decode_constrained_int, decode_enumerated, decode_extensible_int,
-    decode_known_multiplier_string, decode_octet_string_slice, decode_open_type_slice,
+    EnumIndex, UnconstrainedLen, decode_bit_string_fixed_u64, decode_bit_string_fixed_u128,
+    decode_bit_string_slice, decode_bool, decode_constrained_int, decode_enumerated,
+    decode_extensible_int, decode_known_multiplier_string, decode_length_constrained,
+    decode_length_unconstrained, decode_octet_string_slice, decode_open_type_slice,
     decode_semi_constrained_int_i128, decode_unconstrained_int_i128, decode_utf8_string,
     decode_wide_constrained_int, decode_wide_extensible_int, encode_bit_string_fixed_u64,
     encode_bit_string_fixed_u128, encode_bit_string_slice, encode_bool, encode_constrained_int,
     encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
-    encode_octet_string_slice, encode_open_type_raw, encode_semi_constrained_int_i128,
-    encode_unconstrained_int_i128, encode_utf8_string, encode_wide_constrained_int,
-    encode_wide_extensible_int, skip_unknown_extensions,
+    encode_length_constrained, encode_length_unconstrained, encode_octet_string_slice,
+    encode_open_type_raw, encode_semi_constrained_int_i128, encode_unconstrained_int_i128,
+    encode_utf8_string, encode_wide_constrained_int, encode_wide_extensible_int,
+    skip_unknown_extensions,
 };
 
 /// Maximum `TypeKind::Alias` indirection hops before reporting [`CodecError::DepthExceeded`].
@@ -84,6 +86,39 @@ pub enum FieldStorageKind {
     Custom = 21,
     /// Open Type (`OPEN TYPE`) raw payload stored as `&'a [u8]`.
     OpenTypeSlice = 22,
+    /// Non-extensible fixed `OCTET STRING (SIZE(N))` stored inline as `[u8; N]` (`N = aux`, zero IR lookup).
+    /// Follows X.691 §17.6 (`N <= 2` unaligned) / §17.7 (`N >= 3` octet-aligned).
+    InlineBytes = 23,
+    /// Non-extensible `ENUMERATED` stored as `u8` (`root_count = aux`, zero IR lookup).
+    FastRootEnumU8 = 24,
+    /// Non-extensible `ENUMERATED` stored as `u16` (`root_count = aux`, zero IR lookup).
+    FastRootEnumU16 = 25,
+    /// Non-extensible `ENUMERATED` stored as `u32` (`root_count = aux`, zero IR lookup).
+    FastRootEnumU32 = 26,
+    /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 8`) stored in `u8` (zero IR lookup).
+    FastFixedBitsU8 = 27,
+    /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 16`) stored in `u16` (zero IR lookup).
+    FastFixedBitsU16 = 28,
+    /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 32`) stored in `u32` (zero IR lookup).
+    FastFixedBitsU32 = 29,
+    /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 64`) stored in `u64` (zero IR lookup).
+    FastFixedBitsU64 = 30,
+    /// Non-extensible constrained `INTEGER` stored as `u8` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
+    FastConstrainedU8 = 31,
+    /// Non-extensible constrained `INTEGER` stored as `u16` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
+    FastConstrainedU16 = 32,
+    /// Non-extensible constrained `INTEGER` stored as `u32` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
+    FastConstrainedU32 = 33,
+    /// Non-extensible constrained `INTEGER` stored as `i8` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
+    FastConstrainedI8 = 34,
+    /// Non-extensible constrained `INTEGER` stored as `i16` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
+    FastConstrainedI16 = 35,
+    /// Non-extensible constrained `INTEGER` stored as `i32` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
+    FastConstrainedI32 = 36,
+    /// Fused mandatory unaligned bit-window run (`aux` indexes `schema.bit_window_runs`).
+    BitWindowRun = 37,
+    /// `SEQUENCE OF <TableStruct>` stored as `&'a [Elem]` (`aux` indexes `schema.seq_of_tables`).
+    SeqOfTableStruct = 38,
 }
 
 impl FieldStorageKind {
@@ -114,6 +149,22 @@ impl FieldStorageKind {
             20 => Some(Self::NestedSeq),
             21 => Some(Self::Custom),
             22 => Some(Self::OpenTypeSlice),
+            23 => Some(Self::InlineBytes),
+            24 => Some(Self::FastRootEnumU8),
+            25 => Some(Self::FastRootEnumU16),
+            26 => Some(Self::FastRootEnumU32),
+            27 => Some(Self::FastFixedBitsU8),
+            28 => Some(Self::FastFixedBitsU16),
+            29 => Some(Self::FastFixedBitsU32),
+            30 => Some(Self::FastFixedBitsU64),
+            31 => Some(Self::FastConstrainedU8),
+            32 => Some(Self::FastConstrainedU16),
+            33 => Some(Self::FastConstrainedU32),
+            34 => Some(Self::FastConstrainedI8),
+            35 => Some(Self::FastConstrainedI16),
+            36 => Some(Self::FastConstrainedI32),
+            37 => Some(Self::BitWindowRun),
+            38 => Some(Self::SeqOfTableStruct),
             _ => None,
         }
     }
@@ -261,6 +312,152 @@ pub type CustomEncodeDispatchFn = unsafe fn(
     src: *const u8,
 ) -> Result<(), CodecError>;
 
+/// Bitflag constants for [`BitWindowSlot::flags`].
+pub struct BitWindowSlotFlags;
+
+impl BitWindowSlotFlags {
+    /// No range check needed (exact power-of-two domain, `bool`, or fixed `BIT STRING`).
+    pub const NONE: u8 = 0;
+    /// Reject raw offsets `> max_raw` with [`CodecError::InvalidConstraint`].
+    pub const CHECK_RANGE: u8 = 1 << 0;
+}
+
+/// Scalar storage tag for [`BitWindowSlot::storage_kind`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BitWindowSlotKind {
+    /// `bool` scalar (1 byte).
+    Bool = 0,
+    /// `u8` scalar (1 byte).
+    U8 = 1,
+    /// `u16` scalar (2 bytes).
+    U16 = 2,
+    /// `u32` scalar (4 bytes).
+    U32 = 3,
+    /// `u64` scalar (8 bytes).
+    U64 = 4,
+    /// `i8` scalar (1 byte).
+    I8 = 5,
+    /// `i16` scalar (2 bytes).
+    I16 = 6,
+    /// `i32` scalar (4 bytes).
+    I32 = 7,
+    /// `i64` scalar (8 bytes).
+    I64 = 8,
+}
+
+impl BitWindowSlotKind {
+    /// Converts a raw `u8` discriminant into a [`BitWindowSlotKind`].
+    #[inline]
+    pub const fn try_from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Bool),
+            1 => Some(Self::U8),
+            2 => Some(Self::U16),
+            3 => Some(Self::U32),
+            4 => Some(Self::U64),
+            5 => Some(Self::I8),
+            6 => Some(Self::I16),
+            7 => Some(Self::I32),
+            8 => Some(Self::I64),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw `u8` discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `(size, align)` of the scalar slot storage type.
+    #[inline]
+    pub const fn size_align(self) -> (usize, usize) {
+        match self {
+            Self::Bool => (mem::size_of::<bool>(), mem::align_of::<bool>()),
+            Self::U8 => (mem::size_of::<u8>(), mem::align_of::<u8>()),
+            Self::U16 => (mem::size_of::<u16>(), mem::align_of::<u16>()),
+            Self::U32 => (mem::size_of::<u32>(), mem::align_of::<u32>()),
+            Self::U64 => (mem::size_of::<u64>(), mem::align_of::<u64>()),
+            Self::I8 => (mem::size_of::<i8>(), mem::align_of::<i8>()),
+            Self::I16 => (mem::size_of::<i16>(), mem::align_of::<i16>()),
+            Self::I32 => (mem::size_of::<i32>(), mem::align_of::<i32>()),
+            Self::I64 => (mem::size_of::<i64>(), mem::align_of::<i64>()),
+        }
+    }
+}
+
+/// 16-byte `#[repr(C)]` descriptor for one scalar field packed inside a [`BitWindowRunDesc`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BitWindowSlot {
+    /// Byte offset relative to the `BitWindowRun` base pointer (`core::mem::offset_of!`).
+    pub byte_offset: u32,
+    /// Signed lower bound added on decode / subtracted on encode (`0` for `bool`, fixed bits, enums).
+    pub lb: i32,
+    /// Maximum valid raw unsigned offset (`range - 1`) when [`BitWindowSlotFlags::CHECK_RANGE`] is set.
+    pub max_raw: u32,
+    /// Right-shift from LSB of the `total_bits` big-endian window (`0..64`).
+    pub bit_shift: u8,
+    /// Field bit width (`0..=64`; `bit_shift + bit_width <= total_bits <= 64`).
+    pub bit_width: u8,
+    /// Discriminant of [`BitWindowSlotKind`].
+    pub storage_kind: u8,
+    /// Bitflags from [`BitWindowSlotFlags`].
+    pub flags: u8,
+}
+
+/// 8-byte `#[repr(C)]` descriptor for a fused mandatory unaligned APER bit-window run (`1..=64` bits).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BitWindowRunDesc {
+    /// Start index into [`AperTableSchema::bit_window_slots`].
+    pub slots_start: u32,
+    /// Number of scalar slots in this fused window.
+    pub slot_count: u16,
+    /// Total bit width read/written in a single `read_bits`/`write_bits` call (`1..=64`).
+    pub total_bits: u8,
+    /// Explicit zero padding.
+    pub _pad: u8,
+}
+
+/// Bitflag constants for [`SeqOfTableDesc::flags`].
+pub struct SeqOfTableFlags;
+
+impl SeqOfTableFlags {
+    /// Non-extensible, non-recursive `SEQUENCE OF <TableStruct>`.
+    pub const NONE: u8 = 0;
+    /// Extensible `SIZE(lb..ub, ...)` constraint (X.691 §20.4 / §11.9).
+    pub const EXTENSIBLE: u8 = 1 << 0;
+    /// Element struct is recursive — track nesting depth via `reader.enter_depth()`/`exit_depth()`.
+    pub const ELEM_RECURSIVE: u8 = 1 << 1;
+}
+
+/// 12-byte `#[repr(C)]` descriptor for a `SEQUENCE OF <TableStruct>` stored as `&'a [Elem]`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SeqOfTableDesc {
+    /// Index into [`AperTableSchema::structs`] for the element `#[repr(C)]` struct.
+    pub elem_struct_idx: u16,
+    /// Bitflags from [`SeqOfTableFlags`].
+    pub flags: u8,
+    /// Explicit zero padding.
+    pub _pad: u8,
+    /// Lower bound of `SIZE(lb..ub)` (`0` if unconstrained).
+    pub lb: u32,
+    /// Upper bound of `SIZE(lb..ub)` (`u32::MAX` if unconstrained or `MAX`).
+    pub ub: u32,
+}
+
+const _: () = {
+    assert!(mem::size_of::<BitWindowSlot>() == 16);
+    assert!(mem::align_of::<BitWindowSlot>() == 4);
+    assert!(mem::size_of::<BitWindowRunDesc>() == 8);
+    assert!(mem::align_of::<BitWindowRunDesc>() == 4);
+    assert!(mem::size_of::<SeqOfTableDesc>() == 12);
+    assert!(mem::align_of::<SeqOfTableDesc>() == 4);
+};
+
 /// Complete borrowed schema bundle consumed by the Tier 0 APER table engine.
 #[derive(Copy, Clone)]
 pub struct AperTableSchema<'s> {
@@ -278,6 +475,12 @@ pub struct AperTableSchema<'s> {
     pub custom_decode_dispatch: Option<CustomDecodeDispatchFn>,
     /// Optional single-entrypoint index-dispatched encode function for `Custom` fields.
     pub custom_encode_dispatch: Option<CustomEncodeDispatchFn>,
+    /// Fused mandatory unaligned bit-window run descriptors indexed by `FieldStorageKind::BitWindowRun`.
+    pub bit_window_runs: &'s [BitWindowRunDesc],
+    /// Flat scalar slot table sliced by [`BitWindowRunDesc::slots_start`].
+    pub bit_window_slots: &'s [BitWindowSlot],
+    /// `SEQUENCE OF <TableStruct>` descriptors indexed by `FieldStorageKind::SeqOfTableStruct`.
+    pub seq_of_tables: &'s [SeqOfTableDesc],
 }
 
 impl fmt::Debug for AperTableSchema<'_> {
@@ -290,6 +493,9 @@ impl fmt::Debug for AperTableSchema<'_> {
             .field("custom_meta", &self.custom_meta)
             .field("has_decode_dispatch", &self.custom_decode_dispatch.is_some())
             .field("has_encode_dispatch", &self.custom_encode_dispatch.is_some())
+            .field("bit_window_runs", &self.bit_window_runs)
+            .field("bit_window_slots", &self.bit_window_slots)
+            .field("seq_of_tables", &self.seq_of_tables)
             .finish()
     }
 }
@@ -392,6 +598,67 @@ pub unsafe fn encode_struct<T>(
     unsafe { encode_struct_from(writer, predictor, schema, struct_idx, src, 0) }
 }
 
+/// Fast trusted Tier 0 `#[repr(C)]` APER `SEQUENCE`/`SET` decoder for compiler-verified schemas.
+///
+/// Eliminates per-field runtime layout validation and uses `MaybeUninit::<T>::uninit()` (writing
+/// only `0u8` discriminant bytes for absent `AsnOpt<V>` fields without zero-filling payloads).
+///
+/// # Safety
+/// The caller MUST guarantee (e.g. via `vasn-compiler`-emitted compile-time `const` assertions)
+/// that `schema.structs[struct_idx]` and all transitively referenced descriptors are in bounds and
+/// match the exact `#[repr(C)]` layout, alignment, field types, and `'a` borrowed lifetimes of `T`,
+/// and that every non-padding field of `T` is initialized on `Ok(())`.
+#[inline]
+pub unsafe fn decode_struct_trusted<'a, T>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+) -> Result<T, CodecError> {
+    debug_assert!((struct_idx as usize) < schema.structs.len());
+    // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
+    let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
+    debug_assert_eq!(mem::size_of::<T>(), layout.struct_size as usize);
+    debug_assert_eq!(mem::align_of::<T>(), layout.struct_align as usize);
+
+    let mut out = MaybeUninit::<T>::uninit();
+    let dst = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: `out` is a stack allocation of `size_of::<T>() == layout.struct_size` bytes aligned
+    // to `align_of::<T>() == layout.struct_align`. Caller guarantees `schema` covers every field
+    // of `T` with valid `'a` lifetimes so `out` is validly initialized on `Ok(())`.
+    unsafe {
+        decode_struct_into_trusted(reader, arena, schema, struct_idx, dst, 0)?;
+        Ok(out.assume_init())
+    }
+}
+
+/// Fast trusted Tier 0 `#[repr(C)]` APER `SEQUENCE`/`SET` encoder for compiler-verified schemas.
+///
+/// Eliminates per-field runtime layout validation and uses bitmap fast paths for all-mandatory
+/// and sparse optional structs.
+///
+/// # Safety
+/// The caller MUST guarantee that `schema.structs[struct_idx]` and all transitively referenced
+/// descriptors are in bounds and faithfully describe the exact `#[repr(C)]` layout of `T`.
+#[inline]
+pub unsafe fn encode_struct_trusted<T>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+    value: &T,
+) -> Result<(), CodecError> {
+    debug_assert!((struct_idx as usize) < schema.structs.len());
+    // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
+    let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
+    debug_assert_eq!(mem::size_of::<T>(), layout.struct_size as usize);
+    debug_assert_eq!(mem::align_of::<T>(), layout.struct_align as usize);
+
+    let src = (value as *const T).cast::<u8>();
+    // SAFETY: `value` is an initialized, properly aligned `T` matching `schema.structs[struct_idx]`.
+    unsafe { encode_struct_from_trusted(writer, predictor, schema, struct_idx, src, 0) }
+}
+
 // ---------------------------------------------------------------------------
 // Internal raw pointer engine (strictly bounds- & alignment-checked)
 // ---------------------------------------------------------------------------
@@ -425,6 +692,11 @@ fn validate_field_offsets(
             return Err(CodecError::InvalidLayout);
         }
         if field.is_optional != 0 {
+            if FieldStorageKind::try_from_u8(field.storage_kind)
+                == Some(FieldStorageKind::BitWindowRun)
+            {
+                return Err(CodecError::InvalidLayout);
+            }
             // Prevent overlap of `AsnOpt`'s `#[repr(C, u8)]` discriminant (offset 0, 1 byte) with payload.
             if field.opt_value_offset == 0 {
                 return Err(CodecError::InvalidLayout);
@@ -853,12 +1125,81 @@ unsafe fn decode_field_value<'a>(
         }};
     }
 
-    // Fast dispatch for structural / open-type / custom kinds that do not require an IR leaf desc.
+    // Fast dispatch for structural / open-type / pre-baked fast primitives / micro-ops (zero IR lookup).
     match skind {
+        FieldStorageKind::Bool => {
+            let v = decode_bool(reader)?;
+            write_val!(bool, v);
+            return Ok(());
+        }
+        FieldStorageKind::InlineBytes => {
+            let n = field.aux as usize;
+            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
+            // `[val_off .. val_off + n]` is strictly in bounds.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, n, 1)? };
+            if n > 0 {
+                // SAFETY: `p` points to `n` disjoint writable bytes inside `dst`.
+                let out_slice = unsafe { slice::from_raw_parts_mut(p, n) };
+                if n <= 2 {
+                    reader.read_unaligned_bytes(out_slice)?;
+                } else {
+                    reader.align_to_octet()?;
+                    let s = reader.read_aligned_bytes(n)?;
+                    out_slice.copy_from_slice(s);
+                }
+            }
+            return Ok(());
+        }
         FieldStorageKind::OpenTypeSlice => {
             let s = decode_open_type_slice(reader, arena)?;
             write_val!(&'a [u8], s);
             return Ok(());
+        }
+        FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32
+        | FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64
+        | FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32 => {
+            let (sz, align) = fast_prim_size_align(skind);
+            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
+            // bounds and alignment for `skind`.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, sz, align)? };
+            // SAFETY: `p` is validated for bounds and alignment of `skind`.
+            return unsafe { decode_fast_primitive(reader, field, skind, p) };
+        }
+        FieldStorageKind::BitWindowRun => {
+            let run_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            // SAFETY: `dst` spans `struct_size` bytes and `val_off <= struct_size`.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, 0, 1)? };
+            // SAFETY: `p` spans `struct_size - val_off` writable bytes; every slot is validated.
+            return unsafe {
+                decode_bit_window_run_checked(reader, schema, run_idx, p, struct_size - val_off)
+            };
+        }
+        FieldStorageKind::SeqOfTableStruct => {
+            let desc_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            // SAFETY: `checked_mut_ptr` validates bounds & alignment for a slice wide pointer.
+            let p = unsafe {
+                checked_mut_ptr(
+                    dst,
+                    struct_size,
+                    val_off,
+                    mem::size_of::<&[u8]>(),
+                    mem::align_of::<&[u8]>(),
+                )?
+            };
+            // SAFETY: `p` is aligned and writable for `&'a [Elem]` wide slice pointer.
+            return unsafe {
+                decode_seq_of_table_struct(reader, arena, schema, desc_idx, p, depth, false)
+            };
         }
         FieldStorageKind::NestedSeq => {
             let nested = schema
@@ -931,10 +1272,6 @@ unsafe fn decode_field_value<'a>(
     let desc = resolve_aper_type(&schema.ir, field.type_id)?;
 
     match skind {
-        FieldStorageKind::Bool => {
-            let v = decode_bool(reader)?;
-            write_val!(bool, v);
-        }
         FieldStorageKind::IntU8 => {
             let v = u8::try_from(decode_ir_int(reader, &schema.ir, desc)?)
                 .map_err(|_| CodecError::InvalidConstraint)?;
@@ -1097,7 +1434,24 @@ unsafe fn decode_field_value<'a>(
             };
             write_val!(&'a str, s);
         }
-        FieldStorageKind::OpenTypeSlice
+        FieldStorageKind::Bool
+        | FieldStorageKind::InlineBytes
+        | FieldStorageKind::OpenTypeSlice
+        | FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32
+        | FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64
+        | FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32
+        | FieldStorageKind::BitWindowRun
+        | FieldStorageKind::SeqOfTableStruct
         | FieldStorageKind::NestedSeq
         | FieldStorageKind::Custom => unreachable!(),
     }
@@ -1255,12 +1609,80 @@ unsafe fn encode_field_value(
         }};
     }
 
-    // Fast dispatch for structural / open-type / custom kinds that do not require an IR leaf desc.
+    // Fast dispatch for structural / open-type / pre-baked fast primitives / micro-ops (zero IR lookup).
     match skind {
+        FieldStorageKind::Bool => {
+            let v = read_val!(bool);
+            encode_bool(writer, v)?;
+            return Ok(());
+        }
+        FieldStorageKind::InlineBytes => {
+            let n = field.aux as usize;
+            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
+            // verifies `[val_off .. val_off + n]` is strictly in bounds.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, n, 1)? };
+            if n > 0 {
+                // SAFETY: `p` points to `n` initialized readable bytes inside `src`.
+                let in_slice = unsafe { slice::from_raw_parts(p, n) };
+                if n <= 2 {
+                    writer.write_unaligned_bytes(in_slice)?;
+                } else {
+                    writer.align_to_octet_zero()?;
+                    writer.write_aligned_bytes(in_slice)?;
+                }
+            }
+            return Ok(());
+        }
         FieldStorageKind::OpenTypeSlice => {
             let s = read_val!(&[u8]);
             encode_open_type_raw(writer, s)?;
             return Ok(());
+        }
+        FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32
+        | FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64
+        | FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32 => {
+            let (sz, align) = fast_prim_size_align(skind);
+            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
+            // verifies bounds and alignment for `skind`.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, sz, align)? };
+            // SAFETY: `p` is validated for bounds and alignment of initialized `skind`.
+            return unsafe { encode_fast_primitive(writer, field, skind, p) };
+        }
+        FieldStorageKind::BitWindowRun => {
+            let run_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            // SAFETY: `src` spans `struct_size` bytes and `val_off <= struct_size`.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, 0, 1)? };
+            // SAFETY: `p` spans `struct_size - val_off` readable bytes; every slot is validated.
+            return unsafe {
+                encode_bit_window_run_checked(writer, schema, run_idx, p, struct_size - val_off)
+            };
+        }
+        FieldStorageKind::SeqOfTableStruct => {
+            let desc_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            // SAFETY: `checked_const_ptr` validates bounds & alignment for a slice wide pointer.
+            let p = unsafe {
+                checked_const_ptr(
+                    src,
+                    struct_size,
+                    val_off,
+                    mem::size_of::<&[u8]>(),
+                    mem::align_of::<&[u8]>(),
+                )?
+            };
+            // SAFETY: `p` points to an initialized `&[Elem]` wide slice pointer.
+            return unsafe {
+                encode_seq_of_table_struct(writer, predictor, schema, desc_idx, p, depth, false)
+            };
         }
         FieldStorageKind::NestedSeq => {
             let nested = schema
@@ -1335,10 +1757,6 @@ unsafe fn encode_field_value(
     let desc = resolve_aper_type(&schema.ir, field.type_id)?;
 
     match skind {
-        FieldStorageKind::Bool => {
-            let v = read_val!(bool);
-            encode_bool(writer, v)?;
-        }
         FieldStorageKind::IntU8 => {
             encode_ir_int(writer, &schema.ir, desc, read_val!(u8) as i128)?;
         }
@@ -1478,9 +1896,1493 @@ unsafe fn encode_field_value(
                 return Err(CodecError::InvalidConstraint);
             }
         }
-        FieldStorageKind::OpenTypeSlice
+        FieldStorageKind::Bool
+        | FieldStorageKind::InlineBytes
+        | FieldStorageKind::OpenTypeSlice
+        | FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32
+        | FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64
+        | FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32
+        | FieldStorageKind::BitWindowRun
+        | FieldStorageKind::SeqOfTableStruct
         | FieldStorageKind::NestedSeq
         | FieldStorageKind::Custom => unreachable!(),
+    }
+
+    Ok(())
+}
+
+// ===========================================================================
+// Stage 3A: Trusted Zero-Validation Fast APER Table VM & Micro-Op Kernels
+// ===========================================================================
+
+/// Fast trusted recursive Tier 0 APER `SEQUENCE`/`SET` decoder operating on a raw `dst` buffer.
+///
+/// Eliminates per-field runtime layout validation (`debug_assert!`-only) and uses specialized
+/// loops for `preamble_bits == 0` (all mandatory) and sparse optional bitmaps.
+///
+/// # Safety
+/// - `dst` must point to at least `schema.structs[struct_idx].struct_size` uniquely owned,
+///   writable bytes aligned to `schema.structs[struct_idx].struct_align`.
+/// - `schema.structs[struct_idx]` and all transitively referenced descriptors must be in bounds
+///   and match the exact `#[repr(C)]` layout and `'a` lifetime of the target Rust struct at `dst`.
+pub unsafe fn decode_struct_into_trusted<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if depth >= MAX_NESTING_DEPTH as usize {
+        return Err(CodecError::DepthExceeded);
+    }
+    debug_assert!((struct_idx as usize) < schema.structs.len());
+    // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
+    let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
+    let struct_size = layout.struct_size as usize;
+    let start = layout.fields_start as usize;
+    let end = start + layout.field_count as usize;
+    debug_assert!(end <= schema.fields.len());
+    // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
+    let fields = unsafe { schema.fields.get_unchecked(start..end) };
+
+    let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
+    let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
+        type_desc.preamble_bits as usize
+    } else {
+        fields.iter().filter(|f| f.is_optional != 0).count()
+    };
+
+    // X.691 §19.1: Extension marker bit (1 unaligned bit).
+    let has_extensions = if type_desc.is_extensible() {
+        decode_bool(reader)?
+    } else {
+        false
+    };
+
+    if opt_count == 0 {
+        // Fast path 1: All-mandatory struct — zero preamble checks!
+        for field in fields {
+            // SAFETY: Caller guarantees `field.offset` is aligned and in bounds of `dst`.
+            unsafe {
+                decode_field_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    struct_size,
+                    field.offset as usize,
+                    depth,
+                )?;
+            }
+        }
+    } else if opt_count <= 64 {
+        let bitmap = reader.read_bits(opt_count as u32)?;
+        if bitmap == 0 {
+            if opt_count == fields.len() {
+                // Fast path 2a: All fields optional & all absent — write `0u8` tags only!
+                for field in fields {
+                    // SAFETY: Caller guarantees `field.offset` is the `AsnOpt` discriminant byte.
+                    unsafe {
+                        dst.add(field.offset as usize).write(0u8);
+                    }
+                }
+            } else {
+                // Fast path 2b: Mixed mandatory + optional, all optionals absent.
+                for field in fields {
+                    let field_off = field.offset as usize;
+                    if field.is_optional != 0 {
+                        // SAFETY: `field_off` is the `AsnOpt` discriminant byte.
+                        unsafe {
+                            dst.add(field_off).write(0u8);
+                        }
+                    } else {
+                        // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
+                        unsafe {
+                            decode_field_trusted(
+                                reader,
+                                arena,
+                                schema,
+                                field,
+                                dst,
+                                struct_size,
+                                field_off,
+                                depth,
+                            )?;
+                        }
+                    }
+                }
+            }
+        } else {
+            let mut bit_mask = 1u64 << (opt_count - 1);
+            for field in fields {
+                let field_off = field.offset as usize;
+                if field.is_optional != 0 {
+                    let present = (bitmap & bit_mask) != 0;
+                    bit_mask >>= 1;
+                    if !present {
+                        // SAFETY: `field_off` is the `AsnOpt` discriminant byte.
+                        unsafe {
+                            dst.add(field_off).write(0u8);
+                        }
+                        continue;
+                    }
+                    let val_off = field_off + field.opt_value_offset as usize;
+                    // SAFETY: `val_off` is aligned and in bounds for the inner payload; writing
+                    // `1u8` after decode completes `AsnOpt::Some(v)`.
+                    unsafe {
+                        decode_field_trusted(
+                            reader,
+                            arena,
+                            schema,
+                            field,
+                            dst,
+                            struct_size,
+                            val_off,
+                            depth,
+                        )?;
+                        dst.add(field_off).write(1u8);
+                    }
+                } else {
+                    // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
+                    unsafe {
+                        decode_field_trusted(
+                            reader,
+                            arena,
+                            schema,
+                            field,
+                            dst,
+                            struct_size,
+                            field_off,
+                            depth,
+                        )?;
+                    }
+                }
+            }
+        }
+    } else {
+        // Large preamble (> 64 optional fields): stack buffer up to 512 bits, arena fallback above.
+        let byte_len = opt_count.div_ceil(8);
+        let mut stack_buf = [0u8; 64];
+        let target: &mut [u8] = if byte_len <= stack_buf.len() {
+            &mut stack_buf[..byte_len]
+        } else {
+            arena.alloc_bytes(byte_len, 1)?
+        };
+        let full = opt_count >> 3;
+        let rem = (opt_count & 7) as u32;
+        if full > 0 {
+            reader.read_unaligned_bytes(&mut target[..full])?;
+        }
+        if rem > 0 {
+            target[full] = (reader.read_bits(rem)? as u8) << (8 - rem);
+        }
+        let mut opt_idx = 0usize;
+        for field in fields {
+            let field_off = field.offset as usize;
+            if field.is_optional != 0 {
+                // SAFETY: `opt_idx < opt_count` implies `opt_idx >> 3 < byte_len`.
+                let b = unsafe { *target.get_unchecked(opt_idx >> 3) };
+                let present = ((b >> (7 - (opt_idx & 7))) & 1) != 0;
+                opt_idx += 1;
+                if !present {
+                    // SAFETY: `field_off` is the `AsnOpt` discriminant byte.
+                    unsafe {
+                        dst.add(field_off).write(0u8);
+                    }
+                    continue;
+                }
+                let val_off = field_off + field.opt_value_offset as usize;
+                // SAFETY: `val_off` is aligned and in bounds for the inner payload.
+                unsafe {
+                    decode_field_trusted(
+                        reader,
+                        arena,
+                        schema,
+                        field,
+                        dst,
+                        struct_size,
+                        val_off,
+                        depth,
+                    )?;
+                    dst.add(field_off).write(1u8);
+                }
+            } else {
+                // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
+                unsafe {
+                    decode_field_trusted(
+                        reader,
+                        arena,
+                        schema,
+                        field,
+                        dst,
+                        struct_size,
+                        field_off,
+                        depth,
+                    )?;
+                }
+            }
+        }
+    }
+
+    // X.691 §19.7–§19.9: Skip unknown trailing extension additions if extension bit == 1.
+    if has_extensions {
+        skip_unknown_extensions(reader)?;
+    }
+    Ok(())
+}
+
+/// Fast trusted recursive Tier 0 APER `SEQUENCE`/`SET` encoder operating on a raw `src` pointer.
+///
+/// # Safety
+/// - `src` must point to an initialized `#[repr(C)]` struct matching `schema.structs[struct_idx]`.
+/// - `schema.structs[struct_idx]` and all transitively referenced descriptors must be in bounds
+///   and match the exact `#[repr(C)]` layout of the struct at `src`.
+pub unsafe fn encode_struct_from_trusted(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if depth >= MAX_NESTING_DEPTH as usize {
+        return Err(CodecError::DepthExceeded);
+    }
+    debug_assert!((struct_idx as usize) < schema.structs.len());
+    // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
+    let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
+    let struct_size = layout.struct_size as usize;
+    let start = layout.fields_start as usize;
+    let end = start + layout.field_count as usize;
+    debug_assert!(end <= schema.fields.len());
+    // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
+    let fields = unsafe { schema.fields.get_unchecked(start..end) };
+
+    let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
+    let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
+        type_desc.preamble_bits as usize
+    } else {
+        fields.iter().filter(|f| f.is_optional != 0).count()
+    };
+
+    // X.691 §19.1: Extension marker bit (0 for root-only Tier 0 structs).
+    if type_desc.is_extensible() {
+        encode_bool(writer, false)?;
+    }
+
+    if opt_count == 0 {
+        // Fast path 1: All-mandatory struct — zero preamble pass!
+        for field in fields {
+            // SAFETY: Caller guarantees `field.offset` points to an initialized field in `src`.
+            unsafe {
+                encode_field_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    field,
+                    src,
+                    struct_size,
+                    field.offset as usize,
+                    depth,
+                )?;
+            }
+        }
+    } else if opt_count <= 64 {
+        let mut bitmap = 0u64;
+        if opt_count == fields.len() {
+            for field in fields {
+                // SAFETY: `field.offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+                let present = unsafe { *src.add(field.offset as usize) != 0 };
+                bitmap = (bitmap << 1) | (present as u64);
+            }
+            writer.write_bits(bitmap, opt_count as u32)?;
+            if bitmap == 0 {
+                return Ok(());
+            }
+            // Sparse jump via `leading_zeros` for all-optional structs.
+            let mut rem = bitmap << (64 - opt_count);
+            while rem != 0 {
+                let idx = rem.leading_zeros() as usize;
+                rem &= !(1u64 << (63 - idx));
+                // SAFETY: `idx < opt_count == fields.len()`.
+                let field = unsafe { fields.get_unchecked(idx) };
+                let val_off = (field.offset as usize) + (field.opt_value_offset as usize);
+                // SAFETY: Bit was set, so `AsnOpt::Some(v)` payload at `val_off` is initialized.
+                unsafe {
+                    encode_field_trusted(
+                        writer,
+                        predictor,
+                        schema,
+                        field,
+                        src,
+                        struct_size,
+                        val_off,
+                        depth,
+                    )?;
+                }
+            }
+        } else {
+            for field in fields {
+                if field.is_optional != 0 {
+                    // SAFETY: `field.offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+                    let present = unsafe { *src.add(field.offset as usize) != 0 };
+                    bitmap = (bitmap << 1) | (present as u64);
+                }
+            }
+            writer.write_bits(bitmap, opt_count as u32)?;
+            if bitmap == 0 {
+                for field in fields {
+                    if field.is_optional == 0 {
+                        // SAFETY: Mandatory field at `field.offset` is initialized.
+                        unsafe {
+                            encode_field_trusted(
+                                writer,
+                                predictor,
+                                schema,
+                                field,
+                                src,
+                                struct_size,
+                                field.offset as usize,
+                                depth,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                let mut bit_mask = 1u64 << (opt_count - 1);
+                for field in fields {
+                    let field_off = field.offset as usize;
+                    if field.is_optional != 0 {
+                        let present = (bitmap & bit_mask) != 0;
+                        bit_mask >>= 1;
+                        if !present {
+                            continue;
+                        }
+                        let val_off = field_off + field.opt_value_offset as usize;
+                        // SAFETY: `present` guarantees payload at `val_off` is initialized.
+                        unsafe {
+                            encode_field_trusted(
+                                writer,
+                                predictor,
+                                schema,
+                                field,
+                                src,
+                                struct_size,
+                                val_off,
+                                depth,
+                            )?;
+                        }
+                    } else {
+                        // SAFETY: Mandatory field at `field_off` is initialized.
+                        unsafe {
+                            encode_field_trusted(
+                                writer,
+                                predictor,
+                                schema,
+                                field,
+                                src,
+                                struct_size,
+                                field_off,
+                                depth,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for field in fields {
+            if field.is_optional != 0 {
+                // SAFETY: `field.offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+                let present = unsafe { *src.add(field.offset as usize) != 0 };
+                writer.write_bit(present)?;
+            }
+        }
+        for field in fields {
+            let field_off = field.offset as usize;
+            let val_off = if field.is_optional != 0 {
+                // SAFETY: `field_off` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+                let present = unsafe { *src.add(field_off) != 0 };
+                if !present {
+                    continue;
+                }
+                field_off + field.opt_value_offset as usize
+            } else {
+                field_off
+            };
+            // SAFETY: Field at `val_off` is initialized.
+            unsafe {
+                encode_field_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    field,
+                    src,
+                    struct_size,
+                    val_off,
+                    depth,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Fast trusted APER field decoder: resolves common primitives & micro-ops inline with ZERO IR lookups.
+///
+/// # Safety
+/// `dst` must point to `struct_size` writable bytes valid for `'a`, and `val_off` must be aligned
+/// and in bounds for `field`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_field_trusted<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    field: &FieldLayoutEntry,
+    dst: *mut u8,
+    struct_size: usize,
+    val_off: usize,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let skind = FieldStorageKind::try_from_u8(field.storage_kind).ok_or(CodecError::InvalidLayout)?;
+    // SAFETY: Caller guarantees `val_off <= struct_size` within `dst`.
+    let p = unsafe { dst.add(val_off) };
+    match skind {
+        FieldStorageKind::Bool => {
+            let v = decode_bool(reader)?;
+            // SAFETY: Caller guarantees `p` is aligned and writable for `bool`.
+            unsafe { p.cast::<bool>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::InlineBytes => {
+            let n = field.aux as usize;
+            if n > 0 {
+                // SAFETY: Caller guarantees `p` spans `n` writable bytes inside `dst`.
+                let out_slice = unsafe { slice::from_raw_parts_mut(p, n) };
+                if n <= 2 {
+                    reader.read_unaligned_bytes(out_slice)?;
+                } else {
+                    reader.align_to_octet()?;
+                    let s = reader.read_aligned_bytes(n)?;
+                    out_slice.copy_from_slice(s);
+                }
+            }
+            Ok(())
+        }
+        FieldStorageKind::OpenTypeSlice => {
+            let s = decode_open_type_slice(reader, arena)?;
+            // SAFETY: Caller guarantees `p` is aligned and writable for `&'a [u8]`.
+            unsafe { p.cast::<&'a [u8]>().write(s) };
+            Ok(())
+        }
+        FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32
+        | FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64
+        | FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32 => {
+            // SAFETY: Caller guarantees `p` is aligned and writable for `skind`.
+            unsafe { decode_fast_primitive(reader, field, skind, p) }
+        }
+        FieldStorageKind::BitWindowRun => {
+            debug_assert!(field.aux <= u16::MAX as u32);
+            // SAFETY: Caller guarantees `p` and all slots in `bit_window_runs[aux]` are valid.
+            unsafe { decode_bit_window_run_trusted(reader, schema, field.aux as u16, p) }
+        }
+        FieldStorageKind::SeqOfTableStruct => {
+            debug_assert!(field.aux <= u16::MAX as u32);
+            // SAFETY: Caller guarantees `p` is aligned and writable for `&'a [Elem]`.
+            unsafe {
+                decode_seq_of_table_struct(
+                    reader,
+                    arena,
+                    schema,
+                    field.aux as u16,
+                    p,
+                    depth,
+                    true,
+                )
+            }
+        }
+        FieldStorageKind::NestedSeq => {
+            // SAFETY: Caller guarantees `p` matches `schema.structs[field.aux]`.
+            unsafe { decode_struct_into_trusted(reader, arena, schema, field.aux, p, depth + 1) }
+        }
+        FieldStorageKind::Custom => {
+            if let Some(dispatch_fn) = schema.custom_decode_dispatch {
+                debug_assert!(field.aux <= u16::MAX as u32);
+                // SAFETY: Caller guarantees `p` matches `schema.custom_meta[field.aux]`.
+                return unsafe { dispatch_fn(field.aux as u16, reader, arena, p) };
+            }
+            debug_assert!((field.aux as usize) < schema.custom_codecs.len());
+            // SAFETY: Caller guarantees `field.aux` is in bounds of `custom_codecs`.
+            let entry = unsafe { schema.custom_codecs.get_unchecked(field.aux as usize) };
+            // SAFETY: Caller guarantees `p` matches `entry`.
+            unsafe { (entry.decode)(reader, arena, p) }
+        }
+        _ => {
+            // SAFETY: Caller guarantees `dst` spans `struct_size` writable bytes valid for `'a`.
+            unsafe {
+                decode_field_value(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    skind,
+                    dst,
+                    struct_size,
+                    val_off,
+                    depth,
+                )
+            }
+        }
+    }
+}
+
+/// Fast trusted APER field encoder: resolves common primitives & micro-ops inline with ZERO IR lookups.
+///
+/// # Safety
+/// `src` must point to `struct_size` initialized bytes, and `val_off` must be aligned and in bounds
+/// for `field`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_field_trusted(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    field: &FieldLayoutEntry,
+    src: *const u8,
+    struct_size: usize,
+    val_off: usize,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let skind = FieldStorageKind::try_from_u8(field.storage_kind).ok_or(CodecError::InvalidLayout)?;
+    // SAFETY: Caller guarantees `val_off <= struct_size` within `src`.
+    let p = unsafe { src.add(val_off) };
+    match skind {
+        FieldStorageKind::Bool => {
+            // SAFETY: Caller guarantees `p` points to an initialized `bool`.
+            let v = unsafe { p.cast::<bool>().read() };
+            encode_bool(writer, v)
+        }
+        FieldStorageKind::InlineBytes => {
+            let n = field.aux as usize;
+            if n > 0 {
+                // SAFETY: Caller guarantees `p` spans `n` initialized bytes inside `src`.
+                let in_slice = unsafe { slice::from_raw_parts(p, n) };
+                if n <= 2 {
+                    writer.write_unaligned_bytes(in_slice)?;
+                } else {
+                    writer.align_to_octet_zero()?;
+                    writer.write_aligned_bytes(in_slice)?;
+                }
+            }
+            Ok(())
+        }
+        FieldStorageKind::OpenTypeSlice => {
+            // SAFETY: Caller guarantees `p` points to an initialized `&[u8]`.
+            let s = unsafe { p.cast::<&[u8]>().read() };
+            encode_open_type_raw(writer, s)
+        }
+        FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32
+        | FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64
+        | FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32 => {
+            // SAFETY: Caller guarantees `p` points to an initialized value for `skind`.
+            unsafe { encode_fast_primitive(writer, field, skind, p) }
+        }
+        FieldStorageKind::BitWindowRun => {
+            debug_assert!(field.aux <= u16::MAX as u32);
+            // SAFETY: Caller guarantees `p` and all slots in `bit_window_runs[aux]` are valid.
+            unsafe { encode_bit_window_run_trusted(writer, schema, field.aux as u16, p) }
+        }
+        FieldStorageKind::SeqOfTableStruct => {
+            debug_assert!(field.aux <= u16::MAX as u32);
+            // SAFETY: Caller guarantees `p` points to an initialized `&[Elem]`.
+            unsafe {
+                encode_seq_of_table_struct(
+                    writer,
+                    predictor,
+                    schema,
+                    field.aux as u16,
+                    p,
+                    depth,
+                    true,
+                )
+            }
+        }
+        FieldStorageKind::NestedSeq => {
+            // SAFETY: Caller guarantees `p` matches `schema.structs[field.aux]`.
+            unsafe { encode_struct_from_trusted(writer, predictor, schema, field.aux, p, depth + 1) }
+        }
+        FieldStorageKind::Custom => {
+            if let Some(dispatch_fn) = schema.custom_encode_dispatch {
+                debug_assert!(field.aux <= u16::MAX as u32);
+                // SAFETY: Caller guarantees `p` matches `schema.custom_meta[field.aux]`.
+                return unsafe { dispatch_fn(field.aux as u16, writer, predictor, p) };
+            }
+            debug_assert!((field.aux as usize) < schema.custom_codecs.len());
+            // SAFETY: Caller guarantees `field.aux` is in bounds of `custom_codecs`.
+            let entry = unsafe { schema.custom_codecs.get_unchecked(field.aux as usize) };
+            // SAFETY: Caller guarantees `p` matches `entry`.
+            unsafe { (entry.encode)(writer, predictor, p) }
+        }
+        _ => {
+            // SAFETY: Caller guarantees `src` spans `struct_size` initialized bytes.
+            unsafe {
+                encode_field_value(
+                    writer,
+                    predictor,
+                    schema,
+                    field,
+                    skind,
+                    src,
+                    struct_size,
+                    val_off,
+                    depth,
+                )
+            }
+        }
+    }
+}
+
+/// Returns `(size, align)` for a pre-baked fast primitive `FieldStorageKind`.
+#[inline]
+const fn fast_prim_size_align(skind: FieldStorageKind) -> (usize, usize) {
+    match skind {
+        FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastConstrainedU8 => (mem::size_of::<u8>(), mem::align_of::<u8>()),
+        FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastConstrainedU16 => (mem::size_of::<u16>(), mem::align_of::<u16>()),
+        FieldStorageKind::FastRootEnumU32
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastConstrainedU32 => (mem::size_of::<u32>(), mem::align_of::<u32>()),
+        FieldStorageKind::FastFixedBitsU64 => (mem::size_of::<u64>(), mem::align_of::<u64>()),
+        FieldStorageKind::FastConstrainedI8 => (mem::size_of::<i8>(), mem::align_of::<i8>()),
+        FieldStorageKind::FastConstrainedI16 => (mem::size_of::<i16>(), mem::align_of::<i16>()),
+        FieldStorageKind::FastConstrainedI32 => (mem::size_of::<i32>(), mem::align_of::<i32>()),
+        _ => (0, 1),
+    }
+}
+
+/// Decodes a pre-baked APER fast primitive (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`)
+/// with ZERO IR table lookups.
+///
+/// # Safety
+/// `dst` must be aligned and writable for the scalar type corresponding to `skind`.
+#[inline]
+unsafe fn decode_fast_primitive(
+    reader: &mut BitReader<'_>,
+    field: &FieldLayoutEntry,
+    skind: FieldStorageKind,
+    dst: *mut u8,
+) -> Result<(), CodecError> {
+    match skind {
+        FieldStorageKind::FastRootEnumU8 => {
+            let EnumIndex::Root(v) = decode_enumerated(reader, field.aux, false)? else {
+                return Err(CodecError::InvalidEnumIndex);
+            };
+            let v = u8::try_from(v).map_err(|_| CodecError::InvalidEnumIndex)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
+            unsafe { dst.cast::<u8>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastRootEnumU16 => {
+            let EnumIndex::Root(v) = decode_enumerated(reader, field.aux, false)? else {
+                return Err(CodecError::InvalidEnumIndex);
+            };
+            let v = u16::try_from(v).map_err(|_| CodecError::InvalidEnumIndex)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
+            unsafe { dst.cast::<u16>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastRootEnumU32 => {
+            let EnumIndex::Root(v) = decode_enumerated(reader, field.aux, false)? else {
+                return Err(CodecError::InvalidEnumIndex);
+            };
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
+            unsafe { dst.cast::<u32>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastFixedBitsU8 => {
+            if field.aux > 8 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            let v = decode_bit_string_fixed_u64(reader, field.aux)? as u8;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
+            unsafe { dst.cast::<u8>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastFixedBitsU16 => {
+            if field.aux > 16 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            let v = decode_bit_string_fixed_u64(reader, field.aux)? as u16;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
+            unsafe { dst.cast::<u16>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastFixedBitsU32 => {
+            if field.aux > 32 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            let v = decode_bit_string_fixed_u64(reader, field.aux)? as u32;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
+            unsafe { dst.cast::<u32>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastFixedBitsU64 => {
+            if field.aux > 64 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            let v = decode_bit_string_fixed_u64(reader, field.aux)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u64`.
+            unsafe { dst.cast::<u64>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastConstrainedU8 => {
+            let v = decode_constrained_int(reader, field.aux as i32 as i64, field.type_id.0 as u64)?;
+            let v = u8::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
+            unsafe { dst.cast::<u8>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastConstrainedU16 => {
+            let v = decode_constrained_int(reader, field.aux as i32 as i64, field.type_id.0 as u64)?;
+            let v = u16::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
+            unsafe { dst.cast::<u16>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastConstrainedU32 => {
+            let v = decode_constrained_int(reader, field.aux as i32 as i64, field.type_id.0 as u64)?;
+            let v = u32::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
+            unsafe { dst.cast::<u32>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastConstrainedI8 => {
+            let v = decode_constrained_int(reader, field.aux as i32 as i64, field.type_id.0 as u64)?;
+            let v = i8::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `i8`.
+            unsafe { dst.cast::<i8>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastConstrainedI16 => {
+            let v = decode_constrained_int(reader, field.aux as i32 as i64, field.type_id.0 as u64)?;
+            let v = i16::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `i16`.
+            unsafe { dst.cast::<i16>().write(v) };
+            Ok(())
+        }
+        FieldStorageKind::FastConstrainedI32 => {
+            let v = decode_constrained_int(reader, field.aux as i32 as i64, field.type_id.0 as u64)?;
+            let v = i32::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `i32`.
+            unsafe { dst.cast::<i32>().write(v) };
+            Ok(())
+        }
+        _ => Err(CodecError::InvalidLayout),
+    }
+}
+
+/// Encodes a pre-baked APER fast primitive (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`)
+/// with ZERO IR table lookups.
+///
+/// # Safety
+/// `src` must point to an initialized, aligned scalar corresponding to `skind`.
+#[inline]
+unsafe fn encode_fast_primitive(
+    writer: &mut BitWriter<'_>,
+    field: &FieldLayoutEntry,
+    skind: FieldStorageKind,
+    src: *const u8,
+) -> Result<(), CodecError> {
+    match skind {
+        FieldStorageKind::FastRootEnumU8 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `u8`.
+            let v = unsafe { src.cast::<u8>().read() } as u32;
+            encode_enumerated(writer, EnumIndex::Root(v), field.aux, false)
+        }
+        FieldStorageKind::FastRootEnumU16 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `u16`.
+            let v = unsafe { src.cast::<u16>().read() } as u32;
+            encode_enumerated(writer, EnumIndex::Root(v), field.aux, false)
+        }
+        FieldStorageKind::FastRootEnumU32 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `u32`.
+            let v = unsafe { src.cast::<u32>().read() };
+            encode_enumerated(writer, EnumIndex::Root(v), field.aux, false)
+        }
+        FieldStorageKind::FastFixedBitsU8 => {
+            if field.aux > 8 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            // SAFETY: Caller guarantees `src` points to an initialized `u8`.
+            let v = unsafe { src.cast::<u8>().read() } as u64;
+            encode_bit_string_fixed_u64(writer, v, field.aux)
+        }
+        FieldStorageKind::FastFixedBitsU16 => {
+            if field.aux > 16 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            // SAFETY: Caller guarantees `src` points to an initialized `u16`.
+            let v = unsafe { src.cast::<u16>().read() } as u64;
+            encode_bit_string_fixed_u64(writer, v, field.aux)
+        }
+        FieldStorageKind::FastFixedBitsU32 => {
+            if field.aux > 32 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            // SAFETY: Caller guarantees `src` points to an initialized `u32`.
+            let v = unsafe { src.cast::<u32>().read() } as u64;
+            encode_bit_string_fixed_u64(writer, v, field.aux)
+        }
+        FieldStorageKind::FastFixedBitsU64 => {
+            if field.aux > 64 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            // SAFETY: Caller guarantees `src` points to an initialized `u64`.
+            let v = unsafe { src.cast::<u64>().read() };
+            encode_bit_string_fixed_u64(writer, v, field.aux)
+        }
+        FieldStorageKind::FastConstrainedU8 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `u8`.
+            let v = unsafe { src.cast::<u8>().read() } as i64;
+            encode_constrained_int(writer, v, field.aux as i32 as i64, field.type_id.0 as u64)
+        }
+        FieldStorageKind::FastConstrainedU16 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `u16`.
+            let v = unsafe { src.cast::<u16>().read() } as i64;
+            encode_constrained_int(writer, v, field.aux as i32 as i64, field.type_id.0 as u64)
+        }
+        FieldStorageKind::FastConstrainedU32 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `u32`.
+            let v = unsafe { src.cast::<u32>().read() } as i64;
+            encode_constrained_int(writer, v, field.aux as i32 as i64, field.type_id.0 as u64)
+        }
+        FieldStorageKind::FastConstrainedI8 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `i8`.
+            let v = unsafe { src.cast::<i8>().read() } as i64;
+            encode_constrained_int(writer, v, field.aux as i32 as i64, field.type_id.0 as u64)
+        }
+        FieldStorageKind::FastConstrainedI16 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `i16`.
+            let v = unsafe { src.cast::<i16>().read() } as i64;
+            encode_constrained_int(writer, v, field.aux as i32 as i64, field.type_id.0 as u64)
+        }
+        FieldStorageKind::FastConstrainedI32 => {
+            // SAFETY: Caller guarantees `src` points to an initialized `i32`.
+            let v = unsafe { src.cast::<i32>().read() } as i64;
+            encode_constrained_int(writer, v, field.aux as i32 as i64, field.type_id.0 as u64)
+        }
+        _ => Err(CodecError::InvalidLayout),
+    }
+}
+
+/// Bitmask for a `BitWindowSlot` width (`0..=64`).
+#[inline(always)]
+const fn slot_bit_mask(bit_width: u8) -> u64 {
+    if bit_width == 0 {
+        0
+    } else if bit_width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bit_width) - 1
+    }
+}
+
+/// Decodes one `BitWindowSlot` from `win` into `slot_ptr`.
+///
+/// # Safety
+/// `slot_ptr` must be properly aligned and writable for `kind`.
+#[inline(always)]
+unsafe fn write_bit_window_slot(
+    win: u64,
+    slot: &BitWindowSlot,
+    kind: BitWindowSlotKind,
+    slot_ptr: *mut u8,
+) -> Result<(), CodecError> {
+    let raw = if slot.bit_width == 0 {
+        0u64
+    } else {
+        (win >> slot.bit_shift) & slot_bit_mask(slot.bit_width)
+    };
+    if (slot.flags & BitWindowSlotFlags::CHECK_RANGE) != 0 && raw > slot.max_raw as u64 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    match kind {
+        BitWindowSlotKind::Bool => {
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `bool`.
+            unsafe { slot_ptr.cast::<bool>().write(raw != 0) };
+        }
+        BitWindowSlotKind::U8 => {
+            let v = (slot.lb as i64 as u64).wrapping_add(raw) as u8;
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `u8`.
+            unsafe { slot_ptr.cast::<u8>().write(v) };
+        }
+        BitWindowSlotKind::U16 => {
+            let v = (slot.lb as i64 as u64).wrapping_add(raw) as u16;
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `u16`.
+            unsafe { slot_ptr.cast::<u16>().write(v) };
+        }
+        BitWindowSlotKind::U32 => {
+            let v = (slot.lb as i64 as u64).wrapping_add(raw) as u32;
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `u32`.
+            unsafe { slot_ptr.cast::<u32>().write(v) };
+        }
+        BitWindowSlotKind::U64 => {
+            let v = (slot.lb as i64 as u64).wrapping_add(raw);
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `u64`.
+            unsafe { slot_ptr.cast::<u64>().write(v) };
+        }
+        BitWindowSlotKind::I8 => {
+            let v = (slot.lb as i64).wrapping_add(raw as i64) as i8;
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `i8`.
+            unsafe { slot_ptr.cast::<i8>().write(v) };
+        }
+        BitWindowSlotKind::I16 => {
+            let v = (slot.lb as i64).wrapping_add(raw as i64) as i16;
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `i16`.
+            unsafe { slot_ptr.cast::<i16>().write(v) };
+        }
+        BitWindowSlotKind::I32 => {
+            let v = (slot.lb as i64).wrapping_add(raw as i64) as i32;
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `i32`.
+            unsafe { slot_ptr.cast::<i32>().write(v) };
+        }
+        BitWindowSlotKind::I64 => {
+            let v = (slot.lb as i64).wrapping_add(raw as i64);
+            // SAFETY: Caller guarantees `slot_ptr` is aligned and writable for `i64`.
+            unsafe { slot_ptr.cast::<i64>().write(v) };
+        }
+    }
+    Ok(())
+}
+
+/// Reads and range-validates one `BitWindowSlot` from `slot_ptr`, returning its shifted bits.
+///
+/// # Safety
+/// `slot_ptr` must point to an initialized, properly aligned scalar for `kind`.
+#[inline(always)]
+unsafe fn read_bit_window_slot(
+    slot: &BitWindowSlot,
+    kind: BitWindowSlotKind,
+    slot_ptr: *const u8,
+) -> Result<u64, CodecError> {
+    let raw: u64 = match kind {
+        BitWindowSlotKind::Bool => {
+            // SAFETY: Caller guarantees `slot_ptr` points to an initialized `bool`.
+            u64::from(unsafe { slot_ptr.cast::<bool>().read() })
+        }
+        BitWindowSlotKind::U8
+        | BitWindowSlotKind::U16
+        | BitWindowSlotKind::U32
+        | BitWindowSlotKind::U64 => {
+            let val: u64 = match kind {
+                BitWindowSlotKind::U8 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `u8`.
+                    (unsafe { slot_ptr.cast::<u8>().read() }) as u64
+                }
+                BitWindowSlotKind::U16 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `u16`.
+                    (unsafe { slot_ptr.cast::<u16>().read() }) as u64
+                }
+                BitWindowSlotKind::U32 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `u32`.
+                    (unsafe { slot_ptr.cast::<u32>().read() }) as u64
+                }
+                BitWindowSlotKind::U64 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `u64`.
+                    unsafe { slot_ptr.cast::<u64>().read() }
+                }
+                _ => unreachable!(),
+            };
+            if slot.lb >= 0 {
+                let lb_u = slot.lb as u64;
+                if val < lb_u {
+                    return Err(CodecError::InvalidConstraint);
+                }
+                val - lb_u
+            } else {
+                val.checked_add(slot.lb.unsigned_abs() as u64)
+                    .ok_or(CodecError::InvalidConstraint)?
+            }
+        }
+        BitWindowSlotKind::I8
+        | BitWindowSlotKind::I16
+        | BitWindowSlotKind::I32
+        | BitWindowSlotKind::I64 => {
+            let val: i64 = match kind {
+                BitWindowSlotKind::I8 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `i8`.
+                    (unsafe { slot_ptr.cast::<i8>().read() }) as i64
+                }
+                BitWindowSlotKind::I16 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `i16`.
+                    (unsafe { slot_ptr.cast::<i16>().read() }) as i64
+                }
+                BitWindowSlotKind::I32 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `i32`.
+                    (unsafe { slot_ptr.cast::<i32>().read() }) as i64
+                }
+                BitWindowSlotKind::I64 => {
+                    // SAFETY: Caller guarantees `slot_ptr` points to an initialized `i64`.
+                    unsafe { slot_ptr.cast::<i64>().read() }
+                }
+                _ => unreachable!(),
+            };
+            let lb_i = slot.lb as i64;
+            if val < lb_i {
+                return Err(CodecError::InvalidConstraint);
+            }
+            (val as u64).wrapping_sub(lb_i as u64)
+        }
+    };
+    let mask = slot_bit_mask(slot.bit_width);
+    if (slot.flags & BitWindowSlotFlags::CHECK_RANGE) != 0 {
+        if raw > slot.max_raw as u64 {
+            return Err(CodecError::InvalidConstraint);
+        }
+    } else if raw > mask {
+        return Err(CodecError::InvalidConstraint);
+    }
+    Ok(if slot.bit_width == 0 {
+        0
+    } else {
+        raw << slot.bit_shift
+    })
+}
+
+/// Checked `BitWindowRun` decoder (validates every slot offset, alignment, and bit range).
+///
+/// # Safety
+/// `dst` must point to at least `rem_bytes` writable bytes.
+unsafe fn decode_bit_window_run_checked(
+    reader: &mut BitReader<'_>,
+    schema: &AperTableSchema<'_>,
+    run_idx: u16,
+    dst: *mut u8,
+    rem_bytes: usize,
+) -> Result<(), CodecError> {
+    let run = schema
+        .bit_window_runs
+        .get(run_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    if run.total_bits == 0 || run.total_bits > 64 {
+        return Err(CodecError::InvalidLayout);
+    }
+    let start = run.slots_start as usize;
+    let end = start
+        .checked_add(run.slot_count as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let slots = schema
+        .bit_window_slots
+        .get(start..end)
+        .ok_or(CodecError::InvalidLayout)?;
+
+    for slot in slots {
+        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
+        if (slot.bit_shift as u16) + (slot.bit_width as u16) > run.total_bits as u16 {
+            return Err(CodecError::InvalidLayout);
+        }
+        let (sz, align) = sk.size_align();
+        // SAFETY: `dst` spans `rem_bytes` writable bytes.
+        let _ = unsafe { checked_mut_ptr(dst, rem_bytes, slot.byte_offset as usize, sz, align)? };
+    }
+
+    let win = reader.read_bits(run.total_bits as u32)?;
+    for slot in slots {
+        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
+        // SAFETY: Validated bounds & alignment for every slot above.
+        unsafe {
+            write_bit_window_slot(win, slot, sk, dst.add(slot.byte_offset as usize))?;
+        }
+    }
+    Ok(())
+}
+
+/// Trusted `BitWindowRun` decoder (ONE `read_bits` call, zero per-slot bounds validation).
+///
+/// # Safety
+/// Caller guarantees `run_idx`, its slots slice, and every slot offset/alignment inside `dst` are valid.
+#[inline]
+unsafe fn decode_bit_window_run_trusted(
+    reader: &mut BitReader<'_>,
+    schema: &AperTableSchema<'_>,
+    run_idx: u16,
+    dst: *mut u8,
+) -> Result<(), CodecError> {
+    debug_assert!((run_idx as usize) < schema.bit_window_runs.len());
+    // SAFETY: Caller guarantees `run_idx < schema.bit_window_runs.len()`.
+    let run = unsafe { schema.bit_window_runs.get_unchecked(run_idx as usize) };
+    debug_assert!(run.total_bits >= 1 && run.total_bits <= 64);
+    let start = run.slots_start as usize;
+    let end = start + run.slot_count as usize;
+    debug_assert!(end <= schema.bit_window_slots.len());
+    // SAFETY: Caller guarantees `start..end` is in bounds of `bit_window_slots`.
+    let slots = unsafe { schema.bit_window_slots.get_unchecked(start..end) };
+
+    let win = reader.read_bits(run.total_bits as u32)?;
+    for slot in slots {
+        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
+        // SAFETY: Caller guarantees `dst.add(slot.byte_offset)` is aligned and writable for `sk`.
+        unsafe {
+            write_bit_window_slot(win, slot, sk, dst.add(slot.byte_offset as usize))?;
+        }
+    }
+    Ok(())
+}
+
+/// Checked `BitWindowRun` encoder (validates every slot offset, alignment, and bit range).
+///
+/// # Safety
+/// `src` must point to at least `rem_bytes` initialized readable bytes.
+unsafe fn encode_bit_window_run_checked(
+    writer: &mut BitWriter<'_>,
+    schema: &AperTableSchema<'_>,
+    run_idx: u16,
+    src: *const u8,
+    rem_bytes: usize,
+) -> Result<(), CodecError> {
+    let run = schema
+        .bit_window_runs
+        .get(run_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    if run.total_bits == 0 || run.total_bits > 64 {
+        return Err(CodecError::InvalidLayout);
+    }
+    let start = run.slots_start as usize;
+    let end = start
+        .checked_add(run.slot_count as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let slots = schema
+        .bit_window_slots
+        .get(start..end)
+        .ok_or(CodecError::InvalidLayout)?;
+
+    let mut acc = 0u64;
+    for slot in slots {
+        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
+        if (slot.bit_shift as u16) + (slot.bit_width as u16) > run.total_bits as u16 {
+            return Err(CodecError::InvalidLayout);
+        }
+        let (sz, align) = sk.size_align();
+        // SAFETY: `src` spans `rem_bytes` initialized readable bytes.
+        let p = unsafe { checked_const_ptr(src, rem_bytes, slot.byte_offset as usize, sz, align)? };
+        // SAFETY: `p` is validated for alignment and bounds of initialized `sk`.
+        acc |= unsafe { read_bit_window_slot(slot, sk, p)? };
+    }
+    writer.write_bits(acc, run.total_bits as u32)
+}
+
+/// Trusted `BitWindowRun` encoder (ONE `write_bits` call, zero per-slot bounds validation).
+///
+/// # Safety
+/// Caller guarantees `run_idx`, its slots slice, and every slot offset/alignment inside `src` are valid.
+#[inline]
+unsafe fn encode_bit_window_run_trusted(
+    writer: &mut BitWriter<'_>,
+    schema: &AperTableSchema<'_>,
+    run_idx: u16,
+    src: *const u8,
+) -> Result<(), CodecError> {
+    debug_assert!((run_idx as usize) < schema.bit_window_runs.len());
+    // SAFETY: Caller guarantees `run_idx < schema.bit_window_runs.len()`.
+    let run = unsafe { schema.bit_window_runs.get_unchecked(run_idx as usize) };
+    debug_assert!(run.total_bits >= 1 && run.total_bits <= 64);
+    let start = run.slots_start as usize;
+    let end = start + run.slot_count as usize;
+    debug_assert!(end <= schema.bit_window_slots.len());
+    // SAFETY: Caller guarantees `start..end` is in bounds of `bit_window_slots`.
+    let slots = unsafe { schema.bit_window_slots.get_unchecked(start..end) };
+
+    let mut acc = 0u64;
+    for slot in slots {
+        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
+        // SAFETY: Caller guarantees `src.add(slot.byte_offset)` points to an initialized `sk`.
+        acc |= unsafe { read_bit_window_slot(slot, sk, src.add(slot.byte_offset as usize))? };
+    }
+    writer.write_bits(acc, run.total_bits as u32)
+}
+
+/// Decodes an APER `SEQUENCE OF` length determinant (X.691 §20 / §11.9.3).
+#[inline]
+fn decode_aper_container_len(
+    reader: &mut BitReader<'_>,
+    lb: u32,
+    ub: u32,
+    extensible: bool,
+) -> Result<usize, CodecError> {
+    let in_ext = if extensible { reader.read_bit()? } else { false };
+    if !in_ext && ub < 65536 {
+        Ok(decode_length_constrained(reader, lb, ub)? as usize)
+    } else {
+        let n = match decode_length_unconstrained(reader)? {
+            UnconstrainedLen::Complete(n) => n,
+            UnconstrainedLen::Fragment(_) => return Err(CodecError::CapacityExceeded),
+        };
+        if !in_ext && (n < lb as usize || (ub != u32::MAX && n > ub as usize)) {
+            return Err(CodecError::InvalidConstraint);
+        }
+        Ok(n)
+    }
+}
+
+/// Decodes APER `SEQUENCE OF <TableStruct>` directly into `BumpArena` and writes the fat slice pointer to `dst`.
+///
+/// # Safety
+/// `dst` must be aligned and writable for `&'a [Elem]` matching `schema.seq_of_tables[desc_idx]`.
+unsafe fn decode_seq_of_table_struct<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    desc_idx: u16,
+    dst: *mut u8,
+    depth: usize,
+    trusted: bool,
+) -> Result<(), CodecError> {
+    let desc = schema
+        .seq_of_tables
+        .get(desc_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let elem_idx = desc.elem_struct_idx as u32;
+    let elem_layout = schema
+        .structs
+        .get(elem_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let elem_size = elem_layout.struct_size as usize;
+    let elem_align = elem_layout.struct_align as usize;
+    if elem_align == 0 || !elem_align.is_power_of_two() {
+        return Err(CodecError::InvalidLayout);
+    }
+
+    let extensible = (desc.flags & SeqOfTableFlags::EXTENSIBLE) != 0;
+    let count = decode_aper_container_len(reader, desc.lb, desc.ub, extensible)?;
+
+    if count == 0 {
+        let empty_ptr: *const [()] =
+            ptr::slice_from_raw_parts(ptr::without_provenance::<()>(elem_align), 0);
+        // SAFETY: `dst` is aligned and writable for `&'a [Elem]`; `empty_ptr` carries a non-null,
+        // `elem_align`-aligned dangling pointer and length 0.
+        unsafe { dst.cast::<*const [()]>().write(empty_ptr) };
+        return Ok(());
+    }
+
+    let total_bytes = count.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;
+    let raw_ptr = if total_bytes == 0 {
+        ptr::without_provenance_mut(elem_align)
+    } else {
+        arena.alloc_raw(total_bytes, elem_align)?
+    };
+
+    let track_depth = (desc.flags & SeqOfTableFlags::ELEM_RECURSIVE) != 0;
+    if track_depth {
+        reader.enter_depth()?;
+    }
+
+    let mut res = Ok(());
+    for i in 0..count {
+        // SAFETY: `i * elem_size < total_bytes` (or `elem_size == 0`, so offset is 0);
+        // `raw_ptr` is aligned to `elem_align` and valid for `total_bytes` bytes in `'a`.
+        let elem_dst = unsafe { raw_ptr.add(i * elem_size) };
+        let step = if trusted {
+            // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
+            unsafe { decode_struct_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
+        } else {
+            // SAFETY: `elem_dst` spans `elem_size` bytes aligned to `elem_align`.
+            unsafe { decode_struct_into(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
+        };
+        if let Err(e) = step {
+            res = Err(e);
+            break;
+        }
+    }
+
+    if track_depth {
+        reader.exit_depth();
+    }
+    res?;
+
+    let fat_slice: *const [()] = ptr::slice_from_raw_parts(raw_ptr.cast::<()>(), count);
+    // SAFETY: All `count` elements at `raw_ptr` are initialized with lifetime `'a`, and
+    // `*const [()]` uses the exact same wide-pointer representation `(data_ptr, len)` as `&'a [Elem]`.
+    unsafe { dst.cast::<*const [()]>().write(fat_slice) };
+    Ok(())
+}
+
+/// Encodes APER `SEQUENCE OF <TableStruct>` read from the fat slice pointer at `src`.
+///
+/// # Safety
+/// `src` must point to an initialized `&[Elem]` matching `schema.seq_of_tables[desc_idx]`.
+unsafe fn encode_seq_of_table_struct(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    desc_idx: u16,
+    src: *const u8,
+    depth: usize,
+    trusted: bool,
+) -> Result<(), CodecError> {
+    let desc = schema
+        .seq_of_tables
+        .get(desc_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let elem_idx = desc.elem_struct_idx as u32;
+    let elem_layout = schema
+        .structs
+        .get(elem_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let elem_size = elem_layout.struct_size as usize;
+
+    // SAFETY: `src` holds an initialized `&[Elem]` slice reference, which has the exact same
+    // wide-pointer representation `(data_ptr, len)` as `*const [()]`.
+    let fat_slice: *const [()] = unsafe { src.cast::<*const [()]>().read() };
+    let data_ptr = fat_slice.cast::<u8>();
+    let len = fat_slice.len();
+
+    let extensible = (desc.flags & SeqOfTableFlags::EXTENSIBLE) != 0;
+    let in_root = (len as u64) >= (desc.lb as u64)
+        && (desc.ub == u32::MAX || (len as u64) <= (desc.ub as u64));
+
+    let use_constrained = if extensible {
+        writer.write_bit(!in_root)?;
+        in_root && desc.ub < 65536
+    } else {
+        if !in_root {
+            return Err(CodecError::InvalidConstraint);
+        }
+        desc.ub < 65536
+    };
+
+    if use_constrained {
+        encode_length_constrained(writer, len as u32, desc.lb, desc.ub)?;
+        for i in 0..len {
+            // SAFETY: `i < len`, so `data_ptr.add(i * elem_size)` points to initialized element `i`.
+            let elem_src = unsafe { data_ptr.add(i * elem_size) };
+            if trusted {
+                // SAFETY: Caller guarantees schema agreement for `elem_idx`.
+                unsafe {
+                    encode_struct_from_trusted(
+                        writer,
+                        predictor,
+                        schema,
+                        elem_idx,
+                        elem_src,
+                        depth + 1,
+                    )?;
+                }
+            } else {
+                // SAFETY: `elem_src` points to an initialized element matching `elem_idx`.
+                unsafe {
+                    encode_struct_from(writer, predictor, schema, elem_idx, elem_src, depth + 1)?;
+                }
+            }
+        }
+    } else {
+        let mut idx = 0usize;
+        loop {
+            let remaining = len - idx;
+            match encode_length_unconstrained(writer, remaining)? {
+                UnconstrainedLen::Complete(n) => {
+                    for _ in 0..n {
+                        // SAFETY: `idx < len`, so element `idx` is initialized.
+                        let elem_src = unsafe { data_ptr.add(idx * elem_size) };
+                        if trusted {
+                            // SAFETY: Caller guarantees schema agreement for `elem_idx`.
+                            unsafe {
+                                encode_struct_from_trusted(
+                                    writer,
+                                    predictor,
+                                    schema,
+                                    elem_idx,
+                                    elem_src,
+                                    depth + 1,
+                                )?;
+                            }
+                        } else {
+                            // SAFETY: `elem_src` points to an initialized element matching `elem_idx`.
+                            unsafe {
+                                encode_struct_from(
+                                    writer,
+                                    predictor,
+                                    schema,
+                                    elem_idx,
+                                    elem_src,
+                                    depth + 1,
+                                )?;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    break;
+                }
+                UnconstrainedLen::Fragment(n) => {
+                    for _ in 0..n {
+                        // SAFETY: `idx < len`, so element `idx` is initialized.
+                        let elem_src = unsafe { data_ptr.add(idx * elem_size) };
+                        if trusted {
+                            // SAFETY: Caller guarantees schema agreement for `elem_idx`.
+                            unsafe {
+                                encode_struct_from_trusted(
+                                    writer,
+                                    predictor,
+                                    schema,
+                                    elem_idx,
+                                    elem_src,
+                                    depth + 1,
+                                )?;
+                            }
+                        } else {
+                            // SAFETY: `elem_src` points to an initialized element matching `elem_idx`.
+                            unsafe {
+                                encode_struct_from(
+                                    writer,
+                                    predictor,
+                                    schema,
+                                    elem_idx,
+                                    elem_src,
+                                    depth + 1,
+                                )?;
+                            }
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
     }
 
     Ok(())

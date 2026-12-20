@@ -1045,6 +1045,10 @@ mod tests {
             custom_meta: &[],
             custom_decode_dispatch: None,
             custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         let mut arena_buf = [0u8; 256];
@@ -1214,6 +1218,10 @@ mod tests {
             custom_meta: &[],
             custom_decode_dispatch: None,
             custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         let mut arena_buf = [0u8; 256];
@@ -1414,6 +1422,10 @@ mod tests {
             custom_meta: &[],
             custom_decode_dispatch: None,
             custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         let mut arena_buf = [0u8; 512];
@@ -1586,6 +1598,10 @@ mod tests {
             custom_meta: &[],
             custom_decode_dispatch: None,
             custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         let sample = RichColdSeq {
@@ -1676,6 +1692,10 @@ mod tests {
             custom_meta: &[],
             custom_decode_dispatch: None,
             custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         let mut arena_buf = [0u8; 64];
@@ -1756,6 +1776,10 @@ mod tests {
             custom_meta: &[],
             custom_decode_dispatch: None,
             custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         // Case 1: Root value `v = 42 >= 0` -> exact `[0x80, 0x4A, 0x80]`.
@@ -1871,6 +1895,10 @@ mod tests {
             custom_meta: &[],
             custom_decode_dispatch: None,
             custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         for sample_w in [
@@ -2151,6 +2179,10 @@ mod tests {
             custom_meta: &custom_meta,
             custom_decode_dispatch: Some(dispatch_decode),
             custom_encode_dispatch: Some(dispatch_encode),
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         // 1. Standalone 1-byte `OnlyOptNull` round-trip for both `None` and `Some(())`.
@@ -2268,6 +2300,10 @@ mod tests {
             custom_meta: &bad_meta,
             custom_decode_dispatch: Some(panic_dispatch_dec),
             custom_encode_dispatch: Some(panic_dispatch_enc),
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &[],
         };
 
         let mut arena_mem = [0u8; 32];
@@ -2290,5 +2326,723 @@ mod tests {
             )
         };
         assert_eq!(bad_enc, Err(CodecError::InvalidLayout));
+    }
+
+    #[test]
+    fn stage3a_uper_trusted_fast_primitives_bit_window_seq_of_and_batch_int() {
+        use core::mem::MaybeUninit;
+
+        // 1. All fast inline primitives + dirty `0xDD` memory verification.
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct FastPrimUperSeq {
+            flag: bool,
+            bytes3: [u8; 3],
+            enum8: u8,
+            enum16: u16,
+            enum32: u32,
+            bits8: u8,
+            bits16: u16,
+            bits32: u32,
+            bits64: u64,
+            cu8: u8,
+            cu16: u16,
+            cu32: u32,
+            ci8: i8,   // -50..=50
+            ci16: i16, // -140..=-44
+            ci32: i32, // single value -1000..=-1000 (0 bits)
+            opt_big: AsnOpt<[u8; 64]>,
+        }
+
+        // 2. `BitWindowRun`, `SeqOfTableStruct` (including ZST & extensible), and `BatchConstrainedInt`.
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct WindowElem {
+            flag: bool,
+            small_u8: u8, // 0..=5 (3 bits, CHECK_RANGE max_raw = 5)
+            neg_i16: i16, // -140..=-44 (7 bits, CHECK_RANGE max_raw = 96)
+            bits4: u8,    // 4 bits
+        }
+
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct EmptyZstElem {}
+
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct AllOptSparse {
+            a: AsnOpt<u8>,
+            b: AsnOpt<u8>,
+        }
+
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct BatchAndContainerSeq<'a> {
+            win: WindowElem,
+            items: &'a [WindowElem],
+            zsts: &'a [EmptyZstElem],
+            batch_u8: &'a [u8],
+            batch_u16: &'a [u16],
+            batch_i8: &'a [i8],
+            batch_i16: &'a [i16],
+            sparse: AllOptSparse,
+        }
+
+        // Note: `ir` is completely EMPTY (`IrTables::empty()`), proving ZERO IR lookups!
+        let mut t_bytes3 = UperTypeDesc::new_primitive(TypeKind::OctetString, UperRegime::FixedSize);
+        t_bytes3.lb_or_aux = 3;
+        t_bytes3.range_or_ub = 3;
+        let mut t_bytes64 =
+            UperTypeDesc::new_primitive(TypeKind::OctetString, UperRegime::FixedSize);
+        t_bytes64.lb_or_aux = 64;
+        t_bytes64.range_or_ub = 64;
+        let t_bool = UperTypeDesc::new_primitive(TypeKind::Boolean, UperRegime::None);
+        let uper_types = [t_bool, t_bytes3, t_bytes64];
+
+        let fast_fields = [
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, flag),
+                TypeId::new(0),
+                FieldStorageKind::Bool,
+                align_of::<bool>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, bytes3),
+                TypeId::new(1),
+                FieldStorageKind::InlineBytes,
+                1,
+                3,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, enum8),
+                TypeId::INVALID,
+                FieldStorageKind::FastRootEnumU8,
+                align_of::<u8>(),
+                5,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, enum16),
+                TypeId::INVALID,
+                FieldStorageKind::FastRootEnumU16,
+                align_of::<u16>(),
+                300,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, enum32),
+                TypeId::INVALID,
+                FieldStorageKind::FastRootEnumU32,
+                align_of::<u32>(),
+                7,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, bits8),
+                TypeId::INVALID,
+                FieldStorageKind::FastFixedBitsU8,
+                align_of::<u8>(),
+                5,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, bits16),
+                TypeId::INVALID,
+                FieldStorageKind::FastFixedBitsU16,
+                align_of::<u16>(),
+                12,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, bits32),
+                TypeId::INVALID,
+                FieldStorageKind::FastFixedBitsU32,
+                align_of::<u32>(),
+                20,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, bits64),
+                TypeId::INVALID,
+                FieldStorageKind::FastFixedBitsU64,
+                align_of::<u64>(),
+                39,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, cu8),
+                TypeId::new(200), // 10..=209
+                FieldStorageKind::FastConstrainedU8,
+                align_of::<u8>(),
+                10u16,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, cu16),
+                TypeId::new(1024), // 0..=1023 (10 bits)
+                FieldStorageKind::FastConstrainedU16,
+                align_of::<u16>(),
+                0u16,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, cu32),
+                TypeId::new(1_000_001), // 0..=1_000_000 (20 bits)
+                FieldStorageKind::FastConstrainedU32,
+                align_of::<u32>(),
+                0u16,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, ci8),
+                TypeId::new(101), // -50..=50
+                FieldStorageKind::FastConstrainedI8,
+                align_of::<i8>(),
+                (-50i16) as u16,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, ci16),
+                TypeId::new(97), // -140..=-44
+                FieldStorageKind::FastConstrainedI16,
+                align_of::<i16>(),
+                (-140i16) as u16,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(FastPrimUperSeq, ci32),
+                TypeId::new(1), // -1000..=-1000 (0 bits)
+                FieldStorageKind::FastConstrainedI32,
+                align_of::<i32>(),
+                (-1000i16) as u16,
+            ),
+            FieldLayoutEntry::optional(
+                offset_of!(FastPrimUperSeq, opt_big),
+                AsnOpt::<[u8; 64]>::VALUE_OFFSET,
+                TypeId::new(2),
+                FieldStorageKind::InlineBytes,
+                1,
+                64,
+            ),
+        ];
+
+        let bw_slots = [
+            BitWindowSlot {
+                byte_offset: offset_of!(WindowElem, flag) as u32,
+                lb: 0,
+                max_raw: 1,
+                bit_shift: 14,
+                bit_width: 1,
+                storage_kind: BitWindowSlotKind::Bool.as_u8(),
+                flags: BitWindowSlotFlags::NONE,
+            },
+            BitWindowSlot {
+                byte_offset: offset_of!(WindowElem, small_u8) as u32,
+                lb: 0,
+                max_raw: 5,
+                bit_shift: 11,
+                bit_width: 3,
+                storage_kind: BitWindowSlotKind::U8.as_u8(),
+                flags: BitWindowSlotFlags::CHECK_RANGE,
+            },
+            BitWindowSlot {
+                byte_offset: offset_of!(WindowElem, neg_i16) as u32,
+                lb: -140,
+                max_raw: 96,
+                bit_shift: 4,
+                bit_width: 7,
+                storage_kind: BitWindowSlotKind::I16.as_u8(),
+                flags: BitWindowSlotFlags::CHECK_RANGE,
+            },
+            BitWindowSlot {
+                byte_offset: offset_of!(WindowElem, bits4) as u32,
+                lb: 0,
+                max_raw: 15,
+                bit_shift: 0,
+                bit_width: 4,
+                storage_kind: BitWindowSlotKind::U8.as_u8(),
+                flags: BitWindowSlotFlags::NONE,
+            },
+        ];
+        let bw_runs = [BitWindowRunDesc {
+            slots_start: 0,
+            slot_count: 4,
+            total_bits: 15,
+            _pad: 0,
+        }];
+        let seq_of_tables = [
+            // 0: extensible SIZE(1..2, ...) OF WindowElem
+            SeqOfTableDesc {
+                elem_struct_idx: 1,
+                flags: SeqOfTableFlags::EXTENSIBLE,
+                _pad: 0,
+                lb: 1,
+                ub: 2,
+            },
+            // 1: SIZE(0..4) OF EmptyZstElem
+            SeqOfTableDesc {
+                elem_struct_idx: 2,
+                flags: SeqOfTableFlags::NONE,
+                _pad: 0,
+                lb: 0,
+                ub: 4,
+            },
+        ];
+        let batch_ints = [
+            // 0: SEQUENCE (SIZE(0..16)) OF INTEGER (5..68) -> u8 (6 bits)
+            BatchIntDesc {
+                lb: 5,
+                ub: 68,
+                size_lb: 0,
+                size_ub: 16,
+                elem_bits: 6,
+                elem_kind: BatchIntElemKind::U8.as_u8(),
+                flags: BatchIntFlags::NONE,
+                _pad: 0,
+            },
+            // 1: SEQUENCE (SIZE(1..32)) OF INTEGER (0..1023) -> u16 (10 bits)
+            BatchIntDesc {
+                lb: 0,
+                ub: 1023,
+                size_lb: 1,
+                size_ub: 32,
+                elem_bits: 10,
+                elem_kind: BatchIntElemKind::U16.as_u8(),
+                flags: BatchIntFlags::NONE,
+                _pad: 0,
+            },
+            // 2: SEQUENCE (SIZE(0..8, ...)) OF INTEGER (-50..50) -> i8 (7 bits)
+            BatchIntDesc {
+                lb: -50,
+                ub: 50,
+                size_lb: 0,
+                size_ub: 8,
+                elem_bits: 7,
+                elem_kind: BatchIntElemKind::I8.as_u8(),
+                flags: BatchIntFlags::SIZE_EXTENSIBLE,
+                _pad: 0,
+            },
+            // 3: SEQUENCE (SIZE(0..16)) OF INTEGER (-140..-44) -> i16 (7 bits)
+            BatchIntDesc {
+                lb: -140,
+                ub: -44,
+                size_lb: 0,
+                size_ub: 16,
+                elem_bits: 7,
+                elem_kind: BatchIntElemKind::I16.as_u8(),
+                flags: BatchIntFlags::NONE,
+                _pad: 0,
+            },
+        ];
+
+        let mut all_fields = Vec::new();
+        all_fields.extend_from_slice(&fast_fields);
+        let win_start = all_fields.len() as u32;
+        all_fields.push(FieldLayoutEntry::mandatory(
+            0,
+            TypeId::INVALID,
+            FieldStorageKind::BitWindowRun,
+            1,
+            0,
+        ));
+        let zst_start = all_fields.len() as u32;
+        let sparse_start = all_fields.len() as u32;
+        all_fields.push(FieldLayoutEntry::optional(
+            offset_of!(AllOptSparse, a),
+            AsnOpt::<u8>::VALUE_OFFSET,
+            TypeId::new(10),
+            FieldStorageKind::FastConstrainedU8,
+            align_of::<u8>(),
+            0,
+        ));
+        all_fields.push(FieldLayoutEntry::optional(
+            offset_of!(AllOptSparse, b),
+            AsnOpt::<u8>::VALUE_OFFSET,
+            TypeId::new(10),
+            FieldStorageKind::FastConstrainedU8,
+            align_of::<u8>(),
+            0,
+        ));
+        let cont_start = all_fields.len() as u32;
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, win),
+            TypeId::INVALID,
+            FieldStorageKind::NestedStruct,
+            align_of::<WindowElem>(),
+            1,
+        ));
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, items),
+            TypeId::INVALID,
+            FieldStorageKind::SeqOfTableStruct,
+            align_of::<&[WindowElem]>(),
+            0,
+        ));
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, zsts),
+            TypeId::INVALID,
+            FieldStorageKind::SeqOfTableStruct,
+            align_of::<&[EmptyZstElem]>(),
+            1,
+        ));
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, batch_u8),
+            TypeId::INVALID,
+            FieldStorageKind::BatchConstrainedInt,
+            align_of::<&[u8]>(),
+            0,
+        ));
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, batch_u16),
+            TypeId::INVALID,
+            FieldStorageKind::BatchConstrainedInt,
+            align_of::<&[u16]>(),
+            1,
+        ));
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, batch_i8),
+            TypeId::INVALID,
+            FieldStorageKind::BatchConstrainedInt,
+            align_of::<&[i8]>(),
+            2,
+        ));
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, batch_i16),
+            TypeId::INVALID,
+            FieldStorageKind::BatchConstrainedInt,
+            align_of::<&[i16]>(),
+            3,
+        ));
+        all_fields.push(FieldLayoutEntry::mandatory(
+            offset_of!(BatchAndContainerSeq<'_>, sparse),
+            TypeId::INVALID,
+            FieldStorageKind::NestedStruct,
+            align_of::<AllOptSparse>(),
+            3,
+        ));
+
+        let structs = [
+            // 0: FastPrimUperSeq
+            StructLayout {
+                type_id: TypeId::INVALID,
+                fields_start: 0,
+                root_field_count: fast_fields.len() as u16,
+                preamble_bits: 1,
+                struct_size: size_of::<FastPrimUperSeq>() as u16,
+                struct_align: align_of::<FastPrimUperSeq>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+            // 1: WindowElem
+            StructLayout {
+                type_id: TypeId::INVALID,
+                fields_start: win_start,
+                root_field_count: 1,
+                preamble_bits: 0,
+                struct_size: size_of::<WindowElem>() as u16,
+                struct_align: align_of::<WindowElem>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+            // 2: EmptyZstElem
+            StructLayout {
+                type_id: TypeId::INVALID,
+                fields_start: zst_start,
+                root_field_count: 0,
+                preamble_bits: 0,
+                struct_size: size_of::<EmptyZstElem>() as u16,
+                struct_align: align_of::<EmptyZstElem>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+            // 3: AllOptSparse
+            StructLayout {
+                type_id: TypeId::INVALID,
+                fields_start: sparse_start,
+                root_field_count: 2,
+                preamble_bits: 2,
+                struct_size: size_of::<AllOptSparse>() as u16,
+                struct_align: align_of::<AllOptSparse>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+            // 4: BatchAndContainerSeq
+            StructLayout {
+                type_id: TypeId::INVALID,
+                fields_start: cont_start,
+                root_field_count: 8,
+                preamble_bits: 0,
+                struct_size: size_of::<BatchAndContainerSeq<'_>>() as u16,
+                struct_align: align_of::<BatchAndContainerSeq<'_>>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+        ];
+
+        let schema = UperTableSchema {
+            ir: IrTables {
+                uper_types: &uper_types,
+                ..IrTables::empty()
+            },
+            structs: &structs,
+            fields: &all_fields,
+            custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
+            bit_window_runs: &bw_runs,
+            bit_window_slots: &bw_slots,
+            seq_of_tables: &seq_of_tables,
+            batch_ints: &batch_ints,
+        };
+
+        // Test 1: FastPrimUperSeq with dirty 0xDD stack memory and absent `opt_big`.
+        let fp_sample = FastPrimUperSeq {
+            flag: true,
+            bytes3: [0x00, 0xF1, 0x10],
+            enum8: 4,
+            enum16: 299,
+            enum32: 6,
+            bits8: 0b1_0110,
+            bits16: 0xABC,
+            bits32: 0xF_1234,
+            bits64: 0x2A_5566_7888,
+            cu8: 209,
+            cu16: 1023,
+            cu32: 777_777,
+            ci8: -49,
+            ci16: -44,
+            ci32: -1000,
+            opt_big: AsnOpt::none(),
+        };
+
+        let mut bc = [0u8; 128];
+        let mut bt = [0u8; 128];
+        let mut pred = OpenTypeLenPredictor::new();
+        let mut wc = BitWriter::new(&mut bc);
+        let mut wt = BitWriter::new(&mut bt);
+        // SAFETY: `schema.structs[0]` matches `FastPrimUperSeq` exactly.
+        unsafe {
+            encode_struct(&mut wc, &mut pred, &schema, 0, &fp_sample).unwrap();
+            encode_struct_trusted(&mut wt, &mut pred, &schema, 0, &fp_sample).unwrap();
+        }
+        let ec = finish_uper_pdu(&mut wc).unwrap();
+        let et = finish_uper_pdu(&mut wt).unwrap();
+        assert_eq!(ec, et);
+
+        let mut dirty = MaybeUninit::<FastPrimUperSeq>::uninit();
+        let dirty_ptr = dirty.as_mut_ptr().cast::<u8>();
+        let mut arena_mem = [0u8; 1024];
+        let mut arena = BumpArena::new(&mut arena_mem);
+        // SAFETY: `dirty` has exact size/align of `FastPrimUperSeq`; `0xDD` simulates uninit garbage.
+        let dec_dirty: FastPrimUperSeq = unsafe {
+            core::ptr::write_bytes(dirty_ptr, 0xDD, size_of::<FastPrimUperSeq>());
+            decode_struct_into_trusted(&mut BitReader::new(et), &mut arena, &schema, 0, dirty_ptr, 0)
+                .unwrap();
+            let opt_payload_first = *dirty_ptr
+                .add(offset_of!(FastPrimUperSeq, opt_big) + AsnOpt::<[u8; 64]>::VALUE_OFFSET);
+            assert_eq!(opt_payload_first, 0xDD);
+            dirty.assume_init()
+        };
+        // SAFETY: `schema.structs[0]` matches `FastPrimUperSeq` exactly.
+        let dec_checked: FastPrimUperSeq =
+            unsafe { decode_struct(&mut BitReader::new(ec), &mut arena, &schema, 0).unwrap() };
+        // SAFETY: `schema.structs[0]` matches `FastPrimUperSeq` exactly.
+        let dec_trusted: FastPrimUperSeq = unsafe {
+            decode_struct_trusted(&mut BitReader::new(et), &mut arena, &schema, 0).unwrap()
+        };
+        assert_eq!(dec_dirty, fp_sample);
+        assert_eq!(dec_checked, fp_sample);
+        assert_eq!(dec_trusted, fp_sample);
+
+        // Test 2: Out-of-range rejection on fast constrained int & enum.
+        let mut bad_fp = fp_sample;
+        bad_fp.ci16 = -43;
+        let mut err_buf = [0u8; 128];
+        // SAFETY: `schema.structs[0]` matches `FastPrimUperSeq`.
+        let bad_int_res = unsafe {
+            encode_struct_trusted(&mut BitWriter::new(&mut err_buf), &mut pred, &schema, 0, &bad_fp)
+        };
+        assert_eq!(bad_int_res, Err(CodecError::InvalidConstraint));
+        let mut bad_enum = fp_sample;
+        bad_enum.enum8 = 5;
+        // SAFETY: `schema.structs[0]` matches `FastPrimUperSeq`.
+        let bad_enum_res = unsafe {
+            encode_struct_trusted(
+                &mut BitWriter::new(&mut err_buf),
+                &mut pred,
+                &schema,
+                0,
+                &bad_enum,
+            )
+        };
+        assert_eq!(bad_enum_res, Err(CodecError::InvalidEnumIndex));
+
+        // Test 3: `BitWindowRun`, `SeqOfTableStruct` (empty, root, extensible, ZST), `BatchConstrainedInt` (u8, u16, i8, i16), and sparse `AllOptSparse`.
+        let w1 = WindowElem {
+            flag: true,
+            small_u8: 5,
+            neg_i16: -44,
+            bits4: 0b1010,
+        };
+        let w2 = WindowElem {
+            flag: false,
+            small_u8: 0,
+            neg_i16: -140,
+            bits4: 0b0101,
+        };
+        let w3 = WindowElem {
+            flag: true,
+            small_u8: 3,
+            neg_i16: -90,
+            bits4: 0b1111,
+        };
+        let items_3 = [w1, w2, w3];
+        let zsts_3 = [EmptyZstElem {}, EmptyZstElem {}, EmptyZstElem {}];
+        let bu8 = [5u8, 12, 37, 68, 5, 67];
+        let bu16 = [0u16, 17, 511, 1023, 42, 999, 128, 7];
+        let bi8_ext = [-50i8, -1, 0, 1, 50, -25, 25, 10, -10, 49]; // 10 elements > ub=8 (extensible!)
+        let bi16 = [-140i16, -100, -77, -44];
+
+        for sample in [
+            BatchAndContainerSeq {
+                win: w1,
+                items: &items_3[..1],
+                zsts: &[],
+                batch_u8: &[],
+                batch_u16: &bu16[..1],
+                batch_i8: &[],
+                batch_i16: &[],
+                sparse: AllOptSparse {
+                    a: AsnOpt::none(),
+                    b: AsnOpt::none(),
+                },
+            },
+            BatchAndContainerSeq {
+                win: w2,
+                items: &items_3,
+                zsts: &zsts_3,
+                batch_u8: &bu8,
+                batch_u16: &bu16,
+                batch_i8: &bi8_ext,
+                batch_i16: &bi16,
+                sparse: AllOptSparse {
+                    a: AsnOpt::none(),
+                    b: AsnOpt::some(8),
+                },
+            },
+        ] {
+            let mut b1 = [0u8; 256];
+            let mut b2 = [0u8; 256];
+            let mut w_c = BitWriter::new(&mut b1);
+            let mut w_t = BitWriter::new(&mut b2);
+            // SAFETY: `schema.structs[4]` matches `BatchAndContainerSeq<'_>` exactly.
+            unsafe {
+                encode_struct(&mut w_c, &mut pred, &schema, 4, &sample).unwrap();
+                encode_struct_trusted(&mut w_t, &mut pred, &schema, 4, &sample).unwrap();
+            }
+            let e_c = finish_uper_pdu(&mut w_c).unwrap();
+            let e_t = finish_uper_pdu(&mut w_t).unwrap();
+            assert_eq!(e_c, e_t);
+
+            let mut am1 = [0u8; 1024];
+            let mut a1 = BumpArena::new(&mut am1);
+            let mut am2 = [0u8; 1024];
+            let mut a2 = BumpArena::new(&mut am2);
+            // SAFETY: `schema.structs[4]` matches `BatchAndContainerSeq<'a>`.
+            let d_c: BatchAndContainerSeq<'_> =
+                unsafe { decode_struct(&mut BitReader::new(e_c), &mut a1, &schema, 4).unwrap() };
+            // SAFETY: `schema.structs[4]` matches `BatchAndContainerSeq<'a>`.
+            let d_t: BatchAndContainerSeq<'_> = unsafe {
+                decode_struct_trusted(&mut BitReader::new(e_t), &mut a2, &schema, 4).unwrap()
+            };
+            assert_eq!(d_c, sample);
+            assert_eq!(d_t, sample);
+        }
+
+        // Test 4: Bit-exact parity of table `BatchConstrainedInt` vs unrolled `encode_batch_constrained_{u8,u16}`!
+        #[repr(C)]
+        struct OnlyBatch<'a> {
+            u8s: &'a [u8],
+            u16s: &'a [u16],
+        }
+        let ob_fields = [
+            FieldLayoutEntry::mandatory(
+                offset_of!(OnlyBatch<'_>, u8s),
+                TypeId::INVALID,
+                FieldStorageKind::BatchConstrainedInt,
+                align_of::<&[u8]>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(OnlyBatch<'_>, u16s),
+                TypeId::INVALID,
+                FieldStorageKind::BatchConstrainedInt,
+                align_of::<&[u16]>(),
+                1,
+            ),
+        ];
+        let ob_structs = [StructLayout {
+            type_id: TypeId::INVALID,
+            fields_start: 0,
+            root_field_count: 2,
+            preamble_bits: 0,
+            struct_size: size_of::<OnlyBatch<'_>>() as u16,
+            struct_align: align_of::<OnlyBatch<'_>>() as u8,
+            flags: StructLayoutFlags::NONE,
+        }];
+        let ob_schema = UperTableSchema {
+            ir: IrTables::empty(),
+            structs: &ob_structs,
+            fields: &ob_fields,
+            custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
+            bit_window_runs: &[],
+            bit_window_slots: &[],
+            seq_of_tables: &[],
+            batch_ints: &batch_ints,
+        };
+        let ob_sample = OnlyBatch {
+            u8s: &bu8,
+            u16s: &bu16,
+        };
+        let mut tbl_buf = [0u8; 64];
+        let mut ref_buf = [0u8; 64];
+        let mut w_tbl = BitWriter::new(&mut tbl_buf);
+        let mut w_ref = BitWriter::new(&mut ref_buf);
+        // SAFETY: `ob_schema.structs[0]` matches `OnlyBatch<'_>`.
+        unsafe { encode_struct_trusted(&mut w_tbl, &mut pred, &ob_schema, 0, &ob_sample).unwrap() };
+        encode_length_constrained(&mut w_ref, 0, 16, bu8.len()).unwrap();
+        encode_batch_constrained_u8(&mut w_ref, &bu8, 5, 64).unwrap();
+        encode_length_constrained(&mut w_ref, 1, 32, bu16.len()).unwrap();
+        encode_batch_constrained_u16(&mut w_ref, &bu16, 0, 1024).unwrap();
+        assert_eq!(
+            finish_uper_pdu(&mut w_tbl).unwrap(),
+            finish_uper_pdu(&mut w_ref).unwrap()
+        );
+
+        // Test 5: `BitWindowRun` out-of-range rejection on decode (`small_u8 = 6 > max_raw 5`).
+        let mut bad_win_buf = [0u8; 4];
+        let mut bww = BitWriter::new(&mut bad_win_buf);
+        bww.write_bits((1u64 << 14) | (6u64 << 11), 15).unwrap();
+        let bad_win_wire = finish_uper_pdu(&mut bww).unwrap();
+        // SAFETY: `schema.structs[1]` matches `WindowElem`.
+        let bad_win_res: Result<WindowElem, CodecError> = unsafe {
+            decode_struct_trusted(&mut BitReader::new(bad_win_wire), &mut arena, &schema, 1)
+        };
+        assert_eq!(bad_win_res, Err(CodecError::InvalidConstraint));
+
+        // Test 6: `SeqOfTableStruct` ArenaOom check on tiny 4-byte arena.
+        let oom_sample = BatchAndContainerSeq {
+            win: w1,
+            items: &items_3,
+            zsts: &[],
+            batch_u8: &[],
+            batch_u16: &bu16[..1],
+            batch_i8: &[],
+            batch_i16: &[],
+            sparse: AllOptSparse {
+                a: AsnOpt::none(),
+                b: AsnOpt::none(),
+            },
+        };
+        let mut oom_buf = [0u8; 64];
+        let mut ow = BitWriter::new(&mut oom_buf);
+        // SAFETY: `schema.structs[4]` matches `BatchAndContainerSeq<'_>`.
+        unsafe { encode_struct_trusted(&mut ow, &mut pred, &schema, 4, &oom_sample).unwrap() };
+        let oom_wire = finish_uper_pdu(&mut ow).unwrap();
+        let mut tiny_mem = [0u8; 4];
+        let mut tiny_arena = BumpArena::new(&mut tiny_mem);
+        // SAFETY: `schema.structs[4]` matches `BatchAndContainerSeq<'a>`.
+        let oom_res: Result<BatchAndContainerSeq<'_>, CodecError> = unsafe {
+            decode_struct_trusted(&mut BitReader::new(oom_wire), &mut tiny_arena, &schema, 4)
+        };
+        assert_eq!(oom_res, Err(CodecError::ArenaOom));
     }
 }
