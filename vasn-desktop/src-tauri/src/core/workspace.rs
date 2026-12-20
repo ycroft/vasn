@@ -1006,6 +1006,7 @@ pub fn compute_recommended_roots(schema: &CompiledSchema) -> Vec<String> {
 
     #[derive(Clone)]
     struct RankedRoot {
+        idx: usize,
         name: String,
         is_zero_in: bool,
         is_composite: bool,
@@ -1014,6 +1015,7 @@ pub fn compute_recommended_roots(schema: &CompiledSchema) -> Vec<String> {
     }
 
     let mut ranked: Vec<RankedRoot> = Vec::with_capacity(candidates.len());
+    let mut idx_to_ranked: BTreeMap<usize, usize> = BTreeMap::new();
     for (start_idx, name, kind) in candidates {
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
@@ -1034,6 +1036,7 @@ pub fn compute_recommended_roots(schema: &CompiledSchema) -> Vec<String> {
             }
         }
         ranked.push(RankedRoot {
+            idx: start_idx,
             name,
             is_zero_in: in_degree[start_idx] == 0,
             is_composite: is_composite(kind),
@@ -1051,6 +1054,9 @@ pub fn compute_recommended_roots(schema: &CompiledSchema) -> Vec<String> {
             .then_with(|| a.kind_prio.cmp(&b.kind_prio))
             .then_with(|| a.name.cmp(&b.name))
     });
+    for (pos, r) in ranked.iter().enumerate() {
+        idx_to_ranked.insert(r.idx, pos);
+    }
 
     let zero_in_composites: Vec<&RankedRoot> = ranked
         .iter()
@@ -1063,14 +1069,42 @@ pub fn compute_recommended_roots(schema: &CompiledSchema) -> Vec<String> {
         .unwrap_or(0);
 
     let mut out: Vec<String> = Vec::new();
-    if !zero_in_composites.is_empty() {
-        // Keep substantial top-level entries (reach >= 3 when max_reach >= 6; else keep all).
-        let min_reach = if max_reach >= 6 { 3 } else { 1 };
-        for r in &zero_in_composites {
-            if r.reach >= min_reach {
-                out.push(r.name.clone());
-                if out.len() >= 12 {
-                    break;
+    if let Some(top) = zero_in_composites.first() {
+        if top.kind_prio == 0 && top.name.ends_with("-Root-PDU") {
+            // Top-level umbrella CHOICE aggregator (e.g. NR-RRC-Root-PDU / LTE-RRC-Root-PDU):
+            // place it #1 for one-shot full Rust codegen, followed by its top logical channel
+            // & Inter-Node message children (preferring *-Message PDUs) for quick Trace selection.
+            out.push(top.name.clone());
+            let mut direct_children: Vec<&RankedRoot> = adj[top.idx]
+                .iter()
+                .filter_map(|v| idx_to_ranked.get(v).map(|&pos| &ranked[pos]))
+                .filter(|r| r.is_composite)
+                .collect();
+            direct_children.sort_by(|a, b| {
+                let a_msg = a.name.ends_with("-Message") || a.name.contains("-Message-");
+                let b_msg = b.name.ends_with("-Message") || b.name.contains("-Message-");
+                b_msg
+                    .cmp(&a_msg)
+                    .then_with(|| b.reach.cmp(&a.reach))
+                    .then_with(|| a.name.cmp(&b.name))
+            });
+            for child in direct_children {
+                if !out.iter().any(|existing| existing == &child.name) {
+                    out.push(child.name.clone());
+                    if out.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Keep substantial top-level entries (reach >= 3 when max_reach >= 6; else keep all).
+            let min_reach = if max_reach >= 6 { 3 } else { 1 };
+            for r in &zero_in_composites {
+                if r.reach >= min_reach {
+                    out.push(r.name.clone());
+                    if out.len() >= 12 {
+                        break;
+                    }
                 }
             }
         }

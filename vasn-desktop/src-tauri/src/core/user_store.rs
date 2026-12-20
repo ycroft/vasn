@@ -24,7 +24,7 @@ use crate::core::workspace::{
 };
 
 /// Schema version for built-in 3GPP protocol seeding under `~/.vasn/protocols/builtin/`.
-const BUILTIN_SEED_VERSION: u32 = 1;
+const BUILTIN_SEED_VERSION: u32 = 2;
 
 /// Maximum size for a single `.hex` / `.bin` signaling file (4 MiB).
 const MAX_HEX_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -87,7 +87,7 @@ const BUILTIN_PROTOCOLS: &[BuiltinProtocolSpec] = &[
         spec: "3GPP TS 36.331 V17.5.0",
         description: "4G E-UTRA Radio Resource Control (UE <-> eNB, UPER)",
         default_rule: EncodingRuleDto::Uper,
-        default_root: "UL-CCCH-Message",
+        default_root: "LTE-RRC-Root-PDU",
     },
     BuiltinProtocolSpec {
         id: "nr-rrc",
@@ -95,7 +95,7 @@ const BUILTIN_PROTOCOLS: &[BuiltinProtocolSpec] = &[
         spec: "3GPP TS 38.331 V17.5.0",
         description: "5G NR Radio Resource Control (UE <-> gNB, UPER)",
         default_rule: EncodingRuleDto::Uper,
-        default_root: "UL-CCCH-Message",
+        default_root: "NR-RRC-Root-PDU",
     },
 ];
 

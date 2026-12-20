@@ -1320,3 +1320,92 @@ fn parse_storage_policy_accepts_static_hybrid_and_legacy_aliases() {
     );
 }
 
+#[test]
+fn rrc_unified_root_modules_rank_first_and_generate_all_channels_and_containers() {
+    let user_dir = temp_user_dir("rrc_unified_roots");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+
+    // NR RRC: NR-RRC-Root-PDU must be default & #1 recommended, while air-interface channels stay recommended
+    let ws_nr = state
+        .load_protocol(LoadProtocolRequest {
+            protocol_id: "nr-rrc".to_owned(),
+        })
+        .expect("load built-in nr-rrc with NR-RRC-Root.asn");
+    assert_eq!(ws_nr.default_root, "NR-RRC-Root-PDU");
+    assert_eq!(
+        ws_nr.recommended_roots.first().map(String::as_str),
+        Some("NR-RRC-Root-PDU")
+    );
+    assert!(ws_nr.recommended_roots.iter().any(|r| r == "DL-DCCH-Message"));
+    assert!(ws_nr.recommended_roots.iter().any(|r| r == "UL-DCCH-Message"));
+
+    let gen_nr = crate::core::compiler::generate_rust(
+        &state,
+        GenerateRustRequest {
+            workspace_id: ws_nr.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            roots: vec!["NR-RRC-Root-PDU".to_owned()],
+            profile: None,
+            profile_text: String::new(),
+            storage_policy: None,
+            path_caps: BTreeMap::new(),
+        },
+    )
+    .expect("one-shot generate NR RRC Rust");
+    for sym in [
+        "pub enum NrRrcRootPdu",
+        "pub struct DlDcchMessage",
+        "pub struct UlCcchMessage",
+        "pub struct HandoverCommand",
+        "pub struct UeNrCapability",
+        "pub struct CellGroupConfig",
+        "pub struct VarShortMacInput",
+    ] {
+        assert!(
+            gen_nr.code.contains(sym),
+            "NR RRC generated code missing expected symbol `{sym}`"
+        );
+    }
+
+    // LTE RRC: LTE-RRC-Root-PDU must be default & #1 recommended, covering E-UTRA + NB-IoT + containers + MAC-I
+    let ws_lte = state
+        .load_protocol(LoadProtocolRequest {
+            protocol_id: "lte-rrc".to_owned(),
+        })
+        .expect("load built-in lte-rrc with LTE-RRC-Root.asn");
+    assert_eq!(ws_lte.default_root, "LTE-RRC-Root-PDU");
+    assert_eq!(
+        ws_lte.recommended_roots.first().map(String::as_str),
+        Some("LTE-RRC-Root-PDU")
+    );
+    assert!(ws_lte.recommended_roots.iter().any(|r| r == "DL-DCCH-Message"));
+
+    let gen_lte = crate::core::compiler::generate_rust(
+        &state,
+        GenerateRustRequest {
+            workspace_id: ws_lte.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            roots: vec!["LTE-RRC-Root-PDU".to_owned()],
+            profile: None,
+            profile_text: String::new(),
+            storage_policy: None,
+            path_caps: BTreeMap::new(),
+        },
+    )
+    .expect("one-shot generate LTE RRC Rust");
+    for sym in [
+        "pub enum LteRrcRootPdu",
+        "pub struct DlDcchMessage",
+        "pub struct DlDcchMessageNb",
+        "pub struct HandoverPreparationInformation",
+        "pub struct UeEutraCapability",
+        "pub struct VarShortMacInput",
+    ] {
+        assert!(
+            gen_lte.code.contains(sym),
+            "LTE RRC generated code missing expected symbol `{sym}`"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&user_dir);
+}

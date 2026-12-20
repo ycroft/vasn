@@ -44,7 +44,8 @@ pub fn generate_aper_rust(
     );
     let _ = writeln!(out, "// DO NOT EDIT BY HAND.\n");
     if config.no_std_header {
-        let _ = writeln!(out, "#![no_std]\n");
+        let _ = writeln!(out, "#![no_std]");
+        let _ = writeln!(out, "#![recursion_limit = \"256\"]\n");
     }
     let _ = writeln!(out, "#[allow(unused_imports)]");
     let _ = writeln!(out, "use vasn_codec_aper::*;");
