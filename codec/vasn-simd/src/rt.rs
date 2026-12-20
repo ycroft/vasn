@@ -10,7 +10,7 @@
 
 use core::fmt;
 use core::marker::PhantomData;
-use core::mem::{self, ManuallyDrop, MaybeUninit};
+use core::mem::{self, MaybeUninit};
 use core::ptr;
 use core::slice;
 
@@ -460,136 +460,109 @@ impl<T, const CAP: usize> AsMut<[T]> for FixedVec<T, CAP> {
     }
 }
 
-/// `#[repr(C)]` optional value container for Tier 0 cold `SEQUENCE` offset-table structs.
+/// `#[repr(C, u8)]` optional value container for Tier 0 cold `SEQUENCE` offset-table structs.
 ///
-/// Unlike Rust's `Option<T>`, `AsnOpt<T>` guarantees a stable, predictable C layout where
-/// [`AsnOpt::PRESENT_OFFSET`] and [`AsnOpt::VALUE_OFFSET`] can be baked into static `vasn-ir`
-/// member descriptors via `core::mem::offset_of!`.
-#[repr(C)]
-pub struct AsnOpt<T> {
-    present: bool,
-    value: MaybeUninit<T>,
+/// Unlike Rust's `Option<T>`, `AsnOpt<T>` guarantees a stable, predictable C layout (RFC 2195)
+/// where [`AsnOpt::PRESENT_OFFSET`] (`0`) holds the `0u8`/`1u8` discriminant and
+/// [`AsnOpt::VALUE_OFFSET`] (`core::mem::align_of::<T>()`) holds the `T` payload, with zero
+/// custom `Drop` glue (`core::mem::needs_drop::<AsnOpt<T>>() == core::mem::needs_drop::<T>()`).
+#[repr(C, u8)]
+pub enum AsnOpt<T> {
+    /// Absent value (`0u8` discriminant at offset 0).
+    None = 0,
+    /// Present value (`1u8` discriminant at offset 0, payload `T` at offset `align_of::<T>()`).
+    Some(T) = 1,
 }
 
 impl<T> AsnOpt<T> {
-    /// Byte offset of the `present: bool` discriminant inside `AsnOpt<T>`.
-    pub const PRESENT_OFFSET: usize = mem::offset_of!(Self, present);
+    /// Byte offset of the `u8` discriminant (`0 = None`, `1 = Some`) inside `AsnOpt<T>`.
+    pub const PRESENT_OFFSET: usize = 0;
 
-    /// Byte offset of the `value: MaybeUninit<T>` payload inside `AsnOpt<T>`.
-    pub const VALUE_OFFSET: usize = mem::offset_of!(Self, value);
+    /// Byte offset of the `T` payload inside `AsnOpt<T>` (RFC 2195 `#[repr(C, u8)]` layout).
+    pub const VALUE_OFFSET: usize = mem::align_of::<T>();
 
     /// Creates an absent (`None`) value.
     #[inline]
     pub const fn none() -> Self {
-        Self {
-            present: false,
-            value: MaybeUninit::uninit(),
-        }
+        Self::None
     }
 
     /// Creates a present (`Some(v)`) value.
     #[inline]
     pub const fn some(v: T) -> Self {
-        Self {
-            present: true,
-            value: MaybeUninit::new(v),
-        }
+        Self::Some(v)
     }
 
     /// Returns `true` if a value is present.
     #[inline]
     pub const fn is_some(&self) -> bool {
-        self.present
+        matches!(self, Self::Some(_))
     }
 
     /// Returns `true` if no value is present.
     #[inline]
     pub const fn is_none(&self) -> bool {
-        !self.present
+        matches!(self, Self::None)
     }
 
     /// Borrows the inner value if present.
     #[inline]
-    pub fn as_ref(&self) -> Option<&T> {
-        if self.present {
-            // SAFETY: `self.present == true` guarantees `self.value` is initialized.
-            Some(unsafe { self.value.assume_init_ref() })
-        } else {
-            None
+    pub const fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::Some(v) => Some(v),
+            Self::None => None,
         }
     }
 
     /// Mutably borrows the inner value if present.
     #[inline]
     pub fn as_mut(&mut self) -> Option<&mut T> {
-        if self.present {
-            // SAFETY: `self.present == true` guarantees `self.value` is initialized.
-            Some(unsafe { self.value.assume_init_mut() })
-        } else {
-            None
+        match self {
+            Self::Some(v) => Some(v),
+            Self::None => None,
         }
     }
 
     /// Copies the inner value if present.
     #[inline]
-    pub fn get(&self) -> Option<T>
+    pub const fn get(&self) -> Option<T>
     where
         T: Copy,
     {
-        if self.present {
-            // SAFETY: `self.present == true` guarantees `self.value` is initialized.
-            Some(unsafe { self.value.assume_init_read() })
-        } else {
-            None
+        match *self {
+            Self::Some(v) => Some(v),
+            Self::None => None,
         }
     }
 
     /// Consumes `self` and converts it into a standard `Option<T>`.
     #[inline]
     pub fn into_option(self) -> Option<T> {
-        let this = ManuallyDrop::new(self);
-        if this.present {
-            // SAFETY: `this.present == true` guarantees `this.value` is initialized, and
-            // `ManuallyDrop` suppresses `AsnOpt::drop` so ownership transfers cleanly.
-            Some(unsafe { this.value.assume_init_read() })
-        } else {
-            None
+        match self {
+            Self::Some(v) => Some(v),
+            Self::None => None,
         }
     }
 
     /// Sets the value to `Some(v)`, dropping any previously stored value.
     #[inline]
     pub fn set(&mut self, v: T) {
-        self.clear();
-        self.value.write(v);
-        self.present = true;
+        *self = Self::Some(v);
     }
 
     /// Clears the value to `None`, dropping the inner value if present.
     #[inline]
     pub fn clear(&mut self) {
-        if self.present {
-            // Clear `present` before dropping to prevent double-drop if `T::drop` panics.
-            self.present = false;
-            // SAFETY: `self.present` was `true`, so `self.value` holds an initialized `T`.
-            unsafe {
-                self.value.assume_init_drop();
-            }
-        }
+        *self = Self::None;
     }
 }
 
-impl<T> Drop for AsnOpt<T> {
-    #[inline]
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
+impl<T: Copy> Copy for AsnOpt<T> {}
 
 impl<T> Default for AsnOpt<T> {
     #[inline]
     fn default() -> Self {
-        Self::none()
+        Self::None
     }
 }
 
@@ -597,8 +570,8 @@ impl<T> From<Option<T>> for AsnOpt<T> {
     #[inline]
     fn from(opt: Option<T>) -> Self {
         match opt {
-            Some(v) => Self::some(v),
-            None => Self::none(),
+            Some(v) => Self::Some(v),
+            None => Self::None,
         }
     }
 }
@@ -613,9 +586,9 @@ impl<T> From<AsnOpt<T>> for Option<T> {
 impl<T: Clone> Clone for AsnOpt<T> {
     #[inline]
     fn clone(&self) -> Self {
-        match self.as_ref() {
-            Some(v) => Self::some(v.clone()),
-            None => Self::none(),
+        match self {
+            Self::Some(v) => Self::Some(v.clone()),
+            Self::None => Self::None,
         }
     }
 }

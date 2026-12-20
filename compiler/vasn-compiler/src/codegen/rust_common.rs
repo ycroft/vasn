@@ -5,12 +5,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use vasn_ir::{
-    AperRegime, ExtGroupFlags, IR_SCHEMA_VERSION, IrTables, MemberEntry, NO_EXT_GROUP, NO_PAYLOAD,
-    StorageRepr, TypeFlags, TypeId, TypeKind, UnrollTier, UperRegime, WideRangeId,
+    AlphabetEntry, AperRegime, AperTypeDesc, ExtGroupFlags, IR_SCHEMA_VERSION, IrTables,
+    MemberEntry, NO_EXT_GROUP, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind, UnrollTier,
+    UperRegime, UperTypeDesc, WideRangeEntry, WideRangeId,
 };
 
 use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, CompactedIr, ioc_entries, is_inline_bit_string, is_inline_octet_string,
+    BoxEdge, CodegenPlan, ioc_entries, is_inline_bit_string, is_inline_octet_string,
     open_type_ioc_set, resolve_alias, seq_member_open_type_key,
 };
 use crate::codegen::profile::{CodegenRule, CodegenStats};
@@ -313,6 +314,9 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "FieldLayoutEntry",
     "FieldStorageKind",
     "CustomCodecEntry",
+    "CustomCodecMeta",
+    "CustomDecodeDispatchFn",
+    "CustomEncodeDispatchFn",
     "AperTableSchema",
     "UperTableSchema",
 ];
@@ -1114,21 +1118,44 @@ fn emit_open_type_enum_def(
 }
 
 // ---------------------------------------------------------------------------
-// Compacted Static `.rodata` `IrTables` Emission
+// Runtime-Pruned Static `.rodata` `IrTables` Emission
 // ---------------------------------------------------------------------------
 
-/// Emits static `.rodata` slices and `pub static SCHEMA_IR: IrTables<'static>` containing ONLY
-/// the active rule's reachable types and referenced auxiliary tables.
+/// Minimal runtime-pruned `.rodata` IR slice bundle emitted into generated APER/UPER modules.
 ///
-/// When `emit_interpreter_tables` is `false` (no Tier 0 table-driven structs exist), interpreter-only
-/// tables (`IR_APER_TYPES`, `IR_UPER_TYPES`, `IR_MEMBERS`, `IR_EXT_GROUPS`, `IR_ENUM_VALUES`,
-/// `IR_WIDE_RANGES`, `IR_ROOT_TYPES`) are omitted (`&[]` in `SCHEMA_IR`), keeping only referenced
-/// `IR_IOC_*` and custom alphabet tables.
-pub fn emit_compact_ir_tables(
+/// Only tables actually read at runtime by `vasn_codec_{aper,uper}::table` or generated
+/// custom-alphabet string codecs are populated:
+/// - `aper_types` (APER only, alias-resolved & deduplicated for Tier 0 table schemas)
+/// - `uper_types` (UPER only, alias-resolved & deduplicated for Tier 0 leaf fields)
+/// - `wide_ranges` (only wide integer bounds referenced by surviving `aper_types` / `uper_types`)
+/// - `alphabets` / `alphabet_chars` (custom permitted alphabets referenced at runtime)
+///
+/// Dead interpreter/metadata tables (`members`, `ext_groups`, `enum_values`, `ioc`, `root_types`)
+/// are omitted completely (`&[]` / `IocTables::empty()`).
+#[derive(Clone, Debug, Default)]
+pub struct RuntimeIrTables {
+    /// Surviving APER type descriptors referenced by `APER_TABLE_SCHEMA` at runtime.
+    pub aper_types: Vec<AperTypeDesc>,
+    /// Surviving UPER type descriptors referenced by `UPER_TABLE_SCHEMA` at runtime.
+    pub uper_types: Vec<UperTypeDesc>,
+    /// Surviving wide integer range entries referenced by surviving `aper_types`/`uper_types`.
+    pub wide_ranges: Vec<WideRangeEntry>,
+    /// Custom permitted alphabets referenced at runtime (table engine or unrolled strings).
+    pub alphabets: Vec<AlphabetEntry>,
+    /// Canonical codepoints referenced by [`Self::alphabets`].
+    pub alphabet_chars: Vec<u32>,
+}
+
+/// Emits minimal runtime-pruned static `.rodata` slices and
+/// `pub static SCHEMA_IR: IrTables<'static>` containing ONLY tables read at runtime.
+///
+/// Dead tables (`IR_MEMBERS`, `IR_EXT_GROUPS`, `IR_ENUM_VALUES`, `IR_IOC_*`, `IR_ROOT_TYPES`,
+/// and any unreferenced `IR_*_TYPES` / `IR_WIDE_RANGES` / `IR_ALPHABETS`) are omitted (`&[]` /
+/// `IocTables::empty()`).
+pub fn emit_runtime_ir_tables(
     out: &mut String,
     rule: CodegenRule,
-    compact: &CompactedIr,
-    emit_interpreter_tables: bool,
+    runtime_ir: &RuntimeIrTables,
 ) {
     let _ = writeln!(
         out,
@@ -1136,7 +1163,7 @@ pub fn emit_compact_ir_tables(
     );
     let _ = writeln!(
         out,
-        "// Compacted Static .rodata vasn-ir Tables ({})",
+        "// Runtime-Pruned Static .rodata vasn-ir Tables ({})",
         match rule {
             CodegenRule::Aper => "APER-only",
             CodegenRule::Uper => "UPER-only",
@@ -1147,13 +1174,13 @@ pub fn emit_compact_ir_tables(
         "// ===========================================================================\n"
     );
 
-    let aper_ref = if emit_interpreter_tables && !compact.aper_types.is_empty() {
+    let aper_ref = if !runtime_ir.aper_types.is_empty() {
         let _ = writeln!(
             out,
             "static IR_APER_TYPES: [vasn_ir::AperTypeDesc; {}] = [",
-            compact.aper_types.len()
+            runtime_ir.aper_types.len()
         );
-        for d in &compact.aper_types {
+        for d in &runtime_ir.aper_types {
             let _ = writeln!(
                 out,
                 "    vasn_ir::AperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, aper_regime: {}, bit_width: {}, unroll_tier: {}, simd_op_hint: {}, storage_repr: {}, preamble_bits: {} }},",
@@ -1180,13 +1207,13 @@ pub fn emit_compact_ir_tables(
         "&[]"
     };
 
-    let uper_ref = if emit_interpreter_tables && !compact.uper_types.is_empty() {
+    let uper_ref = if !runtime_ir.uper_types.is_empty() {
         let _ = writeln!(
             out,
             "static IR_UPER_TYPES: [vasn_ir::UperTypeDesc; {}] = [",
-            compact.uper_types.len()
+            runtime_ir.uper_types.len()
         );
-        for d in &compact.uper_types {
+        for d in &runtime_ir.uper_types {
             let _ = writeln!(
                 out,
                 "    vasn_ir::UperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, uper_regime: {}, bit_width: {}, unroll_tier: {}, simd_op_hint: {}, storage_repr: {}, preamble_bits: {} }},",
@@ -1213,74 +1240,13 @@ pub fn emit_compact_ir_tables(
         "&[]"
     };
 
-    let members_ref = if emit_interpreter_tables && !compact.members.is_empty() {
-        let _ = writeln!(
-            out,
-            "static IR_MEMBERS: [vasn_ir::MemberEntry; {}] = [",
-            compact.members.len()
-        );
-        for m in &compact.members {
-            let _ = writeln!(
-                out,
-                "    vasn_ir::MemberEntry {{ type_id: vasn_ir::TypeId::new({}), default_or_ioc: {}, tag_canonical: {}, flags: {}, ext_group_idx: {} }},",
-                m.type_id.as_u32(),
-                m.default_or_ioc,
-                m.tag_canonical,
-                m.flags,
-                m.ext_group_idx,
-            );
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_MEMBERS"
-    } else {
-        "&[]"
-    };
-
-    let ext_groups_ref = if emit_interpreter_tables && !compact.ext_groups.is_empty() {
-        let _ = writeln!(
-            out,
-            "static IR_EXT_GROUPS: [vasn_ir::ExtGroupEntry; {}] = [",
-            compact.ext_groups.len()
-        );
-        for g in &compact.ext_groups {
-            let _ = writeln!(
-                out,
-                "    vasn_ir::ExtGroupEntry {{ member_start: {}, member_count: {}, version: {}, preamble_bits: {}, flags: {}, _pad: 0 }},",
-                g.member_start, g.member_count, g.version, g.preamble_bits, g.flags,
-            );
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_EXT_GROUPS"
-    } else {
-        "&[]"
-    };
-
-    let enum_ref = if emit_interpreter_tables && !compact.enum_values.is_empty() {
-        let _ = writeln!(
-            out,
-            "static IR_ENUM_VALUES: [vasn_ir::EnumValueEntry; {}] = [",
-            compact.enum_values.len()
-        );
-        for e in &compact.enum_values {
-            let _ = writeln!(
-                out,
-                "    vasn_ir::EnumValueEntry {{ value: {}, wire_index: {}, is_extension: {}, _pad: [0; 3] }},",
-                e.value, e.wire_index, e.is_extension,
-            );
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_ENUM_VALUES"
-    } else {
-        "&[]"
-    };
-
-    let wide_ref = if emit_interpreter_tables && !compact.wide_ranges.is_empty() {
+    let wide_ref = if !runtime_ir.wide_ranges.is_empty() {
         let _ = writeln!(
             out,
             "static IR_WIDE_RANGES: [vasn_ir::WideRangeEntry; {}] = [",
-            compact.wide_ranges.len()
+            runtime_ir.wide_ranges.len()
         );
-        for w in &compact.wide_ranges {
+        for w in &runtime_ir.wide_ranges {
             let _ = writeln!(
                 out,
                 "    vasn_ir::WideRangeEntry {{ lb: {}, ub: {} }},",
@@ -1293,13 +1259,13 @@ pub fn emit_compact_ir_tables(
         "&[]"
     };
 
-    let alpha_ref = if !compact.alphabets.is_empty() {
+    let alpha_ref = if !runtime_ir.alphabets.is_empty() {
         let _ = writeln!(
             out,
             "static IR_ALPHABETS: [vasn_ir::AlphabetEntry; {}] = [",
-            compact.alphabets.len()
+            runtime_ir.alphabets.len()
         );
-        for a in &compact.alphabets {
+        for a in &runtime_ir.alphabets {
             let _ = writeln!(
                 out,
                 "    vasn_ir::AlphabetEntry {{ chars_start: {}, char_count: {}, aper_bits: {}, uper_bits: {}, compacted: {}, _pad: 0, max_code: {} }},",
@@ -1312,13 +1278,13 @@ pub fn emit_compact_ir_tables(
         "&[]"
     };
 
-    let alpha_chars_ref = if !compact.alphabet_chars.is_empty() {
+    let alpha_chars_ref = if !runtime_ir.alphabet_chars.is_empty() {
         let _ = write!(
             out,
             "static IR_ALPHABET_CHARS: [u32; {}] = [",
-            compact.alphabet_chars.len()
+            runtime_ir.alphabet_chars.len()
         );
-        for (i, &c) in compact.alphabet_chars.iter().enumerate() {
+        for (i, &c) in runtime_ir.alphabet_chars.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
@@ -1330,118 +1296,6 @@ pub fn emit_compact_ir_tables(
         "&[]"
     };
 
-    let ioc_sets_ref = if !compact.ioc_sets.is_empty() {
-        let _ = writeln!(
-            out,
-            "static IR_IOC_SETS: [vasn_ir::IocSetEntry; {}] = [",
-            compact.ioc_sets.len()
-        );
-        for s in &compact.ioc_sets {
-            let _ = writeln!(
-                out,
-                "    vasn_ir::IocSetEntry {{ kind: {}, extensible: {}, key_member_offset: {}, _pad: 0, base_or_keys_start: {}, types_start: {}, count: {}, criticalities_start: {} }},",
-                s.kind,
-                s.extensible,
-                s.key_member_offset,
-                s.base_or_keys_start,
-                s.types_start,
-                s.count,
-                s.criticalities_start,
-            );
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_IOC_SETS"
-    } else {
-        "&[]"
-    };
-
-    let ioc_u16_ref = if !compact.ioc_keys_u16.is_empty() {
-        let _ = write!(
-            out,
-            "static IR_IOC_KEYS_U16: [u16; {}] = [",
-            compact.ioc_keys_u16.len()
-        );
-        for (i, &k) in compact.ioc_keys_u16.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "{k}");
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_IOC_KEYS_U16"
-    } else {
-        "&[]"
-    };
-
-    let ioc_i64_ref = if !compact.ioc_keys_i64.is_empty() {
-        let _ = write!(
-            out,
-            "static IR_IOC_KEYS_I64: [i64; {}] = [",
-            compact.ioc_keys_i64.len()
-        );
-        for (i, &k) in compact.ioc_keys_i64.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "{k}");
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_IOC_KEYS_I64"
-    } else {
-        "&[]"
-    };
-
-    let ioc_types_ref = if !compact.ioc_types.is_empty() {
-        let _ = writeln!(
-            out,
-            "static IR_IOC_TYPES: [vasn_ir::TypeId; {}] = [",
-            compact.ioc_types.len()
-        );
-        for &t in &compact.ioc_types {
-            let _ = writeln!(out, "    vasn_ir::TypeId::new({}),", t.as_u32());
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_IOC_TYPES"
-    } else {
-        "&[]"
-    };
-
-    let ioc_crits_ref = if !compact.ioc_criticalities.is_empty() {
-        let _ = write!(
-            out,
-            "static IR_IOC_CRITICALITIES: [u8; {}] = [",
-            compact.ioc_criticalities.len()
-        );
-        for (i, &c) in compact.ioc_criticalities.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "{c}");
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_IOC_CRITICALITIES"
-    } else {
-        "&[]"
-    };
-
-    let roots_ref = if emit_interpreter_tables && !compact.root_types.is_empty() {
-        let _ = write!(
-            out,
-            "static IR_ROOT_TYPES: [vasn_ir::TypeId; {}] = [",
-            compact.root_types.len()
-        );
-        for (i, &r) in compact.root_types.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            let _ = write!(out, "vasn_ir::TypeId::new({})", r.as_u32());
-        }
-        let _ = writeln!(out, "];\n");
-        "&IR_ROOT_TYPES"
-    } else {
-        "&[]"
-    };
-
     let _ = writeln!(
         out,
         "pub static SCHEMA_IR: vasn_ir::IrTables<'static> = vasn_ir::IrTables {{"
@@ -1449,20 +1303,14 @@ pub fn emit_compact_ir_tables(
     let _ = writeln!(out, "    schema_version: {IR_SCHEMA_VERSION},");
     let _ = writeln!(out, "    aper_types: {aper_ref},");
     let _ = writeln!(out, "    uper_types: {uper_ref},");
-    let _ = writeln!(out, "    members: {members_ref},");
-    let _ = writeln!(out, "    ext_groups: {ext_groups_ref},");
-    let _ = writeln!(out, "    enum_values: {enum_ref},");
+    let _ = writeln!(out, "    members: &[],");
+    let _ = writeln!(out, "    ext_groups: &[],");
+    let _ = writeln!(out, "    enum_values: &[],");
     let _ = writeln!(out, "    wide_ranges: {wide_ref},");
     let _ = writeln!(out, "    alphabets: {alpha_ref},");
     let _ = writeln!(out, "    alphabet_chars: {alpha_chars_ref},");
-    let _ = writeln!(out, "    ioc: vasn_ir::IocTables {{");
-    let _ = writeln!(out, "        sets: {ioc_sets_ref},");
-    let _ = writeln!(out, "        keys_u16: {ioc_u16_ref},");
-    let _ = writeln!(out, "        keys_i64: {ioc_i64_ref},");
-    let _ = writeln!(out, "        types: {ioc_types_ref},");
-    let _ = writeln!(out, "        criticalities: {ioc_crits_ref},");
-    let _ = writeln!(out, "    }},");
-    let _ = writeln!(out, "    root_types: {roots_ref},");
+    let _ = writeln!(out, "    ioc: vasn_ir::IocTables::empty(),");
+    let _ = writeln!(out, "    root_types: &[],");
     let _ = writeln!(out, "    debug: None,");
     let _ = writeln!(out, "}};\n");
 }

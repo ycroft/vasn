@@ -5,12 +5,12 @@
 //! (plus `vasn_simd::ops::bit_window` inline calls when `FixedBitWindow` fusion triggers)
 //! and compile cleanly in `#![no_std]` with zero warnings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use vasn_ir::{
-    AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeId, TypeKind,
-    UnrollTier, UperRegime, UperTypeDesc,
+    AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
+    TypeKind, UnrollTier, UperRegime, UperTypeDesc,
 };
 
 use crate::codegen::planner::{
@@ -19,11 +19,11 @@ use crate::codegen::planner::{
 };
 use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
 use crate::codegen::rust_common::{
-    FusedBitField, FusedBitKind, IntScalar, NameRegistry, SeqExtItem, SparsePreambleRun,
-    bit_string_scalar, compute_stats, emit_arena_slice_helper, emit_compact_ir_tables,
-    emit_type_definitions, emit_wide_preamble_encode_and_scan, int_constrained_bounds,
-    int_scalar_for, partition_seq_extensions, rust_type_expr, should_outline_extensions,
-    size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
+    FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
+    SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
+    emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
+    int_constrained_bounds, int_scalar_for, partition_seq_extensions, rust_type_expr,
+    should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
 };
 
 /// Generates a complete `#![no_std]` UPER Rust codec module from `tables` and `plan`.
@@ -52,27 +52,30 @@ pub fn generate_uper_rust(
     let _ = writeln!(out, "#[allow(unused_imports)]");
     let _ = writeln!(out, "use vasn_ir::*;\n");
 
-    // 1. Emit compacted static `.rodata` `IrTables` and arena slice helper.
-    emit_compact_ir_tables(
-        &mut out,
-        plan.rule,
-        &plan.compact,
-        !plan.table_eligible.is_empty(),
-    );
-    emit_arena_slice_helper(&mut out);
-
-    // 2. Emit all Rust `struct`, `enum`, and `type` definitions.
-    emit_type_definitions(&mut out, tables, plan, &names);
-
-    // 3. Plan Tier 0 `UperTableSchema` struct layouts & custom field trampolines.
+    // 1. Plan Tier 0 `UperTableSchema` struct layouts, deduplicated custom dispatch entries,
+    //    and runtime-pruned `.rodata` IR tables before emitting statics.
     let mut ctx = UperEmitCtx {
         tables,
         plan,
         names: &names,
         struct_indices: BTreeMap::new(),
         table_structs: Vec::new(),
-        custom_trampolines: Vec::new(),
-        trampoline_code: String::new(),
+        custom_entries: Vec::new(),
+        custom_dedup: BTreeMap::new(),
+        custom_decode_dedup: BTreeMap::new(),
+        decode_into_targets: BTreeSet::new(),
+        outlined_decode_helpers: Vec::new(),
+        uses_table_slice_helper: false,
+        uses_custom_slice_helper: false,
+        uses_boxed_table_helper: false,
+        uses_boxed_custom_helper: false,
+        runtime_ir: RuntimeIrTables {
+            alphabets: plan.compact.alphabets.clone(),
+            alphabet_chars: plan.compact.alphabet_chars.clone(),
+            ..RuntimeIrTables::default()
+        },
+        uper_type_dedup: BTreeMap::new(),
+        wide_range_dedup: BTreeMap::new(),
     };
 
     for &tid in &plan.reachable {
@@ -83,9 +86,22 @@ pub fn generate_uper_rust(
         }
     }
 
-    // 4. Emit static Tier 0 `UperTableSchema` tables & custom trampolines if any Tier 0 structs exist.
-    if !ctx.table_structs.is_empty() {
-        emit_tier0_uper_tables(&mut out, &mut ctx);
+    let tier0_tables_src = if !ctx.table_structs.is_empty() {
+        build_tier0_uper_tables(&mut ctx)
+    } else {
+        String::new()
+    };
+
+    // 2. Emit minimal runtime-pruned static `.rodata` `IrTables` and arena slice helper.
+    emit_runtime_ir_tables(&mut out, plan.rule, &ctx.runtime_ir);
+    emit_arena_slice_helper(&mut out);
+
+    // 3. Emit all Rust `struct`, `enum`, and `type` definitions.
+    emit_type_definitions(&mut out, tables, plan, &names);
+
+    // 4. Emit static Tier 0 `UperTableSchema` tables & index-dispatched custom codecs if needed.
+    if !tier0_tables_src.is_empty() {
+        out.push_str(&tier0_tables_src);
     }
 
     // 5. Emit codec `impl` blocks for every nominal type.
@@ -110,44 +126,209 @@ pub fn generate_uper_rust(
     Ok(GeneratedCode { source: out, stats })
 }
 
+struct UperCustomEntry {
+    field_ty_elided: String,
+    field_ty_static: String,
+    dec_arm: String,
+    enc_stmt: String,
+    has_encode: bool,
+}
+
+type UperTypeDedupKey = (i64, u32, u32, u16, u8, u8, u8);
+
 struct UperEmitCtx<'t, 'p, 'n> {
     tables: &'t IrTables<'t>,
     plan: &'p CodegenPlan,
     names: &'n NameRegistry,
     struct_indices: BTreeMap<TypeId, usize>,
     table_structs: Vec<TypeId>,
-    custom_trampolines: Vec<(String, String, String)>,
-    trampoline_code: String,
+    custom_entries: Vec<UperCustomEntry>,
+    custom_dedup: BTreeMap<(String, String, String), u16>,
+    custom_decode_dedup: BTreeMap<(String, String), u16>,
+    decode_into_targets: BTreeSet<TypeId>,
+    outlined_decode_helpers: Vec<String>,
+    uses_table_slice_helper: bool,
+    uses_custom_slice_helper: bool,
+    uses_boxed_table_helper: bool,
+    uses_boxed_custom_helper: bool,
+    runtime_ir: RuntimeIrTables,
+    uper_type_dedup: BTreeMap<UperTypeDedupKey, TypeId>,
+    wide_range_dedup: BTreeMap<(i128, i128), u32>,
 }
 
 impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
-    fn register_custom_trampoline(
-        &mut self,
-        parent_tid: TypeId,
-        member_offset: usize,
-        field_tid: TypeId,
-        boxed: bool,
-    ) -> u16 {
-        let idx = self.custom_trampolines.len() as u16;
-        let dec_fn = format!(
-            "__uper_t0_dec_{}_{}_{}",
-            parent_tid.as_u32(),
-            member_offset,
-            idx
-        );
-        let enc_fn = format!(
-            "__uper_t0_enc_{}_{}_{}",
-            parent_tid.as_u32(),
-            member_offset,
-            idx
-        );
+    /// Builds the body of one `__uper_t0_custom_decode` match arm that writes directly into `dst`
+    /// without materializing large by-value temporaries on the dispatcher's stack frame.
+    fn build_custom_decode_arm(&mut self, field_tid: TypeId, boxed: bool) -> String {
         let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+
+        // 1. Boxed field (`&'a Inner`, 8 bytes): allocate in arena and decode directly in place.
+        if boxed {
+            let inner_concrete = resolve_alias(self.tables, field_tid);
+            let inner_ty_a =
+                rust_type_expr(self.tables, self.plan, self.names, field_tid, false, "'a");
+            if let Some(&sidx) = self.struct_indices.get(&inner_concrete) {
+                self.uses_boxed_table_helper = true;
+                let rec = self.plan.is_recursive(inner_concrete);
+                return format!(
+                    "// SAFETY: `{inner_ty_a}` matches `UPER_TABLE_SCHEMA.structs[{sidx}]`.\n            let __ptr = unsafe {{ __uper_t0_decode_boxed_table_raw(reader, arena, {sidx}, {rec})? }};\n            // SAFETY: Helper initialized `{inner_ty_a}` in `arena` for `'a`; `dst` is validated for `{field_ty_a}`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(&*__ptr.cast::<{inner_ty_a}>()); }}\n            Ok(())"
+                );
+            }
+            let inner_idx = self.register_decode_only_custom_entry(field_tid, false);
+            self.uses_boxed_custom_helper = true;
+            return format!(
+                "// SAFETY: `{inner_ty_a}` matches `UPER_CUSTOM_META[{inner_idx}]`.\n            let __ptr = unsafe {{ __uper_t0_decode_boxed_custom_raw(reader, arena, {inner_idx})? }};\n            // SAFETY: Helper initialized `{inner_ty_a}` in `arena` for `'a`; `dst` is validated for `{field_ty_a}`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(&*__ptr.cast::<{inner_ty_a}>()); }}\n            Ok(())"
+            );
+        }
+
+        let concrete = resolve_alias(self.tables, field_tid);
+        if let Some(desc) = self.tables.uper_type(concrete) {
+            match desc.type_kind() {
+                // 2. Direct nominal composite (`CHOICE`, non-table `SEQUENCE`/`SET`): tail-call
+                //    `__decode_into(reader, arena, dst)` so ZERO `alloca` lives in the dispatcher!
+                Some(TypeKind::Sequence | TypeKind::Set) => {
+                    if let Some(&sidx) = self.struct_indices.get(&concrete) {
+                        if self.plan.is_recursive(concrete) {
+                            return format!(
+                                "reader.enter_depth()?;\n            // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
+                            );
+                        }
+                        return format!(
+                            "// SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
+                        );
+                    }
+                    self.decode_into_targets.insert(concrete);
+                    let tname = self.names.type_name(concrete);
+                    return format!(
+                        "// SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
+                    );
+                }
+                Some(TypeKind::Choice) => {
+                    self.decode_into_targets.insert(concrete);
+                    let tname = self.names.type_name(concrete);
+                    return format!(
+                        "// SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
+                    );
+                }
+                // 3. `SEQUENCE OF` / `SET OF`:
+                //    - SIMD `batch_int`: returns 16-byte slice directly in registers (0 stack!)
+                //    - SIMD `BatchStruct` / `FixedVec`: outline into tiny `#[inline(never)]` helper
+                //    - General `Pool`: non-generic slice helper (0 stack elems in dispatcher!)
+                Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+                    if let Some(params) = uper_batch_int_params(self, concrete) {
+                        let len_decode = uper_seq_of_len_decode_expr(self, concrete, "reader");
+                        let batch_call = match params {
+                            UperBatchIntParams::U8 { lb, range } => format!(
+                                "decode_batch_constrained_u8(reader, arena, __cnt, {lb}u8, {range}u16)?"
+                            ),
+                            UperBatchIntParams::U16 { lb, range } => format!(
+                                "decode_batch_constrained_u16(reader, arena, __cnt, {lb}u16, {range}u32)?"
+                            ),
+                        };
+                        return format!(
+                            "let __cnt = {len_decode};\n            let val: {field_ty_a} = {batch_call};\n            // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+                        );
+                    }
+
+                    let is_static_cap =
+                        desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
+                    if is_static_cap || self.plan.batch_struct_of(concrete).is_some() {
+                        let helper_id = self.outlined_decode_helpers.len();
+                        let helper_name = format!("__uper_t0_dec_out_{helper_id}");
+                        let dec_expr =
+                            emit_decode_uper_seq_of(self, concrete, "reader", "arena");
+                        let mut helper = String::new();
+                        let _ = writeln!(helper, "#[inline(never)]");
+                        let _ = writeln!(
+                            helper,
+                            "unsafe fn {helper_name}<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
+                        );
+                        let _ = writeln!(helper, "    let val: {field_ty_a} = {dec_expr};");
+                        let _ = writeln!(
+                            helper,
+                            "    // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`."
+                        );
+                        let _ = writeln!(
+                            helper,
+                            "    unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}"
+                        );
+                        let _ = writeln!(helper, "    Ok(())");
+                        let _ = writeln!(helper, "}}\n");
+                        self.outlined_decode_helpers.push(helper);
+                        return format!(
+                            "// SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {helper_name}(reader, arena, dst) }}"
+                        );
+                    }
+
+                    let elem_tid = TypeId::new(desc.payload_start);
+                    let elem_boxed = self.plan.is_boxed(concrete, BoxEdge::SeqOfElem);
+                    let len_decode = uper_seq_of_len_decode_expr(self, concrete, "reader");
+                    let elem_concrete = resolve_alias(self.tables, elem_tid);
+                    let elem_ty_a = rust_type_expr(
+                        self.tables,
+                        self.plan,
+                        self.names,
+                        elem_tid,
+                        elem_boxed,
+                        "'a",
+                    );
+                    if !elem_boxed {
+                        if let Some(&sidx) = self.struct_indices.get(&elem_concrete) {
+                            self.uses_table_slice_helper = true;
+                            let rec = self.plan.is_recursive(elem_concrete);
+                            return format!(
+                                "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `UPER_TABLE_SCHEMA.structs[{sidx}]`.\n                let __ptr = unsafe {{ __uper_t0_decode_table_slice_raw(reader, arena, __cnt, {sidx}, {rec})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+                            );
+                        }
+                    }
+                    let elem_idx = self.register_decode_only_custom_entry(elem_tid, elem_boxed);
+                    self.uses_custom_slice_helper = true;
+                    return format!(
+                        "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `UPER_CUSTOM_META[{elem_idx}]`.\n                let __ptr = unsafe {{ __uper_t0_decode_custom_slice_raw(reader, arena, __cnt, {elem_idx})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Tiny scalar/slice leaf (extensible `Enumerated`, `OID`, `Real`, etc. <= 24B).
+        let dec_expr = emit_decode_value_expr(self, field_tid, false, "reader", "arena");
+        format!(
+            "let val: {field_ty_a} = {dec_expr};\n            // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+        )
+    }
+
+    /// Registers a decode-only custom entry (used as an element of a `SEQUENCE OF` or `boxed`
+    /// field), reusing any existing entry with the same `(field_ty_a, dec_arm)`.
+    fn register_decode_only_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
+        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
+        let dkey = (field_ty_a, dec_arm.clone());
+        if let Some(&existing) = self.custom_decode_dedup.get(&dkey) {
+            return existing;
+        }
+        let idx = u16::try_from(self.custom_entries.len())
+            .expect("Tier 0 UPER custom codec index overflowed u16");
         let field_ty_elided =
             rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'_");
         let field_ty_static =
             rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'static");
+        self.custom_entries.push(UperCustomEntry {
+            field_ty_elided,
+            field_ty_static,
+            dec_arm,
+            enc_stmt: String::new(),
+            has_encode: false,
+        });
+        self.custom_decode_dedup.insert(dkey, idx);
+        idx
+    }
 
-        let dec_expr = emit_decode_value_expr(self, field_tid, boxed, "reader", "arena");
+    /// Registers a deduplicated index-dispatched `Custom` field codec arm (decode + encode),
+    /// preserving deterministic insertion order.
+    fn register_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
+        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let enc_stmt = emit_encode_value_stmt(
             self,
             field_tid,
@@ -156,52 +337,145 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
             "writer",
             "predictor",
         );
-
-        let _ = writeln!(self.trampoline_code, "#[inline(never)]");
-        let _ = writeln!(
-            self.trampoline_code,
-            "unsafe fn {dec_fn}<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
-        );
-        let _ = writeln!(self.trampoline_code, "    let _ = (&reader, &arena);");
-        let _ = writeln!(self.trampoline_code, "    let val: {field_ty_a} = {dec_expr};");
-        let _ = writeln!(
-            self.trampoline_code,
-            "    // SAFETY: Tier 0 `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`."
-        );
-        let _ = writeln!(
-            self.trampoline_code,
-            "    unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}"
-        );
-        let _ = writeln!(self.trampoline_code, "    Ok(())");
-        let _ = writeln!(self.trampoline_code, "}}\n");
-
-        let _ = writeln!(self.trampoline_code, "#[inline(never)]");
-        let _ = writeln!(
-            self.trampoline_code,
-            "unsafe fn {enc_fn}(writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, src: *const u8) -> Result<(), CodecError> {{"
-        );
-        let _ = writeln!(self.trampoline_code, "    let _ = (&writer, &predictor);");
-        let _ = writeln!(
-            self.trampoline_code,
-            "    // SAFETY: Tier 0 `UperTableSchema` validated alignment and initialization of `{field_ty_elided}` at `src`."
-        );
-        let _ = writeln!(
-            self.trampoline_code,
-            "    let val: &{field_ty_elided} = unsafe {{ &*src.cast::<{field_ty_elided}>() }};"
-        );
-        let _ = writeln!(self.trampoline_code, "    let _ = val;");
-        let _ = writeln!(self.trampoline_code, "    {enc_stmt}");
-        let _ = writeln!(self.trampoline_code, "    Ok(())");
-        let _ = writeln!(self.trampoline_code, "}}\n");
-
-        self.custom_trampolines
-            .push((dec_fn, enc_fn, field_ty_static));
+        let key = (field_ty_a.clone(), dec_arm.clone(), enc_stmt.clone());
+        if let Some(&existing) = self.custom_dedup.get(&key) {
+            return existing;
+        }
+        let dkey = (field_ty_a, dec_arm.clone());
+        if let Some(&existing) = self.custom_decode_dedup.get(&dkey) {
+            if !self.custom_entries[existing as usize].has_encode {
+                self.custom_entries[existing as usize].enc_stmt = enc_stmt;
+                self.custom_entries[existing as usize].has_encode = true;
+                self.custom_dedup.insert(key, existing);
+                return existing;
+            }
+        }
+        let idx = u16::try_from(self.custom_entries.len())
+            .expect("Tier 0 UPER custom codec index overflowed u16");
+        let field_ty_elided =
+            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'_");
+        let field_ty_static =
+            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'static");
+        self.custom_entries.push(UperCustomEntry {
+            field_ty_elided,
+            field_ty_static,
+            dec_arm,
+            enc_stmt,
+            has_encode: true,
+        });
+        self.custom_decode_dedup.entry(dkey).or_insert(idx);
+        self.custom_dedup.insert(key, idx);
         idx
+    }
+
+    /// Registers a wide integer range in `runtime_ir.wide_ranges`, deduplicated by `(lb, ub)`.
+    fn register_runtime_wide_range(&mut self, compact_wide_idx: u32) -> u32 {
+        if compact_wide_idx == NO_PAYLOAD {
+            return NO_PAYLOAD;
+        }
+        let Some(&wr) = self.plan.compact.wide_ranges.get(compact_wide_idx as usize) else {
+            return NO_PAYLOAD;
+        };
+        if let Some(&existing) = self.wide_range_dedup.get(&(wr.lb, wr.ub)) {
+            return existing;
+        }
+        let idx = self.runtime_ir.wide_ranges.len() as u32;
+        self.runtime_ir.wide_ranges.push(wr);
+        self.wide_range_dedup.insert((wr.lb, wr.ub), idx);
+        idx
+    }
+
+    /// Resolves aliases at codegen time, normalizes unread metadata fields, remaps any referenced
+    /// `WideRangeEntry`, and registers a deduplicated `UperTypeDesc` in `runtime_ir.uper_types`.
+    fn register_runtime_uper_type(&mut self, raw_tid: TypeId) -> TypeId {
+        let concrete = resolve_alias(self.tables, raw_tid);
+        let compact_tid = self.plan.compact.old_to_new_tid[&concrete];
+        let mut d = self.plan.compact.uper_types[compact_tid.index()];
+
+        // Clear compile-time/planner-only fields never read by `vasn_codec_uper::table`.
+        d.fixed_bit_width = 0;
+        d.static_cap = 0;
+        d.ext_count = 0;
+        d.bit_width = 0;
+        d.unroll_tier = 0;
+        d.simd_op_hint = 0;
+        d.storage_repr = 0;
+        d.preamble_bits = 0;
+
+        match d.type_kind() {
+            Some(TypeKind::Integer) => {
+                d.payload_start = self.register_runtime_wide_range(d.payload_start);
+                d.payload_count = 0;
+            }
+            Some(TypeKind::Enumerated) => {
+                d.lb_or_aux = 0;
+                d.payload_start = NO_PAYLOAD;
+                d.range_or_ub = 0;
+                d.uper_regime = 0;
+                d.flags &= TypeFlags::EXTENSIBLE;
+            }
+            Some(TypeKind::Boolean) => {
+                d.lb_or_aux = 0;
+                d.payload_start = NO_PAYLOAD;
+                d.range_or_ub = 0;
+                d.payload_count = 0;
+                d.flags = 0;
+                d.uper_regime = 0;
+            }
+            Some(TypeKind::BitString | TypeKind::OctetString) => {
+                d.payload_start = NO_PAYLOAD;
+                d.payload_count = 0;
+                d.uper_regime = 0;
+                d.flags &= TypeFlags::EXTENSIBLE | TypeFlags::HAS_SIZE_CONSTRAINT;
+            }
+            Some(
+                TypeKind::NumericString
+                | TypeKind::PrintableString
+                | TypeKind::VisibleString
+                | TypeKind::IA5String,
+            ) => {
+                // `payload_start` holds the `AlphabetId` (or `NO_PAYLOAD`) into `SCHEMA_IR.alphabets`.
+                d.payload_count = 0;
+                d.uper_regime = 0;
+                d.flags &= TypeFlags::EXTENSIBLE | TypeFlags::HAS_SIZE_CONSTRAINT;
+            }
+            Some(TypeKind::Utf8String) => {
+                d.lb_or_aux = 0;
+                d.payload_start = NO_PAYLOAD;
+                d.range_or_ub = 0;
+                d.payload_count = 0;
+                d.flags = 0;
+                d.uper_regime = 0;
+            }
+            _ => {
+                d.payload_start = NO_PAYLOAD;
+                d.payload_count = 0;
+            }
+        }
+
+        let key: UperTypeDedupKey = (
+            d.lb_or_aux,
+            d.payload_start,
+            d.range_or_ub,
+            d.payload_count,
+            d.kind,
+            d.flags,
+            d.uper_regime,
+        );
+        if let Some(&existing) = self.uper_type_dedup.get(&key) {
+            return existing;
+        }
+        let new_tid = TypeId::new(self.runtime_ir.uper_types.len() as u32);
+        self.runtime_ir.uper_types.push(d);
+        self.uper_type_dedup.insert(key, new_tid);
+        new_tid
     }
 }
 
 enum UperFieldMapping {
     Direct { storage_kind: &'static str, aux: u16 },
+    Null,
+    OpenTypeSlice,
     NestedStruct { struct_idx: u16 },
     Custom,
 }
@@ -226,10 +500,7 @@ fn classify_uper_table_field(
             storage_kind: "FieldStorageKind::Bool",
             aux: 0,
         },
-        TypeKind::Null => UperFieldMapping::Direct {
-            storage_kind: "FieldStorageKind::Null",
-            aux: 0,
-        },
+        TypeKind::Null => UperFieldMapping::Null,
         TypeKind::Integer => {
             let sk = match int_scalar_for(ctx.tables, concrete) {
                 IntScalar::U8 => "FieldStorageKind::U8",
@@ -302,6 +573,9 @@ fn classify_uper_table_field(
             storage_kind: "FieldStorageKind::StrSlice",
             aux: 0,
         },
+        TypeKind::OpenType if open_type_ioc_set(ctx.tables, concrete).is_none() => {
+            UperFieldMapping::OpenTypeSlice
+        }
         TypeKind::Sequence | TypeKind::Set => {
             if let Some(&child_idx) = ctx.struct_indices.get(&concrete) {
                 UperFieldMapping::NestedStruct {
@@ -315,14 +589,14 @@ fn classify_uper_table_field(
     }
 }
 
-fn emit_tier0_uper_tables(out: &mut String, ctx: &mut UperEmitCtx<'_, '_, '_>) {
+fn build_tier0_uper_tables(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
+    let mut out = String::new();
     let mut field_entries: Vec<String> = Vec::new();
     let mut struct_entries: Vec<String> = Vec::new();
 
     let table_structs = ctx.table_structs.clone();
     for tid in table_structs {
         let desc = ctx.tables.uper_types[tid.index()];
-        let new_tid = ctx.plan.compact.old_to_new_tid[&tid];
         let sname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
         let fields_start = field_entries.len() as u32;
         let root_cnt = usize::from(desc.payload_count);
@@ -339,28 +613,43 @@ fn emit_tier0_uper_tables(out: &mut String, ctx: &mut UperEmitCtx<'_, '_, '_>) {
             }
             let field_ty_static =
                 rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'static");
-            let new_field_tid = ctx.plan.compact.old_to_new_tid[&m.type_id];
 
-            let (sk_str, aux) = match classify_uper_table_field(ctx, m.type_id, boxed) {
-                UperFieldMapping::Direct { storage_kind, aux } => (storage_kind, aux),
-                UperFieldMapping::NestedStruct { struct_idx } => {
-                    ("FieldStorageKind::NestedStruct", struct_idx)
+            let (sk_str, aux, type_id_expr) = match classify_uper_table_field(ctx, m.type_id, boxed)
+            {
+                UperFieldMapping::Direct { storage_kind, aux } => {
+                    let rt_tid = ctx.register_runtime_uper_type(m.type_id);
+                    (storage_kind, aux, format!("TypeId::new({})", rt_tid.as_u32()))
                 }
+                UperFieldMapping::Null => {
+                    ("FieldStorageKind::Null", 0, "TypeId::INVALID".to_owned())
+                }
+                UperFieldMapping::OpenTypeSlice => (
+                    "FieldStorageKind::OpenTypeSlice",
+                    0,
+                    "TypeId::INVALID".to_owned(),
+                ),
+                UperFieldMapping::NestedStruct { struct_idx } => (
+                    "FieldStorageKind::NestedStruct",
+                    struct_idx,
+                    "TypeId::INVALID".to_owned(),
+                ),
                 UperFieldMapping::Custom => {
-                    let cb_idx = ctx.register_custom_trampoline(tid, offset, m.type_id, boxed);
-                    ("FieldStorageKind::Custom", cb_idx)
+                    let cb_idx = ctx.register_custom_entry(m.type_id, boxed);
+                    (
+                        "FieldStorageKind::Custom",
+                        cb_idx,
+                        "TypeId::INVALID".to_owned(),
+                    )
                 }
             };
 
             if is_opt {
                 field_entries.push(format!(
-                    "    FieldLayoutEntry::optional(core::mem::offset_of!({sname_static}, {fname}), AsnOpt::<{field_ty_static}>::VALUE_OFFSET, TypeId::new({}), {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),",
-                    new_field_tid.as_u32()
+                    "    FieldLayoutEntry::optional(core::mem::offset_of!({sname_static}, {fname}), AsnOpt::<{field_ty_static}>::VALUE_OFFSET, {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),",
                 ));
             } else {
                 field_entries.push(format!(
-                    "    FieldLayoutEntry::mandatory(core::mem::offset_of!({sname_static}, {fname}), TypeId::new({}), {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),",
-                    new_field_tid.as_u32()
+                    "    FieldLayoutEntry::mandatory(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),",
                 ));
             }
         }
@@ -370,9 +659,10 @@ fn emit_tier0_uper_tables(out: &mut String, ctx: &mut UperEmitCtx<'_, '_, '_>) {
         } else {
             "StructLayoutFlags::NONE"
         };
+        // `vasn_codec_uper::table` reads extensibility and `preamble_bits` directly from
+        // `StructLayout`, so `type_id` is `TypeId::INVALID` (avoiding dead struct IR entries).
         struct_entries.push(format!(
-            "    StructLayout {{ type_id: TypeId::new({}), fields_start: {fields_start}, root_field_count: {root_cnt}, preamble_bits: {preamble_bits}, struct_size: core::mem::size_of::<{sname_static}>() as u16, struct_align: core::mem::align_of::<{sname_static}>() as u8, flags: {sflags} }},",
-            new_tid.as_u32()
+            "    StructLayout {{ type_id: TypeId::INVALID, fields_start: {fields_start}, root_field_count: {root_cnt}, preamble_bits: {preamble_bits}, struct_size: core::mem::size_of::<{sname_static}>() as u16, struct_align: core::mem::align_of::<{sname_static}>() as u8, flags: {sflags} }},",
         ));
     }
 
@@ -380,32 +670,209 @@ fn emit_tier0_uper_tables(out: &mut String, ctx: &mut UperEmitCtx<'_, '_, '_>) {
         out,
         "// ==========================================================================="
     );
-    let _ = writeln!(out, "// Tier 0 UPER Table-Driven Struct Layouts & Custom Trampolines");
+    let _ = writeln!(
+        out,
+        "// Tier 0 UPER Table-Driven Struct Layouts & Index-Dispatched Custom Codecs"
+    );
     let _ = writeln!(
         out,
         "// ===========================================================================\n"
     );
 
-    if !ctx.trampoline_code.is_empty() {
-        out.push_str(&ctx.trampoline_code);
-    }
-
-    let custom_ref = if !ctx.custom_trampolines.is_empty() {
+    if ctx.uses_table_slice_helper {
+        let _ = writeln!(out, "#[inline(never)]");
         let _ = writeln!(
             out,
-            "static UPER_CUSTOM_CODECS: [CustomCodecEntry; {}] = [",
-            ctx.custom_trampolines.len()
+            "unsafe fn __uper_t0_decode_table_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, struct_idx: usize, recursive: bool) -> Result<*const u8, CodecError> {{"
         );
-        for (dec_fn, enc_fn, fty_static) in &ctx.custom_trampolines {
+        let _ = writeln!(
+            out,
+            "    let layout = UPER_TABLE_SCHEMA.structs.get(struct_idx).ok_or(CodecError::InvalidLayout)?;"
+        );
+        let _ = writeln!(out, "    let elem_size = layout.struct_size as usize;");
+        let _ = writeln!(out, "    let elem_align = layout.struct_align as usize;");
+        let _ = writeln!(
+            out,
+            "    let total_size = len.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;"
+        );
+        let _ = writeln!(out, "    let raw = arena.alloc_raw(total_size, elem_align)?;");
+        let _ = writeln!(out, "    for i in 0..len {{");
+        let _ = writeln!(out, "        if recursive {{ reader.enter_depth()?; }}");
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `alloc_raw` reserved `len * elem_size` aligned bytes matching `UPER_TABLE_SCHEMA.structs[struct_idx]`."
+        );
+        let _ = writeln!(
+            out,
+            "        let res = unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, struct_idx, raw.add(i * elem_size), 0) }};"
+        );
+        let _ = writeln!(out, "        if recursive {{ reader.exit_depth(); }}");
+        let _ = writeln!(out, "        res?;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    Ok(raw as *const u8)");
+        let _ = writeln!(out, "}}\n");
+    }
+
+    if ctx.uses_custom_slice_helper {
+        let _ = writeln!(out, "#[inline(never)]");
+        let _ = writeln!(
+            out,
+            "unsafe fn __uper_t0_decode_custom_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, elem_idx: u16) -> Result<*const u8, CodecError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    let meta = UPER_CUSTOM_META.get(elem_idx as usize).ok_or(CodecError::InvalidLayout)?;"
+        );
+        let _ = writeln!(out, "    let elem_size = meta.field_size as usize;");
+        let _ = writeln!(out, "    let elem_align = meta.field_align as usize;");
+        let _ = writeln!(
+            out,
+            "    let total_size = len.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;"
+        );
+        let _ = writeln!(out, "    let raw = arena.alloc_raw(total_size, elem_align)?;");
+        let _ = writeln!(out, "    for i in 0..len {{");
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `alloc_raw` reserved `len * elem_size` aligned bytes matching `UPER_CUSTOM_META[elem_idx]`."
+        );
+        let _ = writeln!(
+            out,
+            "        unsafe {{ __uper_t0_custom_decode(elem_idx, reader, arena, raw.add(i * elem_size))?; }}"
+        );
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "    Ok(raw as *const u8)");
+        let _ = writeln!(out, "}}\n");
+    }
+
+    if ctx.uses_boxed_table_helper {
+        let _ = writeln!(out, "#[inline(never)]");
+        let _ = writeln!(
+            out,
+            "unsafe fn __uper_t0_decode_boxed_table_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, struct_idx: usize, recursive: bool) -> Result<*const u8, CodecError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    let layout = UPER_TABLE_SCHEMA.structs.get(struct_idx).ok_or(CodecError::InvalidLayout)?;"
+        );
+        let _ = writeln!(
+            out,
+            "    let raw = arena.alloc_raw(layout.struct_size as usize, layout.struct_align as usize)?;"
+        );
+        let _ = writeln!(out, "    if recursive {{ reader.enter_depth()?; }}");
+        let _ = writeln!(
+            out,
+            "    // SAFETY: `alloc_raw` reserved aligned storage matching `UPER_TABLE_SCHEMA.structs[struct_idx]`."
+        );
+        let _ = writeln!(
+            out,
+            "    let res = unsafe {{ decode_struct_into(reader, arena, &UPER_TABLE_SCHEMA, struct_idx, raw, 0) }};"
+        );
+        let _ = writeln!(out, "    if recursive {{ reader.exit_depth(); }}");
+        let _ = writeln!(out, "    res?;");
+        let _ = writeln!(out, "    Ok(raw as *const u8)");
+        let _ = writeln!(out, "}}\n");
+    }
+
+    if ctx.uses_boxed_custom_helper {
+        let _ = writeln!(out, "#[inline(never)]");
+        let _ = writeln!(
+            out,
+            "unsafe fn __uper_t0_decode_boxed_custom_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, inner_idx: u16) -> Result<*const u8, CodecError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "    let meta = UPER_CUSTOM_META.get(inner_idx as usize).ok_or(CodecError::InvalidLayout)?;"
+        );
+        let _ = writeln!(
+            out,
+            "    let raw = arena.alloc_raw(meta.field_size as usize, meta.field_align as usize)?;"
+        );
+        let _ = writeln!(
+            out,
+            "    // SAFETY: `alloc_raw` reserved aligned storage matching `UPER_CUSTOM_META[inner_idx]`."
+        );
+        let _ = writeln!(
+            out,
+            "    unsafe {{ __uper_t0_custom_decode(inner_idx, reader, arena, raw)?; }}"
+        );
+        let _ = writeln!(out, "    Ok(raw as *const u8)");
+        let _ = writeln!(out, "}}\n");
+    }
+
+    for helper in &ctx.outlined_decode_helpers {
+        out.push_str(helper);
+    }
+
+    let (custom_meta_ref, custom_dec_opt, custom_enc_opt) = if !ctx.custom_entries.is_empty() {
+        let _ = writeln!(out, "#[inline(never)]");
+        let _ = writeln!(out, "#[allow(unused_variables)]");
+        let _ = writeln!(
+            out,
+            "unsafe fn __uper_t0_custom_decode<'a>(idx: u16, reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "    match idx {{");
+        for (i, entry) in ctx.custom_entries.iter().enumerate() {
+            let _ = writeln!(out, "        {i} => {{");
+            let _ = writeln!(out, "            {}", entry.dec_arm);
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(out, "        _ => Err(CodecError::InvalidLayout),");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(out, "#[inline(never)]");
+        let _ = writeln!(out, "#[allow(unused_variables)]");
+        let _ = writeln!(
+            out,
+            "unsafe fn __uper_t0_custom_encode(idx: u16, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, src: *const u8) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "    match idx {{");
+        for (i, entry) in ctx.custom_entries.iter().enumerate() {
+            if !entry.has_encode {
+                continue;
+            }
+            let _ = writeln!(out, "        {i} => {{");
             let _ = writeln!(
                 out,
-                "    CustomCodecEntry {{ decode: {dec_fn}, encode: {enc_fn}, field_size: core::mem::size_of::<{fty_static}>() as u16, field_align: core::mem::align_of::<{fty_static}>() as u16 }},"
+                "            // SAFETY: Tier 0 `UperTableSchema` validated alignment and initialization of `{}` at `src`.",
+                entry.field_ty_elided
+            );
+            let _ = writeln!(
+                out,
+                "            let val: &{} = unsafe {{ &*src.cast::<{}>() }};",
+                entry.field_ty_elided, entry.field_ty_elided
+            );
+            let _ = writeln!(out, "            let _ = val;");
+            if !entry.enc_stmt.is_empty() {
+                let _ = writeln!(out, "            {}", entry.enc_stmt);
+            }
+            let _ = writeln!(out, "            Ok(())");
+            let _ = writeln!(out, "        }}");
+        }
+        let _ = writeln!(out, "        _ => Err(CodecError::InvalidLayout),");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}\n");
+
+        let _ = writeln!(
+            out,
+            "static UPER_CUSTOM_META: [CustomCodecMeta; {}] = [",
+            ctx.custom_entries.len()
+        );
+        for entry in &ctx.custom_entries {
+            let _ = writeln!(
+                out,
+                "    CustomCodecMeta {{ field_size: core::mem::size_of::<{}>() as u16, field_align: core::mem::align_of::<{}>() as u16 }},",
+                entry.field_ty_static, entry.field_ty_static
             );
         }
         let _ = writeln!(out, "];\n");
-        "&UPER_CUSTOM_CODECS"
+        (
+            "&UPER_CUSTOM_META",
+            "Some(__uper_t0_custom_decode)",
+            "Some(__uper_t0_custom_encode)",
+        )
     } else {
-        "&[]"
+        ("&[]", "None", "None")
     };
 
     let fields_ref = if !field_entries.is_empty() {
@@ -440,8 +907,12 @@ fn emit_tier0_uper_tables(out: &mut String, ctx: &mut UperEmitCtx<'_, '_, '_>) {
     let _ = writeln!(out, "    ir: SCHEMA_IR,");
     let _ = writeln!(out, "    structs: &UPER_STRUCT_LAYOUTS,");
     let _ = writeln!(out, "    fields: {fields_ref},");
-    let _ = writeln!(out, "    custom_codecs: {custom_ref},");
+    let _ = writeln!(out, "    custom_codecs: &[],");
+    let _ = writeln!(out, "    custom_meta: {custom_meta_ref},");
+    let _ = writeln!(out, "    custom_decode_dispatch: {custom_dec_opt},");
+    let _ = writeln!(out, "    custom_encode_dispatch: {custom_enc_opt},");
     let _ = writeln!(out, "}};\n");
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -553,8 +1024,18 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
 
     // Tier 0 table-eligible: 1-line delegation to `vasn_codec_uper::decode_struct` / `encode_struct`!
     if let Some(&struct_idx) = ctx.struct_indices.get(&tid) {
+        let is_root = ctx
+            .plan
+            .roots
+            .iter()
+            .any(|&r| r == tid || resolve_alias(ctx.tables, r) == tid);
+        let wrapper_inline_attr = if is_root || is_recursive {
+            "#[inline(never)]"
+        } else {
+            "#[inline]"
+        };
         let _ = writeln!(out, "{impl_hdr} {{");
-        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(out, "    {wrapper_inline_attr}");
         let _ = writeln!(out, "    {dec_sig} {{");
         if is_recursive {
             let _ = writeln!(out, "        reader.enter_depth()?;");
@@ -596,7 +1077,7 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
         }
         let _ = writeln!(out, "    }}\n");
 
-        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(out, "    {wrapper_inline_attr}");
         let _ = writeln!(
             out,
             "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
@@ -673,14 +1154,49 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
         .map(|r| (r.member_start, r))
         .collect();
 
+    let needs_decode_into = ctx.decode_into_targets.contains(&tid);
+    let primary_decode_into = needs_decode_into && is_table;
+    let dec_into_sig = if has_lt {
+        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+    } else {
+        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+    };
+
     let _ = writeln!(out, "{impl_hdr} {{");
 
     // --- DECODE ---
-    let _ = writeln!(out, "    {dec_inline_attr}");
-    let _ = writeln!(out, "    {dec_sig} {{");
-    if is_recursive {
-        let _ = writeln!(out, "        reader.enter_depth()?;");
+    if primary_decode_into {
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(out, "    {dec_sig} {{");
+        let _ = writeln!(
+            out,
+            "        let mut __out = core::mem::MaybeUninit::<Self>::uninit();"
+        );
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `__out` is aligned and writable for `Self`; `__decode_into` initializes it on `Ok(())`."
+        );
+        let _ = writeln!(out, "        unsafe {{");
+        let _ = writeln!(
+            out,
+            "            Self::__decode_into(reader, arena, __out.as_mut_ptr())?;"
+        );
+        let _ = writeln!(out, "            Ok(__out.assume_init())");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}\n");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(out, "    {dec_into_sig} {{");
+        if is_recursive {
+            let _ = writeln!(out, "        reader.enter_depth()?;");
+        }
         let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
+    } else {
+        let _ = writeln!(out, "    {dec_inline_attr}");
+        let _ = writeln!(out, "    {dec_sig} {{");
+        if is_recursive {
+            let _ = writeln!(out, "        reader.enter_depth()?;");
+            let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
+        }
     }
     let _ = writeln!(out, "        let _ = (&reader, &arena);");
 
@@ -904,12 +1420,39 @@ fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
         let _ = writeln!(out, "            {fname},");
     }
     let _ = writeln!(out, "        }})");
-    if is_recursive {
+    if primary_decode_into {
         let _ = writeln!(out, "        }})();");
-        let _ = writeln!(out, "        reader.exit_depth();");
-        let _ = writeln!(out, "        __res");
+        if is_recursive {
+            let _ = writeln!(out, "        reader.exit_depth();");
+        }
+        let _ = writeln!(out, "        let __val = __res?;");
+        let _ = writeln!(
+            out,
+            "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
+        );
+        let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
+    } else {
+        if is_recursive {
+            let _ = writeln!(out, "        }})();");
+            let _ = writeln!(out, "        reader.exit_depth();");
+            let _ = writeln!(out, "        __res");
+        }
+        let _ = writeln!(out, "    }}\n");
+        if needs_decode_into {
+            let _ = writeln!(out, "    #[inline(never)]");
+            let _ = writeln!(out, "    {dec_into_sig} {{");
+            let _ = writeln!(out, "        let __val = Self::decode(reader, arena)?;");
+            let _ = writeln!(
+                out,
+                "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
+            );
+            let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
+            let _ = writeln!(out, "        Ok(())");
+            let _ = writeln!(out, "    }}\n");
+        }
     }
-    let _ = writeln!(out, "    }}\n");
 
     if outline_ext && extensible && !ext_items.is_empty() {
         let _ = writeln!(out, "    #[cold]");
@@ -1476,12 +2019,46 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
     let variants = &ctx.names.choice_variants[&tid];
 
     let is_recursive = ctx.plan.is_recursive(tid);
+    let needs_decode_into = ctx.decode_into_targets.contains(&tid);
+    let primary_decode_into = needs_decode_into && tier == UnrollTier::Table;
+    let dec_into_sig = if has_lt {
+        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+    } else {
+        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+    };
     let _ = writeln!(out, "{impl_hdr} {{");
-    let _ = writeln!(out, "    {dec_inline_attr}");
-    let _ = writeln!(out, "    {dec_sig} {{");
-    if is_recursive {
-        let _ = writeln!(out, "        reader.enter_depth()?;");
+    if primary_decode_into {
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(out, "    {dec_sig} {{");
+        let _ = writeln!(
+            out,
+            "        let mut __out = core::mem::MaybeUninit::<Self>::uninit();"
+        );
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `__out` is aligned and writable for `Self`; `__decode_into` initializes it on `Ok(())`."
+        );
+        let _ = writeln!(out, "        unsafe {{");
+        let _ = writeln!(
+            out,
+            "            Self::__decode_into(reader, arena, __out.as_mut_ptr())?;"
+        );
+        let _ = writeln!(out, "            Ok(__out.assume_init())");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}\n");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(out, "    {dec_into_sig} {{");
+        if is_recursive {
+            let _ = writeln!(out, "        reader.enter_depth()?;");
+        }
         let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
+    } else {
+        let _ = writeln!(out, "    {dec_inline_attr}");
+        let _ = writeln!(out, "    {dec_sig} {{");
+        if is_recursive {
+            let _ = writeln!(out, "        reader.enter_depth()?;");
+            let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
+        }
     }
     let _ = writeln!(out, "        let _ = (&reader, &arena);");
 
@@ -1531,12 +2108,39 @@ fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeI
         let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
         let _ = writeln!(out, "        }}");
     }
-    if is_recursive {
+    if primary_decode_into {
         let _ = writeln!(out, "        }})();");
-        let _ = writeln!(out, "        reader.exit_depth();");
-        let _ = writeln!(out, "        __res");
+        if is_recursive {
+            let _ = writeln!(out, "        reader.exit_depth();");
+        }
+        let _ = writeln!(out, "        let __val = __res?;");
+        let _ = writeln!(
+            out,
+            "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
+        );
+        let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
+    } else {
+        if is_recursive {
+            let _ = writeln!(out, "        }})();");
+            let _ = writeln!(out, "        reader.exit_depth();");
+            let _ = writeln!(out, "        __res");
+        }
+        let _ = writeln!(out, "    }}\n");
+        if needs_decode_into {
+            let _ = writeln!(out, "    #[inline(never)]");
+            let _ = writeln!(out, "    {dec_into_sig} {{");
+            let _ = writeln!(out, "        let __val = Self::decode(reader, arena)?;");
+            let _ = writeln!(
+                out,
+                "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
+            );
+            let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
+            let _ = writeln!(out, "        Ok(())");
+            let _ = writeln!(out, "    }}\n");
+        }
     }
-    let _ = writeln!(out, "    }}\n");
 
     if extensible && outline_ext {
         let _ = writeln!(out, "    #[cold]");
@@ -2564,22 +3168,13 @@ fn uper_batch_int_params(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> Option<U
     }
 }
 
-fn emit_decode_uper_seq_of(
+fn uper_seq_of_len_decode_expr(
     ctx: &UperEmitCtx<'_, '_, '_>,
     tid: TypeId,
     reader: &str,
-    arena: &str,
 ) -> String {
-    let desc = ctx.tables.uper_types[tid.index()];
-    let elem_tid = TypeId::new(desc.payload_start);
-    let elem_boxed = ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem);
     let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-    let is_static_cap =
-        desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
-    let cap = desc.static_cap;
-    let elem_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, elem_tid, elem_boxed, "'a");
-
-    let len_decode = match ub {
+    match ub {
         Some(u) if u < 65536 => {
             let root_len = if lb == u {
                 format!("{u}usize")
@@ -2604,7 +3199,23 @@ fn emit_decode_uper_seq_of(
                 uncons
             }
         }
-    };
+    }
+}
+
+fn emit_decode_uper_seq_of(
+    ctx: &UperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    reader: &str,
+    arena: &str,
+) -> String {
+    let desc = ctx.tables.uper_types[tid.index()];
+    let elem_tid = TypeId::new(desc.payload_start);
+    let elem_boxed = ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem);
+    let is_static_cap =
+        desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
+    let cap = desc.static_cap;
+    let elem_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, elem_tid, elem_boxed, "'a");
+    let len_decode = uper_seq_of_len_decode_expr(ctx, tid, reader);
 
     // SIMD `batch_int` specialization for homogeneous constrained-{u8,u16} `SEQUENCE OF`!
     if let Some(params) = uper_batch_int_params(ctx, tid) {

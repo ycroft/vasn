@@ -37,9 +37,8 @@ mod tests {
 
     use vasn_ir::{
         AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, IocDispatchKind,
-        IocLookupResult, IocSetEntry, IocSetId, IocTables, IrTables, MemberEntry, MemberFlags,
-        NO_CRITICALITIES, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, TypeFlags, TypeId, TypeKind,
-        WideRangeEntry,
+        IocLookupResult, IocSetEntry, IocSetId, IocTables, IrTables, NO_CRITICALITIES, TypeFlags,
+        TypeId, TypeKind, WideRangeEntry,
     };
 
     use super::*;
@@ -846,56 +845,8 @@ mod tests {
             t_supported_ta,       // 6
         ];
 
-        let members = [
-            // GlobalEnbId members (0..3)
-            MemberEntry {
-                type_id: TypeId::new(0),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 0,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(2),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 1,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(4),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 2,
-                flags: MemberFlags::OPTIONAL,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            // SupportedTaItem members (3..6)
-            MemberEntry {
-                type_id: TypeId::new(1),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 0,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(3),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 1,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(4),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 2,
-                flags: MemberFlags::OPTIONAL,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-        ];
-
         let ir = IrTables {
             aper_types: &aper_types,
-            members: &members,
             ..IrTables::empty()
         };
 
@@ -920,7 +871,7 @@ mod tests {
             // GlobalEnbId fields
             FieldLayoutEntry {
                 offset: offset_of!(GlobalEnbId, plmn_identity) as u32,
-                member_idx: 0,
+                type_id: TypeId::new(0),
                 storage_kind: FieldStorageKind::FixedBytes.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -928,7 +879,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(GlobalEnbId, enb_id) as u32,
-                member_idx: 1,
+                type_id: TypeId::new(2),
                 storage_kind: FieldStorageKind::Custom.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -936,7 +887,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(GlobalEnbId, ie_extensions) as u32,
-                member_idx: 2,
+                type_id: TypeId::new(4),
                 storage_kind: FieldStorageKind::IntU8.as_u8(),
                 is_optional: 1,
                 opt_value_offset: AsnOpt::<u8>::VALUE_OFFSET as u16,
@@ -945,7 +896,7 @@ mod tests {
             // SupportedTaItem fields
             FieldLayoutEntry {
                 offset: offset_of!(SupportedTaItem, tac) as u32,
-                member_idx: 3,
+                type_id: TypeId::new(1),
                 storage_kind: FieldStorageKind::FixedBytes.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -953,7 +904,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(SupportedTaItem, broadcast_plmns) as u32,
-                member_idx: 4,
+                type_id: TypeId::new(3),
                 storage_kind: FieldStorageKind::Custom.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -961,7 +912,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(SupportedTaItem, ie_extensions) as u32,
-                member_idx: 5,
+                type_id: TypeId::new(4),
                 storage_kind: FieldStorageKind::IntU8.as_u8(),
                 is_optional: 1,
                 opt_value_offset: AsnOpt::<u8>::VALUE_OFFSET as u16,
@@ -989,6 +940,9 @@ mod tests {
             structs: &structs,
             fields: &fields,
             custom_codecs: &custom_codecs,
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         for (pdu, expected_tac) in vectors {
@@ -1194,74 +1148,6 @@ mod tests {
             t_outer,      // 9
         ];
 
-        let members = [
-            // InnerSeq (0..2)
-            MemberEntry {
-                type_id: TypeId::new(0),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 0,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(1),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 1,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            // OuterSeq (2..9)
-            MemberEntry {
-                type_id: TypeId::new(2),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 0,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(3),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 1,
-                flags: MemberFlags::OPTIONAL,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(4),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 2,
-                flags: MemberFlags::OPTIONAL,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(5),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 3,
-                flags: MemberFlags::OPTIONAL,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(6),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 4,
-                flags: MemberFlags::OPTIONAL,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(7),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 5,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(8),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 6,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-        ];
-
         let structs = [
             StructLayout {
                 type_id: TypeId::new(2),
@@ -1282,7 +1168,7 @@ mod tests {
         let fields = [
             FieldLayoutEntry {
                 offset: offset_of!(InnerSeq, flag) as u32,
-                member_idx: 0,
+                type_id: TypeId::new(0),
                 storage_kind: FieldStorageKind::Bool.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -1290,7 +1176,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(InnerSeq, wide) as u32,
-                member_idx: 1,
+                type_id: TypeId::new(1),
                 storage_kind: FieldStorageKind::IntI128.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -1298,7 +1184,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(OuterSeq<'_>, inner) as u32,
-                member_idx: 2,
+                type_id: TypeId::new(2),
                 storage_kind: FieldStorageKind::NestedSeq.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -1306,7 +1192,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(OuterSeq<'_>, opt_u64) as u32,
-                member_idx: 3,
+                type_id: TypeId::new(3),
                 storage_kind: FieldStorageKind::IntU64.as_u8(),
                 is_optional: 1,
                 opt_value_offset: AsnOpt::<u64>::VALUE_OFFSET as u16,
@@ -1314,7 +1200,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(OuterSeq<'_>, opt_str) as u32,
-                member_idx: 4,
+                type_id: TypeId::new(4),
                 storage_kind: FieldStorageKind::StrSlice.as_u8(),
                 is_optional: 1,
                 opt_value_offset: AsnOpt::<&str>::VALUE_OFFSET as u16,
@@ -1322,7 +1208,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(OuterSeq<'_>, opt_octets) as u32,
-                member_idx: 5,
+                type_id: TypeId::new(5),
                 storage_kind: FieldStorageKind::OctetSlice.as_u8(),
                 is_optional: 1,
                 opt_value_offset: AsnOpt::<&[u8]>::VALUE_OFFSET as u16,
@@ -1330,7 +1216,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(OuterSeq<'_>, opt_bits) as u32,
-                member_idx: 6,
+                type_id: TypeId::new(6),
                 storage_kind: FieldStorageKind::BitSlice.as_u8(),
                 is_optional: 1,
                 opt_value_offset: AsnOpt::<BitSlice<'_>>::VALUE_OFFSET as u16,
@@ -1338,7 +1224,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(OuterSeq<'_>, fixed_bits) as u32,
-                member_idx: 7,
+                type_id: TypeId::new(7),
                 storage_kind: FieldStorageKind::FixedBitsU32.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -1346,7 +1232,7 @@ mod tests {
             },
             FieldLayoutEntry {
                 offset: offset_of!(OuterSeq<'_>, enum_val) as u32,
-                member_idx: 8,
+                type_id: TypeId::new(8),
                 storage_kind: FieldStorageKind::EnumU32.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -1357,13 +1243,15 @@ mod tests {
         let schema = AperTableSchema {
             ir: IrTables {
                 aper_types: &aper_types,
-                members: &members,
                 wide_ranges: &wide_ranges,
                 ..IrTables::empty()
             },
             structs: &structs,
             fields: &fields,
             custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         let sample = OuterSeq {
@@ -1480,27 +1368,11 @@ mod tests {
         t_seq_custom.payload_count = 1;
 
         let aper_types = [t_u16, t_seq_opt, t_seq_custom];
-        let members = [
-            MemberEntry {
-                type_id: TypeId::new(0),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 0,
-                flags: MemberFlags::OPTIONAL,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-            MemberEntry {
-                type_id: TypeId::new(0),
-                default_or_ioc: NO_DEFAULT_OR_IOC,
-                tag_canonical: 0,
-                flags: MemberFlags::NONE,
-                ext_group_idx: NO_EXT_GROUP,
-            },
-        ];
 
         // 1. `is_optional != 0 && opt_value_offset == 0` must be rejected EVEN when absent (bit = 0)!
         let bad_opt_fields = [FieldLayoutEntry {
             offset: offset_of!(OptOverlapSeq, opt) as u32,
-            member_idx: 0,
+            type_id: TypeId::new(0),
             storage_kind: FieldStorageKind::IntU16.as_u8(),
             is_optional: 1,
             opt_value_offset: 0, // INVALID: overlaps `AsnOpt::present`!
@@ -1516,12 +1388,14 @@ mod tests {
         let bad_opt_schema = AperTableSchema {
             ir: IrTables {
                 aper_types: &aper_types,
-                members: &members,
                 ..IrTables::empty()
             },
             structs: &bad_opt_structs,
             fields: &bad_opt_fields,
             custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         let mut arena_mem = [0u8; 64];
@@ -1557,7 +1431,7 @@ mod tests {
         ] {
             let custom_fields = [FieldLayoutEntry {
                 offset: offset_of!(CustomHolder, val) as u32,
-                member_idx: 1,
+                type_id: TypeId::new(0),
                 storage_kind: FieldStorageKind::Custom.as_u8(),
                 is_optional: 0,
                 opt_value_offset: 0,
@@ -1579,12 +1453,14 @@ mod tests {
             let bad_custom_schema = AperTableSchema {
                 ir: IrTables {
                     aper_types: &aper_types,
-                    members: &members,
                     ..IrTables::empty()
                 },
                 structs: &custom_structs,
                 fields: &custom_fields,
                 custom_codecs: &bad_custom,
+                custom_meta: &[],
+                custom_decode_dispatch: None,
+                custom_encode_dispatch: None,
             };
 
             let mut arena2 = BumpArena::new(&mut arena_mem);
@@ -1697,6 +1573,247 @@ mod tests {
             assert_eq!(decode_octet_string_fixed::<8>(&mut rr).unwrap(), o8);
             assert_eq!(decode_octet_string_fixed::<12>(&mut rr).unwrap(), o12);
         }
+    }
+
+    #[test]
+    fn tier0_aper_open_type_slice_custom_dispatch_and_zst_asn_opt() {
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct DispatchSeq<'a> {
+            flag: bool,
+            raw_open: &'a [u8],
+            opt_open: AsnOpt<&'a [u8]>,
+            enb_id: EnbId,
+            opt_null: AsnOpt<()>,
+        }
+
+        /// Index-dispatched custom decoder: idx 0 = `EnbId`, idx 1 = `()`.
+        ///
+        /// # Safety
+        /// `dst` must satisfy the `(field_size, field_align)` contract in `custom_meta[idx]`.
+        unsafe fn dispatch_decode<'a>(
+            idx: u16,
+            reader: &mut BitReader<'a>,
+            arena: &mut BumpArena<'a>,
+            dst: *mut u8,
+        ) -> Result<(), CodecError> {
+            match idx {
+                // SAFETY: Caller verified `dst` is aligned/sized for `EnbId`.
+                0 => unsafe { decode_enb_id(reader, arena, dst) },
+                1 => Ok(()),
+                _ => Err(CodecError::InvalidLayout),
+            }
+        }
+
+        /// Index-dispatched custom encoder: idx 0 = `EnbId`, idx 1 = `()`.
+        ///
+        /// # Safety
+        /// `src` must satisfy the `(field_size, field_align)` contract in `custom_meta[idx]`.
+        unsafe fn dispatch_encode(
+            idx: u16,
+            writer: &mut BitWriter<'_>,
+            predictor: &mut OpenTypeLenPredictor,
+            src: *const u8,
+        ) -> Result<(), CodecError> {
+            match idx {
+                // SAFETY: Caller verified `src` points to an initialized `EnbId`.
+                0 => unsafe { encode_enb_id(writer, predictor, src) },
+                1 => Ok(()),
+                _ => Err(CodecError::InvalidLayout),
+            }
+        }
+
+        let t_bool = AperTypeDesc::new_primitive(TypeKind::Boolean, AperRegime::None);
+        let mut t_seq = AperTypeDesc::new_primitive(TypeKind::Sequence, AperRegime::None);
+        t_seq.preamble_bits = 2;
+        let aper_types = [t_bool, t_seq];
+
+        let fields = [
+            FieldLayoutEntry {
+                offset: offset_of!(DispatchSeq<'_>, flag) as u32,
+                type_id: TypeId::new(0),
+                storage_kind: FieldStorageKind::Bool.as_u8(),
+                is_optional: 0,
+                opt_value_offset: 0,
+                aux: 0,
+            },
+            FieldLayoutEntry {
+                offset: offset_of!(DispatchSeq<'_>, raw_open) as u32,
+                type_id: TypeId::INVALID,
+                storage_kind: FieldStorageKind::OpenTypeSlice.as_u8(),
+                is_optional: 0,
+                opt_value_offset: 0,
+                aux: 0,
+            },
+            FieldLayoutEntry {
+                offset: offset_of!(DispatchSeq<'_>, opt_open) as u32,
+                type_id: TypeId::INVALID,
+                storage_kind: FieldStorageKind::OpenTypeSlice.as_u8(),
+                is_optional: 1,
+                opt_value_offset: AsnOpt::<&[u8]>::VALUE_OFFSET as u16,
+                aux: 0,
+            },
+            FieldLayoutEntry {
+                offset: offset_of!(DispatchSeq<'_>, enb_id) as u32,
+                type_id: TypeId::INVALID,
+                storage_kind: FieldStorageKind::Custom.as_u8(),
+                is_optional: 0,
+                opt_value_offset: 0,
+                aux: 0,
+            },
+            FieldLayoutEntry {
+                offset: offset_of!(DispatchSeq<'_>, opt_null) as u32,
+                type_id: TypeId::INVALID,
+                storage_kind: FieldStorageKind::Custom.as_u8(),
+                is_optional: 1,
+                opt_value_offset: AsnOpt::<()>::VALUE_OFFSET as u16,
+                aux: 1,
+            },
+        ];
+
+        let structs = [StructLayout {
+            type_id: TypeId::new(1),
+            fields_start: 0,
+            field_count: fields.len() as u16,
+            struct_align: align_of::<DispatchSeq<'_>>() as u16,
+            struct_size: size_of::<DispatchSeq<'_>>() as u32,
+        }];
+
+        let custom_meta = [
+            CustomCodecMeta {
+                field_size: size_of::<EnbId>() as u16,
+                field_align: align_of::<EnbId>() as u16,
+            },
+            CustomCodecMeta {
+                field_size: size_of::<()>() as u16,
+                field_align: align_of::<()>() as u16,
+            },
+        ];
+
+        let schema = AperTableSchema {
+            ir: IrTables {
+                aper_types: &aper_types,
+                ..IrTables::empty()
+            },
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &[],
+            custom_meta: &custom_meta,
+            custom_decode_dispatch: Some(dispatch_decode),
+            custom_encode_dispatch: Some(dispatch_encode),
+        };
+
+        for sample in [
+            DispatchSeq {
+                flag: true,
+                raw_open: &[0xDE, 0xAD, 0xBE, 0xEF],
+                opt_open: AsnOpt::some(&[0x01, 0x02, 0x03]),
+                enb_id: EnbId::MacroEnbId(0x12345),
+                opt_null: AsnOpt::some(()),
+            },
+            DispatchSeq {
+                flag: false,
+                raw_open: &[0x42],
+                opt_open: AsnOpt::none(),
+                enb_id: EnbId::HomeEnbId(0x0ABC_DEF1),
+                opt_null: AsnOpt::none(),
+            },
+        ] {
+            let mut wire = [0u8; 64];
+            let mut pred = OpenTypeLenPredictor::new();
+            let mut w = BitWriter::new(&mut wire);
+            // SAFETY: `schema.structs[0]` matches `#[repr(C)] DispatchSeq<'_>` exactly.
+            unsafe { encode_struct(&mut w, &mut pred, &schema, 0, &sample) }.unwrap();
+            let enc = finish_aper_pdu(&mut w).unwrap();
+
+            let mut arena_mem = [0u8; 128];
+            let mut arena = BumpArena::new(&mut arena_mem);
+            let mut r = BitReader::new(enc);
+            // SAFETY: `schema.structs[0]` matches `#[repr(C)] DispatchSeq<'a>` with `'a` from `enc`.
+            let decoded: DispatchSeq<'_> =
+                unsafe { decode_struct(&mut r, &mut arena, &schema, 0) }.unwrap();
+            assert_eq!(decoded, sample);
+            assert_eq!(arena.used(), 0); // APER OpenTypeSlice is zero-copy!
+        }
+
+        // Verify bad `CustomCodecMeta` (out-of-bounds index or oversized `field_size`) is rejected
+        // BEFORE invoking `dispatch_decode` / `dispatch_encode`.
+        unsafe fn panic_dispatch_dec<'a>(
+            _idx: u16,
+            _reader: &mut BitReader<'a>,
+            _arena: &mut BumpArena<'a>,
+            _dst: *mut u8,
+        ) -> Result<(), CodecError> {
+            panic!("custom_decode_dispatch must not run on invalid custom_meta")
+        }
+        unsafe fn panic_dispatch_enc(
+            _idx: u16,
+            _writer: &mut BitWriter<'_>,
+            _predictor: &mut OpenTypeLenPredictor,
+            _src: *const u8,
+        ) -> Result<(), CodecError> {
+            panic!("custom_encode_dispatch must not run on invalid custom_meta")
+        }
+
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct SmallHolder {
+            v: u16,
+        }
+        let bad_fields = [FieldLayoutEntry {
+            offset: offset_of!(SmallHolder, v) as u32,
+            type_id: TypeId::INVALID,
+            storage_kind: FieldStorageKind::Custom.as_u8(),
+            is_optional: 0,
+            opt_value_offset: 0,
+            aux: 0,
+        }];
+        let mut t_seq1 = AperTypeDesc::new_primitive(TypeKind::Sequence, AperRegime::None);
+        t_seq1.preamble_bits = 0;
+        let bad_types = [t_seq1];
+        let bad_structs = [StructLayout {
+            type_id: TypeId::new(0),
+            fields_start: 0,
+            field_count: 1,
+            struct_align: align_of::<SmallHolder>() as u16,
+            struct_size: size_of::<SmallHolder>() as u32,
+        }];
+        let bad_meta = [CustomCodecMeta {
+            field_size: 8, // > size_of::<SmallHolder>()
+            field_align: 2,
+        }];
+        let bad_schema = AperTableSchema {
+            ir: IrTables {
+                aper_types: &bad_types,
+                ..IrTables::empty()
+            },
+            structs: &bad_structs,
+            fields: &bad_fields,
+            custom_codecs: &[],
+            custom_meta: &bad_meta,
+            custom_decode_dispatch: Some(panic_dispatch_dec),
+            custom_encode_dispatch: Some(panic_dispatch_enc),
+        };
+        let mut arena_mem = [0u8; 32];
+        let mut arena = BumpArena::new(&mut arena_mem);
+        // SAFETY: Layout validation rejects `bad_meta` before calling `panic_dispatch_dec`.
+        let bad_dec: Result<SmallHolder, CodecError> =
+            unsafe { decode_struct(&mut BitReader::new(&[0u8; 4]), &mut arena, &bad_schema, 0) };
+        assert_eq!(bad_dec, Err(CodecError::InvalidLayout));
+
+        let mut out = [0u8; 8];
+        let mut pred = OpenTypeLenPredictor::new();
+        // SAFETY: Layout validation rejects `bad_meta` before calling `panic_dispatch_enc`.
+        let bad_enc = unsafe {
+            encode_struct(
+                &mut BitWriter::new(&mut out),
+                &mut pred,
+                &bad_schema,
+                0,
+                &SmallHolder { v: 1 },
+            )
+        };
+        assert_eq!(bad_enc, Err(CodecError::InvalidLayout));
     }
 }
 

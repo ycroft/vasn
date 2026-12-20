@@ -402,9 +402,13 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
         );
         assert!(
             generated.source.contains("decode_open_type_reader")
-                && generated.source.contains("IR_IOC_SETS")
+                && !generated.source.contains("IR_IOC_SETS")
+                && !generated.source.contains("IR_MEMBERS")
+                && !generated.source.contains("IR_ENUM_VALUES")
+                && !generated.source.contains("IR_EXT_GROUPS")
+                && !generated.source.contains("IR_ROOT_TYPES")
                 && !generated.source.contains("lookup_ioc_aper"),
-            "S1AP codegen must dispatch directly via decode_with_key without redundant lookup_ioc_aper while preserving IR_IOC_SETS"
+            "S1AP codegen must dispatch directly via decode_with_key and omit dead IR_* tables"
         );
         assert!(
             generated.source.contains("encode_open_type_predicted"),
@@ -418,15 +422,23 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
         );
         if is_table {
             assert!(generated.source.contains("APER_TABLE_SCHEMA"));
+            assert!(generated.source.contains("APER_CUSTOM_META"));
+            assert!(generated.source.contains("__aper_t0_custom_decode"));
+            assert!(generated.source.contains("__aper_t0_custom_encode"));
+            assert!(!generated.source.contains("APER_CUSTOM_CODECS"));
             assert!(generated.stats.table_count > 500);
             assert_eq!(generated.stats.unrolled_count, 0);
         } else if !is_unroll_all {
             assert!(generated.source.contains("APER_TABLE_SCHEMA"));
+            assert!(generated.source.contains("APER_CUSTOM_META"));
+            assert!(!generated.source.contains("APER_CUSTOM_CODECS"));
             assert!(generated.stats.table_count > 0);
             assert!(generated.stats.hot_unrolled_count > 0);
         } else {
             assert_eq!(generated.stats.table_count, 0);
             assert!(generated.stats.unrolled_count > 500);
+            assert!(!generated.source.contains("IR_APER_TYPES"));
+            assert!(!generated.source.contains("APER_TABLE_SCHEMA"));
         }
         generated_list.push((name, generated.source));
     }
@@ -2929,6 +2941,187 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         ],
     );
 }
+
+#[test]
+fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
+    let asn = r#"
+        Stage1bTest DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            RAW-OPEN ::= CLASS {
+                &id INTEGER UNIQUE,
+                &Val
+            }
+
+            SharedChoice ::= CHOICE {
+                a INTEGER (0..15),
+                b BOOLEAN
+            }
+
+            ChildWithOpen ::= SEQUENCE {
+                rawPayload RAW-OPEN.&Val,
+                ch SharedChoice,
+                tag INTEGER (0..255)
+            }
+
+            RootMsg ::= SEQUENCE {
+                first ChildWithOpen,
+                second ChildWithOpen OPTIONAL,
+                ch2 SharedChoice,
+                extraRaw RAW-OPEN.&Val OPTIONAL
+            }
+        END
+    "#;
+
+    let schema = compile_sources(&[("stage1b.asn", asn)], &CompilerConfig::default())
+        .expect("compile Stage1bTest");
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("stage1b");
+
+    for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: vec!["RootMsg".to_owned()],
+            profile: HotProfile::pure_table(),
+            no_std_header: true,
+        };
+        let unr_cfg = CodegenConfig {
+            rule,
+            roots: vec!["RootMsg".to_owned()],
+            profile: HotProfile::unroll_all(),
+            no_std_header: true,
+        };
+        let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
+        let unr_gen = generate_rust(&schema.tables.as_view(), &unr_cfg).expect("gen unrolled");
+
+        // 1. Zero dead IR tables in both Table and Unrolled modes.
+        for src in [&tbl_gen.source, &unr_gen.source] {
+            assert!(!src.contains("IR_MEMBERS"));
+            assert!(!src.contains("IR_ENUM_VALUES"));
+            assert!(!src.contains("IR_EXT_GROUPS"));
+            assert!(!src.contains("IR_ROOT_TYPES"));
+            assert!(!src.contains("IR_IOC_SETS"));
+            assert!(!src.contains("CUSTOM_CODECS"));
+        }
+
+        // 2. Unrolled mode emits zero IR_*_TYPES and zero TABLE_SCHEMA.
+        assert!(!unr_gen.source.contains("IR_APER_TYPES"));
+        assert!(!unr_gen.source.contains("IR_UPER_TYPES"));
+        assert!(!unr_gen.source.contains("TABLE_SCHEMA"));
+
+        // 3. Unkeyed raw OpenType fields use `FieldStorageKind::OpenTypeSlice` directly!
+        assert!(
+            tbl_gen.source.contains("FieldStorageKind::OpenTypeSlice"),
+            "{suffix}: unkeyed raw OpenType must emit FieldStorageKind::OpenTypeSlice"
+        );
+
+        // 4. `SharedChoice` is referenced twice (in `ChildWithOpen` and `RootMsg`),
+        //    and MUST deduplicate to exactly 1 `CustomCodecMeta` entry!
+        let meta_decl = if rule == CodegenRule::Aper {
+            "static APER_CUSTOM_META: [CustomCodecMeta; 1]"
+        } else {
+            "static UPER_CUSTOM_META: [CustomCodecMeta; 1]"
+        };
+        assert!(
+            tbl_gen.source.contains(meta_decl),
+            "{suffix}: expected deduplicated `{meta_decl}` in:\n{}",
+            tbl_gen.source
+        );
+
+        // 5. Non-root Tier 0 struct (`ChildWithOpen`) uses `#[inline]` forwarding wrappers,
+        //    while root Tier 0 struct (`RootMsg`) retains `#[inline(never)]`.
+        let child_impl = tbl_gen
+            .source
+            .find("impl<'a> ChildWithOpen<'a> {")
+            .expect("ChildWithOpen impl");
+        let child_slice = &tbl_gen.source[child_impl..child_impl + 220];
+        assert!(
+            child_slice.contains("#[inline]\n    pub fn decode"),
+            "{suffix}: non-root Table struct must use #[inline] on decode:\n{child_slice}"
+        );
+        let root_impl = tbl_gen
+            .source
+            .find("impl<'a> RootMsg<'a> {")
+            .expect("RootMsg impl");
+        let root_slice = &tbl_gen.source[root_impl..root_impl + 220];
+        assert!(
+            root_slice.contains("#[inline(never)]\n    pub fn decode"),
+            "{suffix}: root Table struct must keep #[inline(never)] on decode:\n{root_slice}"
+        );
+
+        let tbl_crate = format!("s1b_{suffix}_tbl");
+        let unr_crate = format!("s1b_{suffix}_unr");
+        let lib_tbl = compile_generated_lib(&tmp.path, &tbl_crate, &tbl_gen.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &unr_crate, &unr_gen.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let driver = format!(
+            r#"
+            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor}};
+
+            fn main() {{
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut b0 = [0u8; 256];
+                let mut b1 = [0u8; 256];
+                let mut a0_mem = [0u8; 4096];
+                let mut a1_mem = [0u8; 4096];
+
+                let v0 = {tbl_crate}::RootMsg {{
+                    first: {tbl_crate}::ChildWithOpen {{
+                        raw_payload: &[0xDE, 0xAD, 0xBE, 0xEF],
+                        ch: {tbl_crate}::SharedChoice::A(9),
+                        tag: 42,
+                    }},
+                    second: AsnOpt::some({tbl_crate}::ChildWithOpen {{
+                        raw_payload: &[0x01],
+                        ch: {tbl_crate}::SharedChoice::B(true),
+                        tag: 255,
+                    }}),
+                    ch2: {tbl_crate}::SharedChoice::B(false),
+                    extra_raw: AsnOpt::some(&[0xCA, 0xFE]),
+                }};
+                let v1 = {unr_crate}::RootMsg {{
+                    first: {unr_crate}::ChildWithOpen {{
+                        raw_payload: &[0xDE, 0xAD, 0xBE, 0xEF],
+                        ch: {unr_crate}::SharedChoice::A(9),
+                        tag: 42,
+                    }},
+                    second: Some({unr_crate}::ChildWithOpen {{
+                        raw_payload: &[0x01],
+                        ch: {unr_crate}::SharedChoice::B(true),
+                        tag: 255,
+                    }}),
+                    ch2: {unr_crate}::SharedChoice::B(false),
+                    extra_raw: Some(&[0xCA, 0xFE]),
+                }};
+
+                let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
+                let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
+                assert_eq!(w0, w1, "{suffix}: Table vs Unrolled wire mismatch");
+
+                let mut a0 = BumpArena::new(&mut a0_mem);
+                let mut a1 = BumpArena::new(&mut a1_mem);
+                assert_eq!({tbl_crate}::RootMsg::decode_pdu(w0, &mut a0).unwrap(), v0);
+                assert_eq!({unr_crate}::RootMsg::decode_pdu(w1, &mut a1).unwrap(), v1);
+            }}
+            "#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_s1b_{suffix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (&tbl_crate, lib_tbl.as_path()),
+                (&unr_crate, lib_unr.as_path()),
+            ],
+        );
+    }
+}
+
 
 
 

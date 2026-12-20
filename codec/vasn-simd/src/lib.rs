@@ -297,35 +297,168 @@ mod tests {
 
     #[test]
     fn asn_opt_repr_c_and_drop() {
+        use core::mem::{MaybeUninit, align_of, needs_drop, size_of};
+
         let drops = Cell::new(0usize);
         #[derive(Debug)]
-        struct D<'d>(u32, &'d Cell<usize>);
-        impl Drop for D<'_> {
+        struct DropCounter<'d>(u32, &'d Cell<usize>);
+        impl Drop for DropCounter<'_> {
             fn drop(&mut self) {
                 self.1.set(self.1.get() + 1);
             }
         }
 
-        assert_eq!(AsnOpt::<u32>::PRESENT_OFFSET, 0);
-        const { assert!(AsnOpt::<u32>::VALUE_OFFSET >= 4) };
+        #[repr(align(4))]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct Align4Zst;
 
-        let mut opt: AsnOpt<D<'_>> = AsnOpt::none();
-        assert!(opt.is_none());
-        opt.set(D(10, &drops));
-        assert!(opt.is_some());
-        assert_eq!(opt.as_ref().unwrap().0, 10);
-        opt.set(D(20, &drops));
-        assert_eq!(drops.get(), 1);
-        let moved = opt.into_option().unwrap();
-        assert_eq!(moved.0, 20);
-        assert_eq!(drops.get(), 1);
-        drop(moved);
-        assert_eq!(drops.get(), 2);
+        // Zero-Drop invariant: Copy / non-Drop payloads incur ZERO drop glue!
+        assert!(!needs_drop::<AsnOpt<()>>());
+        assert!(!needs_drop::<AsnOpt<u8>>());
+        assert!(!needs_drop::<AsnOpt<u32>>());
+        assert!(!needs_drop::<AsnOpt<&[u8]>>());
+        assert!(!needs_drop::<AsnOpt<BitSlice<'_>>>());
+        assert!(needs_drop::<AsnOpt<DropCounter<'_>>>());
 
+        // Compile-time RFC 2195 `#[repr(C, u8)]` layout assertions.
+        const {
+            assert!(AsnOpt::<()>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<()>::VALUE_OFFSET == align_of::<()>());
+            assert!(AsnOpt::<()>::VALUE_OFFSET == 1);
+            assert!(size_of::<AsnOpt<()>>() == 1);
+            assert!(align_of::<AsnOpt<()>>() == 1);
+
+            assert!(AsnOpt::<Align4Zst>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<Align4Zst>::VALUE_OFFSET == align_of::<Align4Zst>());
+            assert!(size_of::<AsnOpt<Align4Zst>>() == 4);
+            assert!(align_of::<AsnOpt<Align4Zst>>() == 4);
+
+            assert!(AsnOpt::<u8>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<u8>::VALUE_OFFSET == 1);
+            assert!(size_of::<AsnOpt<u8>>() == 2);
+            assert!(align_of::<AsnOpt<u8>>() == 1);
+
+            assert!(AsnOpt::<u16>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<u16>::VALUE_OFFSET == 2);
+            assert!(size_of::<AsnOpt<u16>>() == 4);
+            assert!(align_of::<AsnOpt<u16>>() == 2);
+
+            assert!(AsnOpt::<u32>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<u32>::VALUE_OFFSET == 4);
+            assert!(size_of::<AsnOpt<u32>>() == 8);
+            assert!(align_of::<AsnOpt<u32>>() == 4);
+
+            assert!(AsnOpt::<u64>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<u64>::VALUE_OFFSET == 8);
+            assert!(size_of::<AsnOpt<u64>>() == 16);
+            assert!(align_of::<AsnOpt<u64>>() == 8);
+
+            assert!(AsnOpt::<[u8; 3]>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<[u8; 3]>::VALUE_OFFSET == 1);
+            assert!(size_of::<AsnOpt<[u8; 3]>>() == 4);
+            assert!(align_of::<AsnOpt<[u8; 3]>>() == 1);
+
+            assert!(AsnOpt::<&[u8]>::PRESENT_OFFSET == 0);
+            assert!(AsnOpt::<&[u8]>::VALUE_OFFSET == align_of::<&[u8]>());
+            assert!(align_of::<AsnOpt<&[u8]>>() == align_of::<&[u8]>());
+            assert!(size_of::<AsnOpt<&[u8]>>() == align_of::<&[u8]>() + size_of::<&[u8]>());
+        }
+
+        // Verify raw byte-pointer reads and writes match `AsnOpt::some(v)` / `AsnOpt::none()`.
+        fn assert_raw_roundtrip<T: Copy + PartialEq + core::fmt::Debug>(val: T) {
+            let s = AsnOpt::some(val);
+            let s_ptr = (&s as *const AsnOpt<T>).cast::<u8>();
+            // SAFETY: `s` is an initialized `#[repr(C, u8)] AsnOpt::Some(val)` with discriminant
+            // `1u8` at offset 0 and payload `T` at `AsnOpt::<T>::VALUE_OFFSET == align_of::<T>()`.
+            unsafe {
+                assert_eq!(*s_ptr.add(AsnOpt::<T>::PRESENT_OFFSET), 1u8);
+                if size_of::<T>() > 0 {
+                    assert_eq!(
+                        s_ptr.add(AsnOpt::<T>::VALUE_OFFSET).cast::<T>().read(),
+                        val
+                    );
+                }
+            }
+
+            let n = AsnOpt::<T>::none();
+            let n_ptr = (&n as *const AsnOpt<T>).cast::<u8>();
+            // SAFETY: `n` is an initialized `#[repr(C, u8)] AsnOpt::None` with `0u8` at offset 0.
+            unsafe {
+                assert_eq!(*n_ptr.add(AsnOpt::<T>::PRESENT_OFFSET), 0u8);
+            }
+
+            // Construct `AsnOpt::Some(val)` via raw byte pointers (exactly as Tier 0 table engines do).
+            let mut raw_some = MaybeUninit::<AsnOpt<T>>::zeroed();
+            let dst = raw_some.as_mut_ptr().cast::<u8>();
+            // SAFETY: `dst` points to `size_of::<AsnOpt<T>>()` aligned writable bytes; writing
+            // payload at `VALUE_OFFSET` (when non-ZST) and `1u8` at offset 0 initializes `Some(val)`.
+            let built_some = unsafe {
+                if size_of::<T>() > 0 {
+                    dst.add(AsnOpt::<T>::VALUE_OFFSET).cast::<T>().write(val);
+                }
+                dst.add(AsnOpt::<T>::PRESENT_OFFSET).write(1u8);
+                raw_some.assume_init()
+            };
+            assert_eq!(built_some, AsnOpt::some(val));
+
+            let mut raw_none = MaybeUninit::<AsnOpt<T>>::zeroed();
+            let dst_none = raw_none.as_mut_ptr().cast::<u8>();
+            // SAFETY: Writing discriminant `0u8` at offset 0 initializes `AsnOpt::None`.
+            let built_none = unsafe {
+                dst_none.add(AsnOpt::<T>::PRESENT_OFFSET).write(0u8);
+                raw_none.assume_init()
+            };
+            assert_eq!(built_none, AsnOpt::none());
+        }
+
+        assert_raw_roundtrip(());
+        assert_raw_roundtrip(Align4Zst);
+        assert_raw_roundtrip(0xABu8);
+        assert_raw_roundtrip(0xCAFEu16);
+        assert_raw_roundtrip(0xDEAD_BEEFu32);
+        assert_raw_roundtrip(0x0123_4567_89AB_CDEFu64);
+        assert_raw_roundtrip([0x00u8, 0xF1, 0x10]);
+        assert_raw_roundtrip(&[1u8, 2, 3][..]);
+
+        // Drop tracking for non-Copy `DropCounter`.
+        {
+            let mut opt: AsnOpt<DropCounter<'_>> = AsnOpt::none();
+            assert!(opt.is_none());
+            opt.set(DropCounter(10, &drops));
+            assert!(opt.is_some());
+            assert_eq!(opt.as_ref().unwrap().0, 10);
+            opt.as_mut().unwrap().0 = 15;
+            assert_eq!(opt.as_ref().unwrap().0, 15);
+            opt.set(DropCounter(20, &drops));
+            assert_eq!(drops.get(), 1);
+            opt.clear();
+            assert!(opt.is_none());
+            assert_eq!(drops.get(), 2);
+            opt.set(DropCounter(30, &drops));
+            let moved = opt.into_option().unwrap();
+            assert_eq!(moved.0, 30);
+            assert_eq!(drops.get(), 2);
+            drop(moved);
+            assert_eq!(drops.get(), 3);
+
+            let _scoped = AsnOpt::some(DropCounter(40, &drops));
+        }
+        assert_eq!(drops.get(), 4);
+
+        // `Copy`, `Clone`, `Default`, `From<Option<T>>`, `From<AsnOpt<T>> for Option<T>`.
         let c: AsnOpt<u32> = Some(42).into();
+        let c_copy = c; // exercises `Copy`
         assert_eq!(c.get(), Some(42));
-        let c2 = c.clone();
-        assert_eq!(c, c2);
+        assert_eq!(c_copy.get(), Some(42));
+        assert_eq!(Option::<u32>::from(c), Some(42));
+        assert_eq!(AsnOpt::<u32>::default(), AsnOpt::none());
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct CloneOnly(u32);
+        let nc = AsnOpt::some(CloneOnly(77));
+        let nc2 = nc.clone();
+        assert_eq!(nc, nc2);
+        assert_eq!(AsnOpt::<CloneOnly>::none().clone(), AsnOpt::none());
     }
 
     #[test]

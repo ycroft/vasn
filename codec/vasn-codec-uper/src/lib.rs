@@ -1042,6 +1042,9 @@ mod tests {
             structs: &structs,
             fields: &fields,
             custom_codecs: &custom_codecs,
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         let mut arena_buf = [0u8; 256];
@@ -1208,6 +1211,9 @@ mod tests {
             structs: &structs,
             fields: &fields,
             custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         let mut arena_buf = [0u8; 256];
@@ -1405,6 +1411,9 @@ mod tests {
             structs: &structs,
             fields: &fields,
             custom_codecs: &custom_codecs,
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         let mut arena_buf = [0u8; 512];
@@ -1574,6 +1583,9 @@ mod tests {
             structs: &structs,
             fields: &fields,
             custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         let sample = RichColdSeq {
@@ -1661,6 +1673,9 @@ mod tests {
             structs: &structs,
             fields: &fields,
             custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         let mut arena_buf = [0u8; 64];
@@ -1738,6 +1753,9 @@ mod tests {
             structs: &structs,
             fields: &fields,
             custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         // Case 1: Root value `v = 42 >= 0` -> exact `[0x80, 0x4A, 0x80]`.
@@ -1850,6 +1868,9 @@ mod tests {
             structs: &structs_w,
             fields: &fields_w,
             custom_codecs: &[],
+            custom_meta: &[],
+            custom_decode_dispatch: None,
+            custom_encode_dispatch: None,
         };
 
         for sample_w in [
@@ -1971,5 +1992,303 @@ mod tests {
             encode_semi_constrained_int_i128(&mut we, 100, 99),
             Err(CodecError::InvalidConstraint)
         );
+    }
+
+    #[test]
+    fn tier0_uper_open_type_slice_custom_dispatch_and_zst_asn_opt() {
+        // Standalone 1-byte struct containing ONLY `AsnOpt<()>` (tests `val_off == struct_size == 1`).
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct OnlyOptNull {
+            opt_null: AsnOpt<()>,
+        }
+        assert_eq!(size_of::<OnlyOptNull>(), 1);
+        assert_eq!(align_of::<OnlyOptNull>(), 1);
+        assert_eq!(AsnOpt::<()>::VALUE_OFFSET, 1);
+
+        #[repr(C)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct DispatchUperSeq<'a> {
+            flag: bool,
+            raw_open: &'a [u8],
+            opt_open: AsnOpt<&'a [u8]>,
+            list_u16: &'a [u16],
+            opt_null: AsnOpt<()>,
+        }
+
+        /// Index-dispatched custom decoder: idx 0 = `&'a [u16]` (2-bit len + 10-bit elements).
+        ///
+        /// # Safety
+        /// `dst` must satisfy the `(field_size, field_align)` contract in `custom_meta[idx]`.
+        unsafe fn dispatch_decode<'a>(
+            idx: u16,
+            reader: &mut BitReader<'a>,
+            arena: &mut BumpArena<'a>,
+            dst: *mut u8,
+        ) -> Result<(), CodecError> {
+            match idx {
+                0 => {
+                    let count = decode_length_constrained(reader, 1, 4)?;
+                    let slice = decode_batch_constrained_u16(reader, arena, count, 0, 1024)?;
+                    // SAFETY: Table engine validated `dst` for `&'a [u16]`.
+                    unsafe { custom_write(dst, slice) };
+                    Ok(())
+                }
+                _ => Err(CodecError::InvalidLayout),
+            }
+        }
+
+        /// Index-dispatched custom encoder: idx 0 = `&[u16]`.
+        ///
+        /// # Safety
+        /// `src` must satisfy the `(field_size, field_align)` contract in `custom_meta[idx]`.
+        unsafe fn dispatch_encode(
+            idx: u16,
+            writer: &mut BitWriter<'_>,
+            _predictor: &mut OpenTypeLenPredictor,
+            src: *const u8,
+        ) -> Result<(), CodecError> {
+            match idx {
+                0 => {
+                    // SAFETY: Table engine validated `src` points to an initialized `&[u16]`.
+                    let slice: &&[u16] = unsafe { custom_read_ref(src) };
+                    encode_length_constrained(writer, 1, 4, slice.len())?;
+                    encode_batch_constrained_u16(writer, slice, 0, 1024)
+                }
+                _ => Err(CodecError::InvalidLayout),
+            }
+        }
+
+        let t_bool = UperTypeDesc::new_primitive(TypeKind::Boolean, UperRegime::None);
+        let t_null = UperTypeDesc::new_primitive(TypeKind::Null, UperRegime::None);
+        let t_seq = UperTypeDesc::new_primitive(TypeKind::Sequence, UperRegime::None);
+        let uper_types = [t_bool, t_null, t_seq];
+
+        let fields = [
+            // Struct 0: OnlyOptNull
+            FieldLayoutEntry::optional(
+                offset_of!(OnlyOptNull, opt_null),
+                AsnOpt::<()>::VALUE_OFFSET,
+                TypeId::new(1),
+                FieldStorageKind::Null,
+                align_of::<()>(),
+                0,
+            ),
+            // Struct 1: DispatchUperSeq
+            FieldLayoutEntry::mandatory(
+                offset_of!(DispatchUperSeq<'_>, flag),
+                TypeId::new(0),
+                FieldStorageKind::Bool,
+                align_of::<bool>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(DispatchUperSeq<'_>, raw_open),
+                TypeId::INVALID,
+                FieldStorageKind::OpenTypeSlice,
+                align_of::<&[u8]>(),
+                0,
+            ),
+            FieldLayoutEntry::optional(
+                offset_of!(DispatchUperSeq<'_>, opt_open),
+                AsnOpt::<&[u8]>::VALUE_OFFSET,
+                TypeId::INVALID,
+                FieldStorageKind::OpenTypeSlice,
+                align_of::<&[u8]>(),
+                0,
+            ),
+            FieldLayoutEntry::mandatory(
+                offset_of!(DispatchUperSeq<'_>, list_u16),
+                TypeId::INVALID,
+                FieldStorageKind::Custom,
+                align_of::<&[u16]>(),
+                0,
+            ),
+            FieldLayoutEntry::optional(
+                offset_of!(DispatchUperSeq<'_>, opt_null),
+                AsnOpt::<()>::VALUE_OFFSET,
+                TypeId::new(1),
+                FieldStorageKind::Null,
+                align_of::<()>(),
+                0,
+            ),
+        ];
+
+        let structs = [
+            StructLayout {
+                type_id: TypeId::new(2),
+                fields_start: 0,
+                root_field_count: 1,
+                preamble_bits: 1,
+                struct_size: size_of::<OnlyOptNull>() as u16,
+                struct_align: align_of::<OnlyOptNull>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+            StructLayout {
+                type_id: TypeId::new(2),
+                fields_start: 1,
+                root_field_count: 5,
+                preamble_bits: 2,
+                struct_size: size_of::<DispatchUperSeq<'_>>() as u16,
+                struct_align: align_of::<DispatchUperSeq<'_>>() as u8,
+                flags: StructLayoutFlags::NONE,
+            },
+        ];
+
+        let custom_meta = [CustomCodecMeta {
+            field_size: size_of::<&[u16]>() as u16,
+            field_align: align_of::<&[u16]>() as u16,
+        }];
+
+        let schema = UperTableSchema {
+            ir: IrTables {
+                uper_types: &uper_types,
+                ..IrTables::empty()
+            },
+            structs: &structs,
+            fields: &fields,
+            custom_codecs: &[],
+            custom_meta: &custom_meta,
+            custom_decode_dispatch: Some(dispatch_decode),
+            custom_encode_dispatch: Some(dispatch_encode),
+        };
+
+        // 1. Standalone 1-byte `OnlyOptNull` round-trip for both `None` and `Some(())`.
+        for sample in [
+            OnlyOptNull {
+                opt_null: AsnOpt::none(),
+            },
+            OnlyOptNull {
+                opt_null: AsnOpt::some(()),
+            },
+        ] {
+            let mut wire = [0u8; 8];
+            let mut w = BitWriter::new(&mut wire);
+            let mut pred = OpenTypeLenPredictor::new();
+            // SAFETY: `schema.structs[0]` matches `OnlyOptNull` exactly.
+            unsafe { encode_struct(&mut w, &mut pred, &schema, 0, &sample) }.unwrap();
+            let enc = finish_uper_pdu(&mut w).unwrap();
+
+            let mut arena_mem = [0u8; 32];
+            let mut arena = BumpArena::new(&mut arena_mem);
+            let mut r = BitReader::new(enc);
+            // SAFETY: `schema.structs[0]` matches `OnlyOptNull` exactly.
+            let dec: OnlyOptNull =
+                unsafe { decode_struct(&mut r, &mut arena, &schema, 0) }.unwrap();
+            assert_eq!(dec, sample);
+        }
+
+        // 2. `OpenTypeSlice` + `custom_decode_dispatch` / `custom_encode_dispatch` at unaligned offsets.
+        for sample in [
+            DispatchUperSeq {
+                flag: true,
+                raw_open: &[0xDE, 0xAD, 0xBE, 0xEF],
+                opt_open: AsnOpt::some(&[0x11, 0x22, 0x33]),
+                list_u16: &[7, 512, 1023],
+                opt_null: AsnOpt::some(()),
+            },
+            DispatchUperSeq {
+                flag: false,
+                raw_open: &[0x99],
+                opt_open: AsnOpt::none(),
+                list_u16: &[42],
+                opt_null: AsnOpt::none(),
+            },
+        ] {
+            let mut wire = [0u8; 64];
+            let mut w = BitWriter::new(&mut wire);
+            let mut pred = OpenTypeLenPredictor::new();
+            // Start at an unaligned 3-bit prefix to verify UPER OpenTypeSlice unaligned coding!
+            w.write_bits(0b101, 3).unwrap();
+            // SAFETY: `schema.structs[1]` matches `DispatchUperSeq<'_>` exactly.
+            unsafe { encode_struct(&mut w, &mut pred, &schema, 1, &sample) }.unwrap();
+            let enc = finish_uper_pdu(&mut w).unwrap();
+
+            let mut arena_mem = [0u8; 256];
+            let mut arena = BumpArena::new(&mut arena_mem);
+            let mut r = BitReader::new(enc);
+            assert_eq!(r.read_bits(3).unwrap(), 0b101);
+            // SAFETY: `schema.structs[1]` matches `DispatchUperSeq<'a>` with `'a` from `enc`/`arena`.
+            let dec: DispatchUperSeq<'_> =
+                unsafe { decode_struct(&mut r, &mut arena, &schema, 1) }.unwrap();
+            assert_eq!(dec, sample);
+        }
+
+        // 3. Negative check: invalid `custom_meta` rejects BEFORE calling dispatch fn.
+        unsafe fn panic_dispatch_dec<'a>(
+            _idx: u16,
+            _reader: &mut BitReader<'a>,
+            _arena: &mut BumpArena<'a>,
+            _dst: *mut u8,
+        ) -> Result<(), CodecError> {
+            panic!("custom_decode_dispatch must not run on invalid custom_meta")
+        }
+        unsafe fn panic_dispatch_enc(
+            _idx: u16,
+            _writer: &mut BitWriter<'_>,
+            _predictor: &mut OpenTypeLenPredictor,
+            _src: *const u8,
+        ) -> Result<(), CodecError> {
+            panic!("custom_encode_dispatch must not run on invalid custom_meta")
+        }
+
+        #[repr(C)]
+        #[derive(Debug, PartialEq, Eq)]
+        struct SmallUperHolder {
+            v: u16,
+        }
+        let bad_fields = [FieldLayoutEntry::mandatory(
+            offset_of!(SmallUperHolder, v),
+            TypeId::INVALID,
+            FieldStorageKind::Custom,
+            align_of::<u16>(),
+            0,
+        )];
+        let bad_structs = [StructLayout {
+            type_id: TypeId::new(2),
+            fields_start: 0,
+            root_field_count: 1,
+            preamble_bits: 0,
+            struct_size: size_of::<SmallUperHolder>() as u16,
+            struct_align: align_of::<SmallUperHolder>() as u8,
+            flags: StructLayoutFlags::NONE,
+        }];
+        let bad_meta = [CustomCodecMeta {
+            field_size: 8, // exceeds `size_of::<SmallUperHolder>()`
+            field_align: 2,
+        }];
+        let bad_schema = UperTableSchema {
+            ir: IrTables {
+                uper_types: &uper_types,
+                ..IrTables::empty()
+            },
+            structs: &bad_structs,
+            fields: &bad_fields,
+            custom_codecs: &[],
+            custom_meta: &bad_meta,
+            custom_decode_dispatch: Some(panic_dispatch_dec),
+            custom_encode_dispatch: Some(panic_dispatch_enc),
+        };
+
+        let mut arena_mem = [0u8; 32];
+        let mut arena = BumpArena::new(&mut arena_mem);
+        // SAFETY: `validate_field_offsets` rejects `bad_meta` before calling `panic_dispatch_dec`.
+        let bad_dec: Result<SmallUperHolder, CodecError> =
+            unsafe { decode_struct(&mut BitReader::new(&[0u8; 4]), &mut arena, &bad_schema, 0) };
+        assert_eq!(bad_dec, Err(CodecError::InvalidLayout));
+
+        let mut out = [0u8; 8];
+        let mut pred = OpenTypeLenPredictor::new();
+        // SAFETY: `validate_field_offsets` rejects `bad_meta` before calling `panic_dispatch_enc`.
+        let bad_enc = unsafe {
+            encode_struct(
+                &mut BitWriter::new(&mut out),
+                &mut pred,
+                &bad_schema,
+                0,
+                &SmallUperHolder { v: 7 },
+            )
+        };
+        assert_eq!(bad_enc, Err(CodecError::InvalidLayout));
     }
 }

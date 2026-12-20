@@ -20,13 +20,14 @@ use vasn_simd::{
 use crate::primitives::{
     EnumIndex, decode_bit_string_fixed_u64, decode_bit_string_fixed_u128, decode_bit_string_slice,
     decode_bool, decode_constrained_int, decode_enumerated, decode_extensible_int,
-    decode_known_multiplier_string, decode_octet_string_slice, decode_semi_constrained_int_i128,
-    decode_unconstrained_int_i128, decode_utf8_string, decode_wide_constrained_int,
-    decode_wide_extensible_int, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
-    encode_bit_string_slice, encode_bool, encode_constrained_int, encode_enumerated,
-    encode_extensible_int, encode_known_multiplier_string, encode_octet_string_slice,
-    encode_semi_constrained_int_i128, encode_unconstrained_int_i128, encode_utf8_string,
-    encode_wide_constrained_int, encode_wide_extensible_int, skip_unknown_extensions,
+    decode_known_multiplier_string, decode_octet_string_slice, decode_open_type_slice,
+    decode_semi_constrained_int_i128, decode_unconstrained_int_i128, decode_utf8_string,
+    decode_wide_constrained_int, decode_wide_extensible_int, encode_bit_string_fixed_u64,
+    encode_bit_string_fixed_u128, encode_bit_string_slice, encode_bool, encode_constrained_int,
+    encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
+    encode_octet_string_slice, encode_open_type_raw, encode_semi_constrained_int_i128,
+    encode_unconstrained_int_i128, encode_utf8_string, encode_wide_constrained_int,
+    encode_wide_extensible_int, skip_unknown_extensions,
 };
 
 /// Maximum `TypeKind::Alias` indirection hops before reporting [`CodecError::DepthExceeded`].
@@ -78,9 +79,11 @@ pub enum FieldStorageKind {
     StrSlice = 19,
     /// Nested Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct (index into `AperTableSchema::structs` in `aux`).
     NestedSeq = 20,
-    /// Custom callback codec (index into `AperTableSchema::custom_codecs` in `aux`) for safe Rust
-    /// `CHOICE` enums, `SEQUENCE OF` containers, `OPEN TYPE` fields, or Tier 1/2 children.
+    /// Custom callback codec (index into `AperTableSchema::custom_meta` / `custom_codecs` in `aux`)
+    /// for safe Rust `CHOICE` enums, `SEQUENCE OF` containers, typed `OPEN TYPE` fields, or Tier 1/2 children.
     Custom = 21,
+    /// Open Type (`OPEN TYPE`) raw payload stored as `&'a [u8]`.
+    OpenTypeSlice = 22,
 }
 
 impl FieldStorageKind {
@@ -110,6 +113,7 @@ impl FieldStorageKind {
             19 => Some(Self::StrSlice),
             20 => Some(Self::NestedSeq),
             21 => Some(Self::Custom),
+            22 => Some(Self::OpenTypeSlice),
             _ => None,
         }
     }
@@ -127,8 +131,8 @@ impl FieldStorageKind {
 pub struct FieldLayoutEntry {
     /// Byte offset of this field inside the enclosing `#[repr(C)]` struct (`core::mem::offset_of!`).
     pub offset: u32,
-    /// Index into [`IrTables::members`] giving this member's [`TypeId`] and flags.
-    pub member_idx: u32,
+    /// Target APER type descriptor [`TypeId`] in [`IrTables::aper_types`].
+    pub type_id: TypeId,
     /// Discriminant of [`FieldStorageKind`].
     pub storage_kind: u8,
     /// `0` = mandatory field stored directly at `offset`; `1` = optional `AsnOpt<V>` stored at `offset`.
@@ -213,8 +217,52 @@ impl fmt::Debug for CustomCodecEntry {
     }
 }
 
+/// Compact 4-byte `#[repr(C)]` metadata for one index-dispatched [`FieldStorageKind::Custom`]
+/// field in pure `.rodata` (zero pointer relocations).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CustomCodecMeta {
+    /// Exact `core::mem::size_of::<Field>()` in bytes (validated against `struct_size` before
+    /// invoking dispatch).
+    pub field_size: u16,
+    /// Exact `core::mem::align_of::<Field>()` in bytes (must be a non-zero power of two; validated
+    /// before invoking dispatch).
+    pub field_align: u16,
+}
+
+const _: () = {
+    assert!(mem::size_of::<CustomCodecMeta>() == 4);
+    assert!(mem::align_of::<CustomCodecMeta>() == 2);
+};
+
+/// Single-entrypoint index-dispatched decode function for [`FieldStorageKind::Custom`] fields.
+///
+/// # Safety
+/// - `dst` must be non-null, aligned to `custom_meta[idx].field_align`, and valid for
+///   `custom_meta[idx].field_size` writable bytes for lifetime `'a`.
+/// - On `Ok(())`, `dst` holds an initialized value of the concrete field type for `idx`.
+/// - On `Err(_)`, `dst` must be left uninitialized with no leaked partial values.
+pub type CustomDecodeDispatchFn = for<'a> unsafe fn(
+    idx: u16,
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    dst: *mut u8,
+) -> Result<(), CodecError>;
+
+/// Single-entrypoint index-dispatched encode function for [`FieldStorageKind::Custom`] fields.
+///
+/// # Safety
+/// - `src` must be non-null, aligned to `custom_meta[idx].field_align`, and point to an
+///   initialized value of the concrete field type for `idx`.
+pub type CustomEncodeDispatchFn = unsafe fn(
+    idx: u16,
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    src: *const u8,
+) -> Result<(), CodecError>;
+
 /// Complete borrowed schema bundle consumed by the Tier 0 APER table engine.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone)]
 pub struct AperTableSchema<'s> {
     /// Compiled `vasn-ir` tables.
     pub ir: IrTables<'s>,
@@ -222,8 +270,28 @@ pub struct AperTableSchema<'s> {
     pub structs: &'s [StructLayout],
     /// Flat field layout table sliced by [`StructLayout::fields_start`] and `field_count`.
     pub fields: &'s [FieldLayoutEntry],
-    /// Custom field callback table indexed by [`FieldLayoutEntry::aux`] for `Custom`.
+    /// Legacy custom field callback table indexed by [`FieldLayoutEntry::aux`] for `Custom`.
     pub custom_codecs: &'s [CustomCodecEntry],
+    /// Compact 4-byte metadata table indexed by [`FieldLayoutEntry::aux`] when using index dispatch.
+    pub custom_meta: &'s [CustomCodecMeta],
+    /// Optional single-entrypoint index-dispatched decode function for `Custom` fields.
+    pub custom_decode_dispatch: Option<CustomDecodeDispatchFn>,
+    /// Optional single-entrypoint index-dispatched encode function for `Custom` fields.
+    pub custom_encode_dispatch: Option<CustomEncodeDispatchFn>,
+}
+
+impl fmt::Debug for AperTableSchema<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AperTableSchema")
+            .field("ir", &self.ir)
+            .field("structs", &self.structs)
+            .field("fields", &self.fields)
+            .field("custom_codecs", &self.custom_codecs)
+            .field("custom_meta", &self.custom_meta)
+            .field("has_decode_dispatch", &self.custom_decode_dispatch.is_some())
+            .field("has_encode_dispatch", &self.custom_encode_dispatch.is_some())
+            .finish()
+    }
 }
 
 impl<'s> AperTableSchema<'s> {
@@ -357,7 +425,7 @@ fn validate_field_offsets(
             return Err(CodecError::InvalidLayout);
         }
         if field.is_optional != 0 {
-            // Prevent overlap of `AsnOpt::present` (offset 0, 1 byte) with `AsnOpt::value`.
+            // Prevent overlap of `AsnOpt`'s `#[repr(C, u8)]` discriminant (offset 0, 1 byte) with payload.
             if field.opt_value_offset == 0 {
                 return Err(CodecError::InvalidLayout);
             }
@@ -698,12 +766,12 @@ pub unsafe fn decode_struct_into<'a>(
             };
             opt_idx += 1;
 
-            // Validate `AsnOpt::present` byte at `field_off` (PRESENT_OFFSET == 0).
+            // Validate `AsnOpt`'s `#[repr(C, u8)]` discriminant byte at `field_off` (PRESENT_OFFSET == 0).
             // SAFETY: `dst` spans `struct_size` bytes as required by our function contract.
             let pres_ptr = unsafe { checked_mut_ptr(dst, struct_size, field_off, 1, 1)? };
             if !present {
-                // SAFETY: `pres_ptr` is within `dst..dst + struct_size`, writing `false` (`0u8`)
-                // initializes `AsnOpt::none()`.
+                // SAFETY: `pres_ptr` is within `dst..dst + struct_size`; writing discriminant `0u8`
+                // initializes `AsnOpt::None`.
                 unsafe {
                     pres_ptr.write(0u8);
                 }
@@ -719,12 +787,6 @@ pub unsafe fn decode_struct_into<'a>(
             field_off
         };
 
-        let member = schema
-            .ir
-            .members
-            .get(field.member_idx as usize)
-            .ok_or(CodecError::InvalidLayout)?;
-        let fdesc = resolve_aper_type(&schema.ir, member.type_id)?;
         let skind = FieldStorageKind::try_from_u8(field.storage_kind)
             .ok_or(CodecError::InvalidLayout)?;
 
@@ -735,7 +797,6 @@ pub unsafe fn decode_struct_into<'a>(
                 reader,
                 arena,
                 schema,
-                fdesc,
                 field,
                 skind,
                 dst,
@@ -747,7 +808,7 @@ pub unsafe fn decode_struct_into<'a>(
 
         if is_opt {
             // SAFETY: `field_off < struct_size` was verified above; value payload is now initialized,
-            // so setting `present = 1u8` (`true`) completes `AsnOpt::some(v)`.
+            // so setting discriminant `1u8` completes `AsnOpt::Some(v)`.
             unsafe {
                 dst.add(field_off).write(1u8);
             }
@@ -770,7 +831,6 @@ unsafe fn decode_field_value<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     schema: &AperTableSchema<'_>,
-    desc: &AperTypeDesc,
     field: &FieldLayoutEntry,
     skind: FieldStorageKind,
     dst: *mut u8,
@@ -792,6 +852,83 @@ unsafe fn decode_field_value<'a>(
             }
         }};
     }
+
+    // Fast dispatch for structural / open-type / custom kinds that do not require an IR leaf desc.
+    match skind {
+        FieldStorageKind::OpenTypeSlice => {
+            let s = decode_open_type_slice(reader, arena)?;
+            write_val!(&'a [u8], s);
+            return Ok(());
+        }
+        FieldStorageKind::NestedSeq => {
+            let nested = schema
+                .structs
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let nested_size = nested.struct_size as usize;
+            let nested_align = nested.struct_align as usize;
+            if nested_align == 0 || !nested_align.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
+            // `p` is aligned to `nested_align` and has `nested_size` writable bytes.
+            let p = unsafe {
+                checked_mut_ptr(dst, struct_size, val_off, nested_size, nested_align)?
+            };
+            // SAFETY: `p` satisfies all alignment and bounds preconditions for `decode_struct_into`.
+            unsafe {
+                decode_struct_into(reader, arena, schema, field.aux, p, depth + 1)?;
+            }
+            return Ok(());
+        }
+        FieldStorageKind::Custom => {
+            if let Some(dispatch_fn) = schema.custom_decode_dispatch {
+                let idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+                let meta = schema
+                    .custom_meta
+                    .get(idx as usize)
+                    .ok_or(CodecError::InvalidLayout)?;
+                let field_size = meta.field_size as usize;
+                let field_align = meta.field_align as usize;
+                if field_align == 0 || !field_align.is_power_of_two() {
+                    return Err(CodecError::InvalidLayout);
+                }
+                // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr`
+                // proves `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
+                let p =
+                    unsafe { checked_mut_ptr(dst, struct_size, val_off, field_size, field_align)? };
+                // SAFETY: Caller of `decode_struct` / `decode_struct_into` guarantees
+                // `dispatch_fn(idx, ...)` and `(meta.field_size, meta.field_align)` match the
+                // concrete field type at `val_off` inside the target struct.
+                unsafe {
+                    dispatch_fn(idx, reader, arena, p)?;
+                }
+                return Ok(());
+            }
+            let entry = schema
+                .custom_codecs
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let field_size = entry.field_size as usize;
+            let field_align = entry.field_align as usize;
+            if field_align == 0 || !field_align.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
+            // `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, field_size, field_align)? };
+            // SAFETY: Caller of `decode_struct` / `decode_struct_into` guarantees `entry.decode`
+            // and `(entry.field_size, entry.field_align)` match the concrete field type at
+            // `val_off` inside the target struct.
+            unsafe {
+                (entry.decode)(reader, arena, p)?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let desc = resolve_aper_type(&schema.ir, field.type_id)?;
 
     match skind {
         FieldStorageKind::Bool => {
@@ -960,46 +1097,9 @@ unsafe fn decode_field_value<'a>(
             };
             write_val!(&'a str, s);
         }
-        FieldStorageKind::NestedSeq => {
-            let nested = schema
-                .structs
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let nested_size = nested.struct_size as usize;
-            let nested_align = nested.struct_align as usize;
-            if nested_align == 0 || !nested_align.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
-            // `p` is aligned to `nested_align` and has `nested_size` writable bytes.
-            let p = unsafe {
-                checked_mut_ptr(dst, struct_size, val_off, nested_size, nested_align)?
-            };
-            // SAFETY: `p` satisfies all alignment and bounds preconditions for `decode_struct_into`.
-            unsafe {
-                decode_struct_into(reader, arena, schema, field.aux, p, depth + 1)?;
-            }
-        }
-        FieldStorageKind::Custom => {
-            let entry = schema
-                .custom_codecs
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let field_size = entry.field_size as usize;
-            let field_align = entry.field_align as usize;
-            if field_align == 0 || !field_align.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
-            // `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
-            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, field_size, field_align)? };
-            // SAFETY: Caller of `decode_struct` / `decode_struct_into` guarantees `entry.decode`
-            // and `(entry.field_size, entry.field_align)` match the concrete field type at
-            // `val_off` inside the target struct.
-            unsafe {
-                (entry.decode)(reader, arena, p)?;
-            }
-        }
+        FieldStorageKind::OpenTypeSlice
+        | FieldStorageKind::NestedSeq
+        | FieldStorageKind::Custom => unreachable!(),
     }
 
     Ok(())
@@ -1064,7 +1164,7 @@ pub unsafe fn encode_struct_from(
                 // SAFETY: `src` spans `struct_size` readable bytes.
                 let pres_ptr =
                     unsafe { checked_const_ptr(src, struct_size, field.offset as usize, 1, 1)? };
-                // SAFETY: `pres_ptr` points to the `present: bool` byte of `AsnOpt<V>`.
+                // SAFETY: `pres_ptr` points to the `#[repr(C, u8)]` discriminant (`0u8`/`1u8`) of `AsnOpt<V>`.
                 let present = unsafe { *pres_ptr != 0 };
                 bitmap = (bitmap << 1) | (present as u64);
             }
@@ -1076,7 +1176,7 @@ pub unsafe fn encode_struct_from(
                 // SAFETY: `src` spans `struct_size` readable bytes.
                 let pres_ptr =
                     unsafe { checked_const_ptr(src, struct_size, field.offset as usize, 1, 1)? };
-                // SAFETY: `pres_ptr` points to the `present: bool` byte of `AsnOpt<V>`.
+                // SAFETY: `pres_ptr` points to the `#[repr(C, u8)]` discriminant (`0u8`/`1u8`) of `AsnOpt<V>`.
                 let present = unsafe { *pres_ptr != 0 };
                 writer.write_bit(present)?;
             }
@@ -1089,7 +1189,7 @@ pub unsafe fn encode_struct_from(
         let val_off = if field.is_optional != 0 {
             // SAFETY: `src` spans `struct_size` readable bytes.
             let pres_ptr = unsafe { checked_const_ptr(src, struct_size, field_off, 1, 1)? };
-            // SAFETY: `pres_ptr` points to the `present: bool` byte of `AsnOpt<V>`.
+            // SAFETY: `pres_ptr` points to the `#[repr(C, u8)]` discriminant (`0u8`/`1u8`) of `AsnOpt<V>`.
             let present = unsafe { *pres_ptr != 0 };
             if !present {
                 continue;
@@ -1104,12 +1204,6 @@ pub unsafe fn encode_struct_from(
             field_off
         };
 
-        let member = schema
-            .ir
-            .members
-            .get(field.member_idx as usize)
-            .ok_or(CodecError::InvalidLayout)?;
-        let fdesc = resolve_aper_type(&schema.ir, member.type_id)?;
         let skind = FieldStorageKind::try_from_u8(field.storage_kind)
             .ok_or(CodecError::InvalidLayout)?;
 
@@ -1120,7 +1214,6 @@ pub unsafe fn encode_struct_from(
                 writer,
                 predictor,
                 schema,
-                fdesc,
                 field,
                 skind,
                 src,
@@ -1143,7 +1236,6 @@ unsafe fn encode_field_value(
     writer: &mut BitWriter<'_>,
     predictor: &mut OpenTypeLenPredictor,
     schema: &AperTableSchema<'_>,
-    desc: &AperTypeDesc,
     field: &FieldLayoutEntry,
     skind: FieldStorageKind,
     src: *const u8,
@@ -1162,6 +1254,85 @@ unsafe fn encode_field_value(
             unsafe { ptr::read(p.cast::<$ty>()) }
         }};
     }
+
+    // Fast dispatch for structural / open-type / custom kinds that do not require an IR leaf desc.
+    match skind {
+        FieldStorageKind::OpenTypeSlice => {
+            let s = read_val!(&[u8]);
+            encode_open_type_raw(writer, s)?;
+            return Ok(());
+        }
+        FieldStorageKind::NestedSeq => {
+            let nested = schema
+                .structs
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let nested_size = nested.struct_size as usize;
+            let nested_align = nested.struct_align as usize;
+            if nested_align == 0 || !nested_align.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
+            // verifies alignment and bounds for the nested struct.
+            let p = unsafe {
+                checked_const_ptr(src, struct_size, val_off, nested_size, nested_align)?
+            };
+            // SAFETY: `p` satisfies all alignment and bounds preconditions for `encode_struct_from`.
+            unsafe {
+                encode_struct_from(writer, predictor, schema, field.aux, p, depth + 1)?;
+            }
+            return Ok(());
+        }
+        FieldStorageKind::Custom => {
+            if let Some(dispatch_fn) = schema.custom_encode_dispatch {
+                let idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+                let meta = schema
+                    .custom_meta
+                    .get(idx as usize)
+                    .ok_or(CodecError::InvalidLayout)?;
+                let field_size = meta.field_size as usize;
+                let field_align = meta.field_align as usize;
+                if field_align == 0 || !field_align.is_power_of_two() {
+                    return Err(CodecError::InvalidLayout);
+                }
+                // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
+                // verifies `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
+                let p = unsafe {
+                    checked_const_ptr(src, struct_size, val_off, field_size, field_align)?
+                };
+                // SAFETY: Caller of `encode_struct` / `encode_struct_from` guarantees
+                // `dispatch_fn(idx, ...)` and `(meta.field_size, meta.field_align)` match the
+                // concrete initialized field type at `val_off` inside `src`.
+                unsafe {
+                    dispatch_fn(idx, writer, predictor, p)?;
+                }
+                return Ok(());
+            }
+            let entry = schema
+                .custom_codecs
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let field_size = entry.field_size as usize;
+            let field_align = entry.field_align as usize;
+            if field_align == 0 || !field_align.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
+            // verifies `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
+            let p =
+                unsafe { checked_const_ptr(src, struct_size, val_off, field_size, field_align)? };
+            // SAFETY: Caller of `encode_struct` / `encode_struct_from` guarantees `entry.encode`
+            // and `(entry.field_size, entry.field_align)` match the concrete initialized field
+            // type at `val_off` inside `src`.
+            unsafe {
+                (entry.encode)(writer, predictor, p)?;
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let desc = resolve_aper_type(&schema.ir, field.type_id)?;
 
     match skind {
         FieldStorageKind::Bool => {
@@ -1307,47 +1478,9 @@ unsafe fn encode_field_value(
                 return Err(CodecError::InvalidConstraint);
             }
         }
-        FieldStorageKind::NestedSeq => {
-            let nested = schema
-                .structs
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let nested_size = nested.struct_size as usize;
-            let nested_align = nested.struct_align as usize;
-            if nested_align == 0 || !nested_align.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
-            // verifies alignment and bounds for the nested struct.
-            let p = unsafe {
-                checked_const_ptr(src, struct_size, val_off, nested_size, nested_align)?
-            };
-            // SAFETY: `p` satisfies all alignment and bounds preconditions for `encode_struct_from`.
-            unsafe {
-                encode_struct_from(writer, predictor, schema, field.aux, p, depth + 1)?;
-            }
-        }
-        FieldStorageKind::Custom => {
-            let entry = schema
-                .custom_codecs
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let field_size = entry.field_size as usize;
-            let field_align = entry.field_align as usize;
-            if field_align == 0 || !field_align.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
-            // verifies `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
-            let p =
-                unsafe { checked_const_ptr(src, struct_size, val_off, field_size, field_align)? };
-            // SAFETY: Caller of `encode_struct` / `encode_struct_from` guarantees `entry.encode`
-            // and `(entry.field_size, entry.field_align)` match the concrete initialized field
-            // type at `val_off` inside `src`.
-            unsafe {
-                (entry.encode)(writer, predictor, p)?;
-            }
-        }
+        FieldStorageKind::OpenTypeSlice
+        | FieldStorageKind::NestedSeq
+        | FieldStorageKind::Custom => unreachable!(),
     }
 
     Ok(())
