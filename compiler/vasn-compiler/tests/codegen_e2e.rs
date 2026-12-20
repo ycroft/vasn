@@ -1402,11 +1402,9 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
         };
         let plan = plan_codegen(&view, &cfg).expect("plan");
         assert_eq!(plan.tier_of(tid), UnrollTier::Table);
-        assert!(!plan.uses_table_engine(tid));
-        assert!(
-            !plan.fused_runs_of(tid).is_empty(),
-            "Table struct with ext_count > 0 must receive FixedBitWindow free win ({rule:?})"
-        );
+        // Stage 3B: `ext_count > 0` structs are now natively handled by the Tier 0 table VM
+        // (with `BitWindowRun` + `StructExtDesc`) instead of falling back to unrolled codegen!
+        assert!(plan.uses_table_engine(tid));
 
         let generated = generate_rust(&view, &cfg).expect("generate");
         assert!(
@@ -1414,9 +1412,9 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
             "Table struct with ext_count > 0 must keep AsnOpt<T> extension fields"
         );
         assert!(
-            generated.source.contains("vasn_simd::ops::bit_window::extract_field")
-                && generated.source.contains("vasn_simd::ops::bit_window::pack_field"),
-            "Table struct with ext_count > 0 must emit FixedBitWindow ({rule:?})"
+            generated.source.contains("FieldStorageKind::BitWindowRun")
+                && generated.source.contains("StructExtDesc"),
+            "Table struct with ext_count > 0 must use Stage 3A/3B BitWindowRun + StructExtDesc ({rule:?})"
         );
 
         let tbl_cfg = CodegenConfig {
@@ -1426,7 +1424,8 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
             no_std_header: true,
         };
         let generated_tbl = generate_rust(&view, &tbl_cfg).expect("generate baseline table");
-        assert!(!generated_tbl.source.contains("vasn_simd::ops::bit_window"));
+        assert!(generated_tbl.source.contains("FieldStorageKind::BitWindowRun"));
+        assert!(generated_tbl.source.contains("StructExtDesc"));
 
         let prefix = rule.as_str();
         let cname_fw = format!("fw_ext_{prefix}");
@@ -2956,9 +2955,12 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
                 b BOOLEAN
             }
 
+            KnownExtEnum ::= ENUMERATED { k0, k1, ..., k2 }
+
             ChildWithOpen ::= SEQUENCE {
                 rawPayload RAW-OPEN.&Val,
                 ch SharedChoice,
+                ke KnownExtEnum,
                 tag INTEGER (0..255)
             }
 
@@ -2966,6 +2968,7 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
                 first ChildWithOpen,
                 second ChildWithOpen OPTIONAL,
                 ch2 SharedChoice,
+                ke2 KnownExtEnum,
                 extraRaw RAW-OPEN.&Val OPTIONAL
             }
         END
@@ -3007,13 +3010,15 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
         assert!(!unr_gen.source.contains("IR_UPER_TYPES"));
         assert!(!unr_gen.source.contains("TABLE_SCHEMA"));
 
-        // 3. Unkeyed raw OpenType fields use `FieldStorageKind::OpenTypeSlice` directly!
+        // 3. Unkeyed raw OpenType uses `OpenTypeSlice`, `SharedChoice` uses Stage 3B `Choice`!
         assert!(
-            tbl_gen.source.contains("FieldStorageKind::OpenTypeSlice"),
-            "{suffix}: unkeyed raw OpenType must emit FieldStorageKind::OpenTypeSlice"
+            tbl_gen.source.contains("FieldStorageKind::OpenTypeSlice")
+                && tbl_gen.source.contains("FieldStorageKind::Choice"),
+            "{suffix}: expected OpenTypeSlice and Choice in:\n{}",
+            tbl_gen.source
         );
 
-        // 4. `SharedChoice` is referenced twice (in `ChildWithOpen` and `RootMsg`),
+        // 4. `KnownExtEnum` is referenced twice (in `ChildWithOpen` and `RootMsg`),
         //    and MUST deduplicate to exactly 1 `CustomCodecMeta` entry!
         let meta_decl = if rule == CodegenRule::Aper {
             "static APER_CUSTOM_META: [CustomCodecMeta; 1]"
@@ -3071,28 +3076,34 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
                     first: {tbl_crate}::ChildWithOpen {{
                         raw_payload: &[0xDE, 0xAD, 0xBE, 0xEF],
                         ch: {tbl_crate}::SharedChoice::A(9),
+                        ke: {tbl_crate}::KnownExtEnum::K2,
                         tag: 42,
                     }},
                     second: AsnOpt::some({tbl_crate}::ChildWithOpen {{
                         raw_payload: &[0x01],
                         ch: {tbl_crate}::SharedChoice::B(true),
+                        ke: {tbl_crate}::KnownExtEnum::K0,
                         tag: 255,
                     }}),
                     ch2: {tbl_crate}::SharedChoice::B(false),
+                    ke2: {tbl_crate}::KnownExtEnum::UnknownExt(5),
                     extra_raw: AsnOpt::some(&[0xCA, 0xFE]),
                 }};
                 let v1 = {unr_crate}::RootMsg {{
                     first: {unr_crate}::ChildWithOpen {{
                         raw_payload: &[0xDE, 0xAD, 0xBE, 0xEF],
                         ch: {unr_crate}::SharedChoice::A(9),
+                        ke: {unr_crate}::KnownExtEnum::K2,
                         tag: 42,
                     }},
                     second: Some({unr_crate}::ChildWithOpen {{
                         raw_payload: &[0x01],
                         ch: {unr_crate}::SharedChoice::B(true),
+                        ke: {unr_crate}::KnownExtEnum::K0,
                         tag: 255,
                     }}),
                     ch2: {unr_crate}::SharedChoice::B(false),
+                    ke2: {unr_crate}::KnownExtEnum::UnknownExt(5),
                     extra_raw: Some(&[0xCA, 0xFE]),
                 }};
 
@@ -3398,6 +3409,286 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
         );
     }
 }
+
+#[test]
+fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
+    let asn = r#"
+        Stage3bPureTier0 DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            DEMO-IE ::= CLASS {
+                &id   INTEGER (0..65535) UNIQUE,
+                &Val
+            } WITH SYNTAX {
+                ID &id TYPE &Val
+            }
+
+            ValA ::= SEQUENCE {
+                x INTEGER (0..255),
+                y BOOLEAN
+            }
+
+            ValB ::= INTEGER (-50..50)
+
+            DemoIEs DEMO-IE ::= {
+                { ID 1 TYPE ValA } |
+                { ID 17 TYPE ValB },
+                ...
+            }
+
+            IeField ::= SEQUENCE {
+                id    DEMO-IE.&id ({DemoIEs}),
+                value DEMO-IE.&Val ({DemoIEs}{@id})
+            }
+
+            ExtEnum ::= ENUMERATED { alpha, beta, gamma, ... }
+
+            UnitChoice ::= CHOICE {
+                u0 NULL,
+                u1 NULL
+            }
+
+            InnerChoice ::= CHOICE {
+                num INTEGER (0..100),
+                flag BOOLEAN,
+                ...,
+                extVal OCTET STRING (SIZE(2))
+            }
+
+            PureTier0Pdu ::= SEQUENCE {
+                hdrFlag BOOLEAN,
+                hdrCode INTEGER (0..15),
+                extE ExtEnum,
+                unitCh UnitChoice,
+                nestedCh InnerChoice,
+                chList SEQUENCE (SIZE(0..4)) OF InnerChoice,
+                ies SEQUENCE (SIZE(0..4)) OF IeField,
+                ...,
+                standaloneExt INTEGER (0..255) OPTIONAL,
+                [[
+                    grpMand INTEGER (0..63),
+                    grpOpt  BOOLEAN OPTIONAL
+                ]]
+            }
+        END
+    "#;
+
+    let schema = compile_sources(&[("stage3b.asn", asn)], &CompilerConfig::default())
+        .expect("compile Stage3bPureTier0");
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("stage3b_pure_tier0");
+
+    for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: vec!["PureTier0Pdu".to_owned()],
+            profile: HotProfile::pure_table(),
+            no_std_header: true,
+        };
+        let unr_cfg = CodegenConfig {
+            rule,
+            roots: vec!["PureTier0Pdu".to_owned()],
+            profile: HotProfile::unroll_all(),
+            no_std_header: true,
+        };
+        let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
+        let unr_gen = generate_rust(&schema.tables.as_view(), &unr_cfg).expect("gen unrolled");
+
+        // Verify TRUE Pure Tier 0:
+        // - `StructExtDesc`, `ExtItemDesc` (standalone + group), `ChoiceLayout`, `IocTableLayout`,
+        //   `FastExtEnum`, `SeqOfTableFlags::IS_CHOICE`, `decode_choice_trusted`, `encode_choice_trusted`
+        // - ZERO `CUSTOM_META` arms and ZERO unrolled `decode_with_key` methods!
+        assert!(
+            tbl_gen.source.contains("StructExtDesc")
+                && tbl_gen.source.contains("ExtItemFlags::IS_GROUP")
+                && tbl_gen.source.contains("ChoiceLayout")
+                && tbl_gen.source.contains("decode_choice_trusted")
+                && tbl_gen.source.contains("encode_choice_trusted")
+                && tbl_gen.source.contains("FieldStorageKind::Choice")
+                && tbl_gen.source.contains("SeqOfTableFlags::IS_CHOICE")
+                && tbl_gen.source.contains("FieldStorageKind::KeyedOpenType")
+                && tbl_gen.source.contains("IocTableLayout")
+                && tbl_gen.source.contains("FieldStorageKind::FastExtEnum")
+                && tbl_gen.source.contains("#[repr(u16)]")
+                && tbl_gen.source.contains("#[repr(C, u16)]"),
+            "{suffix}: missing Stage 3B Pure Tier 0 structures in:\n{}",
+            tbl_gen.source
+        );
+        assert!(
+            !tbl_gen.source.contains("CUSTOM_META")
+                && !tbl_gen.source.contains("pub fn decode_with_key"),
+            "{suffix}: PureTier0Pdu MUST have ZERO CustomMeta arms and ZERO unrolled OpenType decode_with_key!"
+        );
+
+        let tbl_crate = format!("s3b_{suffix}_tbl");
+        let unr_crate = format!("s3b_{suffix}_unr");
+        let lib_tbl = compile_generated_lib(&tmp.path, &tbl_crate, &tbl_gen.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &unr_crate, &unr_gen.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let driver = format!(
+            r#"
+            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor}};
+
+            fn main() {{
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut b0 = [0u8; 512];
+                let mut b1 = [0u8; 512];
+                let mut a0_mem = [0u8; 8192];
+                let mut a1_mem = [0u8; 8192];
+
+                // Case 1: Known extensions (standalone + group), Choice ext + UnknownExt,
+                //         KeyedOpenType (known + Unknown), FastExtEnum (UnknownExt)!
+                let ch_list_tbl = [
+                    {tbl_crate}::InnerChoice::Num(77),
+                    {tbl_crate}::InnerChoice::ExtVal([0xAB, 0xCD]),
+                    {tbl_crate}::InnerChoice::UnknownExt {{ index: 5, raw: &[0x11, 0x22, 0x33] }},
+                ];
+                let ch_list_unr = [
+                    {unr_crate}::InnerChoice::Num(77),
+                    {unr_crate}::InnerChoice::ExtVal([0xAB, 0xCD]),
+                    {unr_crate}::InnerChoice::UnknownExt {{ index: 5, raw: &[0x11, 0x22, 0x33] }},
+                ];
+                let ies_tbl = [
+                    {tbl_crate}::IeField {{
+                        id: 1,
+                        value: {tbl_crate}::IeFieldValue::ValA({tbl_crate}::ValA {{ x: 99, y: true }}),
+                    }},
+                    {tbl_crate}::IeField {{
+                        id: 17,
+                        value: {tbl_crate}::IeFieldValue::ValB(-23),
+                    }},
+                    {tbl_crate}::IeField {{
+                        id: 4242,
+                        value: {tbl_crate}::IeFieldValue::Unknown {{ key: 4242, raw: &[0xDE, 0xAD] }},
+                    }},
+                ];
+                let ies_unr = [
+                    {unr_crate}::IeField {{
+                        id: 1,
+                        value: {unr_crate}::IeFieldValue::ValA({unr_crate}::ValA {{ x: 99, y: true }}),
+                    }},
+                    {unr_crate}::IeField {{
+                        id: 17,
+                        value: {unr_crate}::IeFieldValue::ValB(-23),
+                    }},
+                    {unr_crate}::IeField {{
+                        id: 4242,
+                        value: {unr_crate}::IeFieldValue::Unknown {{ key: 4242, raw: &[0xDE, 0xAD] }},
+                    }},
+                ];
+
+                let v0 = {tbl_crate}::PureTier0Pdu {{
+                    hdr_flag: true,
+                    hdr_code: 13,
+                    ext_e: {tbl_crate}::ExtEnum::UnknownExt(7),
+                    unit_ch: {tbl_crate}::UnitChoice::U1,
+                    nested_ch: {tbl_crate}::InnerChoice::ExtVal([0x55, 0xAA]),
+                    ch_list: &ch_list_tbl,
+                    ies: &ies_tbl,
+                    standalone_ext: AsnOpt::some(200),
+                    grp_mand: AsnOpt::some(42),
+                    grp_opt: AsnOpt::some(true),
+                }};
+                let v1 = {unr_crate}::PureTier0Pdu {{
+                    hdr_flag: true,
+                    hdr_code: 13,
+                    ext_e: {unr_crate}::ExtEnum::UnknownExt(7),
+                    unit_ch: {unr_crate}::UnitChoice::U1,
+                    nested_ch: {unr_crate}::InnerChoice::ExtVal([0x55, 0xAA]),
+                    ch_list: &ch_list_unr,
+                    ies: &ies_unr,
+                    standalone_ext: Some(200),
+                    grp_mand: Some(42),
+                    grp_opt: Some(true),
+                }};
+
+                {{
+                    let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: full Stage 3B Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!({tbl_crate}::PureTier0Pdu::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!({unr_crate}::PureTier0Pdu::decode_pdu(w1, &mut a1).unwrap(), v1);
+                }}
+
+                // Case 2: No extensions (`ext_bit == 0`), root variants, grp_opt absent vs all absent
+                let r0 = {tbl_crate}::PureTier0Pdu {{
+                    hdr_flag: false,
+                    hdr_code: 0,
+                    ext_e: {tbl_crate}::ExtEnum::Beta,
+                    unit_ch: {tbl_crate}::UnitChoice::U0,
+                    nested_ch: {tbl_crate}::InnerChoice::Flag(true),
+                    ch_list: &[],
+                    ies: &[],
+                    standalone_ext: AsnOpt::none(),
+                    grp_mand: AsnOpt::none(),
+                    grp_opt: AsnOpt::none(),
+                }};
+                let r1 = {unr_crate}::PureTier0Pdu {{
+                    hdr_flag: false,
+                    hdr_code: 0,
+                    ext_e: {unr_crate}::ExtEnum::Beta,
+                    unit_ch: {unr_crate}::UnitChoice::U0,
+                    nested_ch: {unr_crate}::InnerChoice::Flag(true),
+                    ch_list: &[],
+                    ies: &[],
+                    standalone_ext: None,
+                    grp_mand: None,
+                    grp_opt: None,
+                }};
+                {{
+                    let w0 = r0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = r1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: no-ext Stage 3B Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!({tbl_crate}::PureTier0Pdu::decode_pdu(w0, &mut a0).unwrap(), r0);
+                    assert_eq!({unr_crate}::PureTier0Pdu::decode_pdu(w1, &mut a1).unwrap(), r1);
+                }}
+
+                // Case 3: Group present with mandatory member present and optional member absent
+                let g0 = {tbl_crate}::PureTier0Pdu {{
+                    standalone_ext: AsnOpt::none(),
+                    grp_mand: AsnOpt::some(19),
+                    grp_opt: AsnOpt::none(),
+                    ..r0.clone()
+                }};
+                let g1 = {unr_crate}::PureTier0Pdu {{
+                    standalone_ext: None,
+                    grp_mand: Some(19),
+                    grp_opt: None,
+                    ..r1.clone()
+                }};
+                {{
+                    let w0 = g0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = g1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: group-only Stage 3B Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!({tbl_crate}::PureTier0Pdu::decode_pdu(w0, &mut a0).unwrap(), g0);
+                    assert_eq!({unr_crate}::PureTier0Pdu::decode_pdu(w1, &mut a1).unwrap(), g1);
+                }}
+            }}
+            "#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_s3b_{suffix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (&tbl_crate, lib_tbl.as_path()),
+                (&unr_crate, lib_unr.as_path()),
+            ],
+        );
+    }
+}
+
 
 
 

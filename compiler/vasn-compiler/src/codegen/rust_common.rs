@@ -326,6 +326,20 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "BatchIntDesc",
     "BatchIntElemKind",
     "BatchIntFlags",
+    "NO_EXT_DESC",
+    "ExtItemFlags",
+    "ExtItemDesc",
+    "StructExtDesc",
+    "ChoiceUnknownExtPayload",
+    "ChoiceUnknownExtRepr",
+    "ChoiceLayoutFlags",
+    "ChoiceLayout",
+    "OpenTypeUnknownPayload",
+    "OpenTypeUnknownRepr",
+    "IocKeyKind",
+    "IocTableFlags",
+    "IocTableLayout",
+    "FieldOptionalKind",
     "AperTableSchema",
     "UperTableSchema",
 ];
@@ -979,13 +993,16 @@ fn emit_enum_def(out: &mut String, tables: &IrTables<'_>, names: &NameRegistry, 
     let ext_cnt = usize::from(desc.ext_count);
     let extensible = desc.is_extensible();
 
+    let fast_ext_enum = extensible && ext_cnt == 0 && root_cnt < usize::from(u16::MAX);
     if !extensible {
         let _ = writeln!(out, "#[repr(u32)]");
+    } else if fast_ext_enum {
+        let _ = writeln!(out, "#[repr(C, u16)]");
     }
     let _ = writeln!(out, "#[derive(Copy, Clone, Debug, PartialEq, Eq)]");
     let _ = writeln!(out, "pub enum {name} {{");
     for (i, vname) in variants.iter().take(root_cnt).enumerate() {
-        if !extensible {
+        if !extensible || fast_ext_enum {
             let _ = writeln!(out, "    {vname} = {i},");
         } else {
             let _ = writeln!(out, "    {vname},");
@@ -996,7 +1013,11 @@ fn emit_enum_def(out: &mut String, tables: &IrTables<'_>, names: &NameRegistry, 
         let _ = writeln!(out, "    {vname},");
     }
     if extensible {
-        let _ = writeln!(out, "    UnknownExt(u32),");
+        if fast_ext_enum {
+            let _ = writeln!(out, "    UnknownExt(u32) = {root_cnt},");
+        } else {
+            let _ = writeln!(out, "    UnknownExt(u32),");
+        }
     }
     let _ = writeln!(out, "}}");
 
@@ -1073,20 +1094,47 @@ fn emit_choice_def(
     let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
     let variants = &names.choice_variants[&tid];
 
+    let table_choice = plan.uses_table_choice(tid);
+    if table_choice {
+        let has_payload = desc.is_extensible()
+            || (0..total).any(|offset| {
+                let m = tables.members[start + offset];
+                let boxed = plan.is_boxed(tid, BoxEdge::Member(offset));
+                rust_type_expr(tables, plan, names, m.type_id, boxed, "'a") != "()"
+            });
+        if has_payload {
+            let _ = writeln!(out, "#[repr(C, u16)]");
+        } else {
+            let _ = writeln!(out, "#[repr(u16)]");
+        }
+    }
     let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
     let _ = writeln!(out, "pub enum {name}{lt_decl} {{");
     for (offset, vname) in variants.iter().enumerate().take(total) {
         let m = tables.members[start + offset];
         let boxed = plan.is_boxed(tid, BoxEdge::Member(offset));
         let payload_ty = rust_type_expr(tables, plan, names, m.type_id, boxed, "'a");
-        if payload_ty == "()" {
+        if table_choice {
+            if payload_ty == "()" {
+                let _ = writeln!(out, "    {vname} = {offset},");
+            } else {
+                let _ = writeln!(out, "    {vname}({payload_ty}) = {offset},");
+            }
+        } else if payload_ty == "()" {
             let _ = writeln!(out, "    {vname},");
         } else {
             let _ = writeln!(out, "    {vname}({payload_ty}),");
         }
     }
     if desc.is_extensible() {
-        let _ = writeln!(out, "    UnknownExt {{ index: u64, raw: &'a [u8] }},");
+        if table_choice {
+            let _ = writeln!(
+                out,
+                "    UnknownExt {{ index: u64, raw: &'a [u8] }} = {total},"
+            );
+        } else {
+            let _ = writeln!(out, "    UnknownExt {{ index: u64, raw: &'a [u8] }},");
+        }
     }
     let _ = writeln!(out, "}}\n");
 }
@@ -1108,20 +1156,38 @@ fn emit_open_type_enum_def(
         .ioc
         .set(sid)
         .is_some_and(vasn_ir::IocSetEntry::is_extensible);
+    let table_ot = plan.uses_table_open_type(tid);
 
+    if table_ot {
+        let _ = writeln!(out, "#[repr(C, u16)]");
+    }
     let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
     let _ = writeln!(out, "pub enum {name}{lt_decl} {{");
-    for &(key, target_tid, ref vname) in variants {
+    for (idx, &(key, target_tid, ref vname)) in variants.iter().enumerate() {
         let boxed = plan.is_boxed(tid, BoxEdge::IocKey(key));
         let payload_ty = rust_type_expr(tables, plan, names, target_tid, boxed, "'a");
-        if payload_ty == "()" {
+        if table_ot {
+            if payload_ty == "()" {
+                let _ = writeln!(out, "    {vname} = {idx},");
+            } else {
+                let _ = writeln!(out, "    {vname}({payload_ty}) = {idx},");
+            }
+        } else if payload_ty == "()" {
             let _ = writeln!(out, "    {vname},");
         } else {
             let _ = writeln!(out, "    {vname}({payload_ty}),");
         }
     }
     if extensible {
-        let _ = writeln!(out, "    Unknown {{ key: i64, raw: &'a [u8] }},");
+        if table_ot {
+            let _ = writeln!(
+                out,
+                "    Unknown {{ key: i64, raw: &'a [u8] }} = {},",
+                variants.len()
+            );
+        } else {
+            let _ = writeln!(out, "    Unknown {{ key: i64, raw: &'a [u8] }},");
+        }
     }
     let _ = writeln!(out, "}}\n");
 }

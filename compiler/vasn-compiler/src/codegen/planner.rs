@@ -12,8 +12,8 @@ use vasn_ir::{
 
 use crate::codegen::profile::{CodegenConfig, CodegenError, CodegenRule};
 use crate::codegen::rust_common::{
-    FusedBitField, SparsePreambleRun, analyze_fixed_width_seq, find_fused_bit_runs,
-    find_sparse_preamble_runs, size_bounds_of,
+    FusedBitField, IntScalar, SparsePreambleRun, analyze_fixed_width_seq, find_fused_bit_runs,
+    find_sparse_preamble_runs, int_scalar_for, size_bounds_of,
 };
 
 /// Zero-dependency bitflags describing why a reachable type was promoted to [`UnrollTier::Unrolled`].
@@ -190,8 +190,16 @@ pub struct CodegenPlan {
     pub recursive_types: BTreeSet<TypeId>,
     /// Reachable [`TypeId`]s whose generated Rust type requires a lifetime parameter `<'a>`.
     pub needs_lifetime: BTreeSet<TypeId>,
-    /// `UnrollTier::Table` `SEQUENCE`/`SET` types eligible for `table::decode_struct` / `table::encode_struct`.
+    /// `UnrollTier::Table` `SEQUENCE`/`SET` types eligible for `table::decode_struct_trusted`.
     pub table_eligible: BTreeSet<TypeId>,
+    /// `UnrollTier::Table` `CHOICE` types eligible for `table::decode_choice_trusted`.
+    pub table_eligible_choices: BTreeSet<TypeId>,
+    /// Keyed `OpenType` enum types owned by at least one Tier 0 `table_eligible` `SEQUENCE`/`SET`
+    /// (emitted as `#[repr(C, u16)]` with explicit discriminants and `Unknown`).
+    pub table_eligible_open_types: BTreeSet<TypeId>,
+    /// Keyed `OpenType` enum types referenced by at least one non-table (unrolled) `SEQUENCE`/`SET`
+    /// or direct root (requiring unrolled `decode_with_key`/`encode` methods).
+    pub unrolled_open_types: BTreeSet<TypeId>,
     /// Compacted `.rodata` IR tables covering only reachable types and referenced auxiliary tables.
     pub compact: CompactedIr,
 }
@@ -274,10 +282,28 @@ impl CodegenPlan {
         self.needs_lifetime.contains(&tid)
     }
 
-    /// Returns `true` if `tid` uses the `Table` `#[repr(C)]` `table::decode_struct` engine.
+    /// Returns `true` if `tid` uses the Tier 0 `#[repr(C)]` `table::decode_struct_trusted` engine.
     #[inline]
     pub fn uses_table_engine(&self, tid: TypeId) -> bool {
         self.table_eligible.contains(&tid)
+    }
+
+    /// Returns `true` if `tid` is a Tier 0 `CHOICE` executed via `table::decode_choice_trusted`.
+    #[inline]
+    pub fn uses_table_choice(&self, tid: TypeId) -> bool {
+        self.table_eligible_choices.contains(&tid)
+    }
+
+    /// Returns `true` if `tid` is a keyed `OpenTypeEnum` emitted as `#[repr(C, u16)]` for Tier 0 IOC tables.
+    #[inline]
+    pub fn uses_table_open_type(&self, tid: TypeId) -> bool {
+        self.table_eligible_open_types.contains(&tid)
+    }
+
+    /// Returns `true` if `tid` (a keyed `OpenTypeEnum`) still needs unrolled `decode_with_key`/`encode`.
+    #[inline]
+    pub fn needs_unrolled_open_type_codec(&self, tid: TypeId) -> bool {
+        !self.table_eligible_open_types.contains(&tid) || self.unrolled_open_types.contains(&tid)
     }
 }
 
@@ -393,6 +419,81 @@ pub fn seq_member_open_type_key(
     Some((key_idx as usize, sid))
 }
 
+/// Returns the `IocKeyKind` variant name if `key_tid` is a mandatory scalar key supported by
+/// `table::IocTableLayout` (`u8/u16/u32/u64/i8/i16/i32/i64` integer, or non-extensible
+/// `ENUMERATED` whose ASN.1 values equal canonical discriminants `0..root_count`).
+pub fn table_ioc_key_kind(tables: &IrTables<'_>, key_tid: TypeId) -> Option<&'static str> {
+    let concrete = resolve_alias(tables, key_tid);
+    let desc = tables.aper_type(concrete)?;
+    match desc.type_kind()? {
+        TypeKind::Integer => match int_scalar_for(tables, concrete) {
+            IntScalar::U8 => Some("IocKeyKind::U8"),
+            IntScalar::U16 => Some("IocKeyKind::U16"),
+            IntScalar::U32 => Some("IocKeyKind::U32"),
+            IntScalar::U64 => Some("IocKeyKind::U64"),
+            IntScalar::I8 => Some("IocKeyKind::I8"),
+            IntScalar::I16 => Some("IocKeyKind::I16"),
+            IntScalar::I32 => Some("IocKeyKind::I32"),
+            IntScalar::I64 => Some("IocKeyKind::I64"),
+            IntScalar::I128 => None,
+        },
+        TypeKind::Enumerated => {
+            if desc.is_extensible() {
+                return None;
+            }
+            let start = desc.payload_start as usize;
+            let root_cnt = usize::from(desc.payload_count);
+            let vals = tables.enum_values.get(start..start + root_cnt)?;
+            if vals.iter().enumerate().all(|(i, ev)| ev.value == i as i64) {
+                Some("IocKeyKind::U32")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if a keyed `OpenType` member at `member_offset` in `seq_tid` can be lowered
+/// directly to a Tier 0 `FieldStorageKind::KeyedOpenType` (`IocTableLayout`).
+pub fn can_table_keyed_open_type_member(
+    tables: &IrTables<'_>,
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    seq_tid: TypeId,
+    member_offset: usize,
+) -> bool {
+    let Some((key_idx, sid)) = seq_member_open_type_key(tables, seq_tid, member_offset) else {
+        return false;
+    };
+    let Some(desc) = tables.aper_type(seq_tid) else {
+        return false;
+    };
+    let start = desc.payload_start as usize;
+    let root_cnt = usize::from(desc.payload_count);
+    if key_idx >= root_cnt {
+        return false;
+    }
+    if boxed_edges.contains(&(seq_tid, BoxEdge::Member(member_offset)))
+        || boxed_edges.contains(&(seq_tid, BoxEdge::Member(key_idx)))
+    {
+        return false;
+    }
+    let Some(key_m) = tables.members.get(start + key_idx) else {
+        return false;
+    };
+    if key_m.has_preamble_bit() || table_ioc_key_kind(tables, key_m.type_id).is_none() {
+        return false;
+    }
+    let Some(set) = tables.ioc.set(sid) else {
+        return false;
+    };
+    if !set.is_extensible() {
+        return false;
+    }
+    let entries = ioc_entries(tables, sid);
+    !entries.is_empty() && entries.len() < usize::from(u16::MAX)
+}
+
 /// Returns `true` if `tid` (`BitString`) uses an inline scalar `u8..u128` (`AGENTS.md §4.1`).
 pub fn is_inline_bit_string(tables: &IrTables<'_>, tid: TypeId) -> Option<u32> {
     let concrete = resolve_alias(tables, tid);
@@ -473,8 +574,11 @@ pub fn plan_codegen(
     // 5. Compute lifetime `'a` fixed-point across reachable types.
     let needs_lifetime = compute_lifetimes(tables, &reachable, &boxed_edges);
 
-    // 6. Identify Table-engine eligible SEQUENCE/SET structs.
-    let table_eligible = compute_table_eligible(tables, &reachable, &tiers);
+    // 6. Identify Table-engine eligible SEQUENCE/SET structs, CHOICEs, and keyed OpenTypes.
+    let table_eligible = compute_table_eligible(tables, &reachable, &tiers, &boxed_edges);
+    let table_eligible_choices = compute_table_eligible_choices(tables, &reachable, &tiers);
+    let (table_eligible_open_types, unrolled_open_types) =
+        compute_table_open_types(tables, &roots, &reachable, &table_eligible);
 
     // 7. Compact and remap IR tables for `.rodata` emission.
     let compact = compact_ir(tables, config.rule, &roots, &reachable, &tiers);
@@ -495,6 +599,9 @@ pub fn plan_codegen(
         recursive_types,
         needs_lifetime,
         table_eligible,
+        table_eligible_choices,
+        table_eligible_open_types,
+        unrolled_open_types,
         compact,
     })
 }
@@ -758,20 +865,46 @@ fn detect_recursive_types(tables: &IrTables<'_>, reachable: &[TypeId]) -> BTreeS
     recursive
 }
 
-/// Returns `true` if `tid` is a `SEQUENCE`/`SET` that cannot use the shared `table::decode_struct`
-/// engine even when assigned `UnrollTier::Table` (because it has known extensions or keyed `OpenType`s).
-fn is_naturally_non_table_seq(tables: &IrTables<'_>, tid: TypeId) -> bool {
+/// Returns `true` if `tid` is a `SEQUENCE`/`SET` that cannot use the shared `table::decode_struct_trusted`
+/// engine even when assigned `UnrollTier::Table` (narrow fallback: only if a keyed `OpenType`
+/// depends on a non-scalar/optional/boxed/non-extensible key, or an extension group exceeds 255
+/// optional preamble bits).
+fn is_naturally_non_table_seq(
+    tables: &IrTables<'_>,
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    tid: TypeId,
+) -> bool {
     let Some(desc) = tables.aper_type(tid) else {
         return false;
     };
     if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
         return false;
     }
-    if desc.ext_count > 0 {
-        return true;
-    }
+    let start = desc.payload_start as usize;
     let root_count = usize::from(desc.payload_count);
-    (0..root_count).any(|idx| seq_member_open_type_key(tables, tid, idx).is_some())
+    let total = root_count + usize::from(desc.ext_count);
+    for idx in 0..total {
+        if seq_member_open_type_key(tables, tid, idx).is_some()
+            && !can_table_keyed_open_type_member(tables, boxed_edges, tid, idx)
+        {
+            return true;
+        }
+    }
+    if desc.ext_count > 0 {
+        let mut group_opt_counts: BTreeMap<u16, usize> = BTreeMap::new();
+        for idx in root_count..total {
+            if let Some(m) = tables.members.get(start + idx) {
+                if m.ext_group_idx != vasn_ir::NO_EXT_GROUP && m.has_preamble_bit() {
+                    let cnt = group_opt_counts.entry(m.ext_group_idx).or_insert(0);
+                    *cnt += 1;
+                    if *cnt > usize::from(u8::MAX) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Pass 1: Scans all reachable `SEQUENCE`/`SET` and UPER `SEQUENCE OF`/`SET OF` types for
@@ -1178,7 +1311,7 @@ fn assign_tiers_and_simd(
     // promote flattened children to `Unrolled | SIMD`.
     for (anchor, required_unroll, runs) in deferred_fbw {
         let anchor_unrolled = tiers.get(&anchor).copied() == Some(UnrollTier::Unrolled);
-        let anchor_free_win = is_naturally_non_table_seq(tables, anchor)
+        let anchor_free_win = is_naturally_non_table_seq(tables, boxed_edges, anchor)
             && (config.profile.simd_auto_unroll || hot_set.contains(&anchor));
         if anchor_unrolled || anchor_free_win {
             fused_runs.insert(anchor, runs.to_vec());
@@ -1202,7 +1335,7 @@ fn assign_tiers_and_simd(
     // Unconditional `SparsePreamble` activation on already-unrolled or naturally non-table anchors.
     for (anchor, runs) in deferred_sparse {
         let anchor_unrolled = tiers.get(&anchor).copied() == Some(UnrollTier::Unrolled);
-        let anchor_free_win = is_naturally_non_table_seq(tables, anchor)
+        let anchor_free_win = is_naturally_non_table_seq(tables, boxed_edges, anchor)
             && (config.profile.simd_auto_unroll || hot_set.contains(&anchor));
         if anchor_unrolled || anchor_free_win {
             sparse_preambles.insert(anchor, runs.to_vec());
@@ -1346,17 +1479,13 @@ fn compute_lifetimes(
     needs
 }
 
-/// Identifies `Table`-tier `SEQUENCE`/`SET` types eligible for the shared `table::decode_struct` engine.
-///
-/// Eligibility rules:
-/// 1. Assigned [`UnrollTier::Table`];
-/// 2. `ext_count == 0` (no known extension addition fields that would be skipped on encode);
-/// 3. No keyed `OpenType` member bound to a non-empty `IocSet` (which requires reading a sibling
-///    key field to select the concrete open-type decoder).
+/// Identifies `Table`-tier `SEQUENCE`/`SET` types eligible for the shared `table::decode_struct_trusted`
+/// engine (including structs with `ext_count > 0`, `[[ ... ]]` extension groups, and keyed `OpenType`s).
 fn compute_table_eligible(
     tables: &IrTables<'_>,
     reachable: &[TypeId],
     tiers: &BTreeMap<TypeId, UnrollTier>,
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
 ) -> BTreeSet<TypeId> {
     let mut eligible = BTreeSet::new();
     for &tid in reachable {
@@ -1369,12 +1498,86 @@ fn compute_table_eligible(
         if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
             continue;
         }
-        if is_naturally_non_table_seq(tables, tid) {
+        if is_naturally_non_table_seq(tables, boxed_edges, tid) {
             continue;
         }
         eligible.insert(tid);
     }
     eligible
+}
+
+/// Identifies `Table`-tier `CHOICE` types eligible for `table::decode_choice_trusted`.
+fn compute_table_eligible_choices(
+    tables: &IrTables<'_>,
+    reachable: &[TypeId],
+    tiers: &BTreeMap<TypeId, UnrollTier>,
+) -> BTreeSet<TypeId> {
+    let mut eligible = BTreeSet::new();
+    for &tid in reachable {
+        if tiers.get(&tid).copied() != Some(UnrollTier::Table) {
+            continue;
+        }
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        if desc.type_kind() != Some(TypeKind::Choice) {
+            continue;
+        }
+        let root_cnt = usize::from(desc.payload_count);
+        let total = root_cnt + usize::from(desc.ext_count);
+        if root_cnt >= 1 && total < usize::from(u16::MAX) {
+            eligible.insert(tid);
+        }
+    }
+    eligible
+}
+
+/// Classifies keyed `OpenTypeEnum` types into those referenced by Tier 0 `table_eligible` parents
+/// (`#[repr(C, u16)]` + `IocTableLayout`) and those referenced by non-table/unrolled parents or
+/// direct roots (requiring unrolled `decode_with_key`/`encode` methods).
+fn compute_table_open_types(
+    tables: &IrTables<'_>,
+    roots: &[TypeId],
+    reachable: &[TypeId],
+    table_eligible: &BTreeSet<TypeId>,
+) -> (BTreeSet<TypeId>, BTreeSet<TypeId>) {
+    let mut table_ots = BTreeSet::new();
+    let mut unrolled_ots = BTreeSet::new();
+
+    for &r in roots {
+        let c = resolve_alias(tables, r);
+        if open_type_ioc_set(tables, c).is_some() {
+            unrolled_ots.insert(c);
+        }
+    }
+
+    for &tid in reachable {
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
+            continue;
+        }
+        let start = desc.payload_start as usize;
+        let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+        let parent_is_table = table_eligible.contains(&tid);
+        for offset in 0..total {
+            if seq_member_open_type_key(tables, tid, offset).is_some() {
+                if let Some(m) = tables.members.get(start + offset) {
+                    let ot_tid = resolve_alias(tables, m.type_id);
+                    if open_type_ioc_set(tables, ot_tid).is_some() {
+                        if parent_is_table {
+                            table_ots.insert(ot_tid);
+                        } else {
+                            unrolled_ots.insert(ot_tid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (table_ots, unrolled_ots)
 }
 
 /// Compacts `tables` down to ONLY reachable types and their referenced auxiliary slices.

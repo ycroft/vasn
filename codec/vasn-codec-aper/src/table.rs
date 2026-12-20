@@ -13,6 +13,7 @@ use vasn_ir::{
     AlphabetId, AperRegime, AperTypeDesc, IrTables, NO_PAYLOAD, PREAMBLE_BITS_OVERFLOW, TypeFlags,
     TypeId, TypeKind, WideRangeId,
 };
+use vasn_simd::ops::ioc_u16::find_u16_sorted;
 use vasn_simd::{
     BitReader, BitSlice, BitWriter, BumpArena, CodecError, MAX_NESTING_DEPTH, OpenTypeLenPredictor,
 };
@@ -21,14 +22,16 @@ use crate::primitives::{
     EnumIndex, UnconstrainedLen, decode_bit_string_fixed_u64, decode_bit_string_fixed_u128,
     decode_bit_string_slice, decode_bool, decode_constrained_int, decode_enumerated,
     decode_extensible_int, decode_known_multiplier_string, decode_length_constrained,
-    decode_length_unconstrained, decode_octet_string_slice, decode_open_type_slice,
-    decode_semi_constrained_int_i128, decode_unconstrained_int_i128, decode_utf8_string,
-    decode_wide_constrained_int, decode_wide_extensible_int, encode_bit_string_fixed_u64,
-    encode_bit_string_fixed_u128, encode_bit_string_slice, encode_bool, encode_constrained_int,
-    encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
-    encode_length_constrained, encode_length_unconstrained, encode_octet_string_slice,
+    decode_length_unconstrained, decode_normally_small_length, decode_normally_small_nonneg_int,
+    decode_octet_string_slice, decode_open_type_slice, decode_semi_constrained_int_i128,
+    decode_unconstrained_int_i128, decode_utf8_string, decode_wide_constrained_int,
+    decode_wide_extensible_int, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
+    encode_bit_string_slice, encode_bool, encode_constrained_int, encode_enumerated,
+    encode_extensible_int, encode_known_multiplier_string, encode_length_constrained,
+    encode_length_unconstrained, encode_normally_small_length, encode_normally_small_nonneg_int,
+    encode_octet_string_slice, encode_open_type_empty, encode_open_type_predicted_dyn,
     encode_open_type_raw, encode_semi_constrained_int_i128, encode_unconstrained_int_i128,
-    encode_utf8_string, encode_wide_constrained_int, encode_wide_extensible_int,
+    encode_utf8_string, encode_wide_constrained_int, encode_wide_extensible_int, skip_open_type,
     skip_unknown_extensions,
 };
 
@@ -117,8 +120,16 @@ pub enum FieldStorageKind {
     FastConstrainedI32 = 36,
     /// Fused mandatory unaligned bit-window run (`aux` indexes `schema.bit_window_runs`).
     BitWindowRun = 37,
-    /// `SEQUENCE OF <TableStruct>` stored as `&'a [Elem]` (`aux` indexes `schema.seq_of_tables`).
+    /// `SEQUENCE OF <TableStruct | Choice>` stored as `&'a [Elem]` (`aux` indexes `schema.seq_of_tables`).
     SeqOfTableStruct = 38,
+    /// `()` unit value (`NULL`, X.691 §18 — 0 bytes, 0 bits on wire).
+    Null = 39,
+    /// Tier 0 `#[repr(C, u16)]` `CHOICE` enum (`aux` indexes `schema.choices`).
+    Choice = 40,
+    /// Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` (`aux` indexes `schema.ioc_tables`).
+    KeyedOpenType = 41,
+    /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux` = `root_count`, 8B / align 4).
+    FastExtEnum = 42,
 }
 
 impl FieldStorageKind {
@@ -165,6 +176,10 @@ impl FieldStorageKind {
             36 => Some(Self::FastConstrainedI32),
             37 => Some(Self::BitWindowRun),
             38 => Some(Self::SeqOfTableStruct),
+            39 => Some(Self::Null),
+            40 => Some(Self::Choice),
+            41 => Some(Self::KeyedOpenType),
+            42 => Some(Self::FastExtEnum),
             _ => None,
         }
     }
@@ -174,6 +189,19 @@ impl FieldStorageKind {
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
+}
+
+/// Optionality / `AsnOpt` wrapper tag constants for [`FieldLayoutEntry::is_optional`].
+pub struct FieldOptionalKind;
+
+impl FieldOptionalKind {
+    /// Mandatory root field stored directly at `offset` (no preamble bit, no `AsnOpt`).
+    pub const MANDATORY: u8 = 0;
+    /// Optional/default field stored inside `AsnOpt<V>` at `offset` with 1 root or group preamble bit.
+    pub const OPTIONAL: u8 = 1;
+    /// Mandatory member inside an `[[ ... ]]` extension addition group: occupies NO group preamble
+    /// bit, yet is stored inside `AsnOpt<V>` at `offset` (`opt_value_offset` valid).
+    pub const EXT_GROUP_MANDATORY: u8 = 2;
 }
 
 /// 16-byte `#[repr(C)]` layout descriptor for one field inside a Tier 0 `SEQUENCE`/`SET` struct.
@@ -186,13 +214,15 @@ pub struct FieldLayoutEntry {
     pub type_id: TypeId,
     /// Discriminant of [`FieldStorageKind`].
     pub storage_kind: u8,
-    /// `0` = mandatory field stored directly at `offset`; `1` = optional `AsnOpt<V>` stored at `offset`.
+    /// Optionality tag from [`FieldOptionalKind`] (`0` = mandatory, `1` = optional `AsnOpt<V>`,
+    /// `2` = mandatory inside extension group `AsnOpt<V>`).
     pub is_optional: u8,
     /// `AsnOpt::<V>::VALUE_OFFSET as u16` when `is_optional != 0` (ensuring exact alignment for any `V`);
     /// `0` when mandatory.
     pub opt_value_offset: u16,
-    /// Storage-specific auxiliary value: byte length for `FixedBytes`, optional explicit bit width
-    /// for `FixedBits*`, struct index for `NestedSeq`, or callback index for `Custom`.
+    /// Storage-specific auxiliary value: byte length for `FixedBytes`/`InlineBytes`, bit width
+    /// for `FastFixedBits*`, root count for `FastRootEnum*`/`FastExtEnum`, `lb` for `FastConstrained*`,
+    /// or index into `structs`/`choices`/`ioc_tables`/`bit_window_runs`/`seq_of_tables`/`custom_meta`.
     pub aux: u32,
 }
 
@@ -201,7 +231,10 @@ const _: () = {
     assert!(mem::align_of::<FieldLayoutEntry>() == 4);
 };
 
-/// 16-byte `#[repr(C)]` descriptor for a Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct.
+/// Sentinel [`StructLayout::ext_desc_idx`] indicating no known extension additions.
+pub const NO_EXT_DESC: u16 = u16::MAX;
+
+/// 20-byte `#[repr(C)]` descriptor for a Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StructLayout {
@@ -215,10 +248,14 @@ pub struct StructLayout {
     pub struct_align: u16,
     /// Required `core::mem::size_of::<T>() as u32` of the Rust struct `T`.
     pub struct_size: u32,
+    /// Index into [`AperTableSchema::struct_exts`] for known extension additions, or [`NO_EXT_DESC`].
+    pub ext_desc_idx: u16,
+    /// Explicit zero padding for 20-byte size / 4-byte alignment.
+    pub _pad: u16,
 }
 
 const _: () = {
-    assert!(mem::size_of::<StructLayout>() == 16);
+    assert!(mem::size_of::<StructLayout>() == 20);
     assert!(mem::align_of::<StructLayout>() == 4);
 };
 
@@ -429,15 +466,17 @@ impl SeqOfTableFlags {
     pub const NONE: u8 = 0;
     /// Extensible `SIZE(lb..ub, ...)` constraint (X.691 §20.4 / §11.9).
     pub const EXTENSIBLE: u8 = 1 << 0;
-    /// Element struct is recursive — track nesting depth via `reader.enter_depth()`/`exit_depth()`.
+    /// Element is recursive — track nesting depth via `reader.enter_depth()`/`exit_depth()`.
     pub const ELEM_RECURSIVE: u8 = 1 << 1;
+    /// Element is a Tier 0 `CHOICE` indexed by `elem_struct_idx` in `schema.choices` (instead of `schema.structs`).
+    pub const IS_CHOICE: u8 = 1 << 2;
 }
 
-/// 12-byte `#[repr(C)]` descriptor for a `SEQUENCE OF <TableStruct>` stored as `&'a [Elem]`.
+/// 12-byte `#[repr(C)]` descriptor for a `SEQUENCE OF <TableStruct | Choice>` stored as `&'a [Elem]`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct SeqOfTableDesc {
-    /// Index into [`AperTableSchema::structs`] for the element `#[repr(C)]` struct.
+    /// Index into [`AperTableSchema::structs`] (or [`AperTableSchema::choices`] when [`SeqOfTableFlags::IS_CHOICE`]).
     pub elem_struct_idx: u16,
     /// Bitflags from [`SeqOfTableFlags`].
     pub flags: u8,
@@ -449,6 +488,232 @@ pub struct SeqOfTableDesc {
     pub ub: u32,
 }
 
+/// Bitflag constants for [`ExtItemDesc::flags`].
+pub struct ExtItemFlags;
+
+impl ExtItemFlags {
+    /// Standalone extension addition (`field_count == 1`, `preamble_bits == 0`).
+    pub const NONE: u8 = 0;
+    /// X.680 `[[ ... ]]` extension addition group (`field_count >= 1`, internal `preamble_bits`).
+    pub const IS_GROUP: u8 = 1 << 0;
+}
+
+/// 8-byte `#[repr(C)]` descriptor for one known extension addition (standalone or `[[ ... ]]` group).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExtItemDesc {
+    /// Start index into [`AperTableSchema::fields`].
+    pub fields_start: u32,
+    /// Number of fields in this item (`1` for standalone, `>= 1` for `IS_GROUP`).
+    pub field_count: u16,
+    /// Number of `OPTIONAL`/`DEFAULT` members inside an `IS_GROUP` (`0` for standalone).
+    pub preamble_bits: u8,
+    /// Bitflags from [`ExtItemFlags`].
+    pub flags: u8,
+}
+
+/// 8-byte `#[repr(C)]` descriptor listing all known extension items of an extensible `SEQUENCE`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StructExtDesc {
+    /// Start index into [`AperTableSchema::ext_items`].
+    pub items_start: u32,
+    /// Number of known extension items in canonical X.691 §19.7 order.
+    pub item_count: u16,
+    /// Explicit zero padding.
+    pub _pad: u16,
+}
+
+/// `#[repr(C)]` payload layout of a `CHOICE`'s `UnknownExt { index: u64, raw: &'a [u8] }` variant.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceUnknownExtPayload<'a> {
+    /// Extension addition index decoded via normally-small non-negative integer (X.691 §23.8).
+    pub index: u64,
+    /// Raw open-type payload bytes for lossless round-trip re-encoding.
+    pub raw: &'a [u8],
+}
+
+/// `#[repr(C)]` layout matching a `#[repr(C, u16)]` `CHOICE`'s `UnknownExt` variant when
+/// `align_of::<Choice>() == align_of::<ChoiceUnknownExtPayload>()`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceUnknownExtRepr<'a> {
+    /// `u16` enum discriminant (`root_count + ext_count`).
+    pub _tag: u16,
+    /// Extension addition index.
+    pub index: u64,
+    /// Raw open-type payload bytes.
+    pub raw: &'a [u8],
+}
+
+/// Bitflag constants for [`ChoiceLayout::flags`].
+pub struct ChoiceLayoutFlags;
+
+impl ChoiceLayoutFlags {
+    /// Non-extensible, non-recursive `CHOICE`.
+    pub const NONE: u8 = 0;
+    /// Extensible `CHOICE` (`...`, X.691 §23.5) with `UnknownExt { index: u64, raw: &'a [u8] }` at `root_count + ext_count`.
+    pub const EXTENSIBLE: u8 = 1 << 0;
+    /// Recursive `CHOICE` — track nesting depth via `reader.enter_depth()`/`exit_depth()`.
+    pub const IS_RECURSIVE: u8 = 1 << 1;
+}
+
+/// Compact 12-byte `#[repr(C)]` layout descriptor for a Tier 0 `#[repr(C, u16)]` `CHOICE`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceLayout {
+    /// Start index into [`AperTableSchema::fields`] (`root_count + ext_count` variant entries).
+    pub variants_start: u32,
+    /// Number of root alternatives (`0..root_count`).
+    pub root_count: u16,
+    /// Number of known extension alternatives (`root_count..root_count + ext_count`).
+    pub ext_count: u16,
+    /// Exact `core::mem::size_of::<Choice>()` in bytes.
+    pub choice_size: u16,
+    /// Exact `core::mem::align_of::<Choice>()` in bytes (also the RFC 2195 payload base offset).
+    pub choice_align: u8,
+    /// Bitflags from [`ChoiceLayoutFlags`].
+    pub flags: u8,
+}
+
+impl ChoiceLayout {
+    /// Returns `true` if this `CHOICE` has an extension marker `...` (X.691 §23.5).
+    #[inline]
+    pub const fn is_extensible(&self) -> bool {
+        (self.flags & ChoiceLayoutFlags::EXTENSIBLE) != 0
+    }
+}
+
+/// `#[repr(C)]` payload layout of a keyed `OpenTypeEnum`'s `Unknown { key: i64, raw: &'a [u8] }` variant.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OpenTypeUnknownPayload<'a> {
+    /// Sibling IOC key value (converted to `i64`).
+    pub key: i64,
+    /// Raw open-type payload bytes for lossless round-trip re-encoding.
+    pub raw: &'a [u8],
+}
+
+/// `#[repr(C)]` layout matching a `#[repr(C, u16)]` `OpenTypeEnum`'s `Unknown` variant when
+/// `align_of::<OpenTypeEnum>() == align_of::<OpenTypeUnknownPayload>()`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct OpenTypeUnknownRepr<'a> {
+    /// `u16` enum discriminant (`entry_count`).
+    pub _tag: u16,
+    /// Sibling IOC key value.
+    pub key: i64,
+    /// Raw open-type payload bytes.
+    pub raw: &'a [u8],
+}
+
+/// Sibling IOC key scalar kind for [`IocTableLayout::key_kind`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IocKeyKind {
+    /// Sibling key stored as `u8`.
+    U8 = 0,
+    /// Sibling key stored as `u16`.
+    U16 = 1,
+    /// Sibling key stored as `u32`.
+    U32 = 2,
+    /// Sibling key stored as `i64`.
+    I64 = 3,
+    /// Sibling key stored as `u64`.
+    U64 = 4,
+    /// Sibling key stored as `i8`.
+    I8 = 5,
+    /// Sibling key stored as `i16`.
+    I16 = 6,
+    /// Sibling key stored as `i32`.
+    I32 = 7,
+}
+
+impl IocKeyKind {
+    /// Converts a raw `u8` discriminant into an [`IocKeyKind`].
+    #[inline]
+    pub const fn try_from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::U8),
+            1 => Some(Self::U16),
+            2 => Some(Self::U32),
+            3 => Some(Self::I64),
+            4 => Some(Self::U64),
+            5 => Some(Self::I8),
+            6 => Some(Self::I16),
+            7 => Some(Self::I32),
+            _ => None,
+        }
+    }
+
+    /// Returns the raw `u8` discriminant.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `(size, align)` of the sibling key scalar type.
+    #[inline]
+    pub const fn size_align(self) -> (usize, usize) {
+        match self {
+            Self::U8 => (mem::size_of::<u8>(), mem::align_of::<u8>()),
+            Self::U16 => (mem::size_of::<u16>(), mem::align_of::<u16>()),
+            Self::U32 => (mem::size_of::<u32>(), mem::align_of::<u32>()),
+            Self::I64 => (mem::size_of::<i64>(), mem::align_of::<i64>()),
+            Self::U64 => (mem::size_of::<u64>(), mem::align_of::<u64>()),
+            Self::I8 => (mem::size_of::<i8>(), mem::align_of::<i8>()),
+            Self::I16 => (mem::size_of::<i16>(), mem::align_of::<i16>()),
+            Self::I32 => (mem::size_of::<i32>(), mem::align_of::<i32>()),
+        }
+    }
+}
+
+/// Bitflag constants for [`IocTableLayout::flags`].
+pub struct IocTableFlags;
+
+impl IocTableFlags {
+    /// Default: sorted `u16` keys in `schema.ioc_keys_u16` searched via 6-ISA `find_u16_sorted`;
+    /// enum alignment equals `align_of::<OpenTypeUnknownPayload>()`.
+    pub const NONE: u8 = 0;
+    /// Sorted `i64` keys in `schema.ioc_keys_i64` searched via binary search.
+    pub const KEYS_I64: u8 = 1 << 0;
+    /// Set when the target `#[repr(C, u16)]` `OpenTypeEnum` has `align_of == 16` (e.g. contains `i128`/`u128`).
+    pub const ALIGN_16: u8 = 1 << 1;
+}
+
+/// Compact 16-byte `#[repr(C)]` layout descriptor for a Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct IocTableLayout {
+    /// Start index into `schema.ioc_keys_u16` (default) or `schema.ioc_keys_i64` (`KEYS_I64`).
+    pub keys_start: u32,
+    /// Start index into `schema.fields` (`entry_count` variant entries in sorted key order).
+    pub variants_start: u32,
+    /// Number of known IOC entries (`0..entry_count`; `Unknown` sits at tag `entry_count`).
+    pub entry_count: u16,
+    /// Byte offset of the sibling key field within the enclosing `SEQUENCE` struct.
+    pub key_offset: u16,
+    /// Exact `core::mem::size_of::<OpenTypeEnum>()` in bytes.
+    pub enum_size: u16,
+    /// Discriminant of [`IocKeyKind`].
+    pub key_kind: u8,
+    /// Bitflags from [`IocTableFlags`].
+    pub flags: u8,
+}
+
+impl IocTableLayout {
+    /// Returns the RFC 2195 payload base alignment/offset for this `#[repr(C, u16)]` `OpenTypeEnum`.
+    #[inline]
+    pub const fn enum_align(&self) -> usize {
+        if (self.flags & IocTableFlags::ALIGN_16) != 0 {
+            16
+        } else {
+            mem::align_of::<OpenTypeUnknownPayload<'static>>()
+        }
+    }
+}
+
 const _: () = {
     assert!(mem::size_of::<BitWindowSlot>() == 16);
     assert!(mem::align_of::<BitWindowSlot>() == 4);
@@ -456,6 +721,32 @@ const _: () = {
     assert!(mem::align_of::<BitWindowRunDesc>() == 4);
     assert!(mem::size_of::<SeqOfTableDesc>() == 12);
     assert!(mem::align_of::<SeqOfTableDesc>() == 4);
+    assert!(mem::size_of::<ExtItemDesc>() == 8);
+    assert!(mem::align_of::<ExtItemDesc>() == 4);
+    assert!(mem::size_of::<StructExtDesc>() == 8);
+    assert!(mem::align_of::<StructExtDesc>() == 4);
+    assert!(mem::size_of::<ChoiceLayout>() == 12);
+    assert!(mem::align_of::<ChoiceLayout>() == 4);
+    assert!(mem::size_of::<IocTableLayout>() == 16);
+    assert!(mem::align_of::<IocTableLayout>() == 4);
+    assert!(
+        mem::offset_of!(ChoiceUnknownExtRepr<'static>, index)
+            == mem::align_of::<ChoiceUnknownExtPayload<'static>>()
+    );
+    assert!(
+        mem::offset_of!(ChoiceUnknownExtRepr<'static>, raw)
+            == mem::align_of::<ChoiceUnknownExtPayload<'static>>()
+                + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw)
+    );
+    assert!(
+        mem::offset_of!(OpenTypeUnknownRepr<'static>, key)
+            == mem::align_of::<OpenTypeUnknownPayload<'static>>()
+    );
+    assert!(
+        mem::offset_of!(OpenTypeUnknownRepr<'static>, raw)
+            == mem::align_of::<OpenTypeUnknownPayload<'static>>()
+                + mem::offset_of!(OpenTypeUnknownPayload<'static>, raw)
+    );
 };
 
 /// Complete borrowed schema bundle consumed by the Tier 0 APER table engine.
@@ -465,7 +756,8 @@ pub struct AperTableSchema<'s> {
     pub ir: IrTables<'s>,
     /// Struct layout table indexed by `struct_idx` / [`FieldLayoutEntry::aux`] for `NestedSeq`.
     pub structs: &'s [StructLayout],
-    /// Flat field layout table sliced by [`StructLayout::fields_start`] and `field_count`.
+    /// Flat field layout table sliced by [`StructLayout::fields_start`], [`ExtItemDesc::fields_start`],
+    /// [`ChoiceLayout::variants_start`], and [`IocTableLayout::variants_start`].
     pub fields: &'s [FieldLayoutEntry],
     /// Legacy custom field callback table indexed by [`FieldLayoutEntry::aux`] for `Custom`.
     pub custom_codecs: &'s [CustomCodecEntry],
@@ -479,8 +771,20 @@ pub struct AperTableSchema<'s> {
     pub bit_window_runs: &'s [BitWindowRunDesc],
     /// Flat scalar slot table sliced by [`BitWindowRunDesc::slots_start`].
     pub bit_window_slots: &'s [BitWindowSlot],
-    /// `SEQUENCE OF <TableStruct>` descriptors indexed by `FieldStorageKind::SeqOfTableStruct`.
+    /// `SEQUENCE OF <TableStruct | Choice>` descriptors indexed by `FieldStorageKind::SeqOfTableStruct`.
     pub seq_of_tables: &'s [SeqOfTableDesc],
+    /// Known extension descriptor table indexed by [`StructLayout::ext_desc_idx`].
+    pub struct_exts: &'s [StructExtDesc],
+    /// Known extension item descriptors sliced by [`StructExtDesc::items_start`].
+    pub ext_items: &'s [ExtItemDesc],
+    /// Tier 0 `#[repr(C, u16)]` `CHOICE` layout descriptors indexed by `FieldStorageKind::Choice`.
+    pub choices: &'s [ChoiceLayout],
+    /// Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` descriptors indexed by `FieldStorageKind::KeyedOpenType`.
+    pub ioc_tables: &'s [IocTableLayout],
+    /// Sorted `u16` IOC key slices searched via 6-ISA `vasn_simd::ops::ioc_u16::find_u16_sorted`.
+    pub ioc_keys_u16: &'s [u16],
+    /// Sorted `i64` IOC key slices searched via binary search when [`IocTableFlags::KEYS_I64`] is set.
+    pub ioc_keys_i64: &'s [i64],
 }
 
 impl fmt::Debug for AperTableSchema<'_> {
@@ -496,6 +800,12 @@ impl fmt::Debug for AperTableSchema<'_> {
             .field("bit_window_runs", &self.bit_window_runs)
             .field("bit_window_slots", &self.bit_window_slots)
             .field("seq_of_tables", &self.seq_of_tables)
+            .field("struct_exts", &self.struct_exts)
+            .field("ext_items", &self.ext_items)
+            .field("choices", &self.choices)
+            .field("ioc_tables", &self.ioc_tables)
+            .field("ioc_keys_u16", &self.ioc_keys_u16)
+            .field("ioc_keys_i64", &self.ioc_keys_i64)
             .finish()
     }
 }
@@ -1087,8 +1397,21 @@ pub unsafe fn decode_struct_into<'a>(
         }
     }
 
-    // X.691 §19.7–§19.9: Skip unknown trailing extension additions if extension bit == 1.
-    if has_extensions {
+    // X.691 §19.7–§19.9: Handle known extension additions or skip unknown extensions.
+    if layout.ext_desc_idx != NO_EXT_DESC {
+        // SAFETY: `dst` spans `struct_size` writable bytes; checked mode validates every ext field.
+        unsafe {
+            decode_struct_extensions_checked(
+                reader,
+                arena,
+                schema,
+                layout,
+                dst,
+                has_extensions,
+                depth,
+            )?;
+        }
+    } else if has_extensions {
         skip_unknown_extensions(reader)?;
     }
     Ok(())
@@ -1127,6 +1450,7 @@ unsafe fn decode_field_value<'a>(
 
     // Fast dispatch for structural / open-type / pre-baked fast primitives / micro-ops (zero IR lookup).
     match skind {
+        FieldStorageKind::Null => return Ok(()),
         FieldStorageKind::Bool => {
             let v = decode_bool(reader)?;
             write_val!(bool, v);
@@ -1167,7 +1491,8 @@ unsafe fn decode_field_value<'a>(
         | FieldStorageKind::FastConstrainedU32
         | FieldStorageKind::FastConstrainedI8
         | FieldStorageKind::FastConstrainedI16
-        | FieldStorageKind::FastConstrainedI32 => {
+        | FieldStorageKind::FastConstrainedI32
+        | FieldStorageKind::FastExtEnum => {
             let (sz, align) = fast_prim_size_align(skind);
             // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
             // bounds and alignment for `skind`.
@@ -1199,6 +1524,46 @@ unsafe fn decode_field_value<'a>(
             // SAFETY: `p` is aligned and writable for `&'a [Elem]` wide slice pointer.
             return unsafe {
                 decode_seq_of_table_struct(reader, arena, schema, desc_idx, p, depth, false)
+            };
+        }
+        FieldStorageKind::Choice => {
+            let choice = schema
+                .choices
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let csize = choice.choice_size as usize;
+            let calign = choice.choice_align as usize;
+            if calign == 0 || !calign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + csize]` is in bounds and aligned.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, csize, calign)? };
+            // SAFETY: `p` satisfies all alignment & bounds preconditions for `decode_choice_into`.
+            return unsafe { decode_choice_into(reader, arena, schema, field.aux, p, depth + 1) };
+        }
+        FieldStorageKind::KeyedOpenType => {
+            let ioc_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            let ioc = schema
+                .ioc_tables
+                .get(ioc_idx as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let esize = ioc.enum_size as usize;
+            let ealign = ioc.enum_align();
+            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + esize]` is in bounds and aligned.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, esize, ealign)? };
+            // SAFETY: `dst` spans `struct_size` bytes with sibling key already decoded; `p` is validated.
+            return unsafe {
+                decode_keyed_open_type(
+                    reader,
+                    arena,
+                    schema,
+                    ioc_idx,
+                    dst,
+                    struct_size,
+                    p,
+                    depth,
+                    false,
+                )
             };
         }
         FieldStorageKind::NestedSeq => {
@@ -1452,6 +1817,10 @@ unsafe fn decode_field_value<'a>(
         | FieldStorageKind::FastConstrainedI32
         | FieldStorageKind::BitWindowRun
         | FieldStorageKind::SeqOfTableStruct
+        | FieldStorageKind::Null
+        | FieldStorageKind::Choice
+        | FieldStorageKind::KeyedOpenType
+        | FieldStorageKind::FastExtEnum
         | FieldStorageKind::NestedSeq
         | FieldStorageKind::Custom => unreachable!(),
     }
@@ -1505,9 +1874,15 @@ pub unsafe fn encode_struct_from(
         return Err(CodecError::InvalidLayout);
     }
 
-    // X.691 §19.1: Extension marker bit (0 for root-only Tier 0 structs).
+    // X.691 §19.1: Check known extension additions (if any) before emitting extension marker.
+    let any_ext = if layout.ext_desc_idx != NO_EXT_DESC {
+        // SAFETY: Checked extension scanner validates every ext field offset before reading.
+        unsafe { scan_struct_extensions_checked(schema, layout, src)? }
+    } else {
+        false
+    };
     if type_desc.is_extensible() {
-        encode_bool(writer, false)?;
+        encode_bool(writer, any_ext)?;
     }
 
     // X.691 §19.2: Root OPTIONAL / DEFAULT presence bitmap (unaligned).
@@ -1578,6 +1953,14 @@ pub unsafe fn encode_struct_from(
         }
     }
 
+    // X.691 §19.7–§19.9: Encode present known extension additions & groups.
+    if any_ext {
+        // SAFETY: `src` points to an initialized struct; checked mode validates every ext field.
+        unsafe {
+            encode_struct_extensions(writer, predictor, schema, struct_idx, layout, src, depth, false)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -1611,6 +1994,7 @@ unsafe fn encode_field_value(
 
     // Fast dispatch for structural / open-type / pre-baked fast primitives / micro-ops (zero IR lookup).
     match skind {
+        FieldStorageKind::Null => return Ok(()),
         FieldStorageKind::Bool => {
             let v = read_val!(bool);
             encode_bool(writer, v)?;
@@ -1650,7 +2034,8 @@ unsafe fn encode_field_value(
         | FieldStorageKind::FastConstrainedU32
         | FieldStorageKind::FastConstrainedI8
         | FieldStorageKind::FastConstrainedI16
-        | FieldStorageKind::FastConstrainedI32 => {
+        | FieldStorageKind::FastConstrainedI32
+        | FieldStorageKind::FastExtEnum => {
             let (sz, align) = fast_prim_size_align(skind);
             // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
             // verifies bounds and alignment for `skind`.
@@ -1682,6 +2067,38 @@ unsafe fn encode_field_value(
             // SAFETY: `p` points to an initialized `&[Elem]` wide slice pointer.
             return unsafe {
                 encode_seq_of_table_struct(writer, predictor, schema, desc_idx, p, depth, false)
+            };
+        }
+        FieldStorageKind::Choice => {
+            let choice = schema
+                .choices
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let csize = choice.choice_size as usize;
+            let calign = choice.choice_align as usize;
+            if calign == 0 || !calign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the nested CHOICE.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, csize, calign)? };
+            // SAFETY: `p` points to an initialized `#[repr(C, u16)]` CHOICE matching `field.aux`.
+            return unsafe {
+                encode_choice_from(writer, predictor, schema, field.aux, p, depth + 1)
+            };
+        }
+        FieldStorageKind::KeyedOpenType => {
+            let ioc_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            let ioc = schema
+                .ioc_tables
+                .get(ioc_idx as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let esize = ioc.enum_size as usize;
+            let ealign = ioc.enum_align();
+            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the `OpenTypeEnum`.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, esize, ealign)? };
+            // SAFETY: `p` points to an initialized `#[repr(C, u16)]` `OpenTypeEnum`.
+            return unsafe {
+                encode_keyed_open_type(writer, predictor, schema, ioc_idx, p, depth, false)
             };
         }
         FieldStorageKind::NestedSeq => {
@@ -1914,6 +2331,10 @@ unsafe fn encode_field_value(
         | FieldStorageKind::FastConstrainedI32
         | FieldStorageKind::BitWindowRun
         | FieldStorageKind::SeqOfTableStruct
+        | FieldStorageKind::Null
+        | FieldStorageKind::Choice
+        | FieldStorageKind::KeyedOpenType
+        | FieldStorageKind::FastExtEnum
         | FieldStorageKind::NestedSeq
         | FieldStorageKind::Custom => unreachable!(),
     }
@@ -2136,8 +2557,21 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         }
     }
 
-    // X.691 §19.7–§19.9: Skip unknown trailing extension additions if extension bit == 1.
-    if has_extensions {
+    // X.691 §19.7–§19.9: Handle known extension additions or skip unknown extensions.
+    if layout.ext_desc_idx != NO_EXT_DESC {
+        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
+        unsafe {
+            decode_struct_extensions_trusted(
+                reader,
+                arena,
+                schema,
+                layout,
+                dst,
+                has_extensions,
+                depth,
+            )?;
+        }
+    } else if has_extensions {
         skip_unknown_extensions(reader)?;
     }
     Ok(())
@@ -2177,9 +2611,15 @@ pub unsafe fn encode_struct_from_trusted(
         fields.iter().filter(|f| f.is_optional != 0).count()
     };
 
-    // X.691 §19.1: Extension marker bit (0 for root-only Tier 0 structs).
+    // X.691 §19.1: Check known extension additions (if any) before emitting extension marker.
+    let any_ext = if layout.ext_desc_idx != NO_EXT_DESC {
+        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension fields match `src`.
+        unsafe { scan_struct_extensions_trusted(schema, layout, src) }
+    } else {
+        false
+    };
     if type_desc.is_extensible() {
-        encode_bool(writer, false)?;
+        encode_bool(writer, any_ext)?;
     }
 
     if opt_count == 0 {
@@ -2208,29 +2648,28 @@ pub unsafe fn encode_struct_from_trusted(
                 bitmap = (bitmap << 1) | (present as u64);
             }
             writer.write_bits(bitmap, opt_count as u32)?;
-            if bitmap == 0 {
-                return Ok(());
-            }
-            // Sparse jump via `leading_zeros` for all-optional structs.
-            let mut rem = bitmap << (64 - opt_count);
-            while rem != 0 {
-                let idx = rem.leading_zeros() as usize;
-                rem &= !(1u64 << (63 - idx));
-                // SAFETY: `idx < opt_count == fields.len()`.
-                let field = unsafe { fields.get_unchecked(idx) };
-                let val_off = (field.offset as usize) + (field.opt_value_offset as usize);
-                // SAFETY: Bit was set, so `AsnOpt::Some(v)` payload at `val_off` is initialized.
-                unsafe {
-                    encode_field_trusted(
-                        writer,
-                        predictor,
-                        schema,
-                        field,
-                        src,
-                        struct_size,
-                        val_off,
-                        depth,
-                    )?;
+            if bitmap != 0 {
+                // Sparse jump via `leading_zeros` for all-optional structs.
+                let mut rem = bitmap << (64 - opt_count);
+                while rem != 0 {
+                    let idx = rem.leading_zeros() as usize;
+                    rem &= !(1u64 << (63 - idx));
+                    // SAFETY: `idx < opt_count == fields.len()`.
+                    let field = unsafe { fields.get_unchecked(idx) };
+                    let val_off = (field.offset as usize) + (field.opt_value_offset as usize);
+                    // SAFETY: Bit was set, so `AsnOpt::Some(v)` payload at `val_off` is initialized.
+                    unsafe {
+                        encode_field_trusted(
+                            writer,
+                            predictor,
+                            schema,
+                            field,
+                            src,
+                            struct_size,
+                            val_off,
+                            depth,
+                        )?;
+                    }
                 }
             }
         } else {
@@ -2338,6 +2777,14 @@ pub unsafe fn encode_struct_from_trusted(
         }
     }
 
+    // X.691 §19.7–§19.9: Encode present known extension additions & groups.
+    if any_ext {
+        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension fields match `src`.
+        unsafe {
+            encode_struct_extensions(writer, predictor, schema, struct_idx, layout, src, depth, true)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -2362,6 +2809,7 @@ unsafe fn decode_field_trusted<'a>(
     // SAFETY: Caller guarantees `val_off <= struct_size` within `dst`.
     let p = unsafe { dst.add(val_off) };
     match skind {
+        FieldStorageKind::Null => Ok(()),
         FieldStorageKind::Bool => {
             let v = decode_bool(reader)?;
             // SAFETY: Caller guarantees `p` is aligned and writable for `bool`.
@@ -2401,7 +2849,8 @@ unsafe fn decode_field_trusted<'a>(
         | FieldStorageKind::FastConstrainedU32
         | FieldStorageKind::FastConstrainedI8
         | FieldStorageKind::FastConstrainedI16
-        | FieldStorageKind::FastConstrainedI32 => {
+        | FieldStorageKind::FastConstrainedI32
+        | FieldStorageKind::FastExtEnum => {
             // SAFETY: Caller guarantees `p` is aligned and writable for `skind`.
             unsafe { decode_fast_primitive(reader, field, skind, p) }
         }
@@ -2419,6 +2868,27 @@ unsafe fn decode_field_trusted<'a>(
                     arena,
                     schema,
                     field.aux as u16,
+                    p,
+                    depth,
+                    true,
+                )
+            }
+        }
+        FieldStorageKind::Choice => {
+            // SAFETY: Caller guarantees `p` matches `schema.choices[field.aux]`.
+            unsafe { decode_choice_into_trusted(reader, arena, schema, field.aux, p, depth + 1) }
+        }
+        FieldStorageKind::KeyedOpenType => {
+            debug_assert!(field.aux <= u16::MAX as u32);
+            // SAFETY: Caller guarantees `dst` has sibling key at `key_offset` and `p` matches `ioc_tables[aux]`.
+            unsafe {
+                decode_keyed_open_type(
+                    reader,
+                    arena,
+                    schema,
+                    field.aux as u16,
+                    dst,
+                    struct_size,
                     p,
                     depth,
                     true,
@@ -2481,6 +2951,7 @@ unsafe fn encode_field_trusted(
     // SAFETY: Caller guarantees `val_off <= struct_size` within `src`.
     let p = unsafe { src.add(val_off) };
     match skind {
+        FieldStorageKind::Null => Ok(()),
         FieldStorageKind::Bool => {
             // SAFETY: Caller guarantees `p` points to an initialized `bool`.
             let v = unsafe { p.cast::<bool>().read() };
@@ -2517,7 +2988,8 @@ unsafe fn encode_field_trusted(
         | FieldStorageKind::FastConstrainedU32
         | FieldStorageKind::FastConstrainedI8
         | FieldStorageKind::FastConstrainedI16
-        | FieldStorageKind::FastConstrainedI32 => {
+        | FieldStorageKind::FastConstrainedI32
+        | FieldStorageKind::FastExtEnum => {
             // SAFETY: Caller guarantees `p` points to an initialized value for `skind`.
             unsafe { encode_fast_primitive(writer, field, skind, p) }
         }
@@ -2531,6 +3003,25 @@ unsafe fn encode_field_trusted(
             // SAFETY: Caller guarantees `p` points to an initialized `&[Elem]`.
             unsafe {
                 encode_seq_of_table_struct(
+                    writer,
+                    predictor,
+                    schema,
+                    field.aux as u16,
+                    p,
+                    depth,
+                    true,
+                )
+            }
+        }
+        FieldStorageKind::Choice => {
+            // SAFETY: Caller guarantees `p` matches `schema.choices[field.aux]`.
+            unsafe { encode_choice_from_trusted(writer, predictor, schema, field.aux, p, depth + 1) }
+        }
+        FieldStorageKind::KeyedOpenType => {
+            debug_assert!(field.aux <= u16::MAX as u32);
+            // SAFETY: Caller guarantees `p` matches `schema.ioc_tables[field.aux]`.
+            unsafe {
+                encode_keyed_open_type(
                     writer,
                     predictor,
                     schema,
@@ -2593,6 +3084,7 @@ const fn fast_prim_size_align(skind: FieldStorageKind) -> (usize, usize) {
         FieldStorageKind::FastConstrainedI8 => (mem::size_of::<i8>(), mem::align_of::<i8>()),
         FieldStorageKind::FastConstrainedI16 => (mem::size_of::<i16>(), mem::align_of::<i16>()),
         FieldStorageKind::FastConstrainedI32 => (mem::size_of::<i32>(), mem::align_of::<i32>()),
+        FieldStorageKind::FastExtEnum => (8, 4),
         _ => (0, 1),
     }
 }
@@ -2714,6 +3206,23 @@ unsafe fn decode_fast_primitive(
             unsafe { dst.cast::<i32>().write(v) };
             Ok(())
         }
+        FieldStorageKind::FastExtEnum => {
+            let root_count = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            match decode_enumerated(reader, root_count as u32, true)? {
+                EnumIndex::Root(r) => {
+                    // SAFETY: Caller guarantees `dst` is aligned to 4 and writable for 8B `#[repr(C, u16)]` enum.
+                    unsafe { dst.cast::<u16>().write(r as u16) };
+                }
+                EnumIndex::Extension(e) => {
+                    // SAFETY: RFC 2195 `#[repr(C, u16)]` enum with `UnknownExt(u32)` places tag at 0 and `u32` at offset 4.
+                    unsafe {
+                        dst.add(4).cast::<u32>().write(e);
+                        dst.cast::<u16>().write(root_count);
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => Err(CodecError::InvalidLayout),
     }
 }
@@ -2807,6 +3316,21 @@ unsafe fn encode_fast_primitive(
             // SAFETY: Caller guarantees `src` points to an initialized `i32`.
             let v = unsafe { src.cast::<i32>().read() } as i64;
             encode_constrained_int(writer, v, field.aux as i32 as i64, field.type_id.0 as u64)
+        }
+        FieldStorageKind::FastExtEnum => {
+            let root_count = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            // SAFETY: Caller guarantees `src` points to an initialized 8B `#[repr(C, u16)]` enum.
+            let tag = unsafe { src.cast::<u16>().read() };
+            let idx = if tag < root_count {
+                EnumIndex::Root(tag as u32)
+            } else if tag == root_count {
+                // SAFETY: `tag == root_count` is `UnknownExt(u32)`, whose payload sits at offset 4 (RFC 2195).
+                let ext = unsafe { src.add(4).cast::<u32>().read() };
+                EnumIndex::Extension(ext)
+            } else {
+                return Err(CodecError::InvalidEnumIndex);
+            };
+            encode_enumerated(writer, idx, root_count as u32, true)
         }
         _ => Err(CodecError::InvalidLayout),
     }
@@ -3161,7 +3685,7 @@ fn decode_aper_container_len(
     }
 }
 
-/// Decodes APER `SEQUENCE OF <TableStruct>` directly into `BumpArena` and writes the fat slice pointer to `dst`.
+/// Decodes APER `SEQUENCE OF <TableStruct | Choice>` directly into `BumpArena` and writes the fat slice pointer to `dst`.
 ///
 /// # Safety
 /// `dst` must be aligned and writable for `&'a [Elem]` matching `schema.seq_of_tables[desc_idx]`.
@@ -3178,13 +3702,21 @@ unsafe fn decode_seq_of_table_struct<'a>(
         .seq_of_tables
         .get(desc_idx as usize)
         .ok_or(CodecError::InvalidLayout)?;
+    let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;
     let elem_idx = desc.elem_struct_idx as u32;
-    let elem_layout = schema
-        .structs
-        .get(elem_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let elem_size = elem_layout.struct_size as usize;
-    let elem_align = elem_layout.struct_align as usize;
+    let (elem_size, elem_align) = if is_choice {
+        let cl = schema
+            .choices
+            .get(elem_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        (cl.choice_size as usize, cl.choice_align as usize)
+    } else {
+        let sl = schema
+            .structs
+            .get(elem_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        (sl.struct_size as usize, sl.struct_align as usize)
+    };
     if elem_align == 0 || !elem_align.is_power_of_two() {
         return Err(CodecError::InvalidLayout);
     }
@@ -3218,9 +3750,21 @@ unsafe fn decode_seq_of_table_struct<'a>(
         // SAFETY: `i * elem_size < total_bytes` (or `elem_size == 0`, so offset is 0);
         // `raw_ptr` is aligned to `elem_align` and valid for `total_bytes` bytes in `'a`.
         let elem_dst = unsafe { raw_ptr.add(i * elem_size) };
-        let step = if trusted {
+        let step = if is_choice {
+            if trusted {
+                // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
+                unsafe {
+                    decode_choice_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1)
+                }
+            } else {
+                // SAFETY: `elem_dst` spans `elem_size` bytes aligned to `elem_align`.
+                unsafe { decode_choice_into(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
+            }
+        } else if trusted {
             // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
-            unsafe { decode_struct_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
+            unsafe {
+                decode_struct_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1)
+            }
         } else {
             // SAFETY: `elem_dst` spans `elem_size` bytes aligned to `elem_align`.
             unsafe { decode_struct_into(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
@@ -3243,7 +3787,7 @@ unsafe fn decode_seq_of_table_struct<'a>(
     Ok(())
 }
 
-/// Encodes APER `SEQUENCE OF <TableStruct>` read from the fat slice pointer at `src`.
+/// Encodes APER `SEQUENCE OF <TableStruct | Choice>` read from the fat slice pointer at `src`.
 ///
 /// # Safety
 /// `src` must point to an initialized `&[Elem]` matching `schema.seq_of_tables[desc_idx]`.
@@ -3260,12 +3804,21 @@ unsafe fn encode_seq_of_table_struct(
         .seq_of_tables
         .get(desc_idx as usize)
         .ok_or(CodecError::InvalidLayout)?;
+    let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;
     let elem_idx = desc.elem_struct_idx as u32;
-    let elem_layout = schema
-        .structs
-        .get(elem_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let elem_size = elem_layout.struct_size as usize;
+    let elem_size = if is_choice {
+        schema
+            .choices
+            .get(elem_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+            .choice_size as usize
+    } else {
+        schema
+            .structs
+            .get(elem_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+            .struct_size as usize
+    };
 
     // SAFETY: `src` holds an initialized `&[Elem]` slice reference, which has the exact same
     // wide-pointer representation `(data_ptr, len)` as `*const [()]`.
@@ -3287,29 +3840,33 @@ unsafe fn encode_seq_of_table_struct(
         desc.ub < 65536
     };
 
+    let encode_elem = |w: &mut BitWriter<'_>,
+                       p: &mut OpenTypeLenPredictor,
+                       elem_src: *const u8|
+     -> Result<(), CodecError> {
+        if is_choice {
+            if trusted {
+                // SAFETY: Caller guarantees schema agreement for `elem_idx` (`Choice`).
+                unsafe { encode_choice_from_trusted(w, p, schema, elem_idx, elem_src, depth + 1) }
+            } else {
+                // SAFETY: `elem_src` points to an initialized `Choice` matching `elem_idx`.
+                unsafe { encode_choice_from(w, p, schema, elem_idx, elem_src, depth + 1) }
+            }
+        } else if trusted {
+            // SAFETY: Caller guarantees schema agreement for `elem_idx` (`Struct`).
+            unsafe { encode_struct_from_trusted(w, p, schema, elem_idx, elem_src, depth + 1) }
+        } else {
+            // SAFETY: `elem_src` points to an initialized struct matching `elem_idx`.
+            unsafe { encode_struct_from(w, p, schema, elem_idx, elem_src, depth + 1) }
+        }
+    };
+
     if use_constrained {
         encode_length_constrained(writer, len as u32, desc.lb, desc.ub)?;
         for i in 0..len {
             // SAFETY: `i < len`, so `data_ptr.add(i * elem_size)` points to initialized element `i`.
             let elem_src = unsafe { data_ptr.add(i * elem_size) };
-            if trusted {
-                // SAFETY: Caller guarantees schema agreement for `elem_idx`.
-                unsafe {
-                    encode_struct_from_trusted(
-                        writer,
-                        predictor,
-                        schema,
-                        elem_idx,
-                        elem_src,
-                        depth + 1,
-                    )?;
-                }
-            } else {
-                // SAFETY: `elem_src` points to an initialized element matching `elem_idx`.
-                unsafe {
-                    encode_struct_from(writer, predictor, schema, elem_idx, elem_src, depth + 1)?;
-                }
-            }
+            encode_elem(writer, predictor, elem_src)?;
         }
     } else {
         let mut idx = 0usize;
@@ -3320,31 +3877,7 @@ unsafe fn encode_seq_of_table_struct(
                     for _ in 0..n {
                         // SAFETY: `idx < len`, so element `idx` is initialized.
                         let elem_src = unsafe { data_ptr.add(idx * elem_size) };
-                        if trusted {
-                            // SAFETY: Caller guarantees schema agreement for `elem_idx`.
-                            unsafe {
-                                encode_struct_from_trusted(
-                                    writer,
-                                    predictor,
-                                    schema,
-                                    elem_idx,
-                                    elem_src,
-                                    depth + 1,
-                                )?;
-                            }
-                        } else {
-                            // SAFETY: `elem_src` points to an initialized element matching `elem_idx`.
-                            unsafe {
-                                encode_struct_from(
-                                    writer,
-                                    predictor,
-                                    schema,
-                                    elem_idx,
-                                    elem_src,
-                                    depth + 1,
-                                )?;
-                            }
-                        }
+                        encode_elem(writer, predictor, elem_src)?;
                         idx += 1;
                     }
                     break;
@@ -3353,31 +3886,7 @@ unsafe fn encode_seq_of_table_struct(
                     for _ in 0..n {
                         // SAFETY: `idx < len`, so element `idx` is initialized.
                         let elem_src = unsafe { data_ptr.add(idx * elem_size) };
-                        if trusted {
-                            // SAFETY: Caller guarantees schema agreement for `elem_idx`.
-                            unsafe {
-                                encode_struct_from_trusted(
-                                    writer,
-                                    predictor,
-                                    schema,
-                                    elem_idx,
-                                    elem_src,
-                                    depth + 1,
-                                )?;
-                            }
-                        } else {
-                            // SAFETY: `elem_src` points to an initialized element matching `elem_idx`.
-                            unsafe {
-                                encode_struct_from(
-                                    writer,
-                                    predictor,
-                                    schema,
-                                    elem_idx,
-                                    elem_src,
-                                    depth + 1,
-                                )?;
-                            }
-                        }
+                        encode_elem(writer, predictor, elem_src)?;
                         idx += 1;
                     }
                 }
@@ -3386,4 +3895,1496 @@ unsafe fn encode_seq_of_table_struct(
     }
 
     Ok(())
+}
+
+// ===========================================================================
+// Stage 3B-Runtime: APER SEQUENCE Known Extensions, CHOICE, and Keyed OpenType VM
+// ===========================================================================
+
+/// Reads an unaligned APER bitmap of `bit_count` bits into `small: u64` (`<= 64`) or `stack_buf`/arena.
+#[inline]
+fn read_aper_bitmap<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    bit_count: usize,
+    stack_buf: &mut [u8; 64],
+) -> Result<(u64, Option<&'a [u8]>, usize), CodecError> {
+    if bit_count == 0 {
+        return Ok((0, None, 0));
+    }
+    if bit_count <= 64 {
+        return Ok((reader.read_bits(bit_count as u32)?, None, 0));
+    }
+    let byte_len = bit_count.div_ceil(8);
+    let full_bytes = bit_count >> 3;
+    let rem_bits = (bit_count & 7) as u32;
+    if byte_len <= stack_buf.len() {
+        if full_bytes > 0 {
+            reader.read_unaligned_bytes(&mut stack_buf[..full_bytes])?;
+        }
+        if rem_bits > 0 {
+            stack_buf[full_bytes] = (reader.read_bits(rem_bits)? as u8) << (8 - rem_bits);
+        }
+        Ok((0, None, byte_len))
+    } else {
+        let buf = arena.alloc_bytes(byte_len, 1)?;
+        if full_bytes > 0 {
+            reader.read_unaligned_bytes(&mut buf[..full_bytes])?;
+        }
+        if rem_bits > 0 {
+            buf[full_bytes] = (reader.read_bits(rem_bits)? as u8) << (8 - rem_bits);
+        }
+        Ok((0, Some(buf), byte_len))
+    }
+}
+
+/// Tests bit `idx` (`0`-indexed MSB-first) inside a bitmap read by [`read_aper_bitmap`].
+#[inline(always)]
+fn bitmap_bit_is_set(
+    bit_count: usize,
+    small: u64,
+    stack_buf: &[u8; 64],
+    arena_buf: Option<&[u8]>,
+    idx: usize,
+) -> bool {
+    if bit_count <= 64 {
+        ((small >> (bit_count - 1 - idx)) & 1) != 0
+    } else if let Some(ab) = arena_buf {
+        ((ab[idx >> 3] >> (7 - (idx & 7))) & 1) != 0
+    } else {
+        ((stack_buf[idx >> 3] >> (7 - (idx & 7))) & 1) != 0
+    }
+}
+
+/// Checked APER `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
+///
+/// # Safety
+/// `dst` must point to `layout.struct_size` writable bytes valid for `'a`.
+unsafe fn decode_struct_extensions_checked<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    layout: &StructLayout,
+    dst: *mut u8,
+    has_extensions: bool,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let struct_size = layout.struct_size as usize;
+    let ext_desc = schema
+        .struct_exts
+        .get(layout.ext_desc_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let items_start = ext_desc.items_start as usize;
+    let items_end = items_start
+        .checked_add(ext_desc.item_count as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let items = schema
+        .ext_items
+        .get(items_start..items_end)
+        .ok_or(CodecError::InvalidLayout)?;
+
+    if !has_extensions {
+        for item in items {
+            let fstart = item.fields_start as usize;
+            let fend = fstart
+                .checked_add(item.field_count as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let item_fields = schema
+                .fields
+                .get(fstart..fend)
+                .ok_or(CodecError::InvalidLayout)?;
+            validate_field_offsets(item_fields, struct_size)?;
+            for field in item_fields {
+                if field.is_optional == FieldOptionalKind::MANDATORY {
+                    return Err(CodecError::InvalidLayout);
+                }
+                // SAFETY: `validate_field_offsets` proved `field.offset < struct_size`.
+                let p = unsafe { checked_mut_ptr(dst, struct_size, field.offset as usize, 1, 1)? };
+                // SAFETY: `p` is within `dst..dst + struct_size`.
+                unsafe { p.write(0u8) };
+            }
+        }
+        return Ok(());
+    }
+
+    let ext_n = match decode_normally_small_length(reader)? {
+        UnconstrainedLen::Complete(n) => n,
+        UnconstrainedLen::Fragment(_) => return Err(CodecError::InvalidFragmentation),
+    };
+    let mut ext_stack = [0u8; 64];
+    let (ext_small, ext_arena, _) = read_aper_bitmap(reader, arena, ext_n, &mut ext_stack)?;
+
+    let item_count = items.len();
+    for (idx, item) in items.iter().enumerate() {
+        let fstart = item.fields_start as usize;
+        let fend = fstart
+            .checked_add(item.field_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        let item_fields = schema
+            .fields
+            .get(fstart..fend)
+            .ok_or(CodecError::InvalidLayout)?;
+        validate_field_offsets(item_fields, struct_size)?;
+
+        let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
+        if !is_present {
+            for field in item_fields {
+                if field.is_optional == FieldOptionalKind::MANDATORY {
+                    return Err(CodecError::InvalidLayout);
+                }
+                // SAFETY: `validate_field_offsets` proved `field.offset < struct_size`.
+                let p = unsafe { checked_mut_ptr(dst, struct_size, field.offset as usize, 1, 1)? };
+                // SAFETY: `p` is within `dst..dst + struct_size`.
+                unsafe { p.write(0u8) };
+            }
+            continue;
+        }
+
+        let raw = decode_open_type_slice(reader, arena)?;
+        let mut sub = BitReader::new_with_depth(raw, reader.depth());
+        let is_group = (item.flags & ExtItemFlags::IS_GROUP) != 0;
+        if !is_group {
+            if item_fields.len() != 1 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let field = &item_fields[0];
+            if field.is_optional == FieldOptionalKind::MANDATORY {
+                return Err(CodecError::InvalidLayout);
+            }
+            let present_off = field.offset as usize;
+            let val_off = present_off + field.opt_value_offset as usize;
+            let skind = FieldStorageKind::try_from_u8(field.storage_kind)
+                .ok_or(CodecError::InvalidLayout)?;
+            // SAFETY: `dst` spans `struct_size` writable bytes; `decode_field_value` checks bounds/align.
+            unsafe {
+                decode_field_value(
+                    &mut sub,
+                    arena,
+                    schema,
+                    field,
+                    skind,
+                    dst,
+                    struct_size,
+                    val_off,
+                    depth,
+                )?;
+                dst.add(present_off).write(1u8);
+            }
+        } else {
+            let pb = item.preamble_bits as usize;
+            let mut grp_stack = [0u8; 64];
+            let (grp_small, grp_arena, _) = read_aper_bitmap(&mut sub, arena, pb, &mut grp_stack)?;
+            let mut g_opt = 0usize;
+            for field in item_fields {
+                if field.is_optional == FieldOptionalKind::MANDATORY {
+                    return Err(CodecError::InvalidLayout);
+                }
+                let present_off = field.offset as usize;
+                if field.is_optional == FieldOptionalKind::OPTIONAL {
+                    if g_opt >= pb {
+                        return Err(CodecError::InvalidLayout);
+                    }
+                    let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
+                    g_opt += 1;
+                    if !present {
+                        // SAFETY: `present_off < struct_size` verified by `validate_field_offsets`.
+                        unsafe { dst.add(present_off).write(0u8) };
+                        continue;
+                    }
+                }
+                let val_off = present_off + field.opt_value_offset as usize;
+                let skind = FieldStorageKind::try_from_u8(field.storage_kind)
+                    .ok_or(CodecError::InvalidLayout)?;
+                // SAFETY: `dst` spans `struct_size` writable bytes; `decode_field_value` checks bounds/align.
+                unsafe {
+                    decode_field_value(
+                        &mut sub,
+                        arena,
+                        schema,
+                        field,
+                        skind,
+                        dst,
+                        struct_size,
+                        val_off,
+                        depth,
+                    )?;
+                    dst.add(present_off).write(1u8);
+                }
+            }
+            if g_opt != pb {
+                return Err(CodecError::InvalidLayout);
+            }
+        }
+    }
+
+    for k in item_count..ext_n {
+        if bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, k) {
+            skip_open_type(reader)?;
+        }
+    }
+    Ok(())
+}
+
+/// Trusted APER `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
+///
+/// # Safety
+/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
+unsafe fn decode_struct_extensions_trusted<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    layout: &StructLayout,
+    dst: *mut u8,
+    has_extensions: bool,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let struct_size = layout.struct_size as usize;
+    debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
+    // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
+    let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
+    let items_start = ext_desc.items_start as usize;
+    let items_end = items_start + ext_desc.item_count as usize;
+    debug_assert!(items_end <= schema.ext_items.len());
+    // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
+    let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
+
+    if !has_extensions {
+        for item in items {
+            let fstart = item.fields_start as usize;
+            let fend = fstart + item.field_count as usize;
+            debug_assert!(fend <= schema.fields.len());
+            // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+            let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
+            for field in item_fields {
+                // SAFETY: Caller guarantees `field.offset` is the `AsnOpt` discriminant byte.
+                unsafe { dst.add(field.offset as usize).write(0u8) };
+            }
+        }
+        return Ok(());
+    }
+
+    let ext_n = match decode_normally_small_length(reader)? {
+        UnconstrainedLen::Complete(n) => n,
+        UnconstrainedLen::Fragment(_) => return Err(CodecError::InvalidFragmentation),
+    };
+    let mut ext_stack = [0u8; 64];
+    let (ext_small, ext_arena, _) = read_aper_bitmap(reader, arena, ext_n, &mut ext_stack)?;
+
+    let item_count = items.len();
+    for (idx, item) in items.iter().enumerate() {
+        let fstart = item.fields_start as usize;
+        let fend = fstart + item.field_count as usize;
+        debug_assert!(fend <= schema.fields.len());
+        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
+        let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
+        if !is_present {
+            for field in item_fields {
+                // SAFETY: Caller guarantees `field.offset` is the `AsnOpt` discriminant byte.
+                unsafe { dst.add(field.offset as usize).write(0u8) };
+            }
+            continue;
+        }
+
+        let raw = decode_open_type_slice(reader, arena)?;
+        let mut sub = BitReader::new_with_depth(raw, reader.depth());
+        let is_group = (item.flags & ExtItemFlags::IS_GROUP) != 0;
+        if !is_group {
+            debug_assert_eq!(item_fields.len(), 1);
+            // SAFETY: Standalone item has `field_count == 1`.
+            let field = unsafe { item_fields.get_unchecked(0) };
+            let present_off = field.offset as usize;
+            let val_off = present_off + field.opt_value_offset as usize;
+            // SAFETY: Caller guarantees `val_off` and `present_off` match `AsnOpt<V>` in `dst`.
+            unsafe {
+                decode_field_trusted(
+                    &mut sub,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    struct_size,
+                    val_off,
+                    depth,
+                )?;
+                dst.add(present_off).write(1u8);
+            }
+        } else {
+            let pb = item.preamble_bits as usize;
+            let mut grp_stack = [0u8; 64];
+            let (grp_small, grp_arena, _) = read_aper_bitmap(&mut sub, arena, pb, &mut grp_stack)?;
+            let mut g_opt = 0usize;
+            for field in item_fields {
+                let present_off = field.offset as usize;
+                if field.is_optional == FieldOptionalKind::OPTIONAL {
+                    let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
+                    g_opt += 1;
+                    if !present {
+                        // SAFETY: `present_off` is the `AsnOpt` discriminant byte.
+                        unsafe { dst.add(present_off).write(0u8) };
+                        continue;
+                    }
+                }
+                let val_off = present_off + field.opt_value_offset as usize;
+                // SAFETY: Caller guarantees `val_off` and `present_off` match `AsnOpt<V>` in `dst`.
+                unsafe {
+                    decode_field_trusted(
+                        &mut sub,
+                        arena,
+                        schema,
+                        field,
+                        dst,
+                        struct_size,
+                        val_off,
+                        depth,
+                    )?;
+                    dst.add(present_off).write(1u8);
+                }
+            }
+        }
+    }
+
+    if ext_n > item_count {
+        if ext_n <= 64 {
+            let rem_bits = ext_n - item_count;
+            let mask = if rem_bits >= 64 {
+                u64::MAX
+            } else {
+                (1u64 << rem_bits) - 1
+            };
+            let unknown_set = (ext_small & mask).count_ones();
+            for _ in 0..unknown_set {
+                skip_open_type(reader)?;
+            }
+        } else {
+            for k in item_count..ext_n {
+                if bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, k) {
+                    skip_open_type(reader)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checked scan for whether any known extension item of `layout` is present in `src`.
+///
+/// # Safety
+/// `src` must point to an initialized struct matching `layout`.
+unsafe fn scan_struct_extensions_checked(
+    schema: &AperTableSchema<'_>,
+    layout: &StructLayout,
+    src: *const u8,
+) -> Result<bool, CodecError> {
+    let struct_size = layout.struct_size as usize;
+    let ext_desc = schema
+        .struct_exts
+        .get(layout.ext_desc_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let items_start = ext_desc.items_start as usize;
+    let items_end = items_start
+        .checked_add(ext_desc.item_count as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let items = schema
+        .ext_items
+        .get(items_start..items_end)
+        .ok_or(CodecError::InvalidLayout)?;
+
+    let mut any = false;
+    for item in items {
+        let fstart = item.fields_start as usize;
+        let fend = fstart
+            .checked_add(item.field_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        let item_fields = schema
+            .fields
+            .get(fstart..fend)
+            .ok_or(CodecError::InvalidLayout)?;
+        validate_field_offsets(item_fields, struct_size)?;
+        for field in item_fields {
+            if field.is_optional == FieldOptionalKind::MANDATORY {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `src` spans `struct_size` readable bytes.
+            let p = unsafe { checked_const_ptr(src, struct_size, field.offset as usize, 1, 1)? };
+            // SAFETY: `p` points to `AsnOpt`'s discriminant byte.
+            if unsafe { *p != 0 } {
+                any = true;
+            }
+        }
+    }
+    Ok(any)
+}
+
+/// Trusted scan for whether any known extension item of `layout` is present in `src`.
+///
+/// # Safety
+/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
+#[inline]
+unsafe fn scan_struct_extensions_trusted(
+    schema: &AperTableSchema<'_>,
+    layout: &StructLayout,
+    src: *const u8,
+) -> bool {
+    debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
+    // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
+    let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
+    let items_start = ext_desc.items_start as usize;
+    let items_end = items_start + ext_desc.item_count as usize;
+    debug_assert!(items_end <= schema.ext_items.len());
+    // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
+    let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
+
+    for item in items {
+        let fstart = item.fields_start as usize;
+        let fend = fstart + item.field_count as usize;
+        debug_assert!(fend <= schema.fields.len());
+        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
+        for field in item_fields {
+            // SAFETY: `field.offset` points to `AsnOpt`'s discriminant byte.
+            if unsafe { *src.add(field.offset as usize) != 0 } {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Encodes APER known extension additions & `[[ ... ]]` extension addition groups (X.691 §19.6–§19.9).
+///
+/// # Safety
+/// `src` must point to an initialized struct matching `layout`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_struct_extensions(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+    layout: &StructLayout,
+    src: *const u8,
+    depth: usize,
+    trusted: bool,
+) -> Result<(), CodecError> {
+    let struct_size = layout.struct_size as usize;
+    let ext_desc = schema
+        .struct_exts
+        .get(layout.ext_desc_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let items_start = ext_desc.items_start as usize;
+    let items_end = items_start
+        .checked_add(ext_desc.item_count as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let items = schema
+        .ext_items
+        .get(items_start..items_end)
+        .ok_or(CodecError::InvalidLayout)?;
+    let item_count = items.len();
+    if item_count == 0 {
+        return Ok(());
+    }
+
+    let _ = encode_normally_small_length(writer, item_count)?;
+
+    let item_is_present = |item: &ExtItemDesc| -> Result<bool, CodecError> {
+        let fstart = item.fields_start as usize;
+        let fend = fstart
+            .checked_add(item.field_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        let item_fields = schema
+            .fields
+            .get(fstart..fend)
+            .ok_or(CodecError::InvalidLayout)?;
+        for field in item_fields {
+            // SAFETY: Caller guarantees `field.offset` points to `AsnOpt`'s discriminant byte.
+            if unsafe { *src.add(field.offset as usize) != 0 } {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+
+    let mut small_bitmap = 0u64;
+    if item_count <= 64 {
+        for item in items {
+            let p = item_is_present(item)?;
+            small_bitmap = (small_bitmap << 1) | (p as u64);
+        }
+        writer.write_bits(small_bitmap, item_count as u32)?;
+    } else {
+        for item in items {
+            writer.write_bit(item_is_present(item)?)?;
+        }
+    }
+
+    for (idx, item) in items.iter().enumerate() {
+        let present = if item_count <= 64 {
+            ((small_bitmap >> (item_count - 1 - idx)) & 1) != 0
+        } else {
+            item_is_present(item)?
+        };
+        if !present {
+            continue;
+        }
+        let fstart = item.fields_start as usize;
+        let fend = fstart
+            .checked_add(item.field_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        let item_fields = schema
+            .fields
+            .get(fstart..fend)
+            .ok_or(CodecError::InvalidLayout)?;
+        let is_group = (item.flags & ExtItemFlags::IS_GROUP) != 0;
+        let pred_id = (struct_idx.wrapping_mul(31) ^ (idx as u32)) & 1023;
+
+        encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
+            if !is_group {
+                if item_fields.len() != 1 {
+                    return Err(CodecError::InvalidLayout);
+                }
+                let field = &item_fields[0];
+                let val_off = (field.offset as usize) + (field.opt_value_offset as usize);
+                if trusted {
+                    // SAFETY: Item is present so payload at `val_off` is initialized.
+                    unsafe {
+                        encode_field_trusted(
+                            sub,
+                            pred,
+                            schema,
+                            field,
+                            src,
+                            struct_size,
+                            val_off,
+                            depth,
+                        )
+                    }
+                } else {
+                    let skind = FieldStorageKind::try_from_u8(field.storage_kind)
+                        .ok_or(CodecError::InvalidLayout)?;
+                    // SAFETY: `src` spans `struct_size` initialized bytes; `encode_field_value` checks bounds/align.
+                    unsafe {
+                        encode_field_value(
+                            sub,
+                            pred,
+                            schema,
+                            field,
+                            skind,
+                            src,
+                            struct_size,
+                            val_off,
+                            depth,
+                        )
+                    }
+                }
+            } else {
+                let pb = item.preamble_bits as usize;
+                if pb > 0 && pb <= 64 {
+                    let mut gp = 0u64;
+                    for field in item_fields {
+                        if field.is_optional == FieldOptionalKind::OPTIONAL {
+                            // SAFETY: `field.offset` points to `AsnOpt`'s discriminant byte.
+                            let p = unsafe { *src.add(field.offset as usize) != 0 };
+                            gp = (gp << 1) | (p as u64);
+                        }
+                    }
+                    sub.write_bits(gp, pb as u32)?;
+                } else if pb > 64 {
+                    for field in item_fields {
+                        if field.is_optional == FieldOptionalKind::OPTIONAL {
+                            // SAFETY: `field.offset` points to `AsnOpt`'s discriminant byte.
+                            let p = unsafe { *src.add(field.offset as usize) != 0 };
+                            sub.write_bit(p)?;
+                        }
+                    }
+                }
+                for field in item_fields {
+                    let present_off = field.offset as usize;
+                    // SAFETY: `present_off` points to `AsnOpt`'s discriminant byte.
+                    let is_set = unsafe { *src.add(present_off) != 0 };
+                    if field.is_optional == FieldOptionalKind::OPTIONAL {
+                        if !is_set {
+                            continue;
+                        }
+                    } else if !is_set {
+                        return Err(CodecError::InvalidConstraint);
+                    }
+                    let val_off = present_off + (field.opt_value_offset as usize);
+                    if trusted {
+                        // SAFETY: `is_set == true` guarantees payload at `val_off` is initialized.
+                        unsafe {
+                            encode_field_trusted(
+                                sub,
+                                pred,
+                                schema,
+                                field,
+                                src,
+                                struct_size,
+                                val_off,
+                                depth,
+                            )?;
+                        }
+                    } else {
+                        let skind = FieldStorageKind::try_from_u8(field.storage_kind)
+                            .ok_or(CodecError::InvalidLayout)?;
+                        // SAFETY: `is_set == true` and `encode_field_value` checks bounds/align.
+                        unsafe {
+                            encode_field_value(
+                                sub,
+                                pred,
+                                schema,
+                                field,
+                                skind,
+                                src,
+                                struct_size,
+                                val_off,
+                                depth,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Decodes a Tier 0 `#[repr(C, u16)]` APER `CHOICE` enum `T` (checked).
+///
+/// # Safety
+/// `T` must be a `#[repr(C, u16)]` enum matching `schema.choices[choice_idx]`.
+pub unsafe fn decode_choice<'a, T>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+) -> Result<T, CodecError> {
+    let layout = schema
+        .choices
+        .get(choice_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    if mem::size_of::<T>() != layout.choice_size as usize
+        || mem::align_of::<T>() != layout.choice_align as usize
+    {
+        return Err(CodecError::InvalidLayout);
+    }
+    let mut out = MaybeUninit::<T>::zeroed();
+    let dst = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: `out` has exact verified size and alignment of `T`, and caller guarantees schema matches `T`.
+    unsafe {
+        decode_choice_into(reader, arena, schema, choice_idx, dst, 0)?;
+        Ok(out.assume_init())
+    }
+}
+
+/// Encodes a Tier 0 `#[repr(C, u16)]` APER `CHOICE` enum `T` (checked).
+///
+/// # Safety
+/// `T` must be a `#[repr(C, u16)]` enum matching `schema.choices[choice_idx]`.
+pub unsafe fn encode_choice<T>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    value: &T,
+) -> Result<(), CodecError> {
+    let layout = schema
+        .choices
+        .get(choice_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    if mem::size_of::<T>() != layout.choice_size as usize
+        || mem::align_of::<T>() != layout.choice_align as usize
+    {
+        return Err(CodecError::InvalidLayout);
+    }
+    let src = (value as *const T).cast::<u8>();
+    // SAFETY: `value` is an initialized `T` matching `schema.choices[choice_idx]`.
+    unsafe { encode_choice_from(writer, predictor, schema, choice_idx, src, 0) }
+}
+
+/// Fast trusted Tier 0 `#[repr(C, u16)]` APER `CHOICE` decoder (uses `MaybeUninit::uninit()`).
+///
+/// # Safety
+/// Caller guarantees `schema.choices[choice_idx]` and all referenced variant descriptors are in
+/// bounds and match `T`'s exact RFC 2195 `#[repr(C, u16)]` layout and `'a` lifetimes.
+#[inline]
+pub unsafe fn decode_choice_trusted<'a, T>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+) -> Result<T, CodecError> {
+    debug_assert!((choice_idx as usize) < schema.choices.len());
+    // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
+    let layout = unsafe { schema.choices.get_unchecked(choice_idx as usize) };
+    debug_assert_eq!(mem::size_of::<T>(), layout.choice_size as usize);
+    debug_assert_eq!(mem::align_of::<T>(), layout.choice_align as usize);
+
+    let mut out = MaybeUninit::<T>::uninit();
+    let dst = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: `out` is aligned and sized for `T`; `decode_choice_into_trusted` initializes tag + active payload.
+    unsafe {
+        decode_choice_into_trusted(reader, arena, schema, choice_idx, dst, 0)?;
+        Ok(out.assume_init())
+    }
+}
+
+/// Fast trusted Tier 0 `#[repr(C, u16)]` APER `CHOICE` encoder.
+///
+/// # Safety
+/// Caller guarantees `schema.choices[choice_idx]` and all referenced variant descriptors are in
+/// bounds and match `T`'s exact RFC 2195 `#[repr(C, u16)]` layout.
+#[inline]
+pub unsafe fn encode_choice_trusted<T>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    value: &T,
+) -> Result<(), CodecError> {
+    debug_assert!((choice_idx as usize) < schema.choices.len());
+    // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
+    let layout = unsafe { schema.choices.get_unchecked(choice_idx as usize) };
+    debug_assert_eq!(mem::size_of::<T>(), layout.choice_size as usize);
+    debug_assert_eq!(mem::align_of::<T>(), layout.choice_align as usize);
+
+    let src = (value as *const T).cast::<u8>();
+    // SAFETY: `value` is an initialized `T` matching `schema.choices[choice_idx]`.
+    unsafe { encode_choice_from_trusted(writer, predictor, schema, choice_idx, src, 0) }
+}
+
+/// Low-level checked `#[repr(C, u16)]` APER `CHOICE` decoder into raw `dst` (X.691 §23).
+///
+/// # Safety
+/// `dst` must point to `schema.choices[choice_idx].choice_size` writable bytes aligned to
+/// `choice_align` valid for lifetime `'a`.
+pub unsafe fn decode_choice_into<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if depth >= MAX_NESTING_DEPTH as usize {
+        return Err(CodecError::DepthExceeded);
+    }
+    let layout = schema
+        .choices
+        .get(choice_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let choice_size = layout.choice_size as usize;
+    let choice_align = layout.choice_align as usize;
+    if choice_size < 2 || choice_align == 0 || !choice_align.is_power_of_two() {
+        return Err(CodecError::InvalidLayout);
+    }
+    let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
+    let vstart = layout.variants_start as usize;
+    let vend = vstart
+        .checked_add(total_variants)
+        .ok_or(CodecError::InvalidLayout)?;
+    let variants = schema
+        .fields
+        .get(vstart..vend)
+        .ok_or(CodecError::InvalidLayout)?;
+
+    let track_depth = (layout.flags & ChoiceLayoutFlags::IS_RECURSIVE) != 0;
+    if track_depth {
+        reader.enter_depth()?;
+    }
+
+    let res = (|| -> Result<(), CodecError> {
+        let is_ext = if layout.is_extensible() {
+            decode_bool(reader)?
+        } else {
+            false
+        };
+
+        if !is_ext {
+            let root_count = layout.root_count as u64;
+            if root_count == 0 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            let idx = if root_count == 1 {
+                0usize
+            } else {
+                decode_constrained_int(reader, 0, root_count)? as usize
+            };
+            let variant = &variants[idx];
+            let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+                .ok_or(CodecError::InvalidLayout)?;
+            if skind != FieldStorageKind::Null {
+                let off = variant.offset as usize;
+                if off < 2 || off > choice_size {
+                    return Err(CodecError::InvalidLayout);
+                }
+                // SAFETY: `dst` spans `choice_size` writable bytes; `decode_field_value` checks bounds/align.
+                unsafe {
+                    decode_field_value(
+                        reader,
+                        arena,
+                        schema,
+                        variant,
+                        skind,
+                        dst,
+                        choice_size,
+                        off,
+                        depth,
+                    )?;
+                }
+            }
+            // SAFETY: `choice_size >= 2` and `dst` is aligned to `choice_align >= 2`.
+            unsafe { dst.cast::<u16>().write(idx as u16) };
+        } else {
+            let ext_idx = decode_normally_small_nonneg_int(reader)?;
+            let raw = decode_open_type_slice(reader, arena)?;
+            if ext_idx < layout.ext_count as u64 {
+                let var_idx = (layout.root_count as usize) + (ext_idx as usize);
+                let variant = &variants[var_idx];
+                let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+                    .ok_or(CodecError::InvalidLayout)?;
+                if skind != FieldStorageKind::Null {
+                    let off = variant.offset as usize;
+                    if off < 2 || off > choice_size {
+                        return Err(CodecError::InvalidLayout);
+                    }
+                    let mut sub = BitReader::new_with_depth(raw, reader.depth());
+                    // SAFETY: `dst` spans `choice_size` writable bytes; `decode_field_value` checks bounds/align.
+                    unsafe {
+                        decode_field_value(
+                            &mut sub,
+                            arena,
+                            schema,
+                            variant,
+                            skind,
+                            dst,
+                            choice_size,
+                            off,
+                            depth,
+                        )?;
+                    }
+                }
+                // SAFETY: `choice_size >= 2` and `dst` is aligned to `choice_align >= 2`.
+                unsafe { dst.cast::<u16>().write(var_idx as u16) };
+            } else {
+                let payload_base = choice_align;
+                let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
+                let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
+                // SAFETY: `checked_mut_ptr` verifies alignment & bounds within `choice_size`.
+                let p_idx = unsafe {
+                    checked_mut_ptr(dst, choice_size, index_off, mem::size_of::<u64>(), mem::align_of::<u64>())?
+                };
+                // SAFETY: `checked_mut_ptr` verifies alignment & bounds within `choice_size`.
+                let p_raw = unsafe {
+                    checked_mut_ptr(dst, choice_size, raw_off, mem::size_of::<&[u8]>(), mem::align_of::<&[u8]>())?
+                };
+                let unknown_tag = layout
+                    .root_count
+                    .checked_add(layout.ext_count)
+                    .ok_or(CodecError::InvalidLayout)?;
+                // SAFETY: `p_idx`, `p_raw`, and `dst` tag were bounds/align verified above.
+                unsafe {
+                    p_idx.cast::<u64>().write(ext_idx);
+                    p_raw.cast::<&'a [u8]>().write(raw);
+                    dst.cast::<u16>().write(unknown_tag);
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if track_depth {
+        reader.exit_depth();
+    }
+    res
+}
+
+/// Fast trusted low-level `#[repr(C, u16)]` APER `CHOICE` decoder into raw `dst` (X.691 §23).
+///
+/// # Safety
+/// Caller guarantees `dst` matches `schema.choices[choice_idx]` (size, align, variant layouts,
+/// and `'a` lifetimes).
+pub unsafe fn decode_choice_into_trusted<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if depth >= MAX_NESTING_DEPTH as usize {
+        return Err(CodecError::DepthExceeded);
+    }
+    debug_assert!((choice_idx as usize) < schema.choices.len());
+    // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
+    let layout = unsafe { schema.choices.get_unchecked(choice_idx as usize) };
+    let choice_size = layout.choice_size as usize;
+    let vstart = layout.variants_start as usize;
+    let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
+    debug_assert!(vstart + total_variants <= schema.fields.len());
+    // SAFETY: Caller guarantees `vstart..vstart + total_variants` is in bounds of `fields`.
+    let variants = unsafe { schema.fields.get_unchecked(vstart..vstart + total_variants) };
+
+    let track_depth = (layout.flags & ChoiceLayoutFlags::IS_RECURSIVE) != 0;
+    if track_depth {
+        reader.enter_depth()?;
+    }
+
+    let res = (|| -> Result<(), CodecError> {
+        let is_ext = if layout.is_extensible() {
+            decode_bool(reader)?
+        } else {
+            false
+        };
+
+        if !is_ext {
+            let root_count = layout.root_count as u64;
+            let idx = if root_count == 1 {
+                0usize
+            } else {
+                decode_constrained_int(reader, 0, root_count)? as usize
+            };
+            // SAFETY: `idx < root_count <= variants.len()`.
+            let variant = unsafe { variants.get_unchecked(idx) };
+            // SAFETY: Caller guarantees `variant.offset` is aligned and writable inside `dst`.
+            unsafe {
+                decode_field_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    variant,
+                    dst,
+                    choice_size,
+                    variant.offset as usize,
+                    depth,
+                )?;
+                dst.cast::<u16>().write(idx as u16);
+            }
+        } else {
+            let ext_idx = decode_normally_small_nonneg_int(reader)?;
+            let raw = decode_open_type_slice(reader, arena)?;
+            if ext_idx < layout.ext_count as u64 {
+                let var_idx = (layout.root_count as usize) + (ext_idx as usize);
+                // SAFETY: `var_idx < root_count + ext_count == variants.len()`.
+                let variant = unsafe { variants.get_unchecked(var_idx) };
+                if FieldStorageKind::try_from_u8(variant.storage_kind)
+                    != Some(FieldStorageKind::Null)
+                {
+                    let mut sub = BitReader::new_with_depth(raw, reader.depth());
+                    // SAFETY: Caller guarantees `variant.offset` is aligned and writable.
+                    unsafe {
+                        decode_field_trusted(
+                            &mut sub,
+                            arena,
+                            schema,
+                            variant,
+                            dst,
+                            choice_size,
+                            variant.offset as usize,
+                            depth,
+                        )?;
+                    }
+                }
+                // SAFETY: `dst` is aligned to `choice_align >= 2`.
+                unsafe { dst.cast::<u16>().write(var_idx as u16) };
+            } else {
+                let payload_base = layout.choice_align as usize;
+                let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
+                let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
+                let unknown_tag = layout.root_count + layout.ext_count;
+                // SAFETY: RFC 2195 `#[repr(C, u16)]` places `UnknownExt` payload at `choice_align`.
+                unsafe {
+                    dst.add(index_off).cast::<u64>().write(ext_idx);
+                    dst.add(raw_off).cast::<&'a [u8]>().write(raw);
+                    dst.cast::<u16>().write(unknown_tag);
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if track_depth {
+        reader.exit_depth();
+    }
+    res
+}
+
+/// Low-level checked `#[repr(C, u16)]` APER `CHOICE` encoder from raw `src` (X.691 §23).
+///
+/// # Safety
+/// `src` must point to an initialized `#[repr(C, u16)]` `CHOICE` matching `schema.choices[choice_idx]`.
+pub unsafe fn encode_choice_from(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if depth >= MAX_NESTING_DEPTH as usize {
+        return Err(CodecError::DepthExceeded);
+    }
+    let layout = schema
+        .choices
+        .get(choice_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let choice_size = layout.choice_size as usize;
+    let choice_align = layout.choice_align as usize;
+    if choice_size < 2 || choice_align == 0 || !choice_align.is_power_of_two() {
+        return Err(CodecError::InvalidLayout);
+    }
+    let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
+    let vstart = layout.variants_start as usize;
+    let vend = vstart
+        .checked_add(total_variants)
+        .ok_or(CodecError::InvalidLayout)?;
+    let variants = schema
+        .fields
+        .get(vstart..vend)
+        .ok_or(CodecError::InvalidLayout)?;
+
+    // SAFETY: `src` points to an initialized `#[repr(C, u16)]` enum with tag at offset 0.
+    let tag = unsafe { src.cast::<u16>().read() };
+    let root_count = layout.root_count;
+
+    if tag < root_count {
+        if layout.is_extensible() {
+            encode_bool(writer, false)?;
+        }
+        if root_count > 1 {
+            encode_constrained_int(writer, tag as i64, 0, root_count as u64)?;
+        }
+        let variant = &variants[tag as usize];
+        let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+            .ok_or(CodecError::InvalidLayout)?;
+        if skind == FieldStorageKind::Null {
+            return Ok(());
+        }
+        let off = variant.offset as usize;
+        if off < 2 || off > choice_size {
+            return Err(CodecError::InvalidLayout);
+        }
+        // SAFETY: `tag` identifies the active initialized variant at `src + off`.
+        unsafe {
+            encode_field_value(
+                writer,
+                predictor,
+                schema,
+                variant,
+                skind,
+                src,
+                choice_size,
+                off,
+                depth,
+            )
+        }
+    } else if layout.is_extensible() {
+        let ext_rel = tag - root_count;
+        if ext_rel < layout.ext_count {
+            encode_bool(writer, true)?;
+            encode_normally_small_nonneg_int(writer, ext_rel as u64)?;
+            let variant = &variants[tag as usize];
+            let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+                .ok_or(CodecError::InvalidLayout)?;
+            if skind == FieldStorageKind::Null {
+                return encode_open_type_empty(writer);
+            }
+            let off = variant.offset as usize;
+            if off < 2 || off > choice_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            let pred_id = (choice_idx.wrapping_mul(37) ^ (ext_rel as u32)) & 1023;
+            encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
+                // SAFETY: `tag` identifies the active initialized extension variant.
+                unsafe {
+                    encode_field_value(
+                        sub,
+                        pred,
+                        schema,
+                        variant,
+                        skind,
+                        src,
+                        choice_size,
+                        off,
+                        depth,
+                    )
+                }
+            })
+        } else if ext_rel == layout.ext_count {
+            let payload_base = choice_align;
+            let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
+            let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
+            // SAFETY: `checked_const_ptr` verifies alignment & bounds within `choice_size`.
+            let p_idx = unsafe {
+                checked_const_ptr(src, choice_size, index_off, mem::size_of::<u64>(), mem::align_of::<u64>())?
+            };
+            // SAFETY: `checked_const_ptr` verifies alignment & bounds within `choice_size`.
+            let p_raw = unsafe {
+                checked_const_ptr(src, choice_size, raw_off, mem::size_of::<&[u8]>(), mem::align_of::<&[u8]>())?
+            };
+            // SAFETY: `tag == root_count + ext_count` is `UnknownExt { index, raw }`.
+            let (index, raw) = unsafe { (p_idx.cast::<u64>().read(), p_raw.cast::<&[u8]>().read()) };
+            encode_bool(writer, true)?;
+            encode_normally_small_nonneg_int(writer, index)?;
+            encode_open_type_raw(writer, raw)
+        } else {
+            Err(CodecError::InvalidEnumIndex)
+        }
+    } else {
+        Err(CodecError::InvalidEnumIndex)
+    }
+}
+
+/// Fast trusted low-level `#[repr(C, u16)]` APER `CHOICE` encoder from raw `src` (X.691 §23).
+///
+/// # Safety
+/// Caller guarantees `src` points to an initialized `#[repr(C, u16)]` `CHOICE` matching
+/// `schema.choices[choice_idx]`.
+pub unsafe fn encode_choice_from_trusted(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if depth >= MAX_NESTING_DEPTH as usize {
+        return Err(CodecError::DepthExceeded);
+    }
+    debug_assert!((choice_idx as usize) < schema.choices.len());
+    // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
+    let layout = unsafe { schema.choices.get_unchecked(choice_idx as usize) };
+    let choice_size = layout.choice_size as usize;
+    let vstart = layout.variants_start as usize;
+    let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
+    debug_assert!(vstart + total_variants <= schema.fields.len());
+    // SAFETY: Caller guarantees `vstart..vstart + total_variants` is in bounds of `fields`.
+    let variants = unsafe { schema.fields.get_unchecked(vstart..vstart + total_variants) };
+
+    // SAFETY: `src` points to an initialized `#[repr(C, u16)]` enum with tag at offset 0.
+    let tag = unsafe { src.cast::<u16>().read() };
+    let root_count = layout.root_count;
+
+    if tag < root_count {
+        if layout.is_extensible() {
+            encode_bool(writer, false)?;
+        }
+        if root_count > 1 {
+            encode_constrained_int(writer, tag as i64, 0, root_count as u64)?;
+        }
+        // SAFETY: `tag < root_count <= variants.len()`.
+        let variant = unsafe { variants.get_unchecked(tag as usize) };
+        // SAFETY: `tag` identifies the active initialized variant at `variant.offset`.
+        unsafe {
+            encode_field_trusted(
+                writer,
+                predictor,
+                schema,
+                variant,
+                src,
+                choice_size,
+                variant.offset as usize,
+                depth,
+            )
+        }
+    } else if layout.is_extensible() {
+        let ext_rel = tag - root_count;
+        if ext_rel < layout.ext_count {
+            encode_bool(writer, true)?;
+            encode_normally_small_nonneg_int(writer, ext_rel as u64)?;
+            // SAFETY: `tag < root_count + ext_count == variants.len()`.
+            let variant = unsafe { variants.get_unchecked(tag as usize) };
+            if FieldStorageKind::try_from_u8(variant.storage_kind) == Some(FieldStorageKind::Null) {
+                return encode_open_type_empty(writer);
+            }
+            let pred_id = (choice_idx.wrapping_mul(37) ^ (ext_rel as u32)) & 1023;
+            encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
+                // SAFETY: `tag` identifies the active initialized extension variant.
+                unsafe {
+                    encode_field_trusted(
+                        sub,
+                        pred,
+                        schema,
+                        variant,
+                        src,
+                        choice_size,
+                        variant.offset as usize,
+                        depth,
+                    )
+                }
+            })
+        } else if ext_rel == layout.ext_count {
+            let payload_base = layout.choice_align as usize;
+            let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
+            let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
+            // SAFETY: `tag == root_count + ext_count` is `UnknownExt { index, raw }`.
+            let (index, raw) = unsafe {
+                (
+                    src.add(index_off).cast::<u64>().read(),
+                    src.add(raw_off).cast::<&[u8]>().read(),
+                )
+            };
+            encode_bool(writer, true)?;
+            encode_normally_small_nonneg_int(writer, index)?;
+            encode_open_type_raw(writer, raw)
+        } else {
+            Err(CodecError::InvalidEnumIndex)
+        }
+    } else {
+        Err(CodecError::InvalidEnumIndex)
+    }
+}
+
+/// Reads a sibling IOC key scalar from `struct_base + key_offset` as `i64`.
+///
+/// # Safety
+/// `struct_base + key_offset` must point to an initialized, properly aligned scalar of `kind`.
+#[inline]
+unsafe fn read_sibling_ioc_key(
+    struct_base: *const u8,
+    key_offset: usize,
+    kind: IocKeyKind,
+) -> i64 {
+    // SAFETY: Caller guarantees `key_offset` is in bounds and aligned for `kind`.
+    let p = unsafe { struct_base.add(key_offset) };
+    match kind {
+        IocKeyKind::U8 => {
+            // SAFETY: `p` points to an initialized `u8`.
+            (unsafe { p.cast::<u8>().read() }) as i64
+        }
+        IocKeyKind::U16 => {
+            // SAFETY: `p` points to an initialized `u16`.
+            (unsafe { p.cast::<u16>().read() }) as i64
+        }
+        IocKeyKind::U32 => {
+            // SAFETY: `p` points to an initialized `u32`.
+            (unsafe { p.cast::<u32>().read() }) as i64
+        }
+        IocKeyKind::I64 => {
+            // SAFETY: `p` points to an initialized `i64`.
+            unsafe { p.cast::<i64>().read() }
+        }
+        IocKeyKind::U64 => {
+            // SAFETY: `p` points to an initialized `u64`.
+            (unsafe { p.cast::<u64>().read() }) as i64
+        }
+        IocKeyKind::I8 => {
+            // SAFETY: `p` points to an initialized `i8`.
+            (unsafe { p.cast::<i8>().read() }) as i64
+        }
+        IocKeyKind::I16 => {
+            // SAFETY: `p` points to an initialized `i16`.
+            (unsafe { p.cast::<i16>().read() }) as i64
+        }
+        IocKeyKind::I32 => {
+            // SAFETY: `p` points to an initialized `i32`.
+            (unsafe { p.cast::<i32>().read() }) as i64
+        }
+    }
+}
+
+/// Decodes a Tier 0 APER `#[repr(C, u16)]` keyed `OpenTypeEnum` using 6-ISA `find_u16_sorted`
+/// (default) or sorted `i64` binary search (`IocTableFlags::KEYS_I64`).
+///
+/// # Safety
+/// - `struct_base` must point to the enclosing struct containing the already-decoded sibling key
+///   at `ioc.key_offset`.
+/// - `dst` must point to writable, properly aligned storage for the `#[repr(C, u16)]` `OpenTypeEnum`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_keyed_open_type<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    ioc_idx: u16,
+    struct_base: *const u8,
+    struct_size: usize,
+    dst: *mut u8,
+    depth: usize,
+    trusted: bool,
+) -> Result<(), CodecError> {
+    let ioc = schema
+        .ioc_tables
+        .get(ioc_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let key_kind = IocKeyKind::try_from_u8(ioc.key_kind).ok_or(CodecError::InvalidLayout)?;
+    let key_off = ioc.key_offset as usize;
+    if !trusted {
+        let (ksz, kalign) = key_kind.size_align();
+        // SAFETY: `struct_base` spans `struct_size` readable bytes.
+        let _ = unsafe { checked_const_ptr(struct_base, struct_size, key_off, ksz, kalign)? };
+    }
+    // SAFETY: Sibling key at `struct_base + key_off` was decoded earlier in this struct.
+    let key = unsafe { read_sibling_ioc_key(struct_base, key_off, key_kind) };
+
+    let raw = decode_open_type_slice(reader, arena)?;
+    let entry_count = ioc.entry_count as usize;
+    let kstart = ioc.keys_start as usize;
+    let kend = kstart
+        .checked_add(entry_count)
+        .ok_or(CodecError::InvalidLayout)?;
+    let found = if (ioc.flags & IocTableFlags::KEYS_I64) == 0 {
+        let keys = schema
+            .ioc_keys_u16
+            .get(kstart..kend)
+            .ok_or(CodecError::InvalidLayout)?;
+        u16::try_from(key)
+            .ok()
+            .and_then(|k16| find_u16_sorted(keys, k16))
+    } else {
+        let keys = schema
+            .ioc_keys_i64
+            .get(kstart..kend)
+            .ok_or(CodecError::InvalidLayout)?;
+        keys.binary_search(&key).ok()
+    };
+
+    let enum_size = ioc.enum_size as usize;
+    if let Some(idx) = found {
+        let vstart = ioc.variants_start as usize;
+        let variant = schema
+            .fields
+            .get(vstart.checked_add(idx).ok_or(CodecError::InvalidLayout)?)
+            .ok_or(CodecError::InvalidLayout)?;
+        let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+            .ok_or(CodecError::InvalidLayout)?;
+        if skind != FieldStorageKind::Null {
+            let mut sub = BitReader::new_with_depth(raw, reader.depth());
+            let off = variant.offset as usize;
+            if trusted {
+                // SAFETY: Caller guarantees `dst.add(off)` is aligned and writable for `variant`.
+                unsafe {
+                    decode_field_trusted(
+                        &mut sub,
+                        arena,
+                        schema,
+                        variant,
+                        dst,
+                        enum_size,
+                        off,
+                        depth,
+                    )?;
+                }
+            } else {
+                if off < 2 || off > enum_size {
+                    return Err(CodecError::InvalidLayout);
+                }
+                // SAFETY: `dst` spans `enum_size` writable bytes; `decode_field_value` checks bounds/align.
+                unsafe {
+                    decode_field_value(
+                        &mut sub,
+                        arena,
+                        schema,
+                        variant,
+                        skind,
+                        dst,
+                        enum_size,
+                        off,
+                        depth,
+                    )?;
+                }
+            }
+        }
+        // SAFETY: `dst` is aligned to `ioc.enum_align() >= 2` with tag at offset 0.
+        unsafe { dst.cast::<u16>().write(idx as u16) };
+    } else {
+        let payload_base = ioc.enum_align();
+        let key_field_off = payload_base + mem::offset_of!(OpenTypeUnknownPayload<'static>, key);
+        let raw_field_off = payload_base + mem::offset_of!(OpenTypeUnknownPayload<'static>, raw);
+        if !trusted {
+            let end = raw_field_off
+                .checked_add(mem::size_of::<&[u8]>())
+                .ok_or(CodecError::InvalidLayout)?;
+            if end > enum_size {
+                return Err(CodecError::InvalidLayout);
+            }
+        }
+        // SAFETY: RFC 2195 `#[repr(C, u16)]` places `Unknown { key, raw }` payload at `enum_align`.
+        unsafe {
+            dst.add(key_field_off).cast::<i64>().write(key);
+            dst.add(raw_field_off).cast::<&'a [u8]>().write(raw);
+            dst.cast::<u16>().write(ioc.entry_count);
+        }
+    }
+
+    Ok(())
+}
+
+/// Encodes a Tier 0 APER `#[repr(C, u16)]` keyed `OpenTypeEnum` from `src`.
+///
+/// # Safety
+/// `src` must point to an initialized `#[repr(C, u16)]` `OpenTypeEnum` matching `schema.ioc_tables[ioc_idx]`.
+unsafe fn encode_keyed_open_type(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    ioc_idx: u16,
+    src: *const u8,
+    depth: usize,
+    trusted: bool,
+) -> Result<(), CodecError> {
+    let ioc = schema
+        .ioc_tables
+        .get(ioc_idx as usize)
+        .ok_or(CodecError::InvalidLayout)?;
+    let enum_size = ioc.enum_size as usize;
+    // SAFETY: `src` points to an initialized `#[repr(C, u16)]` enum with tag at offset 0.
+    let tag = unsafe { src.cast::<u16>().read() };
+
+    if tag < ioc.entry_count {
+        let vstart = ioc.variants_start as usize;
+        let variant = schema
+            .fields
+            .get(vstart.checked_add(tag as usize).ok_or(CodecError::InvalidLayout)?)
+            .ok_or(CodecError::InvalidLayout)?;
+        let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
+            .ok_or(CodecError::InvalidLayout)?;
+        if skind == FieldStorageKind::Null {
+            return encode_open_type_empty(writer);
+        }
+        let off = variant.offset as usize;
+        if !trusted && (off < 2 || off > enum_size) {
+            return Err(CodecError::InvalidLayout);
+        }
+        let pred_id = ((ioc_idx as u32).wrapping_mul(41) ^ (tag as u32)) & 1023;
+        encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
+            if trusted {
+                // SAFETY: `tag` identifies the active initialized variant at `src + off`.
+                unsafe {
+                    encode_field_trusted(sub, pred, schema, variant, src, enum_size, off, depth)
+                }
+            } else {
+                // SAFETY: `tag` identifies the active initialized variant; `encode_field_value` checks bounds/align.
+                unsafe {
+                    encode_field_value(
+                        sub,
+                        pred,
+                        schema,
+                        variant,
+                        skind,
+                        src,
+                        enum_size,
+                        off,
+                        depth,
+                    )
+                }
+            }
+        })
+    } else if tag == ioc.entry_count {
+        let payload_base = ioc.enum_align();
+        let raw_field_off = payload_base + mem::offset_of!(OpenTypeUnknownPayload<'static>, raw);
+        if !trusted {
+            let end = raw_field_off
+                .checked_add(mem::size_of::<&[u8]>())
+                .ok_or(CodecError::InvalidLayout)?;
+            if end > enum_size {
+                return Err(CodecError::InvalidLayout);
+            }
+        }
+        // SAFETY: `tag == entry_count` is `Unknown { key, raw }`, with `raw` at `raw_field_off`.
+        let raw = unsafe { src.add(raw_field_off).cast::<&[u8]>().read() };
+        encode_open_type_raw(writer, raw)
+    } else {
+        Err(CodecError::InvalidEnumIndex)
+    }
 }
