@@ -6,7 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+### Added
+- **Opt-In 3GPP ProtocolIE Structural Flattening (`--flatten-protocol-ie` / `flatten_protocol_ie = true`)**:
+  - Added structural APER flattening across L1-List (`SEQUENCE OF ProtocolIE-SingleContainer` -> `&'a [Item<'a>]`), L1-ChoiceExt (`choice-Extensions` promoted to sibling enum variants + `UnknownExt(RawProtocolIe<'a>)`), L2 containers (`ProtocolIE-Container` + 1-field outer wrapper collapsed into 1 flat `#[repr(C)]` struct with mandatory direct fields, optional `AsnOpt<T>` / `Option<&'a T>`, and trailing `unknown_ies`), L3 release-stable `Option<&'a FooExt<'a>>` (`RawExtContainer<'a>` for empty `{ ... }` sets), and top-level PDU envelopes (`InitiatingMessage` / `SuccessfulOutcome` / `UnsuccessfulOutcome` collapsed into 32 B enums, shrinking `S1apPdu` from 48 B to 40 B).
+  - Enforces 3GPP `PRESENCE mandatory` (`CodecError::MissingMandatoryIe`), rejects duplicate IE IDs (`CodecError::DuplicateIe`), decodes in `O(1)` via a declaration-order sequential cursor fast path (with linear / 6-ISA `find_u16_sorted` fallback), and encodes strictly in canonical ASN.1 declaration order (3GPP TS 36.413 §9.3.0 / TS 38.413 §9.4.0).
+  - Across S1AP/X2AP/NGAP: eliminates 100% of `ProtocolExtensionField*` and legacy `APER_IOC_TABLES`, reduces S1AP `.rodata` by 24.7%, stripped `.so` by 3.5%, `rustc -O3` compile time by 40.6%, and accelerates S1AP decode by 1.19×–1.96× and encode by 1.11×–2.11×.
+- **Public Encode/Decode API Allowlist (`--api-roots-only`, `--api <TypeName>`)**:
+  - Added `ApiExportPolicy` (`All` / `RootsOnly` / `Explicit`) in `vasn-compiler`, `.vasn-profile` (`api = roots | all | ...`), and `vasn-compiler-cli gen-rust` to emit public `decode_pdu`/`encode_pdu` entrypoints only for chosen root/allowlisted types, trimming generated source size and compile time.
+
+### Changed
+- **Orthogonal Codegen Mode Naming (`--unroll=none|auto|all` + `--hot`)**:
+  - Unified compiler, CLI, `.vasn-profile`, and documentation around orthogonal `UnrollPolicy` (`none` = Pure Table, `auto` = Auto-Unroll default, `all` = Full Unroll) composed with explicit `--hot` / `hot = ...` hot-path specialization (`EmitMode::{Table, Unrolled}`, `UnrollReason::{AUTO, HOT}`), reserving `SIMD` strictly for hardware ISAs and vectorized operators.
+- **Modularized Core Codec & Compiler Submodules**:
+  - Split oversized runtime and codegen files (`vasn-codec-aper`, `vasn-codec-uper`, `vasn-compiler`, and `codegen_e2e`) into focused submodules with byte-identical generated code.
+
+### Performance
+- **True Pure Table Engine & Fast Table VM (`Stage 1` + `Stage 3A` + `Stage 3B`)**:
+  - Replaced legacy per-type generated fallback codecs with a unified `#[repr(C)]` Table Engine supporting `ext_count > 0` (`[[ ... ]]` extension groups), `#[repr(C, u16)]` `CHOICE`, `KeyedOpenType` (`IocTableLayout`), `FastExtEnum`, zero-`Drop` `AsnOpt`, pruned `.rodata` IR, zero-relocation custom dispatch, inline primitive micro-ops, `BitWindowRun`, `SeqOfTableStruct`, and `BatchConstrainedInt` — shrinking minimal stripped `.so` footprints by **84%–87%** while beating prior unrolled baselines.
+  - Optimized APER `KeyedOpenType` hot path with zero-`dyn` in-place encoding, padded sub-readers, and direct `NestedSeq` dispatch.
 
 ## [0.3.0] - 2026-12-20
 
