@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+
+## [0.4.0] - 2026-12-21
+
 ### Added
 - **Opt-In 3GPP ProtocolIE Structural Flattening (`--flatten-protocol-ie` / `flatten_protocol_ie = true`)**:
   - Added structural APER flattening across L1-List (`SEQUENCE OF ProtocolIE-SingleContainer` -> `&'a [Item<'a>]`), L1-ChoiceExt (`choice-Extensions` promoted to sibling enum variants + `UnknownExt(RawProtocolIe<'a>)`), L2 containers (`ProtocolIE-Container` + 1-field outer wrapper collapsed into 1 flat `#[repr(C)]` struct with mandatory direct fields, optional `AsnOpt<T>` / `Option<&'a T>`, and trailing `unknown_ies`), L3 release-stable `Option<&'a FooExt<'a>>` (`RawExtContainer<'a>` for empty `{ ... }` sets), and top-level PDU envelopes (`InitiatingMessage` / `SuccessfulOutcome` / `UnsuccessfulOutcome` collapsed into 32 B enums, shrinking `S1apPdu` from 48 B to 40 B).
