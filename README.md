@@ -190,7 +190,8 @@ RUSTFLAGS="-C target-feature=+sve" QEMU_CPU=max \
 ## Documentation Index
 
 - [`AGENTS.md`](AGENTS.md) — Engineering architecture, zero-dep policy, and multi-agent governance
-- [`docs/STATE.md`](docs/STATE.md) — Live phase/wave progress board and verification matrix
+- [`docs/feature-roadmap.md`](docs/feature-roadmap.md) — Functional capability matrix, verification gates, and feature roadmap
+- [`docs/perf-roadmap.md`](docs/perf-roadmap.md) — Real 4G/5G performance baseline and speed-ROI optimization roadmap
 - [`docs/spec-wiki/README.md`](docs/spec-wiki/README.md) — Clause-indexed ITU-T X.680–X.683 & X.691–X.693 reference wiki
 - [`docs/vasn-json-spec.md`](docs/vasn-json-spec.md) — Frozen `VASN-JSON v1.0` lossless JSON mapping standard
 - [`docs/desktop-ipc-contract.md`](docs/desktop-ipc-contract.md) — Frozen VASN Studio v1 IPC & HTTP Bridge contract

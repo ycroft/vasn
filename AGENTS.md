@@ -241,14 +241,11 @@ Because `vasn` spans four complex subsystems, multiple ITU-T/3GPP standards, dua
 2. **File-Ownership Partitioning**: Parallel write subagents must be assigned disjoint crate/file scopes by the orchestrator to avoid merge conflicts.
 3. **Contract-First Handoffs**: Before spawning parallel subsystem subagents, lock the shared types/traits in `vasn-ir` / `vasn-value` and pass exact acceptance criteria and verification commands in each subagent prompt.
 
-### 9.4 Concurrent Wave Scheduling & Markdown Global State (`docs/STATE.md`)
-- **Maximize Safe Concurrency**: Organize every phase into explicit dependency **Waves**. Tasks within the same Wave MUST have disjoint file ownership and run concurrently via `invoke_subagent`. Verification/audit Waves run immediately after their target implementation Wave completes.
-- **Global State Board (`docs/STATE.md`)**: Because multi-agent orchestration spans many crates and phases, the Lead Orchestrator MUST keep `docs/STATE.md` continuously updated as the live control plane tracking:
-  - Current Phase, Wave status, and task DAG;
-  - Active/completed subagent assignments and **disjoint file ownership locks**;
-  - Frozen cross-module interface contracts (`vasn-ir`, `vasn-value`, SIMD operator signatures, `VASN-JSON v1`);
-  - Pending Owner Decision Queue (blocking design/performance gates);
-  - Verification & Adversarial Gate Matrix (`cargo test`, `qemu-aarch64`, `tshark`, `spec-auditor`, `perf-ledger`).
+### 9.4 Concurrent Wave Scheduling & Dual Living Roadmaps (`docs/feature-roadmap.md` & `docs/perf-roadmap.md`)
+- **Maximize Safe Concurrency**: Organize large multi-crate tasks into explicit dependency **Waves** with disjoint file ownership when subagents are used. Verification/audit passes run immediately after implementation completes.
+- **Two Authoritative Living Roadmaps** (avoid proliferating separate state/baseline markdown files):
+  - **`docs/feature-roadmap.md`**: Functional capability matrix, verification/conformance gate status, and feature evolution roadmap;
+  - **`docs/perf-roadmap.md`**: Live 4G/5G performance panorama (`ns/msg`, `ns/B`, `Gbps`, `AVX2/SWAR`, minimal `.so` BIN) and speed-ROI-ordered optimization roadmap (paired with append-only `docs/perf-ledger.md`).
 
 ---
 
