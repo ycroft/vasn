@@ -299,6 +299,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         ioc_tables: &[],
         ioc_keys_u16: &[],
         ioc_keys_i64: &[],
+        flat_ie: AperFlatIeTables::EMPTY,
     };
 
     for (pdu, expected_tac) in vectors {
@@ -621,6 +622,7 @@ fn tier0_table_nested_seq_asn_opt_alignment_and_ext_skip() {
         ioc_tables: &[],
         ioc_keys_u16: &[],
         ioc_keys_i64: &[],
+        flat_ie: AperFlatIeTables::EMPTY,
     };
 
     let sample = OuterSeq {
@@ -776,6 +778,7 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
         ioc_tables: &[],
         ioc_keys_u16: &[],
         ioc_keys_i64: &[],
+        flat_ie: AperFlatIeTables::EMPTY,
     };
 
     let mut arena_mem = [0u8; 64];
@@ -852,6 +855,7 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
             ioc_tables: &[],
             ioc_keys_u16: &[],
             ioc_keys_i64: &[],
+        flat_ie: AperFlatIeTables::EMPTY,
         };
 
         let mut arena2 = BumpArena::new(&mut arena_mem);

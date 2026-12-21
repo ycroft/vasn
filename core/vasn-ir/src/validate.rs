@@ -678,6 +678,20 @@ impl IrValidator {
             }
         }
 
+        if !tables.ioc.presences.is_empty() && tables.ioc.presences.len() != tables.ioc.types.len()
+        {
+            return Err(IrValidationError::IocSliceOutOfBounds {
+                set_id: IocSetId::INVALID,
+            });
+        }
+        if !tables.ioc.decl_ranks.is_empty()
+            && tables.ioc.decl_ranks.len() != tables.ioc.types.len()
+        {
+            return Err(IrValidationError::IocSliceOutOfBounds {
+                set_id: IocSetId::INVALID,
+            });
+        }
+
         // 7. Validate root type IDs.
         for &root in tables.root_types {
             check_type_id(root, type_count)?;
@@ -702,6 +716,7 @@ impl IrValidator {
             check_debug_name_table(debug.member_names, tables.members.len(), span_count)?;
             check_debug_name_table(debug.enum_names, tables.enum_values.len(), span_count)?;
             check_debug_name_table(debug.ioc_set_names, tables.ioc.sets.len(), span_count)?;
+            check_debug_name_table(debug.ioc_key_names, tables.ioc.types.len(), span_count)?;
         }
 
         Ok(())

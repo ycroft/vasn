@@ -204,6 +204,35 @@ pub(super) fn emit_decode_unboxed_expr(
     reader: &str,
     arena: &str,
 ) -> String {
+    if ctx.flat_container_indices.contains_key(&tid)
+        || ctx.flat_choice_ext_indices.contains_key(&tid)
+        || ctx.flat_pdu_env_indices.contains_key(&tid)
+    {
+        let name = ctx.names.type_name(tid);
+        return format!("{name}::decode({reader}, {arena})?");
+    }
+    if ctx
+        .plan
+        .flat_ie
+        .as_ref()
+        .is_some_and(|fp| fp.is_empty_ext(tid))
+    {
+        return format!("decode_raw_ext_container({reader}, {arena})?");
+    }
+    if let Some(single) = ctx
+        .plan
+        .flat_ie
+        .as_ref()
+        .and_then(|fp| fp.single_ie_lists.get(&tid))
+    {
+        let key_range = if single.key_u8 { 256u64 } else { 65536u64 };
+        let len_decode = aper_seq_of_len_decode_expr(ctx, tid, reader);
+        let inner_dec = emit_decode_value_expr(ctx, single.inner_tid, false, "&mut __sub", "__arena");
+        return format!(
+            "{{ let __cnt = {len_decode}; __vasn_decode_slice({arena}, __cnt, |__arena| {{ let __id = decode_constrained_int({reader}, 0, {key_range})?; if __id != {}i64 {{ return Err(CodecError::InvalidConstraint); }} let _ = decode_constrained_int({reader}, 0, 3)?; let __raw = decode_open_type_slice({reader}, __arena)?; let mut __sub = BitReader::new_with_depth(__raw, {reader}.depth()); Ok({inner_dec}) }})? }}",
+            single.ie_id
+        );
+    }
     let Some(desc) = ctx.tables.aper_type(tid) else {
         return "()".to_owned();
     };
@@ -440,6 +469,88 @@ pub(super) fn emit_encode_value_stmt(
     } else {
         val_ref.to_owned()
     };
+    if ctx.flat_container_indices.contains_key(&tid)
+        || ctx.flat_choice_ext_indices.contains_key(&tid)
+        || ctx.flat_pdu_env_indices.contains_key(&tid)
+    {
+        return format!("({inner_ref}).encode({writer}, {predictor})?;");
+    }
+    if ctx
+        .plan
+        .flat_ie
+        .as_ref()
+        .is_some_and(|fp| fp.is_empty_ext(tid))
+    {
+        let arg = if boxed {
+            format!("*{val_ref}")
+        } else {
+            val_ref.to_owned()
+        };
+        return format!("encode_raw_ext_container({writer}, {arg})?;");
+    }
+    if let Some(single) = ctx
+        .plan
+        .flat_ie
+        .as_ref()
+        .and_then(|fp| fp.single_ie_lists.get(&tid))
+    {
+        let key_range = if single.key_u8 { 256u64 } else { 65536u64 };
+        let pred_id = (tid.as_u32().wrapping_mul(37)) & 1023;
+        let inner_stmt =
+            emit_encode_value_stmt(ctx, single.inner_tid, false, "__item", "__sub", "__pred", false);
+        let elem_stmt = format!(
+            "encode_constrained_int({writer}, {}i64, 0, {key_range})?; encode_constrained_int({writer}, {}i64, 0, 3)?; encode_open_type_predicted_dyn({writer}, {pred_id}, {predictor}, &mut |__sub, __pred| {{ let _ = __pred; {inner_stmt} Ok(()) }})?;",
+            single.ie_id, single.criticality
+        );
+        let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
+        let slice_expr = format!("*{inner_ref}");
+        let unconstrained_loop = format!(
+            "{{ let mut __off = 0usize; loop {{ match encode_length_unconstrained({writer}, __sl.len() - __off)? {{ UnconstrainedLen::Fragment(__chunk) => {{ for __item in &__sl[__off..__off + __chunk] {{ {elem_stmt} }} __off += __chunk; }} UnconstrainedLen::Complete(__last) => {{ for __item in &__sl[__off..__off + __last] {{ {elem_stmt} }} break; }} }} }} }}"
+        );
+        return match ub {
+            Some(u) if u < 65536 => {
+                let root_encode = if lb == u {
+                    format!("for __item in __sl {{ {elem_stmt} }}")
+                } else {
+                    format!(
+                        "encode_length_constrained({writer}, __sl.len() as u32, {lb}, {u})?; for __item in __sl {{ {elem_stmt} }}"
+                    )
+                };
+                let in_root_cond = if lb == 0 {
+                    format!("__sl.len() <= {u}")
+                } else {
+                    format!("__sl.len() >= {lb} && __sl.len() <= {u}")
+                };
+                let out_of_root_cond = if lb == 0 {
+                    format!("__sl.len() > {u}")
+                } else {
+                    format!("__sl.len() < {lb} || __sl.len() > {u}")
+                };
+                if ext {
+                    format!(
+                        "{{ let __sl = {slice_expr}; if {in_root_cond} {{ encode_bool({writer}, false)?; {root_encode} }} else {{ encode_bool({writer}, true)?; {unconstrained_loop} }} }}"
+                    )
+                } else {
+                    format!(
+                        "{{ let __sl = {slice_expr}; if {out_of_root_cond} {{ return Err(CodecError::InvalidConstraint); }} {root_encode} }}"
+                    )
+                }
+            }
+            _ => {
+                if ext {
+                    format!(
+                        "{{ let __sl = {slice_expr}; encode_bool({writer}, false)?; {unconstrained_loop} }}"
+                    )
+                } else if lb == 0 {
+                    format!("{{ let __sl = {slice_expr}; {unconstrained_loop} }}")
+                } else {
+                    format!(
+                        "{{ let __sl = {slice_expr}; if __sl.len() < {lb} {{ return Err(CodecError::InvalidConstraint); }} {unconstrained_loop} }}"
+                    )
+                }
+            }
+        };
+    }
     let Some(desc) = ctx.tables.aper_type(tid) else {
         return String::new();
     };
@@ -749,10 +860,19 @@ pub(super) fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool) {
 
 pub(super) fn emit_alias_root_helpers(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>) {
     for &tid in &ctx.names.type_aliases {
-        if !ctx.plan.is_api_exported(tid) {
+        if !ctx.plan.is_api_exported(tid) || ctx.plan.is_flat_suppressed(tid) {
             continue;
         }
         let concrete = resolve_alias(ctx.tables, tid);
+        if ctx.plan.is_flat_nominal(concrete)
+            || ctx
+                .plan
+                .flat_ie
+                .as_ref()
+                .is_some_and(|fp| fp.is_empty_ext(concrete))
+        {
+            continue;
+        }
         let Some(desc) = ctx.tables.aper_type(concrete) else {
             continue;
         };

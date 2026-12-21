@@ -155,6 +155,9 @@ pub struct CodegenProfile {
     /// Public `encode` / `decode` / `encode_pdu` / `decode_pdu` API export allowlist
     /// (default: [`ApiExportPolicy::All`]).
     pub api_export: ApiExportPolicy,
+    /// Opt-in 3GPP ProtocolIE / SingleContainer / ProtocolExtensionContainer structural
+    /// flattening for APER codegen (default: `false`, preserving pure ASN.1 transfer-syntax types).
+    pub flatten_protocol_ie: bool,
 }
 
 impl Default for CodegenProfile {
@@ -164,6 +167,7 @@ impl Default for CodegenProfile {
             hot_types: Vec::new(),
             hot_depth: 4,
             api_export: ApiExportPolicy::All,
+            flatten_protocol_ie: false,
         }
     }
 }
@@ -207,6 +211,7 @@ impl CodegenProfile {
     /// - `hot = TypeA, TypeB` (repeatable; appends to [`Self::hot_types`])
     /// - `hot_depth = <u8>`
     /// - `api = all | roots | TypeA, TypeB` (repeatable; configures [`Self::api_export`])
+    /// - `flatten_protocol_ie = true | false`
     pub fn parse(src: &str) -> Result<Self, CodegenError> {
         let mut profile = Self::default();
 
@@ -295,11 +300,25 @@ impl CodegenProfile {
                         }
                     }
                 }
+                "flatten_protocol_ie" => {
+                    profile.flatten_protocol_ie = match val.to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" | "on" => true,
+                        "false" | "0" | "no" | "off" => false,
+                        _ => {
+                            return Err(CodegenError::ProfileParse {
+                                line: line_no,
+                                message: format!(
+                                    "invalid `flatten_protocol_ie` bool `{val}` (expected true or false)"
+                                ),
+                            });
+                        }
+                    };
+                }
                 other => {
                     return Err(CodegenError::ProfileParse {
                         line: line_no,
                         message: format!(
-                            "unknown profile directive `{other}` (expected unroll, hot, hot_depth, or api)"
+                            "unknown profile directive `{other}` (expected unroll, hot, hot_depth, api, or flatten_protocol_ie)"
                         ),
                     });
                 }

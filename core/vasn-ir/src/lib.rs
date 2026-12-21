@@ -31,7 +31,10 @@ pub use hot::{
     UperRegime, UperTypeDesc, WideRangeEntry, pack_canonical_tag,
 };
 pub use ids::{AlphabetId, ExtGroupId, IocSetId, MemberId, ModuleId, StrId, TypeId, WideRangeId};
-pub use ioc::{IocDispatchKind, IocLookupResult, IocSetEntry, IocTables, NO_CRITICALITIES};
+pub use ioc::{
+    IocDispatchKind, IocLookupResult, IocSetEntry, IocTables, NO_CRITICALITIES, NO_DECL_RANK,
+    NO_PRESENCE, PRESENCE_CONDITIONAL, PRESENCE_MANDATORY, PRESENCE_OPTIONAL,
+};
 pub use tables::IrTables;
 pub use validate::{IrValidationError, IrValidator};
 
@@ -268,6 +271,8 @@ mod tests {
             keys_i64: &keys_i64,
             types: &types,
             criticalities: &criticalities,
+            presences: &[],
+            decl_ranks: &[],
         };
 
         // DenseLut checks
@@ -520,6 +525,8 @@ mod tests {
             keys_i64: &[],
             types: &ioc_types,
             criticalities: &ioc_crits,
+            presences: &[],
+            decl_ranks: &[],
         };
 
         let root_types = [TypeId::new(6)];
@@ -562,6 +569,7 @@ mod tests {
             member_names: &member_names,
             enum_names: &enum_names,
             ioc_set_names: &ioc_set_names,
+            ioc_key_names: &[],
         };
 
         let tables = IrTables {
@@ -708,6 +716,8 @@ mod tests {
                 keys_i64: &[],
                 types: &ioc_types,
                 criticalities: &[],
+                presences: &[],
+                decl_ranks: &[],
             },
             ..IrTables::empty()
         };
@@ -740,6 +750,8 @@ mod tests {
                 keys_i64: &bad_i64,
                 types: &ioc_types,
                 criticalities: &[],
+                presences: &[],
+                decl_ranks: &[],
             },
             ..IrTables::empty()
         };

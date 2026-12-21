@@ -32,6 +32,7 @@ use crate::primitives::{
 use super::extensions::*;
 use super::fields_fast::*;
 use super::fields_ir::*;
+use super::flat_ie::*;
 use super::schema::*;
 
 /// Decodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct `T` described by
@@ -224,7 +225,10 @@ pub unsafe fn decode_struct_into<'a>(
     let fields = schema.field_slice(layout).ok_or(CodecError::InvalidLayout)?;
     validate_field_offsets(fields, struct_size)?;
 
-    let opt_count = fields.iter().filter(|f| f.is_optional != 0).count();
+    let opt_count = fields
+        .iter()
+        .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
+        .count();
     if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW
         && opt_count != type_desc.preamble_bits as usize
     {
@@ -265,8 +269,8 @@ pub unsafe fn decode_struct_into<'a>(
     let mut opt_idx = 0usize;
     for field in fields {
         let field_off = field.offset as usize;
-        let is_opt = field.is_optional != 0;
-        let val_off = if is_opt {
+        let has_bit = FieldOptionalKind::has_preamble_bit(field.is_optional);
+        if has_bit {
             let present = if opt_count <= 64 {
                 ((preamble_u64 >> (opt_count - 1 - opt_idx)) & 1) != 0
             } else {
@@ -274,6 +278,31 @@ pub unsafe fn decode_struct_into<'a>(
                 ((b >> (7 - (opt_idx & 7))) & 1) != 0
             };
             opt_idx += 1;
+
+            if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+                // SAFETY: `dst` spans `struct_size` writable bytes.
+                let ptr_slot = unsafe {
+                    checked_mut_ptr(
+                        dst,
+                        struct_size,
+                        field_off,
+                        mem::size_of::<*const u8>(),
+                        mem::align_of::<*const u8>(),
+                    )?
+                };
+                if !present {
+                    // SAFETY: `ptr_slot` is aligned and writable for `Option<&V>`.
+                    unsafe { ptr_slot.cast::<*const u8>().write(ptr::null()) };
+                } else {
+                    // SAFETY: `ptr_slot` is aligned and writable for `Option<&'a V>`.
+                    unsafe {
+                        decode_arena_ref_value::<false>(
+                            reader, arena, schema, field, ptr_slot, depth,
+                        )?;
+                    }
+                }
+                continue;
+            }
 
             // Validate `AsnOpt`'s `#[repr(C, u8)]` discriminant byte at `field_off` (PRESENT_OFFSET == 0).
             // SAFETY: `dst` spans `struct_size` bytes as required by our function contract.
@@ -289,18 +318,51 @@ pub unsafe fn decode_struct_into<'a>(
             if field.opt_value_offset == 0 {
                 return Err(CodecError::InvalidLayout);
             }
-            field_off
+            let val_off = field_off
                 .checked_add(field.opt_value_offset as usize)
-                .ok_or(CodecError::InvalidLayout)?
-        } else {
-            field_off
-        };
+                .ok_or(CodecError::InvalidLayout)?;
+            let skind = FieldStorageKind::try_from_u8(field.storage_kind)
+                .ok_or(CodecError::InvalidLayout)?;
+            // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
+            unsafe {
+                decode_field_value(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    skind,
+                    dst,
+                    struct_size,
+                    val_off,
+                    depth,
+                )?;
+                dst.add(field_off).write(1u8);
+            }
+            continue;
+        }
+
+        if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+            // SAFETY: `dst` spans `struct_size` writable bytes.
+            let ptr_slot = unsafe {
+                checked_mut_ptr(
+                    dst,
+                    struct_size,
+                    field_off,
+                    mem::size_of::<*const u8>(),
+                    mem::align_of::<*const u8>(),
+                )?
+            };
+            // SAFETY: `ptr_slot` is aligned and writable for `&'a V`.
+            unsafe {
+                decode_arena_ref_value::<false>(reader, arena, schema, field, ptr_slot, depth)?;
+            }
+            continue;
+        }
 
         let skind = FieldStorageKind::try_from_u8(field.storage_kind)
             .ok_or(CodecError::InvalidLayout)?;
-
         // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`; `decode_field_value`
-        // validates `[val_off .. val_off + size]` and pointer alignment before every write.
+        // validates `[field_off .. field_off + size]` and pointer alignment before every write.
         unsafe {
             decode_field_value(
                 reader,
@@ -310,17 +372,9 @@ pub unsafe fn decode_struct_into<'a>(
                 skind,
                 dst,
                 struct_size,
-                val_off,
+                field_off,
                 depth,
             )?;
-        }
-
-        if is_opt {
-            // SAFETY: `field_off < struct_size` was verified above; value payload is now initialized,
-            // so setting discriminant `1u8` completes `AsnOpt::Some(v)`.
-            unsafe {
-                dst.add(field_off).write(1u8);
-            }
         }
     }
 
@@ -384,7 +438,10 @@ pub unsafe fn encode_struct_from(
     let fields = schema.field_slice(layout).ok_or(CodecError::InvalidLayout)?;
     validate_field_offsets(fields, struct_size)?;
 
-    let opt_count = fields.iter().filter(|f| f.is_optional != 0).count();
+    let opt_count = fields
+        .iter()
+        .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
+        .count();
     if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW
         && opt_count != type_desc.preamble_bits as usize
     {
@@ -402,28 +459,43 @@ pub unsafe fn encode_struct_from(
         encode_bool(writer, any_ext)?;
     }
 
+    let read_opt_checked = |field: &FieldLayoutEntry| -> Result<bool, CodecError> {
+        let off = field.offset as usize;
+        if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+            // SAFETY: `src` spans `struct_size` readable bytes.
+            let p = unsafe {
+                checked_const_ptr(
+                    src,
+                    struct_size,
+                    off,
+                    mem::size_of::<*const u8>(),
+                    mem::align_of::<*const u8>(),
+                )?
+            };
+            // SAFETY: `p` points to an initialized `Option<&V>`.
+            Ok(unsafe { !p.cast::<*const u8>().read().is_null() })
+        } else {
+            // SAFETY: `src` spans `struct_size` readable bytes.
+            let p = unsafe { checked_const_ptr(src, struct_size, off, 1, 1)? };
+            // SAFETY: `p` points to `AsnOpt`'s discriminant byte.
+            Ok(unsafe { *p != 0 })
+        }
+    };
+
     // X.691 §19.2: Root OPTIONAL / DEFAULT presence bitmap (unaligned).
     if opt_count > 0 && opt_count <= 64 {
         let mut bitmap = 0u64;
         for field in fields {
-            if field.is_optional != 0 {
-                // SAFETY: `src` spans `struct_size` readable bytes.
-                let pres_ptr =
-                    unsafe { checked_const_ptr(src, struct_size, field.offset as usize, 1, 1)? };
-                // SAFETY: `pres_ptr` points to the `#[repr(C, u8)]` discriminant (`0u8`/`1u8`) of `AsnOpt<V>`.
-                let present = unsafe { *pres_ptr != 0 };
+            if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                let present = read_opt_checked(field)?;
                 bitmap = (bitmap << 1) | (present as u64);
             }
         }
         writer.write_bits(bitmap, opt_count as u32)?;
     } else if opt_count > 64 {
         for field in fields {
-            if field.is_optional != 0 {
-                // SAFETY: `src` spans `struct_size` readable bytes.
-                let pres_ptr =
-                    unsafe { checked_const_ptr(src, struct_size, field.offset as usize, 1, 1)? };
-                // SAFETY: `pres_ptr` points to the `#[repr(C, u8)]` discriminant (`0u8`/`1u8`) of `AsnOpt<V>`.
-                let present = unsafe { *pres_ptr != 0 };
+            if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                let present = read_opt_checked(field)?;
                 writer.write_bit(present)?;
             }
         }
@@ -432,7 +504,50 @@ pub unsafe fn encode_struct_from(
     // Encode each present root field in canonical wire order.
     for field in fields {
         let field_off = field.offset as usize;
-        let val_off = if field.is_optional != 0 {
+        if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+            // SAFETY: `src` spans `struct_size` readable bytes.
+            let ptr_slot = unsafe {
+                checked_const_ptr(
+                    src,
+                    struct_size,
+                    field_off,
+                    mem::size_of::<*const u8>(),
+                    mem::align_of::<*const u8>(),
+                )?
+            };
+            // SAFETY: `ptr_slot` holds an initialized `Option<&V>`.
+            if unsafe { ptr_slot.cast::<*const u8>().read().is_null() } {
+                continue;
+            }
+            // SAFETY: `ptr_slot` holds a non-null pointer to an initialized value matching `field`.
+            unsafe {
+                encode_arena_ref_value::<false>(
+                    writer, predictor, schema, field, ptr_slot, depth,
+                )?;
+            }
+            continue;
+        }
+        if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+            // SAFETY: `src` spans `struct_size` readable bytes.
+            let ptr_slot = unsafe {
+                checked_const_ptr(
+                    src,
+                    struct_size,
+                    field_off,
+                    mem::size_of::<*const u8>(),
+                    mem::align_of::<*const u8>(),
+                )?
+            };
+            // SAFETY: `ptr_slot` holds a non-null pointer to an initialized value matching `field`.
+            unsafe {
+                encode_arena_ref_value::<false>(
+                    writer, predictor, schema, field, ptr_slot, depth,
+                )?;
+            }
+            continue;
+        }
+
+        let val_off = if field.is_optional != FieldOptionalKind::MANDATORY {
             // SAFETY: `src` spans `struct_size` readable bytes.
             let pres_ptr = unsafe { checked_const_ptr(src, struct_size, field_off, 1, 1)? };
             // SAFETY: `pres_ptr` points to the `#[repr(C, u8)]` discriminant (`0u8`/`1u8`) of `AsnOpt<V>`.
@@ -520,7 +635,10 @@ pub unsafe fn decode_struct_into_trusted<'a>(
     let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
         type_desc.preamble_bits as usize
     } else {
-        fields.iter().filter(|f| f.is_optional != 0).count()
+        fields
+            .iter()
+            .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
+            .count()
     };
 
     // X.691 §19.1: Extension marker bit (1 unaligned bit).
@@ -533,39 +651,66 @@ pub unsafe fn decode_struct_into_trusted<'a>(
     if opt_count == 0 {
         // Fast path 1: All-mandatory struct — zero preamble checks!
         for field in fields {
-            // SAFETY: Caller guarantees `field.offset` is aligned and in bounds of `dst`.
-            unsafe {
-                decode_field_trusted(
-                    reader,
-                    arena,
-                    schema,
-                    field,
-                    dst,
-                    struct_size,
-                    field.offset as usize,
-                    depth,
-                )?;
+            let field_off = field.offset as usize;
+            if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
+                unsafe {
+                    decode_arena_ref_value::<true>(
+                        reader,
+                        arena,
+                        schema,
+                        field,
+                        dst.add(field_off),
+                        depth,
+                    )?;
+                }
+            } else {
+                // SAFETY: Caller guarantees `field_off` is aligned and in bounds of `dst`.
+                unsafe {
+                    decode_field_trusted(
+                        reader,
+                        arena,
+                        schema,
+                        field,
+                        dst,
+                        struct_size,
+                        field_off,
+                        depth,
+                    )?;
+                }
             }
         }
     } else if opt_count <= 64 {
         let bitmap = reader.read_bits(opt_count as u32)?;
         if bitmap == 0 {
             if opt_count == fields.len() {
-                // Fast path 2a: All fields optional & all absent — write `0u8` tags only!
+                // Fast path 2a: All fields optional & all absent — write `None` tags/null pointers only!
                 for field in fields {
-                    // SAFETY: Caller guarantees `field.offset` is the `AsnOpt` discriminant byte.
+                    // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
                     unsafe {
-                        dst.add(field.offset as usize).write(0u8);
+                        write_optional_none_unchecked(dst, field);
                     }
                 }
             } else {
                 // Fast path 2b: Mixed mandatory + optional, all optionals absent.
                 for field in fields {
                     let field_off = field.offset as usize;
-                    if field.is_optional != 0 {
-                        // SAFETY: `field_off` is the `AsnOpt` discriminant byte.
+                    if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                        // SAFETY: Caller guarantees `field_off` is valid for `AsnOpt` or `Option<&V>`.
                         unsafe {
-                            dst.add(field_off).write(0u8);
+                            write_optional_none_unchecked(dst, field);
+                        }
+                    } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                        // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
+                        unsafe {
+                            decode_arena_ref_value::<true>(
+                                reader,
+                                arena,
+                                schema,
+                                field,
+                                dst.add(field_off),
+                                depth,
+                            )?;
                         }
                     } else {
                         // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
@@ -588,13 +733,27 @@ pub unsafe fn decode_struct_into_trusted<'a>(
             let mut bit_mask = 1u64 << (opt_count - 1);
             for field in fields {
                 let field_off = field.offset as usize;
-                if field.is_optional != 0 {
+                if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                     let present = (bitmap & bit_mask) != 0;
                     bit_mask >>= 1;
                     if !present {
-                        // SAFETY: `field_off` is the `AsnOpt` discriminant byte.
+                        // SAFETY: Caller guarantees `field_off` is valid for `AsnOpt` or `Option<&V>`.
                         unsafe {
-                            dst.add(field_off).write(0u8);
+                            write_optional_none_unchecked(dst, field);
+                        }
+                        continue;
+                    }
+                    if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+                        // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `Option<&'a V>`.
+                        unsafe {
+                            decode_arena_ref_value::<true>(
+                                reader,
+                                arena,
+                                schema,
+                                field,
+                                dst.add(field_off),
+                                depth,
+                            )?;
                         }
                         continue;
                     }
@@ -613,6 +772,18 @@ pub unsafe fn decode_struct_into_trusted<'a>(
                             depth,
                         )?;
                         dst.add(field_off).write(1u8);
+                    }
+                } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                    // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
+                    unsafe {
+                        decode_arena_ref_value::<true>(
+                            reader,
+                            arena,
+                            schema,
+                            field,
+                            dst.add(field_off),
+                            depth,
+                        )?;
                     }
                 } else {
                     // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
@@ -651,15 +822,29 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         let mut opt_idx = 0usize;
         for field in fields {
             let field_off = field.offset as usize;
-            if field.is_optional != 0 {
+            if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                 // SAFETY: `opt_idx < opt_count` implies `opt_idx >> 3 < byte_len`.
                 let b = unsafe { *target.get_unchecked(opt_idx >> 3) };
                 let present = ((b >> (7 - (opt_idx & 7))) & 1) != 0;
                 opt_idx += 1;
                 if !present {
-                    // SAFETY: `field_off` is the `AsnOpt` discriminant byte.
+                    // SAFETY: Caller guarantees `field_off` is valid for `AsnOpt` or `Option<&V>`.
                     unsafe {
-                        dst.add(field_off).write(0u8);
+                        write_optional_none_unchecked(dst, field);
+                    }
+                    continue;
+                }
+                if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+                    // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `Option<&'a V>`.
+                    unsafe {
+                        decode_arena_ref_value::<true>(
+                            reader,
+                            arena,
+                            schema,
+                            field,
+                            dst.add(field_off),
+                            depth,
+                        )?;
                     }
                     continue;
                 }
@@ -677,6 +862,18 @@ pub unsafe fn decode_struct_into_trusted<'a>(
                         depth,
                     )?;
                     dst.add(field_off).write(1u8);
+                }
+            } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
+                unsafe {
+                    decode_arena_ref_value::<true>(
+                        reader,
+                        arena,
+                        schema,
+                        field,
+                        dst.add(field_off),
+                        depth,
+                    )?;
                 }
             } else {
                 // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
@@ -750,7 +947,10 @@ pub unsafe fn encode_struct_from_trusted(
     let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
         type_desc.preamble_bits as usize
     } else {
-        fields.iter().filter(|f| f.is_optional != 0).count()
+        fields
+            .iter()
+            .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
+            .count()
     };
 
     // X.691 §19.1: Check known extension additions (if any) before emitting extension marker.
@@ -767,26 +967,41 @@ pub unsafe fn encode_struct_from_trusted(
     if opt_count == 0 {
         // Fast path 1: All-mandatory struct — zero preamble pass!
         for field in fields {
-            // SAFETY: Caller guarantees `field.offset` points to an initialized field in `src`.
-            unsafe {
-                encode_field_trusted(
-                    writer,
-                    predictor,
-                    schema,
-                    field,
-                    src,
-                    struct_size,
-                    field.offset as usize,
-                    depth,
-                )?;
+            let field_off = field.offset as usize;
+            if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                // SAFETY: Caller guarantees `src.add(field_off)` holds an initialized `&V`.
+                unsafe {
+                    encode_arena_ref_value::<true>(
+                        writer,
+                        predictor,
+                        schema,
+                        field,
+                        src.add(field_off),
+                        depth,
+                    )?;
+                }
+            } else {
+                // SAFETY: Caller guarantees `field_off` points to an initialized field in `src`.
+                unsafe {
+                    encode_field_trusted(
+                        writer,
+                        predictor,
+                        schema,
+                        field,
+                        src,
+                        struct_size,
+                        field_off,
+                        depth,
+                    )?;
+                }
             }
         }
     } else if opt_count <= 64 {
         let mut bitmap = 0u64;
         if opt_count == fields.len() {
             for field in fields {
-                // SAFETY: `field.offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
-                let present = unsafe { *src.add(field.offset as usize) != 0 };
+                // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
+                let present = unsafe { read_optional_present_unchecked(src, field) };
                 bitmap = (bitmap << 1) | (present as u64);
             }
             writer.write_bits(bitmap, opt_count as u32)?;
@@ -798,35 +1013,22 @@ pub unsafe fn encode_struct_from_trusted(
                     rem &= !(1u64 << (63 - idx));
                     // SAFETY: `idx < opt_count == fields.len()`.
                     let field = unsafe { fields.get_unchecked(idx) };
-                    let val_off = (field.offset as usize) + (field.opt_value_offset as usize);
-                    // SAFETY: Bit was set, so `AsnOpt::Some(v)` payload at `val_off` is initialized.
-                    unsafe {
-                        encode_field_trusted(
-                            writer,
-                            predictor,
-                            schema,
-                            field,
-                            src,
-                            struct_size,
-                            val_off,
-                            depth,
-                        )?;
-                    }
-                }
-            }
-        } else {
-            for field in fields {
-                if field.is_optional != 0 {
-                    // SAFETY: `field.offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
-                    let present = unsafe { *src.add(field.offset as usize) != 0 };
-                    bitmap = (bitmap << 1) | (present as u64);
-                }
-            }
-            writer.write_bits(bitmap, opt_count as u32)?;
-            if bitmap == 0 {
-                for field in fields {
-                    if field.is_optional == 0 {
-                        // SAFETY: Mandatory field at `field.offset` is initialized.
+                    let field_off = field.offset as usize;
+                    if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+                        // SAFETY: Bit was set, so `src.add(field_off)` holds a non-null `&V`.
+                        unsafe {
+                            encode_arena_ref_value::<true>(
+                                writer,
+                                predictor,
+                                schema,
+                                field,
+                                src.add(field_off),
+                                depth,
+                            )?;
+                        }
+                    } else {
+                        let val_off = field_off + (field.opt_value_offset as usize);
+                        // SAFETY: Bit was set, so `AsnOpt::Some(v)` payload at `val_off` is initialized.
                         unsafe {
                             encode_field_trusted(
                                 writer,
@@ -835,9 +1037,52 @@ pub unsafe fn encode_struct_from_trusted(
                                 field,
                                 src,
                                 struct_size,
-                                field.offset as usize,
+                                val_off,
                                 depth,
                             )?;
+                        }
+                    }
+                }
+            }
+        } else {
+            for field in fields {
+                if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                    // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
+                    let present = unsafe { read_optional_present_unchecked(src, field) };
+                    bitmap = (bitmap << 1) | (present as u64);
+                }
+            }
+            writer.write_bits(bitmap, opt_count as u32)?;
+            if bitmap == 0 {
+                for field in fields {
+                    if !FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                        let field_off = field.offset as usize;
+                        if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                            // SAFETY: Mandatory arena-ref field at `field_off` is initialized.
+                            unsafe {
+                                encode_arena_ref_value::<true>(
+                                    writer,
+                                    predictor,
+                                    schema,
+                                    field,
+                                    src.add(field_off),
+                                    depth,
+                                )?;
+                            }
+                        } else {
+                            // SAFETY: Mandatory field at `field_off` is initialized.
+                            unsafe {
+                                encode_field_trusted(
+                                    writer,
+                                    predictor,
+                                    schema,
+                                    field,
+                                    src,
+                                    struct_size,
+                                    field_off,
+                                    depth,
+                                )?;
+                            }
                         }
                     }
                 }
@@ -845,10 +1090,24 @@ pub unsafe fn encode_struct_from_trusted(
                 let mut bit_mask = 1u64 << (opt_count - 1);
                 for field in fields {
                     let field_off = field.offset as usize;
-                    if field.is_optional != 0 {
+                    if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                         let present = (bitmap & bit_mask) != 0;
                         bit_mask >>= 1;
                         if !present {
+                            continue;
+                        }
+                        if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+                            // SAFETY: `present` guarantees `src.add(field_off)` holds a non-null `&V`.
+                            unsafe {
+                                encode_arena_ref_value::<true>(
+                                    writer,
+                                    predictor,
+                                    schema,
+                                    field,
+                                    src.add(field_off),
+                                    depth,
+                                )?;
+                            }
                             continue;
                         }
                         let val_off = field_off + field.opt_value_offset as usize;
@@ -862,6 +1121,18 @@ pub unsafe fn encode_struct_from_trusted(
                                 src,
                                 struct_size,
                                 val_off,
+                                depth,
+                            )?;
+                        }
+                    } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                        // SAFETY: Mandatory arena-ref field at `field_off` is initialized.
+                        unsafe {
+                            encode_arena_ref_value::<true>(
+                                writer,
+                                predictor,
+                                schema,
+                                field,
+                                src.add(field_off),
                                 depth,
                             )?;
                         }
@@ -885,36 +1156,74 @@ pub unsafe fn encode_struct_from_trusted(
         }
     } else {
         for field in fields {
-            if field.is_optional != 0 {
-                // SAFETY: `field.offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
-                let present = unsafe { *src.add(field.offset as usize) != 0 };
+            if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
+                let present = unsafe { read_optional_present_unchecked(src, field) };
                 writer.write_bit(present)?;
             }
         }
         for field in fields {
             let field_off = field.offset as usize;
-            let val_off = if field.is_optional != 0 {
-                // SAFETY: `field_off` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
-                let present = unsafe { *src.add(field_off) != 0 };
+            if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
+                let present = unsafe { read_optional_present_unchecked(src, field) };
                 if !present {
                     continue;
                 }
-                field_off + field.opt_value_offset as usize
+                if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
+                    // SAFETY: `present` guarantees `src.add(field_off)` holds a non-null `&V`.
+                    unsafe {
+                        encode_arena_ref_value::<true>(
+                            writer,
+                            predictor,
+                            schema,
+                            field,
+                            src.add(field_off),
+                            depth,
+                        )?;
+                    }
+                    continue;
+                }
+                let val_off = field_off + field.opt_value_offset as usize;
+                // SAFETY: Field at `val_off` is initialized.
+                unsafe {
+                    encode_field_trusted(
+                        writer,
+                        predictor,
+                        schema,
+                        field,
+                        src,
+                        struct_size,
+                        val_off,
+                        depth,
+                    )?;
+                }
+            } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+                // SAFETY: Mandatory arena-ref field at `field_off` is initialized.
+                unsafe {
+                    encode_arena_ref_value::<true>(
+                        writer,
+                        predictor,
+                        schema,
+                        field,
+                        src.add(field_off),
+                        depth,
+                    )?;
+                }
             } else {
-                field_off
-            };
-            // SAFETY: Field at `val_off` is initialized.
-            unsafe {
-                encode_field_trusted(
-                    writer,
-                    predictor,
-                    schema,
-                    field,
-                    src,
-                    struct_size,
-                    val_off,
-                    depth,
-                )?;
+                // SAFETY: Field at `field_off` is initialized.
+                unsafe {
+                    encode_field_trusted(
+                        writer,
+                        predictor,
+                        schema,
+                        field,
+                        src,
+                        struct_size,
+                        field_off,
+                        depth,
+                    )?;
+                }
             }
         }
     }

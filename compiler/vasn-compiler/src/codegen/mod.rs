@@ -12,12 +12,14 @@
 //!   Hot-Guided specialization (`#[inline(always)]`, `encode_open_type_predicted_in_place`, UPER
 //!   SROA split `encode_pdu`, and `#[cold]` extension outlining).
 
+pub mod flatten_ie;
 pub mod planner;
 pub mod profile;
 pub mod rust_aper;
 pub mod rust_common;
 pub mod rust_uper;
 
+pub use flatten_ie::FlatIePlan;
 pub use planner::{
     BatchStructPlan, BoxEdge, CodegenPlan, CompactedIr, SimdMatch, SimdPatternKind, UnrollReason,
     plan_codegen,

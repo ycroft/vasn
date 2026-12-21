@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vasn_ir::{
-    IocDispatchKind, IocSetEntry, IocSetId, NO_CRITICALITIES, OwnedDebugMeta, OwnedIocTables,
-    TypeId,
+    IocDispatchKind, IocSetEntry, IocSetId, NO_CRITICALITIES, NO_DECL_RANK, NO_PRESENCE,
+    OwnedDebugMeta, OwnedIocTables, PRESENCE_CONDITIONAL, PRESENCE_MANDATORY, PRESENCE_OPTIONAL,
+    StrId, TypeId,
 };
 use vasn_peg::{ByteSpan, PegResult, SyntaxNode, SyntaxProgram, TokenCursor};
 
@@ -188,7 +189,7 @@ pub struct ResolvedObjectSet {
 }
 
 /// Row ready to be emitted into `vasn-ir`'s SoA [`OwnedIocTables`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IocDispatchRow {
     /// Evaluated integer `UNIQUE` key (e.g. `ProcedureCode`, `ProtocolIE-ID`).
     pub key: i64,
@@ -196,6 +197,12 @@ pub struct IocDispatchRow {
     pub target_type: TypeId,
     /// Optional criticality enum value (`0 = reject`, `1 = ignore`, `2 = notify`).
     pub criticality: Option<u8>,
+    /// Optional 3GPP `&presence` value (`0 = mandatory`, `1 = optional`, `2 = conditional`).
+    pub presence: Option<u8>,
+    /// 0-based ASN.1 object-set declaration order (3GPP TS 36.413 §9.3.0 / TS 38.413 §9.4.0).
+    pub decl_rank: u16,
+    /// Optional ASN.1 constant identifier used as the key (e.g. `"id-MME-UE-S1AP-ID"`).
+    pub key_name: Option<String>,
 }
 
 /// Cache key identifying an already-emitted [`IocSetId`] in [`OwnedIocTables`].
@@ -1001,7 +1008,7 @@ impl IocRegistry {
         extensible: bool,
         mut rows: Vec<IocDispatchRow>,
         ioc_tables: &mut OwnedIocTables,
-        debug_meta: Option<&mut OwnedDebugMeta>,
+        mut debug_meta: Option<&mut OwnedDebugMeta>,
         stats: &mut IocKindStats,
     ) -> Result<IocSetId, SemaError> {
         if let Some(&existing) = self.emitted_sets.get(&emit_key) {
@@ -1071,18 +1078,37 @@ impl IocRegistry {
                 };
 
                 ioc_tables.types.resize(ioc_tables.types.len() + span, TypeId::INVALID);
+                ioc_tables
+                    .presences
+                    .resize(ioc_tables.presences.len() + span, NO_PRESENCE);
+                ioc_tables
+                    .decl_ranks
+                    .resize(ioc_tables.decl_ranks.len() + span, NO_DECL_RANK);
                 if has_crits {
                     ioc_tables
                         .criticalities
                         .resize(ioc_tables.criticalities.len() + span, 0);
                 }
+                if let Some(meta) = debug_meta.as_deref_mut() {
+                    meta.ioc_key_names
+                        .resize(meta.ioc_key_names.len() + span, StrId::INVALID);
+                }
 
                 for row in &deduped {
                     let slot = (row.key - min_key) as usize;
                     ioc_tables.types[types_start as usize + slot] = row.target_type;
+                    ioc_tables.presences[types_start as usize + slot] =
+                        row.presence.unwrap_or(NO_PRESENCE);
+                    ioc_tables.decl_ranks[types_start as usize + slot] = row.decl_rank;
                     if has_crits {
                         ioc_tables.criticalities[crits_start as usize + slot] =
                             row.criticality.unwrap_or(0);
+                    }
+                    if let Some(meta) = debug_meta.as_deref_mut() {
+                        if let Some(ref kname) = row.key_name {
+                            let sid = meta.push_str(kname);
+                            meta.ioc_key_names[types_start as usize + slot] = sid;
+                        }
                     }
                 }
 
@@ -1109,8 +1135,17 @@ impl IocRegistry {
                 for row in &deduped {
                     ioc_tables.keys_u16.push(row.key as u16);
                     ioc_tables.types.push(row.target_type);
+                    ioc_tables.presences.push(row.presence.unwrap_or(NO_PRESENCE));
+                    ioc_tables.decl_ranks.push(row.decl_rank);
                     if has_crits {
                         ioc_tables.criticalities.push(row.criticality.unwrap_or(0));
+                    }
+                    if let Some(meta) = debug_meta.as_deref_mut() {
+                        let sid = row
+                            .key_name
+                            .as_deref()
+                            .map_or(StrId::INVALID, |s| meta.push_str(s));
+                        meta.ioc_key_names.push(sid);
                     }
                 }
 
@@ -1137,8 +1172,17 @@ impl IocRegistry {
                 for row in &deduped {
                     ioc_tables.keys_i64.push(row.key);
                     ioc_tables.types.push(row.target_type);
+                    ioc_tables.presences.push(row.presence.unwrap_or(NO_PRESENCE));
+                    ioc_tables.decl_ranks.push(row.decl_rank);
                     if has_crits {
                         ioc_tables.criticalities.push(row.criticality.unwrap_or(0));
+                    }
+                    if let Some(meta) = debug_meta.as_deref_mut() {
+                        let sid = row
+                            .key_name
+                            .as_deref()
+                            .map_or(StrId::INVALID, |s| meta.push_str(s));
+                        meta.ioc_key_names.push(sid);
                     }
                 }
 
@@ -1193,6 +1237,38 @@ pub fn extract_object_criticality(
     };
     let gov_mod = class.mod_idx.unwrap_or(setting.mod_idx);
     eval_criticality_u8(symtab, setting.mod_idx, val, gov_mod, governor, &setting.env)
+}
+
+/// Evaluates a 3GPP Information Object's `&presence` field (`mandatory=0`, `optional=1`, `conditional=2`).
+pub fn extract_object_presence(class: &CompiledClass, obj: &ResolvedObject) -> Option<u8> {
+    if !class.field_by_name.contains_key("&presence") {
+        return None;
+    }
+    let setting = obj.fields.get("&presence")?;
+    let FieldSetting::Value(val) = &setting.setting else {
+        return None;
+    };
+    match &val.kind {
+        ValueKind::Defined { target, .. } => match target.name.as_str() {
+            "mandatory" => Some(PRESENCE_MANDATORY),
+            "optional" => Some(PRESENCE_OPTIONAL),
+            "conditional" => Some(PRESENCE_CONDITIONAL),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Extracts the ASN.1 value identifier name used as an object's key (e.g. `"id-MME-UE-S1AP-ID"`).
+pub fn extract_object_key_name(obj: &ResolvedObject, key_field_name: &str) -> Option<String> {
+    let setting = obj.fields.get(key_field_name)?;
+    let FieldSetting::Value(val) = &setting.setting else {
+        return None;
+    };
+    match &val.kind {
+        ValueKind::Defined { target, .. } => Some(target.name.clone()),
+        _ => None,
+    }
 }
 
 /// Evaluates an object's integer field setting (used for set arithmetic & key extraction).

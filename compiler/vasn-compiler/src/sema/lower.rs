@@ -22,7 +22,8 @@ use crate::sema::constraints::{
 use crate::sema::error::SemaError;
 use crate::sema::ioc_eval::{
     ClassKey, CompiledFieldKind, EmittedIocKey, FieldSetting, IocDispatchRow, IocRegistry,
-    eval_obj_int_field, extract_object_criticality,
+    eval_obj_int_field, extract_object_criticality, extract_object_key_name,
+    extract_object_presence,
 };
 use crate::sema::monomorph::{
     MonoKey, MonoLookup, MonoTracker, ParamEnv, ResolvedParam, bind_actual_parameters,
@@ -2316,6 +2317,7 @@ impl<'a> LowerCtx<'a> {
                 let saved_enclosing = std::mem::take(&mut self.enclosing_stack);
                 let saved_member_idx = self.current_member_idx.take();
 
+                let mut decl_rank = 0u16;
                 for obj in &resolved_os.objects {
                     let Some(target_setting) = obj.fields.get(first_field.as_str()) else {
                         // Optional type field omitted on this object (e.g., Class-2 procedure
@@ -2340,11 +2342,18 @@ impl<'a> LowerCtx<'a> {
                     )?;
                     let criticality =
                         extract_object_criticality(self.symtab, &class, obj, first_field);
+                    let presence = extract_object_presence(&class, obj);
+                    let key_name = extract_object_key_name(obj, &key_field_name);
+                    let rank = decl_rank;
+                    decl_rank = decl_rank.saturating_add(1);
 
                     rows.push(IocDispatchRow {
                         key: key_i64,
                         target_type: target_tid,
                         criticality,
+                        presence,
+                        decl_rank: rank,
+                        key_name,
                     });
                 }
 

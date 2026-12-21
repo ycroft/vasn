@@ -9,6 +9,7 @@ mod choice;
 mod extensions;
 mod fields_fast;
 mod fields_ir;
+mod flat_ie;
 mod ioc;
 mod micro_ops;
 mod schema;
@@ -18,13 +19,29 @@ pub use choice::{
     decode_choice, decode_choice_into, decode_choice_into_trusted, decode_choice_trusted,
     encode_choice, encode_choice_from, encode_choice_from_trusted, encode_choice_trusted,
 };
+pub use flat_ie::{
+    decode_flat_choice_ext, decode_flat_choice_ext_into, decode_flat_choice_ext_into_trusted,
+    decode_flat_choice_ext_trusted, decode_flat_ie_container, decode_flat_ie_container_into,
+    decode_flat_ie_container_into_trusted, decode_flat_ie_container_trusted,
+    decode_flat_pdu_envelope, decode_flat_pdu_envelope_into,
+    decode_flat_pdu_envelope_into_trusted, decode_flat_pdu_envelope_trusted,
+    encode_flat_choice_ext, encode_flat_choice_ext_from, encode_flat_choice_ext_from_trusted,
+    encode_flat_choice_ext_trusted, encode_flat_ie_container, encode_flat_ie_container_from,
+    encode_flat_ie_container_from_trusted, encode_flat_ie_container_trusted,
+    encode_flat_pdu_envelope, encode_flat_pdu_envelope_from,
+    encode_flat_pdu_envelope_from_trusted, encode_flat_pdu_envelope_trusted,
+    decode_raw_ext_container, encode_raw_ext_container,
+};
 pub use schema::{
-    AperTableSchema, BitWindowRunDesc, BitWindowSlot, BitWindowSlotFlags, BitWindowSlotKind,
-    ChoiceLayout, ChoiceLayoutFlags, ChoiceUnknownExtPayload, ChoiceUnknownExtRepr,
-    CustomCodecEntry, CustomCodecMeta, CustomDecodeDispatchFn, CustomEncodeDispatchFn,
-    ExtItemDesc, ExtItemFlags, FieldLayoutEntry, FieldOptionalKind, FieldStorageKind, IocKeyKind,
-    IocTableFlags, IocTableLayout, NO_EXT_DESC, OpenTypeUnknownPayload, OpenTypeUnknownRepr,
-    SeqOfTableDesc, SeqOfTableFlags, StructExtDesc, StructLayout,
+    AperFlatIeTables, AperTableSchema, BitWindowRunDesc, BitWindowSlot, BitWindowSlotFlags,
+    BitWindowSlotKind, ChoiceLayout, ChoiceLayoutFlags, ChoiceUnknownExtPayload,
+    ChoiceUnknownExtRepr, CustomCodecEntry, CustomCodecMeta, CustomDecodeDispatchFn,
+    CustomEncodeDispatchFn, ExtItemDesc, ExtItemFlags, FieldLayoutEntry, FieldOptionalKind,
+    FieldStorageKind, FlatChoiceExtLayout, FlatIeContainerFlags, FlatIeContainerLayout,
+    FlatIeItemMeta, FlatPduEnvelopeFlags, FlatPduEnvelopeLayout, FlatSingleIeDesc,
+    FlatSingleIeFlags, IocKeyKind, IocTableFlags, IocTableLayout, NO_EXT_DESC,
+    OpenTypeUnknownPayload, OpenTypeUnknownRepr, RawExtContainer, RawProtocolIe, SeqOfTableDesc,
+    SeqOfTableFlags, StructExtDesc, StructLayout,
 };
 pub use sequence::{
     decode_struct, decode_struct_into, decode_struct_into_trusted, decode_struct_trusted,

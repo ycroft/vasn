@@ -125,6 +125,14 @@ pub enum FieldStorageKind {
     KeyedOpenType = 41,
     /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux` = `root_count`, 8B / align 4).
     FastExtEnum = 42,
+    /// Flattened 3GPP `ProtocolIE-Container` or non-empty `ProtocolExtensionContainer` (`aux` indexes `schema.flat_ie.containers`).
+    FlatIeContainer = 43,
+    /// Empty 3GPP `ProtocolExtensionContainer` (`{ ... }`) stored as `Option<&'a RawExtContainer<'a>>` (8B, `aux = 0`).
+    OptRawExtContainer = 44,
+    /// Flattened 3GPP `CHOICE` with promoted `choice-Extensions` (`aux` indexes `schema.flat_ie.choices`).
+    FlatChoiceWithExt = 45,
+    /// Flattened 3GPP PDU envelope (`InitiatingMessage`/`SuccessfulOutcome`/`UnsuccessfulOutcome`, `aux` indexes `schema.flat_ie.pdu_envelopes`).
+    FlatPduEnvelope = 46,
 }
 
 impl FieldStorageKind {
@@ -175,6 +183,10 @@ impl FieldStorageKind {
             40 => Some(Self::Choice),
             41 => Some(Self::KeyedOpenType),
             42 => Some(Self::FastExtEnum),
+            43 => Some(Self::FlatIeContainer),
+            44 => Some(Self::OptRawExtContainer),
+            45 => Some(Self::FlatChoiceWithExt),
+            46 => Some(Self::FlatPduEnvelope),
             _ => None,
         }
     }
@@ -197,6 +209,22 @@ impl FieldOptionalKind {
     /// Mandatory member inside an `[[ ... ]]` extension addition group: occupies NO group preamble
     /// bit, yet is stored inside `AsnOpt<V>` at `offset` (`opt_value_offset` valid).
     pub const EXT_GROUP_MANDATORY: u8 = 2;
+    /// Optional field stored as arena-allocated `Option<&'a V>` (8B, null pointer = `None`) with 1 preamble bit.
+    pub const OPT_ARENA_REF: u8 = 3;
+    /// Mandatory field / enum variant stored as arena-allocated `&'a V` (8B, no preamble bit).
+    pub const MANDATORY_ARENA_REF: u8 = 4;
+
+    /// Returns `true` if this field occupies a 1-bit presence flag in the enclosing `SEQUENCE` preamble.
+    #[inline(always)]
+    pub const fn has_preamble_bit(kind: u8) -> bool {
+        kind == Self::OPTIONAL || kind == Self::OPT_ARENA_REF
+    }
+
+    /// Returns `true` if this field is stored as an 8-byte arena reference (`&'a V` or `Option<&'a V>`).
+    #[inline(always)]
+    pub const fn is_arena_ref(kind: u8) -> bool {
+        kind == Self::OPT_ARENA_REF || kind == Self::MANDATORY_ARENA_REF
+    }
 }
 
 /// 16-byte `#[repr(C)]` layout descriptor for one field inside a table-mode `SEQUENCE`/`SET` struct.
@@ -465,6 +493,9 @@ impl SeqOfTableFlags {
     pub const ELEM_RECURSIVE: u8 = 1 << 1;
     /// Element is a table-mode `CHOICE` indexed by `elem_struct_idx` in `schema.choices` (instead of `schema.structs`).
     pub const IS_CHOICE: u8 = 1 << 2;
+    /// Element is a flattened 3GPP `ProtocolIE-SingleContainer` indexed by `elem_struct_idx` in
+    /// `schema.flat_ie.single_ies` (`&'a [InnerItem<'a>]`).
+    pub const SINGLE_IE: u8 = 1 << 3;
 }
 
 /// 12-byte `#[repr(C)]` descriptor for a `SEQUENCE OF <TableStruct | Choice>` stored as `&'a [Elem]`.
@@ -744,6 +775,230 @@ const _: () = {
     );
 };
 
+/// Raw 3GPP ProtocolIE / ExtensionIE / Procedure entry preserved verbatim for unknown or
+/// future-release IEs in `--flatten-protocol-ie` mode.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RawProtocolIe<'a> {
+    /// 3GPP `ProtocolIE-ID` / `ProtocolExtensionID` (`0..=65535`) or `ProcedureCode` (`0..=255`).
+    pub id: u16,
+    /// 3GPP `Criticality` (`0 = reject`, `1 = ignore`, `2 = notify`).
+    pub criticality: u8,
+    /// Raw APER open-type value bytes (zero-copy borrowed from input buffer).
+    pub value: &'a [u8],
+}
+
+/// Raw 3GPP `ProtocolExtensionContainer` preserved verbatim for empty `{ ... }` extension sets.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct RawExtContainer<'a> {
+    /// Unknown extension IEs carried inside this `iE-Extensions` container.
+    pub unknown_ies: &'a [RawProtocolIe<'a>],
+}
+
+/// Bitflag constants for [`FlatSingleIeDesc::flags`].
+pub struct FlatSingleIeFlags;
+
+impl FlatSingleIeFlags {
+    /// Default: 16-bit `ProtocolIE-ID` (`0..=65535`, APER `TwoOctetAligned`).
+    pub const NONE: u8 = 0;
+    /// 8-bit `ProcedureCode` (`0..=255`, APER `OneOctetAligned`).
+    pub const KEY_U8: u8 = 1 << 0;
+}
+
+/// 12-byte `#[repr(C)]` descriptor for an L1 flattened `SEQUENCE OF ProtocolIE-SingleContainer`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FlatSingleIeDesc {
+    /// Index into [`AperTableSchema::fields`] describing the unwrapped inner payload (`offset = 0`).
+    pub field_idx: u32,
+    /// Expected 3GPP `ProtocolIE-ID` (`0..=65535`).
+    pub ie_id: u16,
+    /// Exact `core::mem::size_of::<Item>()` in bytes.
+    pub elem_size: u16,
+    /// Canonical 3GPP `Criticality` (`0 = reject`, `1 = ignore`, `2 = notify`) used on encode.
+    pub criticality: u8,
+    /// Exact `core::mem::align_of::<Item>()` in bytes (power of two).
+    pub elem_align: u8,
+    /// Bitflags from [`FlatSingleIeFlags`].
+    pub flags: u8,
+    /// Explicit zero padding.
+    pub _pad: u8,
+}
+
+/// Compact 4-byte `#[repr(C)]` per-IE wire metadata aligned 1-to-1 with flattened container/choice/envelope entries.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FlatIeItemMeta {
+    /// 3GPP `ProtocolIE-ID`, `ProtocolExtensionID` (`0..=65535`), or `ProcedureCode` (`0..=255`).
+    pub id: u16,
+    /// 3GPP `Criticality` (`0 = reject`, `1 = ignore`, `2 = notify`).
+    pub criticality: u8,
+    /// `1` if `PRESENCE mandatory`, `0` if `PRESENCE optional` or `PRESENCE conditional`.
+    pub is_mandatory: u8,
+}
+
+/// Bitflag constants for [`FlatIeContainerLayout::flags`].
+pub struct FlatIeContainerFlags;
+
+impl FlatIeContainerFlags {
+    /// Plain non-extensible `ProtocolIE-Container` without an outer `SEQUENCE` extension marker.
+    pub const NONE: u8 = 0;
+    /// Outer 1-field wrapper `SEQUENCE { protocolIEs ..., ... }` has an APER 1-bit extension marker
+    /// before the container length determinant (X.691 §19.1).
+    pub const HAS_OUTER_SEQ_EXT: u8 = 1 << 0;
+    /// Container object set is extensible (`...`): struct has a trailing
+    /// `unknown_ies: &'a [RawProtocolIe<'a>]` field at `unknown_offset`.
+    pub const EXTENSIBLE: u8 = 1 << 1;
+    /// `ProtocolExtensionContainer` (`SIZE(1..65535)` instead of `SIZE(0..65535)`).
+    pub const IS_EXT_CONTAINER: u8 = 1 << 2;
+    /// Sorted `u16` lookup index (`sorted_keys_start`, `remap_start`) is populated (`entry_count > 8`).
+    pub const HAS_SORTED_INDEX: u8 = 1 << 3;
+}
+
+/// 32-byte `#[repr(C)]` layout descriptor for a flattened L2 `ProtocolIE-Container` or L3 non-empty
+/// `ProtocolExtensionContainer` struct (`entry_count <= 64`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FlatIeContainerLayout {
+    /// Bitmask of `PRESENCE mandatory` IEs (`bit i == 1` iff item `i` in declaration order is mandatory).
+    pub mandatory_mask: u64,
+    /// Start index into [`AperTableSchema::fields`] (`entry_count` entries in ASN.1 declaration order).
+    pub fields_start: u32,
+    /// Start index into [`AperFlatIeTables::ie_items`] (`entry_count` entries in ASN.1 declaration order).
+    pub items_start: u32,
+    /// Start index into [`AperTableSchema::ioc_keys_u16`] (`entry_count` sorted keys when `HAS_SORTED_INDEX`).
+    pub sorted_keys_start: u32,
+    /// Start index into [`AperFlatIeTables::sorted_remap`] (`entry_count` `u8` decl indices when `HAS_SORTED_INDEX`).
+    pub remap_start: u32,
+    /// Exact `core::mem::size_of::<T>()` in bytes.
+    pub struct_size: u16,
+    /// Byte offset of trailing `unknown_ies: &'a [RawProtocolIe<'a>]` when `EXTENSIBLE` (else `0`).
+    pub unknown_offset: u16,
+    /// Exact `core::mem::align_of::<T>()` in bytes (power of two).
+    pub struct_align: u8,
+    /// Number of known IEs (`0..=64`).
+    pub entry_count: u8,
+    /// Bitflags from [`FlatIeContainerFlags`].
+    pub flags: u8,
+    /// Explicit zero padding.
+    pub _pad: u8,
+}
+
+/// 20-byte `#[repr(C)]` layout descriptor for a flattened L1 `CHOICE` with promoted `choice-Extensions`.
+///
+/// Variants in `schema.fields[variants_start .. + regular_count + ext_ie_count]`:
+/// - `0 .. regular_count`: regular root alternatives (skipping wire index `ext_alt_idx`);
+/// - `regular_count .. regular_count + ext_ie_count`: promoted `choice-Extensions` entries aligned
+///   1-to-1 with `schema.flat_ie.ie_items[ext_items_start .. + ext_ie_count]`;
+/// - tag `regular_count + ext_ie_count`: `UnknownExt(RawProtocolIe<'a>)` at offset `choice_align`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FlatChoiceExtLayout {
+    /// Start index into [`AperTableSchema::fields`] (`regular_count + ext_ie_count` entries).
+    pub variants_start: u32,
+    /// Start index into [`AperFlatIeTables::ie_items`] (`ext_ie_count` promoted extension entries).
+    pub ext_items_start: u32,
+    /// Total root alternatives on the wire (including the `choice-Extensions` arm; `>= 1`).
+    pub wire_root_count: u16,
+    /// Wire index of the `choice-Extensions` root alternative (`0..wire_root_count`).
+    pub ext_alt_idx: u16,
+    /// Number of promoted known `choice-Extensions` entries.
+    pub ext_ie_count: u16,
+    /// Exact `core::mem::size_of::<Choice>()` in bytes.
+    pub choice_size: u16,
+    /// Exact `core::mem::align_of::<Choice>()` in bytes (power of two, `>= 8`).
+    pub choice_align: u8,
+    /// Bitflags from [`ChoiceLayoutFlags`] (e.g., `IS_RECURSIVE`).
+    pub flags: u8,
+    /// Explicit zero padding.
+    pub _pad: u16,
+}
+
+/// Bitflag constants for [`FlatPduEnvelopeLayout::flags`].
+pub struct FlatPduEnvelopeFlags;
+
+impl FlatPduEnvelopeFlags {
+    /// Default: 8-bit `ProcedureCode (0..=255)` key (APER `OneOctetAligned`).
+    pub const NONE: u8 = 0;
+    /// 16-bit `ProtocolIE-ID (0..=65535)` key (APER `TwoOctetAligned`).
+    pub const KEY_U16: u8 = 1 << 0;
+    /// Sorted `u16` keys populated in `schema.ioc_keys_u16[keys_start .. + entry_count]` for 6-ISA lookup.
+    pub const HAS_SORTED_KEYS: u8 = 1 << 1;
+}
+
+/// 20-byte `#[repr(C)]` layout descriptor for a flattened top-level 3GPP PDU envelope
+/// (`InitiatingMessage` / `SuccessfulOutcome` / `UnsuccessfulOutcome`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FlatPduEnvelopeLayout {
+    /// Start index into [`AperTableSchema::fields`] (`entry_count` entries in sorted key order).
+    pub variants_start: u32,
+    /// Start index into [`AperFlatIeTables::ie_items`] (`entry_count` entries in sorted key order).
+    pub items_start: u32,
+    /// Start index into [`AperTableSchema::ioc_keys_u16`] when `HAS_SORTED_KEYS` is set (else `0`).
+    pub keys_start: u32,
+    /// Number of known procedures (`Unknown(RawProtocolIe<'a>)` sits at tag `entry_count`).
+    pub entry_count: u16,
+    /// Exact `core::mem::size_of::<Envelope>()` in bytes.
+    pub enum_size: u16,
+    /// Exact `core::mem::align_of::<Envelope>()` in bytes (power of two, `>= 8`).
+    pub enum_align: u8,
+    /// Bitflags from [`FlatPduEnvelopeFlags`].
+    pub flags: u8,
+    /// Explicit zero padding.
+    pub _pad: u16,
+}
+
+/// Borrowed `.rodata` sub-tables for opt-in 3GPP ProtocolIE structural flattening
+/// (`--flatten-protocol-ie`). Empty (`AperFlatIeTables::EMPTY`) when flattening is disabled.
+#[derive(Copy, Clone, Debug)]
+pub struct AperFlatIeTables<'s> {
+    /// Flattened L2 `ProtocolIE-Container` and L3 non-empty `ProtocolExtensionContainer` layouts.
+    pub containers: &'s [FlatIeContainerLayout],
+    /// Per-IE wire metadata (`id`, `criticality`, `is_mandatory`) sliced by container/choice/envelope layouts.
+    pub ie_items: &'s [FlatIeItemMeta],
+    /// `u8` declaration-order remap table paired with `schema.ioc_keys_u16` for containers with `> 8` IEs.
+    pub sorted_remap: &'s [u8],
+    /// Flattened L1 `SEQUENCE OF ProtocolIE-SingleContainer` element descriptors.
+    pub single_ies: &'s [FlatSingleIeDesc],
+    /// Flattened L1 `CHOICE` with promoted `choice-Extensions` layouts.
+    pub choices: &'s [FlatChoiceExtLayout],
+    /// Flattened top-level PDU envelope (`InitiatingMessage` / `SuccessfulOutcome` / `UnsuccessfulOutcome`) layouts.
+    pub pdu_envelopes: &'s [FlatPduEnvelopeLayout],
+}
+
+impl AperFlatIeTables<'static> {
+    /// Empty flat-IE sub-tables used when `--flatten-protocol-ie` is disabled.
+    pub const EMPTY: Self = Self {
+        containers: &[],
+        ie_items: &[],
+        sorted_remap: &[],
+        single_ies: &[],
+        choices: &[],
+        pdu_envelopes: &[],
+    };
+}
+
+const _: () = {
+    assert!(mem::size_of::<RawProtocolIe<'static>>() == 24);
+    assert!(mem::align_of::<RawProtocolIe<'static>>() == 8);
+    assert!(mem::size_of::<RawExtContainer<'static>>() == 16);
+    assert!(mem::align_of::<RawExtContainer<'static>>() == 8);
+    assert!(mem::size_of::<FlatSingleIeDesc>() == 12);
+    assert!(mem::align_of::<FlatSingleIeDesc>() == 4);
+    assert!(mem::size_of::<FlatIeItemMeta>() == 4);
+    assert!(mem::align_of::<FlatIeItemMeta>() == 2);
+    assert!(mem::size_of::<FlatIeContainerLayout>() == 32);
+    assert!(mem::align_of::<FlatIeContainerLayout>() == 8);
+    assert!(mem::size_of::<FlatChoiceExtLayout>() == 20);
+    assert!(mem::align_of::<FlatChoiceExtLayout>() == 4);
+    assert!(mem::size_of::<FlatPduEnvelopeLayout>() == 20);
+    assert!(mem::align_of::<FlatPduEnvelopeLayout>() == 4);
+    assert!(mem::size_of::<Option<&'static u8>>() == mem::size_of::<*const u8>());
+    assert!(mem::align_of::<Option<&'static u8>>() == mem::align_of::<*const u8>());
+};
+
 /// Complete borrowed schema bundle consumed by the APER table engine.
 #[derive(Copy, Clone)]
 pub struct AperTableSchema<'s> {
@@ -752,7 +1007,7 @@ pub struct AperTableSchema<'s> {
     /// Struct layout table indexed by `struct_idx` / [`FieldLayoutEntry::aux`] for `NestedSeq`.
     pub structs: &'s [StructLayout],
     /// Flat field layout table sliced by [`StructLayout::fields_start`], [`ExtItemDesc::fields_start`],
-    /// [`ChoiceLayout::variants_start`], and [`IocTableLayout::variants_start`].
+    /// [`ChoiceLayout::variants_start`], [`IocTableLayout::variants_start`], and flat-IE layouts.
     pub fields: &'s [FieldLayoutEntry],
     /// Legacy custom field callback table indexed by [`FieldLayoutEntry::aux`] for `Custom`.
     pub custom_codecs: &'s [CustomCodecEntry],
@@ -766,7 +1021,7 @@ pub struct AperTableSchema<'s> {
     pub bit_window_runs: &'s [BitWindowRunDesc],
     /// Flat scalar slot table sliced by [`BitWindowRunDesc::slots_start`].
     pub bit_window_slots: &'s [BitWindowSlot],
-    /// `SEQUENCE OF <TableStruct | Choice>` descriptors indexed by `FieldStorageKind::SeqOfTableStruct`.
+    /// `SEQUENCE OF <TableStruct | Choice | SingleIe>` descriptors indexed by `FieldStorageKind::SeqOfTableStruct`.
     pub seq_of_tables: &'s [SeqOfTableDesc],
     /// Known extension descriptor table indexed by [`StructLayout::ext_desc_idx`].
     pub struct_exts: &'s [StructExtDesc],
@@ -780,6 +1035,8 @@ pub struct AperTableSchema<'s> {
     pub ioc_keys_u16: &'s [u16],
     /// Sorted `i64` IOC key slices searched via binary search when [`IocTableFlags::KEYS_I64`] is set.
     pub ioc_keys_i64: &'s [i64],
+    /// Opt-in 3GPP ProtocolIE structural flattening sub-tables ([`AperFlatIeTables::EMPTY`] when disabled).
+    pub flat_ie: AperFlatIeTables<'s>,
 }
 
 impl fmt::Debug for AperTableSchema<'_> {
@@ -801,6 +1058,7 @@ impl fmt::Debug for AperTableSchema<'_> {
             .field("ioc_tables", &self.ioc_tables)
             .field("ioc_keys_u16", &self.ioc_keys_u16)
             .field("ioc_keys_i64", &self.ioc_keys_i64)
+            .field("flat_ie", &self.flat_ie)
             .finish()
     }
 }
@@ -836,8 +1094,8 @@ pub(super) fn resolve_aper_type<'s>(
     Err(CodecError::DepthExceeded)
 }
 
-/// Validates upfront that every field offset (and `AsnOpt` `opt_value_offset` when optional) is
-/// strictly non-overlapping and within `struct_size`.
+/// Validates upfront that every field offset (and `AsnOpt` `opt_value_offset` or arena-ref slot)
+/// is strictly non-overlapping and within `struct_size`.
 #[inline]
 pub(super) fn validate_field_offsets(
     fields: &[FieldLayoutEntry],
@@ -848,7 +1106,19 @@ pub(super) fn validate_field_offsets(
         if field_off > struct_size {
             return Err(CodecError::InvalidLayout);
         }
-        if field.is_optional != 0 {
+        if FieldOptionalKind::is_arena_ref(field.is_optional) {
+            if FieldStorageKind::try_from_u8(field.storage_kind)
+                == Some(FieldStorageKind::BitWindowRun)
+            {
+                return Err(CodecError::InvalidLayout);
+            }
+            let ptr_end = field_off
+                .checked_add(mem::size_of::<*const u8>())
+                .ok_or(CodecError::InvalidLayout)?;
+            if ptr_end > struct_size {
+                return Err(CodecError::InvalidLayout);
+            }
+        } else if field.is_optional != FieldOptionalKind::MANDATORY {
             if FieldStorageKind::try_from_u8(field.storage_kind)
                 == Some(FieldStorageKind::BitWindowRun)
             {

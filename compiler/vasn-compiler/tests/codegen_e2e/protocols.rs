@@ -74,10 +74,13 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
     let legacy_msg = legacy_err.to_string();
     assert!(
         legacy_msg.contains("unknown profile directive `force_tier`")
-            && legacy_msg.contains("expected unroll, hot, hot_depth, or api"),
+            && legacy_msg.contains("expected unroll, hot, hot_depth, api, or flatten_protocol_ie"),
         "unexpected legacy force_tier error message: {legacy_msg}"
     );
     assert!(CodegenProfile::parse("force_tier = table").is_err());
+    assert!(CodegenProfile::parse("flatten_protocol_ie = true").unwrap().flatten_protocol_ie);
+    assert!(!CodegenProfile::parse("flatten_protocol_ie = false").unwrap().flatten_protocol_ie);
+    assert!(CodegenProfile::parse("flatten_protocol_ie = maybe").is_err());
 
     // 2. Verify recursive ASN.1 types (direct & mutual recursion) compile cleanly and round-trip
     //    via arena-allocated `&'a Node<'a>` across Table and Unrolled!
@@ -1081,5 +1084,325 @@ fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
         &nr_refs,
     );
 }
+
+#[test]
+fn e2e_aper_flatten_protocol_ie_s1ap_x2ap_ngap() {
+    let Some(s1ap_files) = collect_asn_files("s1ap") else {
+        eprintln!("skipping e2e_aper_flatten_protocol_ie_s1ap_x2ap_ngap: .specs/3gpp/s1ap missing");
+        return;
+    };
+    let x2ap_files = collect_asn_files("x2ap").unwrap_or_default();
+    let ngap_files = collect_asn_files("ngap").unwrap_or_default();
+
+    let tmp = TempDir::new("flatten_ie");
+    let rlib_dir = ensure_runtime_rlibs();
+
+    // 1. S1AP under BOTH Pure Table (`unroll=none`) and Auto-Unroll (`unroll=auto`).
+    let s1ap_schema =
+        compile_files(&s1ap_files, &CompilerConfig::default()).expect("compile s1ap");
+    let s1ap_view = s1ap_schema.tables.as_view();
+
+    let mut s1_rlibs = Vec::new();
+    for (crate_name, unroll) in [
+        ("s1_flat_tbl", UnrollPolicy::None),
+        ("s1_flat_auto", UnrollPolicy::Auto),
+    ] {
+        let cfg = CodegenConfig {
+            rule: CodegenRule::Aper,
+            roots: vec!["S1AP-PDU".to_owned()],
+            profile: CodegenProfile {
+                unroll,
+                api_export: ApiExportPolicy::roots_only(),
+                flatten_protocol_ie: true,
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let generated = generate_rust(&s1ap_view, &cfg).expect("generate flattened s1ap");
+        // All 3 PDU envelopes + empty L3 ext containers must be flattened (0 remaining ProtocolExtensionField*).
+        assert!(
+            !generated.source.contains("pub struct ProtocolExtensionField"),
+            "{crate_name}: all ProtocolExtensionField wrappers should be flattened"
+        );
+        assert!(
+            generated.source.contains("pub type GlobalEnbIdExt<'a> = RawExtContainer<'a>;"),
+            "{crate_name}: empty L3 ext container should emit release-stable RawExtContainer alias"
+        );
+        let rlib = compile_generated_lib(
+            &tmp.path,
+            crate_name,
+            &generated.source,
+            CodegenRule::Aper,
+            &rlib_dir,
+        );
+        s1_rlibs.push((crate_name, rlib));
+    }
+
+    let s1_driver = r#"
+        extern crate s1_flat_tbl;
+        extern crate s1_flat_auto;
+        extern crate vasn_codec_aper;
+        use vasn_codec_aper::{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor, RawProtocolIe};
+
+        // Real tshark-verified S1AP corpus vectors:
+        // 1. S1SetupRequest (35B, 3 mandatory IEs)
+        const S1AP_35B: [u8; 35] = [
+            0x00, 0x11, 0x00, 0x1f, 0x00, 0x00, 0x03, 0x00, 0x3b, 0x00, 0x08, 0x00, 0x00, 0xf1, 0x10, 0x00,
+            0x00, 0x01, 0x90, 0x00, 0x40, 0x00, 0x07, 0x00, 0x00, 0x00, 0x40, 0x00, 0xf1, 0x10, 0x00, 0x89,
+            0x40, 0x01, 0x40,
+        ];
+        // 2. S1SetupRequest (55B, 4 IEs incl. eNBname + 2 PLMNs)
+        const S1AP_55B: [u8; 55] = [
+            0x00, 0x11, 0x00, 0x33, 0x00, 0x00, 0x04, 0x00, 0x3b, 0x00, 0x08, 0x00, 0x02, 0xf8, 0x39, 0x00,
+            0x12, 0x34, 0x50, 0x00, 0x3c, 0x40, 0x0d, 0x05, 0x00, 0x76, 0x61, 0x73, 0x6e, 0x2d, 0x65, 0x4e,
+            0x42, 0x2d, 0x34, 0x32, 0x00, 0x40, 0x00, 0x0a, 0x00, 0x04, 0x8d, 0x08, 0x02, 0xf8, 0x39, 0x00,
+            0xf1, 0x10, 0x00, 0x89, 0x40, 0x01, 0x60,
+        ];
+        // 3. InitialUEMessage (117B, 7 IEs)
+        const S1AP_INIT_UE: [u8; 117] = [
+            0x00, 0x0c, 0x40, 0x71, 0x00, 0x00, 0x07, 0x00, 0x08, 0x00, 0x04, 0x80, 0x01, 0x99, 0x99, 0x00,
+            0x1a, 0x00, 0x32, 0x31, 0x07, 0x41, 0x71, 0x08, 0x09, 0x10, 0x10, 0x10, 0x32, 0x54, 0x76, 0x98,
+            0x02, 0xe0, 0xe0, 0x00, 0x20, 0x02, 0x03, 0xd0, 0x11, 0x27, 0x1a, 0x80, 0x80, 0x21, 0x10, 0x01,
+            0x00, 0x00, 0x10, 0x81, 0x06, 0x00, 0x00, 0x00, 0x00, 0x83, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x0d, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x43, 0x00, 0x06, 0x00, 0x64, 0xf0, 0x00, 0x1a, 0x2b, 0x00,
+            0x64, 0x40, 0x08, 0x00, 0x64, 0xf0, 0x00, 0x12, 0x34, 0x56, 0x70, 0x00, 0x86, 0x40, 0x01, 0x30,
+            0x00, 0x60, 0x00, 0x06, 0x0e, 0x80, 0xca, 0xfe, 0xba, 0xbe, 0x00, 0x4b, 0x00, 0x07, 0x00, 0x64,
+            0xf0, 0x00, 0x80, 0x01, 0x3a,
+        ];
+        // 4. InitialContextSetupRequest (546B, 6 E-RABs w/ L1-List + L2 + L3 + PDU envelope)
+        const S1AP_INIT_CTX_SETUP: [u8; 546] = [
+            0x00, 0x09, 0x00, 0x82, 0x1d, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x05, 0xc0, 0x3a, 0xde, 0x68,
+            0xb1, 0x00, 0x08, 0x00, 0x04, 0x80, 0x06, 0xf8, 0x55, 0x00, 0x42, 0x00, 0x0a, 0x18, 0x3b, 0x9a,
+            0xca, 0x00, 0x60, 0x0b, 0xeb, 0xc2, 0x00, 0x00, 0x18, 0x00, 0x81, 0xb7, 0x05, 0x00, 0x34, 0x00,
+            0x4b, 0x45, 0x40, 0x01, 0x08, 0x18, 0x02, 0xfa, 0xf0, 0x80, 0x60, 0x01, 0x31, 0x2d, 0x00, 0x40,
+            0x98, 0x96, 0x80, 0x40, 0x4c, 0x4b, 0x40, 0x0f, 0x80, 0x0a, 0x14, 0x01, 0x0a, 0x10, 0x20, 0x30,
+            0x01, 0x2a, 0x27, 0xa1, 0xb2, 0xc3, 0xd0, 0x00, 0xaa, 0x31, 0x38, 0x3f, 0x46, 0x4d, 0x54, 0x5b,
+            0x62, 0x69, 0x70, 0x77, 0x7e, 0x85, 0x8c, 0x93, 0x9a, 0xa1, 0xa8, 0xaf, 0xb6, 0xbd, 0xc4, 0xcb,
+            0xd2, 0xd9, 0xe0, 0xe7, 0xee, 0xf5, 0xfc, 0x03, 0x0a, 0x11, 0x18, 0x1f, 0x00, 0x34, 0x00, 0x57,
+            0x46, 0x40, 0x05, 0x0e, 0x18, 0x03, 0x93, 0x87, 0x00, 0x60, 0x01, 0x7d, 0x78, 0x40, 0x40, 0x98,
+            0x96, 0x80, 0x40, 0x4c, 0x4b, 0x40, 0x3f, 0x80, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x10, 0x20, 0x30, 0x02, 0x2a, 0x27, 0xa1, 0xb2,
+            0xc3, 0xd1, 0x01, 0xaa, 0x3e, 0x45, 0x4c, 0x53, 0x5a, 0x61, 0x68, 0x6f, 0x76, 0x7d, 0x84, 0x8b,
+            0x92, 0x99, 0xa0, 0xa7, 0xae, 0xb5, 0xbc, 0xc3, 0xca, 0xd1, 0xd8, 0xdf, 0xe6, 0xed, 0xf4, 0xfb,
+            0x02, 0x09, 0x10, 0x17, 0x1e, 0x25, 0x2c, 0x00, 0x34, 0x00, 0x39, 0x47, 0x00, 0x09, 0x11, 0x0f,
+            0x80, 0x0a, 0x14, 0x01, 0x0c, 0x10, 0x20, 0x30, 0x03, 0x2a, 0x27, 0xa1, 0xb2, 0xc3, 0xd2, 0x02,
+            0xaa, 0x4b, 0x52, 0x59, 0x60, 0x67, 0x6e, 0x75, 0x7c, 0x83, 0x8a, 0x91, 0x98, 0x9f, 0xa6, 0xad,
+            0xb4, 0xbb, 0xc2, 0xc9, 0xd0, 0xd7, 0xde, 0xe5, 0xec, 0xf3, 0xfa, 0x01, 0x08, 0x0f, 0x16, 0x1d,
+            0x24, 0x2b, 0x32, 0x39, 0x00, 0x34, 0x00, 0x45, 0x48, 0x00, 0x09, 0x17, 0x3f, 0x80, 0x20, 0x01,
+            0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x10, 0x20,
+            0x30, 0x04, 0x2a, 0x27, 0xa1, 0xb2, 0xc3, 0xd3, 0x03, 0xaa, 0x58, 0x5f, 0x66, 0x6d, 0x74, 0x7b,
+            0x82, 0x89, 0x90, 0x97, 0x9e, 0xa5, 0xac, 0xb3, 0xba, 0xc1, 0xc8, 0xcf, 0xd6, 0xdd, 0xe4, 0xeb,
+            0xf2, 0xf9, 0x00, 0x07, 0x0e, 0x15, 0x1c, 0x23, 0x2a, 0x31, 0x38, 0x3f, 0x46, 0x00, 0x34, 0x00,
+            0x39, 0x49, 0x00, 0x09, 0x19, 0x0f, 0x80, 0x0a, 0x14, 0x01, 0x0e, 0x10, 0x20, 0x30, 0x05, 0x2a,
+            0x27, 0xa1, 0xb2, 0xc3, 0xd4, 0x04, 0xaa, 0x65, 0x6c, 0x73, 0x7a, 0x81, 0x88, 0x8f, 0x96, 0x9d,
+            0xa4, 0xab, 0xb2, 0xb9, 0xc0, 0xc7, 0xce, 0xd5, 0xdc, 0xe3, 0xea, 0xf1, 0xf8, 0xff, 0x06, 0x0d,
+            0x14, 0x1b, 0x22, 0x29, 0x30, 0x37, 0x3e, 0x45, 0x4c, 0x53, 0x00, 0x34, 0x00, 0x45, 0x4a, 0x00,
+            0x09, 0x1f, 0x3f, 0x80, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x06, 0x10, 0x20, 0x30, 0x06, 0x2a, 0x27, 0xa1, 0xb2, 0xc3, 0xd5, 0x05, 0xaa,
+            0x72, 0x79, 0x80, 0x87, 0x8e, 0x95, 0x9c, 0xa3, 0xaa, 0xb1, 0xb8, 0xbf, 0xc6, 0xcd, 0xd4, 0xdb,
+            0xe2, 0xe9, 0xf0, 0xf7, 0xfe, 0x05, 0x0c, 0x13, 0x1a, 0x21, 0x28, 0x2f, 0x36, 0x3d, 0x44, 0x4b,
+            0x52, 0x59, 0x60, 0x00, 0x6b, 0x00, 0x05, 0x1c, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x49, 0x00, 0x20,
+            0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+            0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2, 0xb2,
+            0x00, 0x29, 0x40, 0x0e, 0x40, 0x64, 0xf0, 0x00, 0x20, 0x64, 0xf0, 0x10, 0x64, 0xf0, 0x20, 0x00,
+            0xf1, 0x10,
+        ];
+
+        fn main() {
+            // 1. Compact top-level PDU stack footprint!
+            assert_eq!(core::mem::size_of::<s1_flat_tbl::InitiatingMessage<'_>>(), 32);
+            assert_eq!(core::mem::size_of::<s1_flat_tbl::SuccessfulOutcome<'_>>(), 32);
+            assert_eq!(core::mem::size_of::<s1_flat_tbl::UnsuccessfulOutcome<'_>>(), 32);
+            assert_eq!(core::mem::size_of::<s1_flat_tbl::S1apPdu<'_>>(), 40);
+
+            let mut arena_mem = [0u8; 65536];
+            let mut out = [0u8; 4096];
+            let mut pred = OpenTypeLenPredictor::new();
+
+            // 2. Bit-for-bit roundtrip on all 4 real corpus messages across BOTH Pure Table & Auto-Unroll!
+            let samples: [&[u8]; 4] = [&S1AP_35B, &S1AP_55B, &S1AP_INIT_UE, &S1AP_INIT_CTX_SETUP];
+            for (idx, wire) in samples.iter().enumerate() {
+                {
+                    let mut arena = BumpArena::new(&mut arena_mem);
+                    let pdu = s1_flat_tbl::S1apPdu::decode_pdu(wire, &mut arena)
+                        .unwrap_or_else(|e| panic!("tbl decode sample {idx} failed: {e:?}"));
+                    let enc = pdu.encode_pdu(&mut out, &mut pred)
+                        .unwrap_or_else(|e| panic!("tbl encode sample {idx} failed: {e:?}"));
+                    assert_eq!(enc, *wire, "tbl roundtrip mismatch on sample {idx}");
+                }
+                {
+                    let mut arena = BumpArena::new(&mut arena_mem);
+                    let pdu = s1_flat_auto::S1apPdu::decode_pdu(wire, &mut arena)
+                        .unwrap_or_else(|e| panic!("auto decode sample {idx} failed: {e:?}"));
+                    let enc = pdu.encode_pdu(&mut out, &mut pred)
+                        .unwrap_or_else(|e| panic!("auto encode sample {idx} failed: {e:?}"));
+                    assert_eq!(enc, *wire, "auto roundtrip mismatch on sample {idx}");
+                }
+            }
+
+            // 3. Direct ergonomic field inspection on InitialContextSetupRequest (L1-List + L2 + L3 + Envelope)
+            {
+                let mut arena = BumpArena::new(&mut arena_mem);
+                let pdu = s1_flat_tbl::S1apPdu::decode_pdu(&S1AP_INIT_CTX_SETUP, &mut arena).unwrap();
+                match pdu {
+                    s1_flat_tbl::S1apPdu::InitiatingMessage(
+                        s1_flat_tbl::InitiatingMessage::InitialContextSetupRequest(req),
+                    ) => {
+                        assert_eq!(req.e_rab_to_be_setup_list_ctxt_su_req.len(), 6);
+                        assert_eq!(req.e_rab_to_be_setup_list_ctxt_su_req[0].gtp_teid, [0x10, 0x20, 0x30, 0x01]);
+                        assert!(req.e_rab_to_be_setup_list_ctxt_su_req[0].ie_extensions.is_none());
+                        assert!(req.handover_restriction_list.is_some());
+                        assert!(req.unknown_ies.is_empty());
+                    }
+                    other => panic!("unexpected variant: {other:?}"),
+                }
+            }
+
+            // 4. Direct 1-layer Rust struct construction of S1SetupRequest -> matches S1AP_35B byte-for-byte!
+            {
+                let plmns = [[0x00, 0xf1, 0x10]];
+                let tas = [s1_flat_tbl::SupportedTasItem {
+                    tac: [0x00, 0x01],
+                    broadcast_plmns: &plmns,
+                    ie_extensions: None,
+                }];
+                let req = s1_flat_tbl::S1SetupRequest {
+                    global_enb_id: s1_flat_tbl::GlobalEnbId {
+                        plm_nidentity: [0x00, 0xf1, 0x10],
+                        enb_id: s1_flat_tbl::EnbId::MacroEnbId(0x00019),
+                        ie_extensions: None,
+                    },
+                    en_bname: AsnOpt::none(),
+                    supported_tas: &tas,
+                    default_paging_drx: s1_flat_tbl::PagingDrx::V128,
+                    csg_id_list: AsnOpt::none(),
+                    ue_retention_information: AsnOpt::none(),
+                    nb_io_t_default_paging_drx: AsnOpt::none(),
+                    connectedeng_nb_list: AsnOpt::none(),
+                    unknown_ies: &[],
+                };
+                let pdu = s1_flat_tbl::S1apPdu::InitiatingMessage(
+                    s1_flat_tbl::InitiatingMessage::S1SetupRequest(&req),
+                );
+                let enc = pdu.encode_pdu(&mut out, &mut pred).expect("encode constructed S1SetupRequest");
+                assert_eq!(enc, &S1AP_35B[..]);
+            }
+
+            // 5. Out-of-order IE wire input -> decodes cleanly & re-encodes in canonical 3GPP declaration order!
+            {
+                // Reorder S1AP_35B's 3 IEs: [DefaultPagingDRX(137), SupportedTAs(64), Global-ENB-ID(59)]
+                let mut ooo = [0u8; 35];
+                ooo[0..7].copy_from_slice(&S1AP_35B[0..7]);
+                ooo[7..12].copy_from_slice(&S1AP_35B[30..35]);  // id=137 (5 bytes)
+                ooo[12..23].copy_from_slice(&S1AP_35B[19..30]); // id=64 (11 bytes)
+                ooo[23..35].copy_from_slice(&S1AP_35B[7..19]);  // id=59 (12 bytes)
+                let mut arena = BumpArena::new(&mut arena_mem);
+                let pdu = s1_flat_tbl::S1apPdu::decode_pdu(&ooo, &mut arena)
+                    .expect("out-of-order S1SetupRequest must decode");
+                let enc = pdu.encode_pdu(&mut out, &mut pred).expect("canonical re-encode");
+                assert_eq!(enc, &S1AP_35B[..], "must re-encode in canonical ASN.1 declaration order");
+            }
+
+            // 6. Unknown future IE round-trip in extensible S1SetupRequest (`unknown_ies`)
+            {
+                let mut with_unk = [0u8; 41];
+                with_unk[0..35].copy_from_slice(&S1AP_35B);
+                with_unk[3] = 0x1f + 6; // outer OpenType length +6B
+                with_unk[6] = 4;        // IE count = 4
+                // Append unknown IE: id=999 (0x03e7), criticality=ignore (0x40), len=2, val=[0xde, 0xad]
+                with_unk[35..41].copy_from_slice(&[0x03, 0xe7, 0x40, 0x02, 0xde, 0xad]);
+                let mut arena = BumpArena::new(&mut arena_mem);
+                let pdu = s1_flat_tbl::S1apPdu::decode_pdu(&with_unk, &mut arena)
+                    .expect("decode S1SetupRequest with unknown IE");
+                match &pdu {
+                    s1_flat_tbl::S1apPdu::InitiatingMessage(
+                        s1_flat_tbl::InitiatingMessage::S1SetupRequest(req),
+                    ) => {
+                        assert_eq!(
+                            req.unknown_ies,
+                            &[RawProtocolIe { id: 999, criticality: 1, value: &[0xde, 0xad] }]
+                        );
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+                let enc = pdu.encode_pdu(&mut out, &mut pred).expect("re-encode with unknown IE");
+                assert_eq!(enc, &with_unk[..]);
+            }
+
+            // 7. MissingMandatoryIe & DuplicateIe rejection
+            {
+                // Omit Global-ENB-ID (id=59): keep only SupportedTAs + DefaultPagingDRX
+                let mut missing = [0u8; 23];
+                missing[0..7].copy_from_slice(&S1AP_35B[0..7]);
+                missing[3] = 0x1f - 12;
+                missing[6] = 2;
+                missing[7..23].copy_from_slice(&S1AP_35B[19..35]);
+                let mut arena = BumpArena::new(&mut arena_mem);
+                assert_eq!(
+                    s1_flat_tbl::S1apPdu::decode_pdu(&missing, &mut arena),
+                    Err(CodecError::MissingMandatoryIe)
+                );
+            }
+            {
+                // Duplicate DefaultPagingDRX (id=137) twice
+                let mut dup = [0u8; 40];
+                dup[0..35].copy_from_slice(&S1AP_35B);
+                dup[3] = 0x1f + 5;
+                dup[6] = 4;
+                dup[35..40].copy_from_slice(&S1AP_35B[30..35]);
+                let mut arena = BumpArena::new(&mut arena_mem);
+                assert_eq!(
+                    s1_flat_tbl::S1apPdu::decode_pdu(&dup, &mut arena),
+                    Err(CodecError::DuplicateIe)
+                );
+            }
+        }
+    "#;
+    let s1_refs: Vec<(&str, &Path)> = s1_rlibs.iter().map(|(n, p)| (*n, p.as_path())).collect();
+    compile_and_run_driver(
+        &tmp.path,
+        "run_s1_flat",
+        s1_driver,
+        CodegenRule::Aper,
+        &rlib_dir,
+        &s1_refs,
+    );
+
+    // 2. X2AP & NGAP compile cleanly with `--flatten-protocol-ie` (exercising NGAP's 56 L1-ChoiceExt).
+    for (name, files, root) in [
+        ("x2ap_flat_tbl", &x2ap_files, "X2AP-PDU"),
+        ("ngap_flat_tbl", &ngap_files, "NGAP-PDU"),
+    ] {
+        if files.is_empty() {
+            continue;
+        }
+        let schema = compile_files(files, &CompilerConfig::default()).expect("compile 3gpp");
+        let view = schema.tables.as_view();
+        let cfg = CodegenConfig {
+            rule: CodegenRule::Aper,
+            roots: vec![root.to_owned()],
+            profile: CodegenProfile {
+                unroll: UnrollPolicy::None,
+                api_export: ApiExportPolicy::roots_only(),
+                flatten_protocol_ie: true,
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let generated = generate_rust(&view, &cfg).expect("generate flattened 3gpp");
+        assert!(
+            !generated.source.contains("pub struct ProtocolExtensionField"),
+            "{name}: all ProtocolExtensionField wrappers should be flattened"
+        );
+        let _rlib = compile_generated_lib(
+            &tmp.path,
+            name,
+            &generated.source,
+            CodegenRule::Aper,
+            &rlib_dir,
+        );
+    }
+}
+
 
 

@@ -41,6 +41,10 @@ pub enum CodecError {
     DepthExceeded,
     /// Alignment, offset, or memory layout invariant was violated.
     InvalidLayout,
+    /// A `PRESENCE mandatory` 3GPP ProtocolIE was omitted from a flattened container.
+    MissingMandatoryIe,
+    /// A 3GPP ProtocolIE-ID appeared more than once inside the same flattened container.
+    DuplicateIe,
 }
 
 impl fmt::Display for CodecError {
@@ -58,6 +62,8 @@ impl fmt::Display for CodecError {
             Self::InvalidFragmentation => "malformed X.691 length fragmentation",
             Self::DepthExceeded => "maximum nesting depth exceeded",
             Self::InvalidLayout => "invalid alignment or memory layout",
+            Self::MissingMandatoryIe => "missing mandatory 3GPP ProtocolIE",
+            Self::DuplicateIe => "duplicate 3GPP ProtocolIE-ID in container",
         };
         f.write_str(msg)
     }

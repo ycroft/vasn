@@ -527,6 +527,7 @@ fn stage3b_aper_seq_exts_choice_ioc_and_fast_ext_enum() {
         ioc_tables: &ioc_tables,
         ioc_keys_u16: &ioc_keys_u16,
         ioc_keys_i64: &ioc_keys_i64,
+        flat_ie: AperFlatIeTables::EMPTY,
     };
 
     let mut pred = OpenTypeLenPredictor::new();

@@ -150,6 +150,7 @@ fn tier0_aper_open_type_slice_custom_dispatch_and_zst_asn_opt() {
         ioc_tables: &[],
         ioc_keys_u16: &[],
         ioc_keys_i64: &[],
+        flat_ie: AperFlatIeTables::EMPTY,
     };
 
     for sample in [
@@ -253,6 +254,7 @@ fn tier0_aper_open_type_slice_custom_dispatch_and_zst_asn_opt() {
         ioc_tables: &[],
         ioc_keys_u16: &[],
         ioc_keys_i64: &[],
+        flat_ie: AperFlatIeTables::EMPTY,
     };
     let mut arena_mem = [0u8; 32];
     let mut arena = BumpArena::new(&mut arena_mem);
@@ -680,6 +682,7 @@ fn stage3a_aper_trusted_fast_primitives_bit_window_and_seq_of_table() {
         ioc_tables: &[],
         ioc_keys_u16: &[],
         ioc_keys_i64: &[],
+        flat_ie: AperFlatIeTables::EMPTY,
     };
 
     // Test 1: FastPrimAperSeq with absent `opt_big` into dirty `0xDD` memory!

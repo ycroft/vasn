@@ -342,6 +342,17 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "FieldOptionalKind",
     "AperTableSchema",
     "UperTableSchema",
+    "RawProtocolIe",
+    "RawExtContainer",
+    "FlatSingleIeFlags",
+    "FlatSingleIeDesc",
+    "FlatIeItemMeta",
+    "FlatIeContainerFlags",
+    "FlatIeContainerLayout",
+    "FlatChoiceExtLayout",
+    "FlatPduEnvelopeFlags",
+    "FlatPduEnvelopeLayout",
+    "AperFlatIeTables",
 ];
 
 /// Splits an ASN.1 identifier (including 3GPP camelCase acronyms like `pLMNidentity`, `eNB-ID`,
@@ -460,7 +471,7 @@ pub fn to_snake_case(raw: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct NameRegistry {
     /// Rust PascalCase type name for nominal emitted types (`Sequence`, `Set`, `Choice`,
-    /// `Enumerated`, non-empty `OpenType`) and named `pub type` aliases.
+    /// `Enumerated`, non-empty `OpenType`, flattened containers/envelopes) and named `pub type` aliases.
     pub type_names: BTreeMap<TypeId, String>,
     /// Snake-case Rust field names for each `Sequence`/`Set` (indexed by `member_offset`).
     pub field_names: BTreeMap<TypeId, Vec<String>>,
@@ -470,8 +481,14 @@ pub struct NameRegistry {
     pub enum_variants: BTreeMap<TypeId, Vec<String>>,
     /// PascalCase variant names for each non-empty `OpenType` (parallel to `ioc_entries`).
     pub open_type_variants: BTreeMap<TypeId, Vec<(i64, TypeId, String)>>,
-    /// Top-level `pub type` aliases to emit (`Alias` or named primitive / `SequenceOf`).
+    /// Top-level `pub type` aliases to emit (`Alias`, named primitive/`SequenceOf`, or L3 empty ext).
     pub type_aliases: Vec<TypeId>,
+    /// Snake-case Rust field names for each flattened L2/L3 `FlatIeContainer` (declaration order).
+    pub flat_container_fields: BTreeMap<TypeId, Vec<String>>,
+    /// PascalCase variant names for each flattened L1 `FlatChoiceExt` (`regular + promoted`).
+    pub flat_choice_variants: BTreeMap<TypeId, Vec<String>>,
+    /// PascalCase variant names for each flattened top-level `FlatPduEnvelope` (sorted key order).
+    pub flat_pdu_variants: BTreeMap<TypeId, Vec<String>>,
 }
 
 /// Returns `true` if `tid` emits a nominal `pub struct` or `pub enum` definition.
@@ -486,6 +503,33 @@ pub fn is_nominal_type(tables: &IrTables<'_>, tid: TypeId) -> bool {
         Some(TypeKind::OpenType) => open_type_ioc_set(tables, tid).is_some(),
         _ => false,
     }
+}
+
+/// Strips 3GPP `ProtocolExtensionContainer<Foo-ExtIEs>` / `ProtocolIE-Container<Foo-IEs>` wrapper
+/// syntax into a concise PascalCase Rust type name like `FooExt` / `FooIes`.
+fn clean_flat_container_type_name(raw: &str) -> String {
+    let inner = if let (Some(lt), Some(gt)) = (raw.find('<'), raw.rfind('>')) {
+        if lt + 1 < gt {
+            &raw[lt + 1..gt]
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    let trimmed = inner.trim();
+    if let Some(stem) = trimmed
+        .strip_suffix("-ExtIEs")
+        .or_else(|| trimmed.strip_suffix("ExtIEs"))
+    {
+        return format!("{}Ext", to_pascal_case(stem));
+    }
+    to_pascal_case(trimmed)
+}
+
+/// Strips a leading 3GPP `"id-"` prefix from an IE key identifier before casing.
+fn strip_ie_id_prefix(raw: &str) -> &str {
+    raw.strip_prefix("id-").unwrap_or(raw)
 }
 
 impl NameRegistry {
@@ -504,7 +548,24 @@ impl NameRegistry {
         let mut alias_candidates = Vec::new();
 
         for &tid in &plan.reachable {
+            if plan.is_flat_suppressed(tid) {
+                continue;
+            }
             let raw_name = tables.debug.and_then(|d| d.type_name(tid));
+            if let Some(ref fp) = plan.flat_ie {
+                if fp.is_flat_nominal(tid) {
+                    if raw_name.is_some_and(|n| !n.contains('.')) {
+                        nominal_named.push(tid);
+                    } else {
+                        nominal_inline.push(tid);
+                    }
+                    continue;
+                }
+                if fp.is_empty_ext(tid) {
+                    alias_candidates.push(tid);
+                    continue;
+                }
+            }
             if is_nominal_type(tables, tid) {
                 if raw_name.is_some_and(|n| !n.contains('.')) {
                     nominal_named.push(tid);
@@ -525,7 +586,15 @@ impl NameRegistry {
              used_types: &mut BTreeSet<String>,
              type_names: &mut BTreeMap<TypeId, String>| {
                 let raw_name = tables.debug.and_then(|d| d.type_name(tid));
+                let is_flat_ext_or_seqof = plan.flat_ie.as_ref().is_some_and(|fp| {
+                    fp.is_empty_ext(tid)
+                        || fp
+                            .containers
+                            .get(&tid)
+                            .is_some_and(|c| c.seq_of_tid == tid)
+                });
                 let base = match raw_name {
+                    Some(n) if is_flat_ext_or_seqof => clean_flat_container_type_name(n),
                     Some(n) => to_pascal_case(n),
                     None => format!("AsnType{}", tid.as_u32()),
                 };
@@ -563,7 +632,9 @@ impl NameRegistry {
         for tid in alias_candidates {
             // Skip self-aliases where the target concrete type already claimed the exact name.
             let target = resolve_alias(tables, tid);
-            if target != tid && is_nominal_type(tables, target) {
+            if target != tid
+                && (is_nominal_type(tables, target) || plan.is_flat_nominal(target))
+            {
                 let raw_name = tables.debug.and_then(|d| d.type_name(tid)).unwrap_or("");
                 let base = to_pascal_case(raw_name);
                 if reg.type_names.get(&target).is_some_and(|t| t == &base) {
@@ -576,6 +647,98 @@ impl NameRegistry {
 
         // Assign member/variant names per nominal type.
         for &tid in &plan.reachable {
+            if plan.is_flat_suppressed(tid) {
+                continue;
+            }
+            if let Some(ref fp) = plan.flat_ie {
+                if let Some(c) = fp.containers.get(&tid) {
+                    let mut used = BTreeSet::new();
+                    if c.extensible {
+                        used.insert("unknown_ies".to_owned());
+                    }
+                    let mut fields = Vec::with_capacity(c.entries.len());
+                    for (idx, e) in c.entries.iter().enumerate() {
+                        let base = e
+                            .key_name
+                            .as_deref()
+                            .map(|k| to_snake_case(strip_ie_id_prefix(k)))
+                            .or_else(|| {
+                                tables
+                                    .debug
+                                    .and_then(|d| d.type_name(e.target_tid))
+                                    .map(to_snake_case)
+                            })
+                            .unwrap_or_else(|| format!("ie_{}", e.id));
+                        fields.push(make_unique(&base, &mut used, idx));
+                    }
+                    reg.flat_container_fields.insert(tid, fields);
+                    continue;
+                }
+                if let Some(ch) = fp.choice_exts.get(&tid) {
+                    let desc = tables.aper_types[tid.index()];
+                    let start = desc.payload_start as usize;
+                    let mut used = BTreeSet::new();
+                    used.insert("UnknownExt".to_owned());
+                    let mut variants =
+                        Vec::with_capacity(ch.regular_member_offsets.len() + ch.ext_entries.len());
+                    for (pos, &off) in ch.regular_member_offsets.iter().enumerate() {
+                        let mid = vasn_ir::MemberId::new((start + off) as u32);
+                        let raw = tables.debug.and_then(|d| d.member_name(mid));
+                        let base = match raw {
+                            Some(n) => to_pascal_case(n),
+                            None => format!("Alt{pos}"),
+                        };
+                        variants.push(make_unique(&base, &mut used, pos));
+                    }
+                    for (k, e) in ch.ext_entries.iter().enumerate() {
+                        let base = e
+                            .key_name
+                            .as_deref()
+                            .map(|kn| to_pascal_case(strip_ie_id_prefix(kn)))
+                            .or_else(|| {
+                                let concrete = resolve_alias(tables, e.target_tid);
+                                reg.type_names.get(&concrete).cloned().or_else(|| {
+                                    tables
+                                        .debug
+                                        .and_then(|d| d.type_name(e.target_tid))
+                                        .map(to_pascal_case)
+                                })
+                            })
+                            .unwrap_or_else(|| format!("ExtId{}", e.id));
+                        variants.push(make_unique(&base, &mut used, k));
+                    }
+                    reg.flat_choice_variants.insert(tid, variants);
+                    continue;
+                }
+                if let Some(env) = fp.pdu_envelopes.get(&tid) {
+                    let mut used = BTreeSet::new();
+                    used.insert("Unknown".to_owned());
+                    let mut variants = Vec::with_capacity(env.entries.len());
+                    for (idx, e) in env.entries.iter().enumerate() {
+                        let concrete = resolve_alias(tables, e.target_tid);
+                        let base = reg
+                            .type_names
+                            .get(&concrete)
+                            .cloned()
+                            .or_else(|| {
+                                tables
+                                    .debug
+                                    .and_then(|d| d.type_name(e.target_tid))
+                                    .map(to_pascal_case)
+                            })
+                            .or_else(|| {
+                                e.key_name
+                                    .as_deref()
+                                    .map(|kn| to_pascal_case(strip_ie_id_prefix(kn)))
+                            })
+                            .unwrap_or_else(|| format!("Proc{}", e.id));
+                        variants.push(make_unique(&base, &mut used, idx));
+                    }
+                    reg.flat_pdu_variants.insert(tid, variants);
+                    continue;
+                }
+            }
+
             let Some(desc) = tables.aper_type(tid) else {
                 continue;
             };
@@ -737,6 +900,20 @@ fn rust_unboxed_type_expr(
     tid: TypeId,
     lt: &str,
 ) -> String {
+    if let Some(ref fp) = plan.flat_ie {
+        if fp.is_flat_nominal(tid) || fp.is_empty_ext(tid) {
+            let name = names.type_name(tid);
+            return if plan.has_lifetime(tid) {
+                format!("{name}<{lt}>")
+            } else {
+                name.to_owned()
+            };
+        }
+        if let Some(single) = fp.single_ie_lists.get(&tid) {
+            let inner_ty = rust_type_expr(tables, plan, names, single.inner_tid, false, lt);
+            return format!("&{lt} [{inner_ty}]");
+        }
+    }
     let Some(desc) = tables.aper_type(tid) else {
         return "()".to_owned();
     };
@@ -823,7 +1000,11 @@ pub fn compute_stats(
 ) -> CodegenStats {
     let mut stats = CodegenStats::default();
     for &tid in &plan.reachable {
-        if !is_nominal_type(tables, tid) {
+        if plan.is_flat_suppressed(tid) {
+            continue;
+        }
+        let is_flat_nom = plan.is_flat_nominal(tid);
+        if !is_flat_nom && !is_nominal_type(tables, tid) {
             continue;
         }
         stats.emitted_types += 1;
@@ -837,6 +1018,16 @@ pub fn compute_stats(
                 if plan.is_hot(tid) {
                     stats.hot_unrolled_count += 1;
                 }
+            }
+        }
+        if let Some(ref fp) = plan.flat_ie {
+            if fp.containers.contains_key(&tid) {
+                stats.emitted_structs += 1;
+                continue;
+            }
+            if fp.choice_exts.contains_key(&tid) || fp.pdu_envelopes.contains_key(&tid) {
+                stats.emitted_choices += 1;
+                continue;
             }
         }
         if let Some(desc) = tables.aper_type(tid) {
@@ -950,9 +1141,13 @@ pub fn emit_type_definitions(
     plan: &CodegenPlan,
     names: &NameRegistry,
 ) {
-    // 1. Named type aliases (e.g. `pub type PlmnIdentity = [u8; 3];`, `pub type MiniMeasurementBatch<'a> = &'a [u16];`).
+    // 1. Named type aliases (e.g. `pub type PlmnIdentity = [u8; 3];`, `pub type GlobalEnbIdExt<'a> = RawExtContainer<'a>;`).
     for &tid in &names.type_aliases {
         let alias_name = names.type_name(tid);
+        if plan.flat_ie.as_ref().is_some_and(|fp| fp.is_empty_ext(tid)) {
+            let _ = writeln!(out, "pub type {alias_name}<'a> = RawExtContainer<'a>;");
+            continue;
+        }
         let rhs = rust_type_expr(tables, plan, names, tid, false, "'a");
         if plan.has_lifetime(tid) {
             let _ = writeln!(out, "pub type {alias_name}<'a> = {rhs};");
@@ -966,6 +1161,23 @@ pub fn emit_type_definitions(
 
     // 2. Nominal structs and enums.
     for &tid in &plan.reachable {
+        if plan.is_flat_suppressed(tid) {
+            continue;
+        }
+        if let Some(ref fp) = plan.flat_ie {
+            if fp.containers.contains_key(&tid) {
+                emit_flat_container_struct_def(out, tables, plan, names, tid);
+                continue;
+            }
+            if fp.choice_exts.contains_key(&tid) {
+                emit_flat_choice_ext_def(out, tables, plan, names, tid);
+                continue;
+            }
+            if fp.pdu_envelopes.contains_key(&tid) {
+                emit_flat_pdu_envelope_def(out, tables, plan, names, tid);
+                continue;
+            }
+        }
         let Some(desc) = tables.aper_type(tid) else {
             continue;
         };
@@ -982,6 +1194,134 @@ pub fn emit_type_definitions(
             _ => {}
         }
     }
+}
+
+fn emit_flat_container_struct_def(
+    out: &mut String,
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    names: &NameRegistry,
+    tid: TypeId,
+) {
+    let Some(c) = plan.flat_ie.as_ref().and_then(|fp| fp.containers.get(&tid)) else {
+        return;
+    };
+    let name = names.type_name(tid);
+    let lt_decl = if plan.has_lifetime(tid) { "<'a>" } else { "" };
+    let field_names = &names.flat_container_fields[&tid];
+
+    let _ = writeln!(out, "#[repr(C)]");
+    let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
+    let _ = writeln!(out, "pub struct {name}{lt_decl} {{");
+    for (entry, fname) in c.entries.iter().zip(field_names.iter()) {
+        let base_ty = rust_type_expr(tables, plan, names, entry.target_tid, false, "'a");
+        let full_ty = match (entry.is_mandatory, entry.use_arena_ref) {
+            (true, false) => base_ty,
+            (true, true) => format!("&'a {base_ty}"),
+            (false, true) => format!("Option<&'a {base_ty}>"),
+            (false, false) => format!("AsnOpt<{base_ty}>"),
+        };
+        let _ = writeln!(out, "    pub {fname}: {full_ty},");
+    }
+    if c.extensible {
+        let _ = writeln!(out, "    pub unknown_ies: &'a [RawProtocolIe<'a>],");
+    }
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_flat_choice_ext_def(
+    out: &mut String,
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    names: &NameRegistry,
+    tid: TypeId,
+) {
+    let Some(ch) = plan.flat_ie.as_ref().and_then(|fp| fp.choice_exts.get(&tid)) else {
+        return;
+    };
+    let desc = tables.aper_types[tid.index()];
+    let start = desc.payload_start as usize;
+    let name = names.type_name(tid);
+    let variants = &names.flat_choice_variants[&tid];
+    let regular_count = ch.regular_member_offsets.len();
+
+    let _ = writeln!(out, "#[repr(C, u16)]");
+    let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
+    let _ = writeln!(out, "pub enum {name}<'a> {{");
+    for (pos, &off) in ch.regular_member_offsets.iter().enumerate() {
+        let m = tables.members[start + off];
+        let boxed = plan.is_boxed(tid, BoxEdge::Member(off));
+        let payload_ty = rust_type_expr(tables, plan, names, m.type_id, boxed, "'a");
+        let vname = &variants[pos];
+        if payload_ty == "()" {
+            let _ = writeln!(out, "    {vname} = {pos},");
+        } else {
+            let _ = writeln!(out, "    {vname}({payload_ty}) = {pos},");
+        }
+    }
+    for (k, entry) in ch.ext_entries.iter().enumerate() {
+        let tag = regular_count + k;
+        let payload_ty = rust_type_expr(
+            tables,
+            plan,
+            names,
+            entry.target_tid,
+            entry.use_arena_ref,
+            "'a",
+        );
+        let vname = &variants[tag];
+        if payload_ty == "()" {
+            let _ = writeln!(out, "    {vname} = {tag},");
+        } else {
+            let _ = writeln!(out, "    {vname}({payload_ty}) = {tag},");
+        }
+    }
+    let total = regular_count + ch.ext_entries.len();
+    let _ = writeln!(out, "    UnknownExt(RawProtocolIe<'a>) = {total},");
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_flat_pdu_envelope_def(
+    out: &mut String,
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    names: &NameRegistry,
+    tid: TypeId,
+) {
+    let Some(env) = plan
+        .flat_ie
+        .as_ref()
+        .and_then(|fp| fp.pdu_envelopes.get(&tid))
+    else {
+        return;
+    };
+    let name = names.type_name(tid);
+    let variants = &names.flat_pdu_variants[&tid];
+
+    let _ = writeln!(out, "#[repr(C, u16)]");
+    let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
+    let _ = writeln!(out, "pub enum {name}<'a> {{");
+    for (idx, (entry, vname)) in env.entries.iter().zip(variants.iter()).enumerate() {
+        let payload_ty = rust_type_expr(
+            tables,
+            plan,
+            names,
+            entry.target_tid,
+            entry.use_arena_ref,
+            "'a",
+        );
+        if payload_ty == "()" {
+            let _ = writeln!(out, "    {vname} = {idx},");
+        } else {
+            let _ = writeln!(out, "    {vname}({payload_ty}) = {idx},");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "    Unknown(RawProtocolIe<'a>) = {},",
+        env.entries.len()
+    );
+    let _ = writeln!(out, "}}\n");
 }
 
 fn emit_enum_def(out: &mut String, tables: &IrTables<'_>, names: &NameRegistry, tid: TypeId) {
@@ -1063,10 +1403,17 @@ fn emit_struct_def(
 
     for (offset, fname) in field_names.iter().enumerate().take(total) {
         let m = tables.members[start + offset];
+        let arena_ref = plan.is_arena_ref_member(tid, offset);
         let boxed = plan.is_boxed(tid, BoxEdge::Member(offset));
-        let base_ty = rust_type_expr(tables, plan, names, m.type_id, boxed, "'a");
+        let base_ty = rust_type_expr(tables, plan, names, m.type_id, boxed && !arena_ref, "'a");
         let is_opt = m.has_preamble_bit() || m.is_extension();
-        let full_ty = if is_opt {
+        let full_ty = if arena_ref {
+            if is_opt {
+                format!("Option<&'a {base_ty}>")
+            } else {
+                format!("&'a {base_ty}")
+            }
+        } else if is_opt {
             if is_table {
                 format!("AsnOpt<{base_ty}>")
             } else {

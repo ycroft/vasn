@@ -397,10 +397,14 @@ pub(super) fn emit_seq_codec(
         }
 
         if let Some(&srun) = sparse_by_start.get(&i) {
-            let some_ctor = if is_table { "AsnOpt::some" } else { "Some" };
-            let none_ctor = if is_table { "AsnOpt::none()" } else { "None" };
             for k in 0..srun.member_count {
-                let fname = &field_names[srun.member_start + k];
+                let m_idx = srun.member_start + k;
+                let fname = &field_names[m_idx];
+                let none_ctor = if is_table && !ctx.plan.is_arena_ref_member(tid, m_idx) {
+                    "AsnOpt::none()"
+                } else {
+                    "None"
+                };
                 let _ = writeln!(out, "        let mut {fname} = {none_ctor};");
             }
             if opt_count <= 64 {
@@ -414,7 +418,13 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let arena_ref = ctx.plan.is_arena_ref_member(tid, m_idx);
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx)) || arena_ref;
+                    let some_ctor = if is_table && !arena_ref {
+                        "AsnOpt::some"
+                    } else {
+                        "Some"
+                    };
                     let decode_expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
                     let _ = writeln!(
                         out,
@@ -461,7 +471,13 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let arena_ref = ctx.plan.is_arena_ref_member(tid, m_idx);
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx)) || arena_ref;
+                    let some_ctor = if is_table && !arena_ref {
+                        "AsnOpt::some"
+                    } else {
+                        "Some"
+                    };
                     let decode_expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
                     let _ = writeln!(
                         out,
@@ -481,7 +497,8 @@ pub(super) fn emit_seq_codec(
 
         let m = ctx.tables.members[start + i];
         let fname = &field_names[i];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i));
+        let arena_ref = ctx.plan.is_arena_ref_member(tid, i);
+        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i)) || arena_ref;
         let decode_expr = if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i)
         {
             let key_fname = &field_names[key_idx];
@@ -509,8 +526,16 @@ pub(super) fn emit_seq_codec(
                     7 - (opt_pos & 7)
                 )
             };
-            let some_ctor = if is_table { "AsnOpt::some" } else { "Some" };
-            let none_ctor = if is_table { "AsnOpt::none()" } else { "None" };
+            let some_ctor = if is_table && !arena_ref {
+                "AsnOpt::some"
+            } else {
+                "Some"
+            };
+            let none_ctor = if is_table && !arena_ref {
+                "AsnOpt::none()"
+            } else {
+                "None"
+            };
             let _ = writeln!(
                 out,
                 "        let {fname} = if {pres_cond} {{ {some_ctor}({decode_expr}) }} else {{ {none_ctor} }};"
@@ -522,8 +547,12 @@ pub(super) fn emit_seq_codec(
     }
 
     // Initialize extension fields to None / AsnOpt::none().
-    let none_expr = if is_table { "AsnOpt::none()" } else { "None" };
-    for fname in &field_names[root_cnt..total] {
+    for (mo, fname) in field_names.iter().enumerate().take(total).skip(root_cnt) {
+        let none_expr = if is_table && !ctx.plan.is_arena_ref_member(tid, mo) {
+            "AsnOpt::none()"
+        } else {
+            "None"
+        };
         let _ = writeln!(out, "        let mut {fname} = {none_expr};");
     }
 
@@ -596,7 +625,8 @@ pub(super) fn emit_seq_codec(
             String::from("reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>");
         for offset in root_cnt..total {
             let m = ctx.tables.members[start + offset];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset))
+                || ctx.plan.is_arena_ref_member(tid, offset);
             let base_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
             let _ = write!(params, ", {}: &mut Option<{base_ty}>", field_names[offset]);
         }
@@ -715,7 +745,8 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx))
+                        || ctx.plan.is_arena_ref_member(tid, m_idx);
                     let stmt = emit_encode_value_stmt(
                         ctx,
                         m.type_id,
@@ -774,7 +805,8 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx))
+                        || ctx.plan.is_arena_ref_member(tid, m_idx);
                     let stmt = emit_encode_value_stmt(
                         ctx,
                         m.type_id,
@@ -806,7 +838,8 @@ pub(super) fn emit_seq_codec(
 
         let m = ctx.tables.members[start + i];
         let fname = &field_names[i];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i));
+        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i))
+            || ctx.plan.is_arena_ref_member(tid, i);
 
         if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i) {
             let key_fname = &field_names[key_idx];
@@ -923,7 +956,6 @@ pub(super) fn emit_seq_extensions_decode_inner(
     let start = desc.payload_start as usize;
     let field_names = &ctx.names.field_names[&tid];
     let n_known = ext_items.len();
-    let some_ctor = if is_table_layout { "AsnOpt::some" } else { "Some" };
     let deref = if via_mut_ref { "*" } else { "" };
 
     let _ = writeln!(
@@ -956,9 +988,16 @@ pub(super) fn emit_seq_extensions_decode_inner(
         let _ = writeln!(out, "{indent}    let mut __sub = BitReader::new_with_depth(__raw, reader.depth());");
         match item {
             SeqExtItem::Standalone { member_offset } => {
-                let m = ctx.tables.members[start + *member_offset];
-                let fname = &field_names[*member_offset];
-                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(*member_offset));
+                let mo = *member_offset;
+                let m = ctx.tables.members[start + mo];
+                let fname = &field_names[mo];
+                let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
+                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo)) || arena_ref;
+                let some_ctor = if is_table_layout && !arena_ref {
+                    "AsnOpt::some"
+                } else {
+                    "Some"
+                };
                 let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
                 let _ = writeln!(out, "{indent}    {deref}{fname} = {some_ctor}({expr});");
             }
@@ -978,7 +1017,13 @@ pub(super) fn emit_seq_extensions_decode_inner(
                 for &mo in member_offsets {
                     let m = ctx.tables.members[start + mo];
                     let fname = &field_names[mo];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
+                    let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo)) || arena_ref;
+                    let some_ctor = if is_table_layout && !arena_ref {
+                        "AsnOpt::some"
+                    } else {
+                        "Some"
+                    };
                     let expr =
                         emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
                     if m.has_preamble_bit() {
@@ -1052,9 +1097,11 @@ pub(super) fn emit_seq_extensions_encode_body(
         let _ = writeln!(out, "{indent}        let _ = __pred;");
         match item {
             SeqExtItem::Standalone { member_offset } => {
-                let m = ctx.tables.members[start + *member_offset];
-                let fname = &field_names[*member_offset];
-                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(*member_offset));
+                let mo = *member_offset;
+                let m = ctx.tables.members[start + mo];
+                let fname = &field_names[mo];
+                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo))
+                    || ctx.plan.is_arena_ref_member(tid, mo);
                 let _ = writeln!(
                     out,
                     "{indent}        if let Some(v) = self.{fname}.as_ref() {{"
@@ -1094,7 +1141,8 @@ pub(super) fn emit_seq_extensions_encode_body(
                 for &mo in member_offsets {
                     let m = ctx.tables.members[start + mo];
                     let fname = &field_names[mo];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
+                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo))
+                        || ctx.plan.is_arena_ref_member(tid, mo);
                     let stmt = emit_encode_value_stmt(
                         ctx,
                         m.type_id,

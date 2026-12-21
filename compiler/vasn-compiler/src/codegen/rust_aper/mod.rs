@@ -18,8 +18,8 @@ use std::fmt::Write as _;
 use vasn_ir::{IrTables, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind};
 
 use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, collect_internal_codec_deps, mark_internal_codec_dep, open_type_ioc_set,
-    resolve_alias,
+    BoxEdge, CodegenPlan, collect_internal_codec_deps, mark_internal_codec_dep_with_plan,
+    open_type_ioc_set, resolve_alias,
 };
 use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
 use crate::codegen::rust_common::{
@@ -93,9 +93,47 @@ pub fn generate_aper_rust(
         aper_type_dedup: BTreeMap::new(),
         wide_range_dedup: BTreeMap::new(),
         custom_codec_deps: BTreeSet::new(),
+        flat_container_indices: BTreeMap::new(),
+        flat_containers: Vec::new(),
+        flat_single_ie_indices: BTreeMap::new(),
+        flat_single_ies: Vec::new(),
+        flat_choice_ext_indices: BTreeMap::new(),
+        flat_choice_exts: Vec::new(),
+        flat_pdu_env_indices: BTreeMap::new(),
+        flat_pdu_envs: Vec::new(),
     };
 
     for &tid in &plan.reachable {
+        if plan.is_flat_suppressed(tid) {
+            continue;
+        }
+        if let Some(ref fp) = plan.flat_ie {
+            if fp.containers.contains_key(&tid) {
+                let idx = ctx.flat_containers.len() as u32;
+                ctx.flat_container_indices.insert(tid, idx);
+                ctx.flat_containers.push(tid);
+                continue;
+            }
+            if fp.single_ie_lists.contains_key(&tid) {
+                if let Ok(idx) = u16::try_from(ctx.flat_single_ies.len()) {
+                    ctx.flat_single_ie_indices.insert(tid, idx);
+                    ctx.flat_single_ies.push(tid);
+                }
+                continue;
+            }
+            if fp.choice_exts.contains_key(&tid) {
+                let idx = ctx.flat_choice_exts.len() as u32;
+                ctx.flat_choice_ext_indices.insert(tid, idx);
+                ctx.flat_choice_exts.push(tid);
+                continue;
+            }
+            if fp.pdu_envelopes.contains_key(&tid) {
+                let idx = ctx.flat_pdu_envs.len() as u32;
+                ctx.flat_pdu_env_indices.insert(tid, idx);
+                ctx.flat_pdu_envs.push(tid);
+                continue;
+            }
+        }
         if plan.uses_table_engine(tid) {
             let idx = ctx.table_structs.len() as u32;
             ctx.struct_indices.insert(tid, idx);
@@ -107,7 +145,13 @@ pub fn generate_aper_rust(
         }
     }
 
-    let table_tables_src = if !ctx.table_structs.is_empty() || !ctx.table_choices.is_empty() {
+    let has_any_table = !ctx.table_structs.is_empty()
+        || !ctx.table_choices.is_empty()
+        || !ctx.flat_containers.is_empty()
+        || !ctx.flat_single_ies.is_empty()
+        || !ctx.flat_choice_exts.is_empty()
+        || !ctx.flat_pdu_envs.is_empty();
+    let table_tables_src = if has_any_table {
         build_aper_table_schema(&mut ctx)
     } else {
         String::new()
@@ -125,7 +169,8 @@ pub fn generate_aper_rust(
         out.push_str(&table_tables_src);
     }
 
-    // 5. Emit codec `impl` blocks for nominal types (`Enumerated`, `Sequence`/`Set`, `Choice`, `OpenType`).
+    // 5. Emit codec `impl` blocks for nominal types (`Enumerated`, `Sequence`/`Set`, `Choice`, `OpenType`,
+    //    and flattened ProtocolIE containers / choice-ext enums / PDU envelopes).
     //    When `api_allowlist` is active, omit `impl` blocks for table-mode internal sub-types that are
     //    neither allowlisted nor internally called by unrolled/custom codecs.
     let needed_internal = if plan.api_allowlist.is_some() {
@@ -134,11 +179,59 @@ pub fn generate_aper_rust(
         BTreeSet::new()
     };
     for &tid in &plan.reachable {
+        if plan.is_flat_suppressed(tid) {
+            continue;
+        }
+        let export_pub = plan.is_api_exported(tid);
+        let emit_codec = export_pub || needed_internal.contains(&tid);
+        if let Some(&cidx) = ctx.flat_container_indices.get(&tid) {
+            if emit_codec {
+                emit_flat_table_codec(
+                    &mut out,
+                    &ctx,
+                    tid,
+                    export_pub,
+                    "decode_flat_ie_container_trusted",
+                    "encode_flat_ie_container_trusted",
+                    "flat_ie.containers",
+                    cidx,
+                );
+            }
+            continue;
+        }
+        if let Some(&cidx) = ctx.flat_choice_ext_indices.get(&tid) {
+            if emit_codec {
+                emit_flat_table_codec(
+                    &mut out,
+                    &ctx,
+                    tid,
+                    export_pub,
+                    "decode_flat_choice_ext_trusted",
+                    "encode_flat_choice_ext_trusted",
+                    "flat_ie.choices",
+                    cidx,
+                );
+            }
+            continue;
+        }
+        if let Some(&eidx) = ctx.flat_pdu_env_indices.get(&tid) {
+            if emit_codec {
+                emit_flat_table_codec(
+                    &mut out,
+                    &ctx,
+                    tid,
+                    export_pub,
+                    "decode_flat_pdu_envelope_trusted",
+                    "encode_flat_pdu_envelope_trusted",
+                    "flat_ie.pdu_envelopes",
+                    eidx,
+                );
+            }
+            continue;
+        }
         let Some(desc) = tables.aper_type(tid) else {
             continue;
         };
-        let export_pub = plan.is_api_exported(tid);
-        let emit_codec = export_pub || needed_internal.contains(&tid);
         match desc.type_kind() {
             Some(TypeKind::Enumerated) if emit_codec => {
                 emit_enum_codec(&mut out, &ctx, tid, export_pub);
@@ -163,6 +256,77 @@ pub fn generate_aper_rust(
     emit_alias_root_helpers(&mut out, &ctx);
 
     Ok(GeneratedCode { source: out, stats })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_flat_table_codec(
+    out: &mut String,
+    ctx: &AperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    export_pub: bool,
+    decode_fn: &str,
+    encode_fn: &str,
+    schema_field: &str,
+    idx: u32,
+) {
+    let name = ctx.names.type_name(tid);
+    let has_lt = ctx.plan.has_lifetime(tid);
+    let vis = if export_pub { "pub " } else { "" };
+    let impl_hdr = if has_lt {
+        format!("impl<'a> {name}<'a>")
+    } else {
+        format!("impl {name}")
+    };
+    let dec_sig = if has_lt {
+        format!("{vis}fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+    } else {
+        format!("{vis}fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+    };
+    let is_root = ctx
+        .plan
+        .roots
+        .iter()
+        .any(|&r| r == tid || resolve_alias(ctx.tables, r) == tid);
+    let inline_attr = if is_root || ctx.plan.is_recursive(tid) {
+        "#[inline(never)]"
+    } else {
+        "#[inline]"
+    };
+    if !export_pub {
+        let _ = writeln!(out, "#[allow(dead_code)]");
+    }
+    let _ = writeln!(out, "{impl_hdr} {{");
+    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {dec_sig} {{");
+    let _ = writeln!(
+        out,
+        "        // SAFETY: `Self` and `APER_TABLE_SCHEMA.{schema_field}[{idx}]` were generated in lockstep"
+    );
+    let _ = writeln!(out, "        // and compile-time layout-asserted by `vasn-compiler`.");
+    let _ = writeln!(
+        out,
+        "        unsafe {{ {decode_fn}(reader, arena, &APER_TABLE_SCHEMA, {idx}) }}"
+    );
+    let _ = writeln!(out, "    }}\n");
+    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(
+        out,
+        "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+    );
+    let _ = writeln!(
+        out,
+        "        // SAFETY: `Self` and `APER_TABLE_SCHEMA.{schema_field}[{idx}]` were generated in lockstep"
+    );
+    let _ = writeln!(out, "        // and compile-time layout-asserted by `vasn-compiler`.");
+    let _ = writeln!(
+        out,
+        "        unsafe {{ {encode_fn}(writer, predictor, &APER_TABLE_SCHEMA, {idx}, self) }}"
+    );
+    let _ = writeln!(out, "    }}");
+    if export_pub {
+        emit_pdu_convenience_methods(out, has_lt);
+    }
+    let _ = writeln!(out, "}}\n");
 }
 
 pub(super) struct AperCustomEntry {
@@ -209,6 +373,14 @@ pub(super) struct AperEmitCtx<'t, 'p, 'n> {
     pub(super) aper_type_dedup: BTreeMap<AperTypeDedupKey, TypeId>,
     pub(super) wide_range_dedup: BTreeMap<(i128, i128), u32>,
     pub(super) custom_codec_deps: BTreeSet<TypeId>,
+    pub(super) flat_container_indices: BTreeMap<TypeId, u32>,
+    pub(super) flat_containers: Vec<TypeId>,
+    pub(super) flat_single_ie_indices: BTreeMap<TypeId, u16>,
+    pub(super) flat_single_ies: Vec<TypeId>,
+    pub(super) flat_choice_ext_indices: BTreeMap<TypeId, u32>,
+    pub(super) flat_choice_exts: Vec<TypeId>,
+    pub(super) flat_pdu_env_indices: BTreeMap<TypeId, u32>,
+    pub(super) flat_pdu_envs: Vec<TypeId>,
 }
 
 pub(super) fn fmt_seq_of_table_flags(flags: u8) -> String {
@@ -221,6 +393,9 @@ pub(super) fn fmt_seq_of_table_flags(flags: u8) -> String {
     }
     if (flags & (1 << 2)) != 0 {
         parts.push("SeqOfTableFlags::IS_CHOICE");
+    }
+    if (flags & (1 << 3)) != 0 {
+        parts.push("SeqOfTableFlags::SINGLE_IE");
     }
     if parts.is_empty() {
         "SeqOfTableFlags::NONE".to_owned()
@@ -303,6 +478,21 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
         }
 
         let concrete = resolve_alias(self.tables, field_tid);
+        if let Some(&cidx) = self.flat_container_indices.get(&concrete) {
+            return format!(
+                "// SAFETY: `APER_TABLE_SCHEMA.flat_ie.containers[{cidx}]` was compile-time layout-asserted for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_flat_ie_container_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {cidx}, dst, 0) }}"
+            );
+        }
+        if let Some(&cidx) = self.flat_choice_ext_indices.get(&concrete) {
+            return format!(
+                "// SAFETY: `APER_TABLE_SCHEMA.flat_ie.choices[{cidx}]` was compile-time layout-asserted for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_flat_choice_ext_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {cidx}, dst, 0) }}"
+            );
+        }
+        if let Some(&eidx) = self.flat_pdu_env_indices.get(&concrete) {
+            return format!(
+                "// SAFETY: `APER_TABLE_SCHEMA.flat_ie.pdu_envelopes[{eidx}]` was compile-time layout-asserted for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_flat_pdu_envelope_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {eidx}, dst, 0) }}"
+            );
+        }
         if let Some(desc) = self.tables.aper_type(concrete) {
             match desc.type_kind() {
                 // 2. Direct nominal composite (`CHOICE`, `SEQUENCE`/`SET`): tail-call
@@ -416,7 +606,12 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
     /// Registers a decode-only custom entry (used as an element of a `SEQUENCE OF` or `boxed`
     /// field), reusing any existing entry with the same `(field_ty_a, dec_arm)`.
     pub(super) fn register_decode_only_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
+        mark_internal_codec_dep_with_plan(
+            self.tables,
+            self.plan,
+            &mut self.custom_codec_deps,
+            field_tid,
+        );
         let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let dkey = (field_ty_a, dec_arm.clone());
@@ -443,7 +638,12 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
     /// Registers a deduplicated index-dispatched `Custom` field codec arm (decode + encode),
     /// preserving deterministic insertion order.
     pub(super) fn register_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
+        mark_internal_codec_dep_with_plan(
+            self.tables,
+            self.plan,
+            &mut self.custom_codec_deps,
+            field_tid,
+        );
         let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let enc_stmt = emit_encode_value_stmt(

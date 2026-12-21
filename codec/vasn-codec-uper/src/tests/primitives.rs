@@ -742,6 +742,8 @@ fn enumerated_open_type_and_ioc_lookup() {
         keys_i64: &keys_i64,
         types: &types,
         criticalities: &[],
+        presences: &[],
+        decl_ranks: &[],
     };
     assert_eq!(
         lookup_ioc_uper(&ioc, IocSetId::new(0), 10),

@@ -10,6 +10,7 @@ use vasn_ir::{
     UperTypeDesc, WideRangeEntry,
 };
 
+use crate::codegen::flatten_ie::{FlatIePlan, analyze_flat_ie};
 use crate::codegen::profile::{
     ApiExportPolicy, CodegenConfig, CodegenError, CodegenRule, UnrollPolicy,
 };
@@ -205,11 +206,36 @@ pub struct CodegenPlan {
     /// Optional public `decode` / `encode` / `decode_pdu` / `encode_pdu` API allowlist.
     /// `None` exports public APIs on every reachable nominal type (default).
     pub api_allowlist: Option<BTreeSet<TypeId>>,
+    /// Opt-in 3GPP ProtocolIE structural flattening plan (`Some` only when `rule == Aper` and
+    /// `config.profile.flatten_protocol_ie == true`).
+    pub flat_ie: Option<FlatIePlan>,
     /// Compacted `.rodata` IR tables covering only reachable types and referenced auxiliary tables.
     pub compact: CompactedIr,
 }
 
 impl CodegenPlan {
+    /// Returns `true` if `tid` was eliminated by `--flatten-protocol-ie`.
+    #[inline]
+    pub fn is_flat_suppressed(&self, tid: TypeId) -> bool {
+        self.flat_ie.as_ref().is_some_and(|f| f.is_suppressed(tid))
+    }
+
+    /// Returns `true` if `tid` emits a flattened nominal struct/enum (`FlatIeContainer`,
+    /// `FlatChoiceExt`, or `FlatPduEnvelope`).
+    #[inline]
+    pub fn is_flat_nominal(&self, tid: TypeId) -> bool {
+        self.flat_ie.as_ref().is_some_and(|f| f.is_flat_nominal(tid))
+    }
+
+    /// Returns `true` if `(parent_tid, member_offset)` uses uniform 8-byte arena-reference storage
+    /// (`Option<&'a FooExt<'a>>` or `&'a FooExt<'a>`) for L3 extension containers.
+    #[inline]
+    pub fn is_arena_ref_member(&self, parent_tid: TypeId, member_offset: usize) -> bool {
+        self.flat_ie
+            .as_ref()
+            .is_some_and(|f| f.arena_ref_members.contains(&(parent_tid, member_offset)))
+    }
+
     /// Returns `true` if `tid` is permitted to emit public `decode` / `encode` / `decode_pdu` /
     /// `encode_pdu` APIs under the configured [`ApiExportPolicy`].
     #[inline]
@@ -577,23 +603,49 @@ pub fn plan_codegen(
     // 4. 3-Pass Auto-Unroll + Hot-Guided monotonic merge planning into emit_modes, unroll_reasons,
     //    simd_matches, fused_runs, batch_structs, and sparse_preambles.
     let (
-        emit_modes,
+        mut emit_modes,
         unroll_reasons,
         simd_matches,
-        fused_runs,
+        mut fused_runs,
         batch_structs,
         batch_struct_elems,
-        sparse_preambles,
+        mut sparse_preambles,
     ) = assign_emit_modes(tables, config, &reachable, &boxed_edges, &recursive_types);
 
-    // 5. Compute lifetime `'a` fixed-point across reachable types.
-    let needs_lifetime = compute_lifetimes(tables, &reachable, &boxed_edges);
+    // 4b. Opt-in 3GPP ProtocolIE structural flattening (APER-only).
+    let flat_ie = if config.rule == CodegenRule::Aper && config.profile.flatten_protocol_ie {
+        let fp = analyze_flat_ie(tables, &roots, &reachable, &boxed_edges);
+        for &tid in fp
+            .containers
+            .keys()
+            .chain(fp.choice_exts.keys())
+            .chain(fp.pdu_envelopes.keys())
+        {
+            emit_modes.insert(tid, EmitMode::Table);
+            fused_runs.remove(&tid);
+            sparse_preambles.remove(&tid);
+        }
+        Some(fp)
+    } else {
+        None
+    };
+
+    // 5. Compute lifetime `'a` fixed-point across reachable types (accounting for flattening).
+    let needs_lifetime = compute_lifetimes(tables, &reachable, &boxed_edges, flat_ie.as_ref());
 
     // 6. Identify Table-engine eligible SEQUENCE/SET structs, CHOICEs, and keyed OpenTypes.
-    let table_eligible = compute_table_eligible(tables, &reachable, &emit_modes, &boxed_edges);
-    let table_eligible_choices = compute_table_eligible_choices(tables, &reachable, &emit_modes);
-    let (table_eligible_open_types, unrolled_open_types) =
+    let mut table_eligible = compute_table_eligible(tables, &reachable, &emit_modes, &boxed_edges);
+    let mut table_eligible_choices = compute_table_eligible_choices(tables, &reachable, &emit_modes);
+    if let Some(ref fp) = flat_ie {
+        table_eligible.retain(|t| !fp.is_suppressed(*t) && !fp.is_flat_nominal(*t));
+        table_eligible_choices.retain(|t| !fp.is_suppressed(*t) && !fp.is_flat_nominal(*t));
+    }
+    let (mut table_eligible_open_types, mut unrolled_open_types) =
         compute_table_open_types(tables, &roots, &reachable, &table_eligible);
+    if let Some(ref fp) = flat_ie {
+        table_eligible_open_types.retain(|t| !fp.is_suppressed(*t));
+        unrolled_open_types.retain(|t| !fp.is_suppressed(*t));
+    }
 
     // 7. Resolve optional public encode/decode API allowlist.
     let api_allowlist = resolve_api_allowlist(tables, &roots, &config.profile.api_export)?;
@@ -621,6 +673,7 @@ pub fn plan_codegen(
         table_eligible_open_types,
         unrolled_open_types,
         api_allowlist,
+        flat_ie,
         compact,
     })
 }
@@ -707,6 +760,48 @@ pub(crate) fn mark_internal_codec_dep(
     }
 }
 
+/// Flattened-aware variant of [`mark_internal_codec_dep`] for `collect_internal_codec_deps`.
+pub(crate) fn mark_internal_codec_dep_with_plan(
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    out: &mut BTreeSet<TypeId>,
+    mut tid: TypeId,
+) {
+    let mut hops = 0usize;
+    while hops < 64 {
+        hops += 1;
+        tid = resolve_alias(tables, tid);
+        if let Some(ref fp) = plan.flat_ie {
+            if fp.is_flat_nominal(tid) {
+                out.insert(tid);
+                break;
+            }
+            if fp.is_empty_ext(tid) {
+                break;
+            }
+            if let Some(s) = fp.single_ie_lists.get(&tid) {
+                tid = s.inner_tid;
+                continue;
+            }
+        }
+        let Some(desc) = tables.aper_type(tid) else {
+            break;
+        };
+        match desc.type_kind() {
+            Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+                tid = TypeId::new(desc.payload_start);
+            }
+            Some(
+                TypeKind::Sequence | TypeKind::Set | TypeKind::Choice | TypeKind::Enumerated,
+            ) => {
+                out.insert(tid);
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
 /// Collects every nominal [`TypeId`] whose internal `decode`/`encode` codec methods are called by
 /// emitted unrolled types, unrolled keyed `OpenType`s, custom table arms, or exported alias roots.
 pub(crate) fn collect_internal_codec_deps(
@@ -718,15 +813,21 @@ pub(crate) fn collect_internal_codec_deps(
 
     // 1. Exported alias roots / allowlisted SEQUENCE OF aliases call their target type's decode/encode.
     for &tid in &plan.reachable {
+        if plan.is_flat_suppressed(tid) {
+            continue;
+        }
         if plan.is_api_exported(tid)
             && tables.aper_type(tid).and_then(|d| d.type_kind()) == Some(TypeKind::Alias)
         {
-            mark_internal_codec_dep(tables, &mut needed, tid);
+            mark_internal_codec_dep_with_plan(tables, plan, &mut needed, tid);
         }
     }
 
     // 2. Unrolled SEQUENCE/SET/CHOICE types emit their own decode/encode and call their children.
     for &tid in &plan.reachable {
+        if plan.is_flat_suppressed(tid) || plan.is_flat_nominal(tid) {
+            continue;
+        }
         let Some(desc) = tables.aper_type(tid) else {
             continue;
         };
@@ -737,7 +838,7 @@ pub(crate) fn collect_internal_codec_deps(
                 let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
                 if let Some(members) = tables.members.get(start..start + total) {
                     for m in members {
-                        mark_internal_codec_dep(tables, &mut needed, m.type_id);
+                        mark_internal_codec_dep_with_plan(tables, plan, &mut needed, m.type_id);
                     }
                 }
             }
@@ -747,14 +848,14 @@ pub(crate) fn collect_internal_codec_deps(
                 let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
                 if let Some(alts) = tables.members.get(start..start + total) {
                     for a in alts {
-                        mark_internal_codec_dep(tables, &mut needed, a.type_id);
+                        mark_internal_codec_dep_with_plan(tables, plan, &mut needed, a.type_id);
                     }
                 }
             }
             Some(TypeKind::OpenType) if plan.needs_unrolled_open_type_codec(tid) => {
                 if let Some(set_id) = open_type_ioc_set(tables, tid) {
                     for (_, target_tid) in ioc_entries(tables, set_id) {
-                        mark_internal_codec_dep(tables, &mut needed, target_tid);
+                        mark_internal_codec_dep_with_plan(tables, plan, &mut needed, target_tid);
                     }
                 }
             }
@@ -1543,11 +1644,31 @@ fn compute_lifetimes(
     tables: &IrTables<'_>,
     reachable: &[TypeId],
     boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    flat_ie: Option<&FlatIePlan>,
 ) -> BTreeSet<TypeId> {
     let mut needs = BTreeSet::new();
 
     // Base cases.
     for &tid in reachable {
+        if let Some(fp) = flat_ie {
+            if fp.is_suppressed(tid) {
+                continue;
+            }
+            if fp.empty_exts.contains_key(&tid)
+                || fp.single_ie_lists.contains_key(&tid)
+                || fp.choice_exts.contains_key(&tid)
+                || fp.pdu_envelopes.contains_key(&tid)
+            {
+                needs.insert(tid);
+                continue;
+            }
+            if let Some(c) = fp.containers.get(&tid) {
+                if c.extensible || c.entries.iter().any(|e| e.use_arena_ref) {
+                    needs.insert(tid);
+                }
+                continue;
+            }
+        }
         let Some(desc) = tables.aper_type(tid) else {
             continue;
         };
@@ -1584,9 +1705,16 @@ fn compute_lifetimes(
         }
     }
 
-    // Any parent with a boxed edge directly borrows `'a`.
+    // Any parent with a boxed edge or L3 arena-ref member directly borrows `'a`.
     for &(parent, _) in boxed_edges {
-        needs.insert(parent);
+        if flat_ie.is_none_or(|fp| !fp.is_suppressed(parent)) {
+            needs.insert(parent);
+        }
+    }
+    if let Some(fp) = flat_ie {
+        for &(parent, _) in &fp.arena_ref_members {
+            needs.insert(parent);
+        }
     }
 
     // Fixed-point propagation.
@@ -1596,6 +1724,19 @@ fn compute_lifetimes(
         for &tid in reachable {
             if needs.contains(&tid) {
                 continue;
+            }
+            if let Some(fp) = flat_ie {
+                if fp.is_suppressed(tid) {
+                    continue;
+                }
+                if let Some(c) = fp.containers.get(&tid) {
+                    if c.entries.iter().any(|e| needs.contains(&e.target_tid))
+                        && needs.insert(tid)
+                    {
+                        changed = true;
+                    }
+                    continue;
+                }
             }
             let Some(desc) = tables.aper_type(tid) else {
                 continue;

@@ -18,6 +18,17 @@ use crate::ids::{IocSetId, TypeId};
 /// Sentinel value for [`IocSetEntry::criticalities_start`] when an IOC set has no criticality column.
 pub const NO_CRITICALITIES: u32 = u32::MAX;
 
+/// Canonical 3GPP `PRESENCE mandatory` tag in [`IocTables::presences`].
+pub const PRESENCE_MANDATORY: u8 = 0;
+/// Canonical 3GPP `PRESENCE optional` tag in [`IocTables::presences`].
+pub const PRESENCE_OPTIONAL: u8 = 1;
+/// Canonical 3GPP `PRESENCE conditional` tag in [`IocTables::presences`].
+pub const PRESENCE_CONDITIONAL: u8 = 2;
+/// Sentinel indicating no `&presence` metadata for an IOC slot.
+pub const NO_PRESENCE: u8 = u8::MAX;
+/// Sentinel indicating no ASN.1 object-set declaration rank for an IOC slot.
+pub const NO_DECL_RANK: u16 = u16::MAX;
+
 /// Dispatch strategy for an Information Object Set.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -120,6 +131,12 @@ pub struct IocTables<'a> {
     pub types: &'a [TypeId],
     /// Optional parallel criticality pool (e.g., S1AP `reject=0`, `ignore=1`, `notify=2`).
     pub criticalities: &'a [u8],
+    /// Optional parallel 3GPP `&presence` pool (`0=mandatory, 1=optional, 2=conditional, 255=none`),
+    /// either empty or strictly aligned 1-to-1 with [`Self::types`].
+    pub presences: &'a [u8],
+    /// Optional parallel ASN.1 object-set declaration rank pool (`0..N`, `u16::MAX=none`),
+    /// either empty or strictly aligned 1-to-1 with [`Self::types`] (3GPP TS 36.413 §9.3.0 / TS 38.413 §9.4.0).
+    pub decl_ranks: &'a [u16],
 }
 
 impl<'a> IocTables<'a> {
@@ -132,6 +149,8 @@ impl<'a> IocTables<'a> {
             keys_i64: &[],
             types: &[],
             criticalities: &[],
+            presences: &[],
+            decl_ranks: &[],
         }
     }
 
@@ -189,6 +208,30 @@ impl<'a> IocTables<'a> {
         let start = set.criticalities_start as usize;
         let end = start.checked_add(set.count as usize)?;
         self.criticalities.get(start..end)
+    }
+
+    /// Returns the optional parallel `&[u8]` 3GPP presence slice for `set_id`.
+    #[inline]
+    pub fn presences_slice(&self, set_id: IocSetId) -> Option<&'a [u8]> {
+        if self.presences.is_empty() {
+            return None;
+        }
+        let set = self.set(set_id)?;
+        let start = set.types_start as usize;
+        let end = start.checked_add(set.count as usize)?;
+        self.presences.get(start..end)
+    }
+
+    /// Returns the optional parallel `&[u16]` ASN.1 declaration-rank slice for `set_id`.
+    #[inline]
+    pub fn decl_ranks_slice(&self, set_id: IocSetId) -> Option<&'a [u16]> {
+        if self.decl_ranks.is_empty() {
+            return None;
+        }
+        let set = self.set(set_id)?;
+        let start = set.types_start as usize;
+        let end = start.checked_add(set.count as usize)?;
+        self.decl_ranks.get(start..end)
     }
 
     /// Looks up `key` in `set_id` using the set's configured dispatch strategy (`no_std` scalar path).
@@ -305,6 +348,10 @@ pub struct OwnedIocTables {
     pub types: Vec<TypeId>,
     /// Optional parallel criticality pool.
     pub criticalities: Vec<u8>,
+    /// Optional parallel 3GPP `&presence` pool aligned with [`Self::types`].
+    pub presences: Vec<u8>,
+    /// Optional parallel ASN.1 object-set declaration-rank pool aligned with [`Self::types`].
+    pub decl_ranks: Vec<u16>,
 }
 
 #[cfg(feature = "alloc")]
@@ -318,6 +365,8 @@ impl OwnedIocTables {
             keys_i64: &self.keys_i64,
             types: &self.types,
             criticalities: &self.criticalities,
+            presences: &self.presences,
+            decl_ranks: &self.decl_ranks,
         }
     }
 }

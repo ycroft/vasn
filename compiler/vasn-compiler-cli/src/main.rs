@@ -57,6 +57,7 @@ enum Command {
         unroll_override: Option<UnrollPolicy>,
         api_roots_only: bool,
         api_types: Vec<String>,
+        flatten_protocol_ie: bool,
     },
 }
 
@@ -76,15 +77,16 @@ fn usage() -> String {
            vasn-compiler-cli check    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli stats    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli dump-ir  <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n  \
-           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--api-roots-only] [--api <Type>]... [--storage ...] [--cap ...]\n\n\
+           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--api-roots-only] [--api <Type>]... [--flatten-protocol-ie] [--storage ...] [--cap ...]\n\n\
          UNROLL OPTIONS (orthogonal to --hot / --profile):\n  \
            --unroll none               Pure Table: 100% table-driven (smallest BIN; table engine still uses runtime SIMD)\n  \
            --unroll auto               Auto-Unroll: table-driven base + automatic high-ROI unrolling (default)\n  \
            --unroll all                Full-Unroll: blanket unrolling across all reachable types\n  \
            --hot <Type>                Hot-Guided overlay: specialize <Type> along mandatory paths (composes with none|auto)\n\n\
-         API ALLOWLIST OPTIONS (default: emit encode/decode on all reachable types):\n  \
+         API & 3GPP OPTIONS:\n  \
            --api-roots-only            Emit public encode/decode/encode_pdu/decode_pdu ONLY on --root types (faster rustc)\n  \
-           --api <Type>                Add ASN.1 type name(s) (repeatable, comma-separated) to the public API allowlist\n\n\
+           --api <Type>                Add ASN.1 type name(s) (repeatable, comma-separated) to the public API allowlist\n  \
+           --flatten-protocol-ie       Opt-in 3GPP ProtocolIE/SingleContainer/ExtensionContainer flattening (APER)\n\n\
          STORAGE OPTIONS:\n  \
            --storage pool              All SEQUENCE OF / SET OF use BumpArena slices (default)\n  \
            --storage static-hybrid=<N> Auto-staticize non-extensible lists with 1 <= SIZE upper bound <= <N> to FixedVec<T, ub>\n  \
@@ -117,6 +119,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut unroll_override: Option<UnrollPolicy> = None;
     let mut api_roots_only = false;
     let mut api_types: Vec<String> = Vec::new();
+    let mut flatten_protocol_ie = false;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -240,6 +243,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                     }
                 }
             }
+            "--flatten-protocol-ie" => {
+                flatten_protocol_ie = true;
+            }
             "--strict-imports" => {
                 config.strict_unused_imports = true;
                 config.implicit_cross_module_fallback = false;
@@ -286,6 +292,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 unroll_override,
                 api_roots_only,
                 api_types,
+                flatten_protocol_ie,
             })
         }
         other => Err(format!(
@@ -942,6 +949,7 @@ fn run(args: &[String]) -> Result<String, String> {
             unroll_override,
             api_roots_only,
             api_types,
+            flatten_protocol_ie,
         } => {
             let mut profile = if let Some(path) = profile_path {
                 let raw = fs::read_to_string(&path)
@@ -957,6 +965,9 @@ fn run(args: &[String]) -> Result<String, String> {
             }
             if let Some(unroll) = unroll_override {
                 profile.unroll = unroll;
+            }
+            if flatten_protocol_ie {
+                profile.flatten_protocol_ie = true;
             }
             if api_roots_only || !api_types.is_empty() {
                 let (include_roots, existing_types) = match &mut profile.api_export {

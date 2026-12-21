@@ -31,6 +31,7 @@ use crate::primitives::{
 };
 use super::fields_fast::*;
 use super::fields_ir::*;
+use super::flat_ie::*;
 use super::schema::*;
 
 /// Decodes a table-mode `#[repr(C, u16)]` APER `CHOICE` enum `T` (checked).
@@ -195,55 +196,36 @@ pub unsafe fn decode_choice_into<'a>(
                 decode_constrained_int(reader, 0, root_count)? as usize
             };
             let variant = &variants[idx];
-            let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
-                .ok_or(CodecError::InvalidLayout)?;
-            if skind != FieldStorageKind::Null {
-                let off = variant.offset as usize;
-                if off < 2 || off > choice_size {
-                    return Err(CodecError::InvalidLayout);
-                }
-                // SAFETY: `dst` spans `choice_size` writable bytes; `decode_field_value` checks bounds/align.
-                unsafe {
-                    decode_field_value(
-                        reader,
-                        arena,
-                        schema,
-                        variant,
-                        skind,
-                        dst,
-                        choice_size,
-                        off,
-                        depth,
-                    )?;
-                }
+            // SAFETY: `dst` spans `choice_size` writable bytes valid for `'a`.
+            unsafe {
+                decode_enum_variant_slot::<false>(
+                    reader,
+                    arena,
+                    schema,
+                    variant,
+                    dst,
+                    choice_size,
+                    depth,
+                )?;
+                dst.cast::<u16>().write(idx as u16);
             }
-            // SAFETY: `choice_size >= 2` and `dst` is aligned to `choice_align >= 2`.
-            unsafe { dst.cast::<u16>().write(idx as u16) };
         } else {
             let ext_idx = decode_normally_small_nonneg_int(reader)?;
             let raw = decode_open_type_slice(reader, arena)?;
             if ext_idx < layout.ext_count as u64 {
                 let var_idx = (layout.root_count as usize) + (ext_idx as usize);
                 let variant = &variants[var_idx];
-                let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
-                    .ok_or(CodecError::InvalidLayout)?;
-                if skind != FieldStorageKind::Null {
-                    let off = variant.offset as usize;
-                    if off < 2 || off > choice_size {
-                        return Err(CodecError::InvalidLayout);
-                    }
+                if variant.storage_kind != FieldStorageKind::Null.as_u8() {
                     let mut sub = BitReader::new_with_depth(raw, reader.depth());
-                    // SAFETY: `dst` spans `choice_size` writable bytes; `decode_field_value` checks bounds/align.
+                    // SAFETY: `dst` spans `choice_size` writable bytes valid for `'a`.
                     unsafe {
-                        decode_field_value(
+                        decode_enum_variant_slot::<false>(
                             &mut sub,
                             arena,
                             schema,
                             variant,
-                            skind,
                             dst,
                             choice_size,
-                            off,
                             depth,
                         )?;
                     }
@@ -332,14 +314,13 @@ pub unsafe fn decode_choice_into_trusted<'a>(
             let variant = unsafe { variants.get_unchecked(idx) };
             // SAFETY: Caller guarantees `variant.offset` is aligned and writable inside `dst`.
             unsafe {
-                decode_field_trusted(
+                decode_enum_variant_slot::<true>(
                     reader,
                     arena,
                     schema,
                     variant,
                     dst,
                     choice_size,
-                    variant.offset as usize,
                     depth,
                 )?;
                 dst.cast::<u16>().write(idx as u16);
@@ -351,20 +332,17 @@ pub unsafe fn decode_choice_into_trusted<'a>(
                 let var_idx = (layout.root_count as usize) + (ext_idx as usize);
                 // SAFETY: `var_idx < root_count + ext_count == variants.len()`.
                 let variant = unsafe { variants.get_unchecked(var_idx) };
-                if FieldStorageKind::try_from_u8(variant.storage_kind)
-                    != Some(FieldStorageKind::Null)
-                {
+                if variant.storage_kind != FieldStorageKind::Null.as_u8() {
                     let mut sub = BitReader::new_with_depth(raw, reader.depth());
                     // SAFETY: Caller guarantees `variant.offset` is aligned and writable.
                     unsafe {
-                        decode_field_trusted(
+                        decode_enum_variant_slot::<true>(
                             &mut sub,
                             arena,
                             schema,
                             variant,
                             dst,
                             choice_size,
-                            variant.offset as usize,
                             depth,
                         )?;
                     }
@@ -439,26 +417,15 @@ pub unsafe fn encode_choice_from(
             encode_constrained_int(writer, tag as i64, 0, root_count as u64)?;
         }
         let variant = &variants[tag as usize];
-        let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
-            .ok_or(CodecError::InvalidLayout)?;
-        if skind == FieldStorageKind::Null {
-            return Ok(());
-        }
-        let off = variant.offset as usize;
-        if off < 2 || off > choice_size {
-            return Err(CodecError::InvalidLayout);
-        }
-        // SAFETY: `tag` identifies the active initialized variant at `src + off`.
+        // SAFETY: `tag` identifies the active initialized variant inside `src`.
         unsafe {
-            encode_field_value(
+            encode_enum_variant_slot::<false>(
                 writer,
                 predictor,
                 schema,
                 variant,
-                skind,
                 src,
                 choice_size,
-                off,
                 depth,
             )
         }
@@ -468,28 +435,20 @@ pub unsafe fn encode_choice_from(
             encode_bool(writer, true)?;
             encode_normally_small_nonneg_int(writer, ext_rel as u64)?;
             let variant = &variants[tag as usize];
-            let skind = FieldStorageKind::try_from_u8(variant.storage_kind)
-                .ok_or(CodecError::InvalidLayout)?;
-            if skind == FieldStorageKind::Null {
+            if variant.storage_kind == FieldStorageKind::Null.as_u8() {
                 return encode_open_type_empty(writer);
-            }
-            let off = variant.offset as usize;
-            if off < 2 || off > choice_size {
-                return Err(CodecError::InvalidLayout);
             }
             let pred_id = (choice_idx.wrapping_mul(37) ^ (ext_rel as u32)) & 1023;
             encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
                 // SAFETY: `tag` identifies the active initialized extension variant.
                 unsafe {
-                    encode_field_value(
+                    encode_enum_variant_slot::<false>(
                         sub,
                         pred,
                         schema,
                         variant,
-                        skind,
                         src,
                         choice_size,
-                        off,
                         depth,
                     )
                 }
@@ -558,16 +517,15 @@ pub unsafe fn encode_choice_from_trusted(
         }
         // SAFETY: `tag < root_count <= variants.len()`.
         let variant = unsafe { variants.get_unchecked(tag as usize) };
-        // SAFETY: `tag` identifies the active initialized variant at `variant.offset`.
+        // SAFETY: `tag` identifies the active initialized variant inside `src`.
         unsafe {
-            encode_field_trusted(
+            encode_enum_variant_slot::<true>(
                 writer,
                 predictor,
                 schema,
                 variant,
                 src,
                 choice_size,
-                variant.offset as usize,
                 depth,
             )
         }
@@ -578,21 +536,20 @@ pub unsafe fn encode_choice_from_trusted(
             encode_normally_small_nonneg_int(writer, ext_rel as u64)?;
             // SAFETY: `tag < root_count + ext_count == variants.len()`.
             let variant = unsafe { variants.get_unchecked(tag as usize) };
-            if FieldStorageKind::try_from_u8(variant.storage_kind) == Some(FieldStorageKind::Null) {
+            if variant.storage_kind == FieldStorageKind::Null.as_u8() {
                 return encode_open_type_empty(writer);
             }
             let pred_id = (choice_idx.wrapping_mul(37) ^ (ext_rel as u32)) & 1023;
             encode_open_type_predicted_in_place(writer, pred_id, predictor, |sub, pred| {
                 // SAFETY: `tag` identifies the active initialized extension variant.
                 unsafe {
-                    encode_field_trusted(
+                    encode_enum_variant_slot::<true>(
                         sub,
                         pred,
                         schema,
                         variant,
                         src,
                         choice_size,
-                        variant.offset as usize,
                         depth,
                     )
                 }

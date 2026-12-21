@@ -597,6 +597,8 @@ fn ioc_dispatch_simd_u16_dense_lut_and_sorted_i64() {
         keys_i64: &keys_i64,
         types: &types,
         criticalities: &crits,
+        presences: &[],
+        decl_ranks: &[],
     };
 
     assert_eq!(

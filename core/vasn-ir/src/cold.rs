@@ -36,6 +36,8 @@ pub struct DebugMeta<'a> {
     pub enum_names: &'a [StrId],
     /// Information Object Set names indexed by [`IocSetId`].
     pub ioc_set_names: &'a [StrId],
+    /// Optional ASN.1 key constant identifier names (e.g. `id-MME-UE-S1AP-ID`) parallel to `ioc.types`.
+    pub ioc_key_names: &'a [StrId],
 }
 
 impl<'a> DebugMeta<'a> {
@@ -50,6 +52,7 @@ impl<'a> DebugMeta<'a> {
             member_names: &[],
             enum_names: &[],
             ioc_set_names: &[],
+            ioc_key_names: &[],
         }
     }
 
@@ -111,6 +114,13 @@ impl<'a> DebugMeta<'a> {
         let str_id = *self.ioc_set_names.get(id.index())?;
         self.get_str(str_id)
     }
+
+    /// Resolves the ASN.1 IOC key constant identifier at `ioc.types[slot]` (e.g. `id-MME-UE-S1AP-ID`).
+    #[inline]
+    pub fn ioc_key_name(&self, slot: usize) -> Option<&'a str> {
+        let str_id = *self.ioc_key_names.get(slot)?;
+        self.get_str(str_id)
+    }
 }
 
 /// Owned heap-allocated counterpart to [`DebugMeta`] (available behind `feature = "alloc"`).
@@ -119,7 +129,7 @@ impl<'a> DebugMeta<'a> {
 pub struct OwnedDebugMeta {
     /// Concatenated UTF-8 string pool.
     pub strings: String,
-    /// Span table indexed by [`StrId`].
+    /// Span table indexed by [`StrSpan`].
     pub str_spans: Vec<StrSpan>,
     /// Type names indexed by [`TypeId`].
     pub type_names: Vec<StrId>,
@@ -131,6 +141,8 @@ pub struct OwnedDebugMeta {
     pub enum_names: Vec<StrId>,
     /// Information Object Set names indexed by [`IocSetId`].
     pub ioc_set_names: Vec<StrId>,
+    /// Optional ASN.1 IOC key constant identifier names parallel to `ioc.types`.
+    pub ioc_key_names: Vec<StrId>,
 }
 
 #[cfg(feature = "alloc")]
@@ -170,6 +182,7 @@ impl OwnedDebugMeta {
             member_names: &self.member_names,
             enum_names: &self.enum_names,
             ioc_set_names: &self.ioc_set_names,
+            ioc_key_names: &self.ioc_key_names,
         }
     }
 }

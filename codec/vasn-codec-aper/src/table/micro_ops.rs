@@ -30,6 +30,7 @@ use crate::primitives::{
     skip_unknown_extensions,
 };
 use super::choice::*;
+use super::flat_ie::*;
 use super::schema::*;
 use super::sequence::*;
 
@@ -399,6 +400,12 @@ pub(super) unsafe fn decode_seq_of_table_struct<'a>(
         .seq_of_tables
         .get(desc_idx as usize)
         .ok_or(CodecError::InvalidLayout)?;
+    if (desc.flags & SeqOfTableFlags::SINGLE_IE) != 0 {
+        // SAFETY: Caller guarantees `dst` is aligned and writable for `&'a [Item]`.
+        return unsafe {
+            decode_seq_of_single_ie(reader, arena, schema, desc, dst, depth, trusted)
+        };
+    }
     let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;
     let elem_idx = desc.elem_struct_idx as u32;
     let (elem_size, elem_align) = if is_choice {
@@ -501,6 +508,12 @@ pub(super) unsafe fn encode_seq_of_table_struct(
         .seq_of_tables
         .get(desc_idx as usize)
         .ok_or(CodecError::InvalidLayout)?;
+    if (desc.flags & SeqOfTableFlags::SINGLE_IE) != 0 {
+        // SAFETY: Caller guarantees `src` holds an initialized `&[Item]`.
+        return unsafe {
+            encode_seq_of_single_ie(writer, predictor, schema, desc, src, depth, trusted)
+        };
+    }
     let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;
     let elem_idx = desc.elem_struct_idx as u32;
     let elem_size = if is_choice {

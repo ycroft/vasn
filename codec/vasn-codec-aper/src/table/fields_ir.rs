@@ -32,6 +32,7 @@ use crate::primitives::{
 };
 use super::choice::*;
 use super::fields_fast::*;
+use super::flat_ie::*;
 use super::ioc::*;
 use super::micro_ops::*;
 use super::schema::*;
@@ -205,6 +206,74 @@ pub(super) unsafe fn decode_field_value<'a>(
                 decode_struct_into(reader, arena, schema, field.aux, p, depth + 1)?;
             }
             return Ok(());
+        }
+        FieldStorageKind::FlatIeContainer => {
+            let c = schema
+                .flat_ie
+                .containers
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let csize = c.struct_size as usize;
+            let calign = c.struct_align as usize;
+            if calign == 0 || !calign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + csize]` is in bounds and aligned.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, csize, calign)? };
+            // SAFETY: `p` satisfies bounds & alignment preconditions for `decode_flat_ie_container_into`.
+            return unsafe {
+                decode_flat_ie_container_into(reader, arena, schema, field.aux, p, depth + 1)
+            };
+        }
+        FieldStorageKind::OptRawExtContainer => {
+            // SAFETY: `checked_mut_ptr` validates bounds & alignment for `RawExtContainer<'a>`.
+            let p = unsafe {
+                checked_mut_ptr(
+                    dst,
+                    struct_size,
+                    val_off,
+                    mem::size_of::<RawExtContainer<'a>>(),
+                    mem::align_of::<RawExtContainer<'a>>(),
+                )?
+            };
+            // SAFETY: `p` is aligned and writable for `RawExtContainer<'a>`.
+            return unsafe { decode_raw_ext_container_into(reader, arena, p) };
+        }
+        FieldStorageKind::FlatChoiceWithExt => {
+            let c = schema
+                .flat_ie
+                .choices
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let csize = c.choice_size as usize;
+            let calign = c.choice_align as usize;
+            if calign == 0 || !calign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + csize]` is in bounds and aligned.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, csize, calign)? };
+            // SAFETY: `p` satisfies bounds & alignment preconditions for `decode_flat_choice_ext_into`.
+            return unsafe {
+                decode_flat_choice_ext_into(reader, arena, schema, field.aux, p, depth + 1)
+            };
+        }
+        FieldStorageKind::FlatPduEnvelope => {
+            let e = schema
+                .flat_ie
+                .pdu_envelopes
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let esize = e.enum_size as usize;
+            let ealign = e.enum_align as usize;
+            if ealign == 0 || !ealign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + esize]` is in bounds and aligned.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, esize, ealign)? };
+            // SAFETY: `p` satisfies bounds & alignment preconditions for `decode_flat_pdu_envelope_into`.
+            return unsafe {
+                decode_flat_pdu_envelope_into(reader, arena, schema, field.aux, p, depth + 1)
+            };
         }
         FieldStorageKind::Custom => {
             if let Some(dispatch_fn) = schema.custom_decode_dispatch {
@@ -441,6 +510,10 @@ pub(super) unsafe fn decode_field_value<'a>(
         | FieldStorageKind::KeyedOpenType
         | FieldStorageKind::FastExtEnum
         | FieldStorageKind::NestedSeq
+        | FieldStorageKind::FlatIeContainer
+        | FieldStorageKind::OptRawExtContainer
+        | FieldStorageKind::FlatChoiceWithExt
+        | FieldStorageKind::FlatPduEnvelope
         | FieldStorageKind::Custom => unreachable!(),
     }
 
@@ -605,6 +678,74 @@ pub(super) unsafe fn encode_field_value(
                 encode_struct_from(writer, predictor, schema, field.aux, p, depth + 1)?;
             }
             return Ok(());
+        }
+        FieldStorageKind::FlatIeContainer => {
+            let c = schema
+                .flat_ie
+                .containers
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let csize = c.struct_size as usize;
+            let calign = c.struct_align as usize;
+            if calign == 0 || !calign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the flat container.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, csize, calign)? };
+            // SAFETY: `p` points to an initialized flat container matching `field.aux`.
+            return unsafe {
+                encode_flat_ie_container_from(writer, predictor, schema, field.aux, p, depth + 1)
+            };
+        }
+        FieldStorageKind::OptRawExtContainer => {
+            // SAFETY: `checked_const_ptr` verifies alignment and bounds for `RawExtContainer`.
+            let p = unsafe {
+                checked_const_ptr(
+                    src,
+                    struct_size,
+                    val_off,
+                    mem::size_of::<RawExtContainer<'_>>(),
+                    mem::align_of::<RawExtContainer<'_>>(),
+                )?
+            };
+            // SAFETY: `p` points to an initialized `RawExtContainer`.
+            return unsafe { encode_raw_ext_container_from(writer, p) };
+        }
+        FieldStorageKind::FlatChoiceWithExt => {
+            let c = schema
+                .flat_ie
+                .choices
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let csize = c.choice_size as usize;
+            let calign = c.choice_align as usize;
+            if calign == 0 || !calign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the flat CHOICE.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, csize, calign)? };
+            // SAFETY: `p` points to an initialized `#[repr(C, u16)]` flat CHOICE.
+            return unsafe {
+                encode_flat_choice_ext_from(writer, predictor, schema, field.aux, p, depth + 1)
+            };
+        }
+        FieldStorageKind::FlatPduEnvelope => {
+            let e = schema
+                .flat_ie
+                .pdu_envelopes
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let esize = e.enum_size as usize;
+            let ealign = e.enum_align as usize;
+            if ealign == 0 || !ealign.is_power_of_two() {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the flat PDU envelope.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, esize, ealign)? };
+            // SAFETY: `p` points to an initialized `#[repr(C, u16)]` flat PDU envelope.
+            return unsafe {
+                encode_flat_pdu_envelope_from(writer, predictor, schema, field.aux, p, depth + 1)
+            };
         }
         FieldStorageKind::Custom => {
             if let Some(dispatch_fn) = schema.custom_encode_dispatch {
@@ -820,6 +961,10 @@ pub(super) unsafe fn encode_field_value(
         | FieldStorageKind::KeyedOpenType
         | FieldStorageKind::FastExtEnum
         | FieldStorageKind::NestedSeq
+        | FieldStorageKind::FlatIeContainer
+        | FieldStorageKind::OptRawExtContainer
+        | FieldStorageKind::FlatChoiceWithExt
+        | FieldStorageKind::FlatPduEnvelope
         | FieldStorageKind::Custom => unreachable!(),
     }
 

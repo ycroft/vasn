@@ -38,9 +38,18 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     let mut ioc_table_entries: Vec<String> = Vec::new();
     let mut ioc_keys_u16: Vec<u16> = Vec::new();
     let mut ioc_keys_i64: Vec<i64> = Vec::new();
+    let mut flat_container_entries: Vec<String> = Vec::new();
+    let mut flat_ie_items: Vec<String> = Vec::new();
+    let mut flat_sorted_remap: Vec<u8> = Vec::new();
+    let mut flat_single_ie_entries: Vec<String> = Vec::new();
+    let mut flat_choice_ext_entries: Vec<String> = Vec::new();
+    let mut flat_pdu_env_entries: Vec<String> = Vec::new();
     let mut struct_static_types: Vec<String> = Vec::new();
     let mut choice_static_types: Vec<String> = Vec::new();
     let mut ioc_assert_items: Vec<(String, String, String)> = Vec::new();
+    let mut flat_single_assert_types: Vec<String> = Vec::new();
+    let mut flat_container_asserts: Vec<(String, bool)> = Vec::new();
+    let mut flat_enum_assert_types: Vec<String> = Vec::new();
 
     // Pass A: Emit root fields for all Table-mode structs (contiguous slice per struct).
     let mut struct_meta: Vec<(TypeId, TypeId, String, u32, u32)> = Vec::new();
@@ -63,7 +72,10 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
             let mut j = offset;
             while j < root_cnt {
                 let m = ctx.tables.members[orig_member_start + j];
-                if m.has_preamble_bit() || ctx.plan.is_boxed(tid, BoxEdge::Member(j)) {
+                if m.has_preamble_bit()
+                    || ctx.plan.is_boxed(tid, BoxEdge::Member(j))
+                    || ctx.plan.is_arena_ref_member(tid, j)
+                {
                     break;
                 }
                 let Some(slot_info) = classify_aper_bit_window_slot(ctx, m.type_id) else {
@@ -104,23 +116,28 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
 
             let fname = &field_names[offset];
             let m = ctx.tables.members[orig_member_start + offset];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let arena_ref = ctx.plan.is_arena_ref_member(tid, offset);
+            let boxed = !arena_ref && ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
             let is_opt = m.has_preamble_bit();
-            let field_ty_static =
-                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'static");
 
             let (sk_str, aux, type_id_expr) =
                 resolve_aper_seq_member_tuple(ctx, tid, offset, m.type_id, boxed);
 
-            let opt_flag = if is_opt {
-                "FieldOptionalKind::OPTIONAL"
+            let (opt_flag, opt_val_off) = if arena_ref {
+                if is_opt {
+                    ("FieldOptionalKind::OPT_ARENA_REF", "0".to_owned())
+                } else {
+                    ("FieldOptionalKind::MANDATORY_ARENA_REF", "0".to_owned())
+                }
+            } else if is_opt {
+                let field_ty_static =
+                    rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'static");
+                (
+                    "FieldOptionalKind::OPTIONAL",
+                    format!("AsnOpt::<{field_ty_static}>::VALUE_OFFSET as u16"),
+                )
             } else {
-                "FieldOptionalKind::MANDATORY"
-            };
-            let opt_val_off = if is_opt {
-                format!("AsnOpt::<{field_ty_static}>::VALUE_OFFSET as u16")
-            } else {
-                "0".to_owned()
+                ("FieldOptionalKind::MANDATORY", "0".to_owned())
             };
 
             field_entries.push(format!(
@@ -155,19 +172,28 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                         let mo = *member_offset;
                         let m = ctx.tables.members[orig_member_start + mo];
                         let fname = &field_names[mo];
-                        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
-                        let field_ty_static = rust_type_expr(
-                            ctx.tables,
-                            ctx.plan,
-                            ctx.names,
-                            m.type_id,
-                            boxed,
-                            "'static",
-                        );
+                        let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
+                        let boxed = !arena_ref && ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
                         let (sk_str, aux, type_id_expr) =
                             resolve_aper_seq_member_tuple(ctx, tid, mo, m.type_id, boxed);
+                        let (opt_flag, opt_val_off) = if arena_ref {
+                            ("FieldOptionalKind::OPT_ARENA_REF", "0".to_owned())
+                        } else {
+                            let field_ty_static = rust_type_expr(
+                                ctx.tables,
+                                ctx.plan,
+                                ctx.names,
+                                m.type_id,
+                                boxed,
+                                "'static",
+                            );
+                            (
+                                "FieldOptionalKind::OPTIONAL",
+                                format!("AsnOpt::<{field_ty_static}>::VALUE_OFFSET as u16"),
+                            )
+                        };
                         field_entries.push(format!(
-                            "    FieldLayoutEntry {{ offset: core::mem::offset_of!({sname_static}, {fname}) as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: FieldOptionalKind::OPTIONAL, opt_value_offset: AsnOpt::<{field_ty_static}>::VALUE_OFFSET as u16, aux: {aux} }},",
+                            "    FieldLayoutEntry {{ offset: core::mem::offset_of!({sname_static}, {fname}) as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_flag}, opt_value_offset: {opt_val_off}, aux: {aux} }},",
                         ));
                         ext_item_entries.push(format!(
                             "    ExtItemDesc {{ fields_start: {item_fields_start}, field_count: 1, preamble_bits: 0, flags: ExtItemFlags::NONE }},",
@@ -181,24 +207,33 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                         for &mo in member_offsets {
                             let m = ctx.tables.members[orig_member_start + mo];
                             let fname = &field_names[mo];
-                            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
-                            let field_ty_static = rust_type_expr(
-                                ctx.tables,
-                                ctx.plan,
-                                ctx.names,
-                                m.type_id,
-                                boxed,
-                                "'static",
-                            );
+                            let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
+                            let boxed = !arena_ref && ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
                             let (sk_str, aux, type_id_expr) =
                                 resolve_aper_seq_member_tuple(ctx, tid, mo, m.type_id, boxed);
-                            let opt_kind = if m.has_preamble_bit() {
-                                "FieldOptionalKind::OPTIONAL"
+                            let (opt_kind, opt_val_off) = if arena_ref {
+                                ("FieldOptionalKind::OPT_ARENA_REF", "0".to_owned())
                             } else {
-                                "FieldOptionalKind::EXT_GROUP_MANDATORY"
+                                let field_ty_static = rust_type_expr(
+                                    ctx.tables,
+                                    ctx.plan,
+                                    ctx.names,
+                                    m.type_id,
+                                    boxed,
+                                    "'static",
+                                );
+                                let kind = if m.has_preamble_bit() {
+                                    "FieldOptionalKind::OPTIONAL"
+                                } else {
+                                    "FieldOptionalKind::EXT_GROUP_MANDATORY"
+                                };
+                                (
+                                    kind,
+                                    format!("AsnOpt::<{field_ty_static}>::VALUE_OFFSET as u16"),
+                                )
                             };
                             field_entries.push(format!(
-                                "    FieldLayoutEntry {{ offset: core::mem::offset_of!({sname_static}, {fname}) as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_kind}, opt_value_offset: AsnOpt::<{field_ty_static}>::VALUE_OFFSET as u16, aux: {aux} }},",
+                                "    FieldLayoutEntry {{ offset: core::mem::offset_of!({sname_static}, {fname}) as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_kind}, opt_value_offset: {opt_val_off}, aux: {aux} }},",
                             ));
                         }
                         ext_item_entries.push(format!(
@@ -340,6 +375,302 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         ioc_table_entries.push(format!(
             "    IocTableLayout {{ keys_start: {keys_start}, variants_start: {variants_start}, entry_count: {}, key_offset: core::mem::offset_of!({parent_static}, {key_fname}) as u16, enum_size: core::mem::size_of::<{ot_static}>() as u16, key_kind: {key_kind_str}.as_u8(), flags: {flags_expr} }},",
             variants.len()
+        ));
+    }
+
+    // Pass E: Emit L1 flattened `SEQUENCE OF ProtocolIE-SingleContainer` (`FlatSingleIeDesc`).
+    let flat_single_ies = ctx.flat_single_ies.clone();
+    for tid in flat_single_ies {
+        let Some(single) = ctx
+            .plan
+            .flat_ie
+            .as_ref()
+            .and_then(|fp| fp.single_ie_lists.get(&tid))
+            .cloned()
+        else {
+            continue;
+        };
+        let inner_static =
+            rust_type_expr(ctx.tables, ctx.plan, ctx.names, single.inner_tid, false, "'static");
+        flat_single_assert_types.push(inner_static.clone());
+        let field_idx = field_entries.len() as u32;
+        let (sk_str, aux, type_id_expr) = resolve_aper_field_tuple(ctx, single.inner_tid, false);
+        field_entries.push(format!(
+            "    FieldLayoutEntry {{ offset: 0, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: {aux} }},",
+        ));
+        let sflags = if single.key_u8 {
+            "FlatSingleIeFlags::KEY_U8"
+        } else {
+            "FlatSingleIeFlags::NONE"
+        };
+        flat_single_ie_entries.push(format!(
+            "    FlatSingleIeDesc {{ field_idx: {field_idx}, ie_id: {}, elem_size: core::mem::size_of::<{inner_static}>() as u16, criticality: {}, elem_align: core::mem::align_of::<{inner_static}>() as u8, flags: {sflags}, _pad: 0 }},",
+            single.ie_id, single.criticality
+        ));
+    }
+
+    // Pass F: Emit L2 `ProtocolIE-Container` and L3 non-empty `ProtocolExtensionContainer`
+    // (`FlatIeContainerLayout` + `FlatIeItemMeta` + optional sorted remap for `entry_count > 8`).
+    let flat_containers = ctx.flat_containers.clone();
+    for tid in flat_containers {
+        let Some(c) = ctx
+            .plan
+            .flat_ie
+            .as_ref()
+            .and_then(|fp| fp.containers.get(&tid))
+            .cloned()
+        else {
+            continue;
+        };
+        let sname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        flat_container_asserts.push((sname_static.clone(), c.extensible));
+        let field_names = ctx.names.flat_container_fields[&tid].clone();
+        let fields_start = field_entries.len() as u32;
+        let items_start = flat_ie_items.len() as u32;
+        let mut mandatory_mask: u64 = 0;
+
+        for (idx, (entry, fname)) in c.entries.iter().zip(field_names.iter()).enumerate() {
+            if entry.is_mandatory {
+                mandatory_mask |= 1u64 << idx;
+            }
+            let (sk_str, aux, type_id_expr) =
+                resolve_aper_field_tuple(ctx, entry.target_tid, false);
+            let (opt_flag, opt_val_off) = match (entry.is_mandatory, entry.use_arena_ref) {
+                (true, false) => ("FieldOptionalKind::MANDATORY", "0".to_owned()),
+                (true, true) => ("FieldOptionalKind::MANDATORY_ARENA_REF", "0".to_owned()),
+                (false, true) => ("FieldOptionalKind::OPT_ARENA_REF", "0".to_owned()),
+                (false, false) => {
+                    let base_ty_static = rust_type_expr(
+                        ctx.tables,
+                        ctx.plan,
+                        ctx.names,
+                        entry.target_tid,
+                        false,
+                        "'static",
+                    );
+                    (
+                        "FieldOptionalKind::OPTIONAL",
+                        format!("AsnOpt::<{base_ty_static}>::VALUE_OFFSET as u16"),
+                    )
+                }
+            };
+            field_entries.push(format!(
+                "    FieldLayoutEntry {{ offset: core::mem::offset_of!({sname_static}, {fname}) as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_flag}, opt_value_offset: {opt_val_off}, aux: {aux} }},",
+            ));
+            flat_ie_items.push(format!(
+                "    FlatIeItemMeta {{ id: {}, criticality: {}, is_mandatory: {} }},",
+                entry.id,
+                entry.criticality,
+                u8::from(entry.is_mandatory)
+            ));
+        }
+
+        let has_sorted_index = c.entries.len() > 8;
+        let (sorted_keys_start, remap_start) = if has_sorted_index {
+            let mut pairs: Vec<(u16, u8)> = c
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.id, i as u8))
+                .collect();
+            pairs.sort_unstable_by_key(|&(id, _)| id);
+            let ks = ioc_keys_u16.len() as u32;
+            let rs = flat_sorted_remap.len() as u32;
+            for (id, decl_idx) in pairs {
+                ioc_keys_u16.push(id);
+                flat_sorted_remap.push(decl_idx);
+            }
+            (ks, rs)
+        } else {
+            (0, 0)
+        };
+
+        let mut cflags: Vec<&'static str> = Vec::new();
+        if c.has_outer_seq_ext {
+            cflags.push("FlatIeContainerFlags::HAS_OUTER_SEQ_EXT");
+        }
+        if c.extensible {
+            cflags.push("FlatIeContainerFlags::EXTENSIBLE");
+        }
+        if c.is_ext_container {
+            cflags.push("FlatIeContainerFlags::IS_EXT_CONTAINER");
+        }
+        if has_sorted_index {
+            cflags.push("FlatIeContainerFlags::HAS_SORTED_INDEX");
+        }
+        let cflags_expr = if cflags.is_empty() {
+            "FlatIeContainerFlags::NONE".to_owned()
+        } else {
+            cflags.join(" | ")
+        };
+        let unknown_off_expr = if c.extensible {
+            format!("core::mem::offset_of!({sname_static}, unknown_ies) as u16")
+        } else {
+            "0".to_owned()
+        };
+        flat_container_entries.push(format!(
+            "    FlatIeContainerLayout {{ mandatory_mask: {mandatory_mask:#x}u64, fields_start: {fields_start}, items_start: {items_start}, sorted_keys_start: {sorted_keys_start}, remap_start: {remap_start}, struct_size: core::mem::size_of::<{sname_static}>() as u16, unknown_offset: {unknown_off_expr}, struct_align: core::mem::align_of::<{sname_static}>() as u8, entry_count: {}, flags: {cflags_expr}, _pad: 0 }},",
+            c.entries.len()
+        ));
+    }
+
+    // Pass G: Emit L1 `CHOICE` with promoted `choice-Extensions` (`FlatChoiceExtLayout`).
+    let flat_choice_exts = ctx.flat_choice_exts.clone();
+    for tid in flat_choice_exts {
+        let Some(ch) = ctx
+            .plan
+            .flat_ie
+            .as_ref()
+            .and_then(|fp| fp.choice_exts.get(&tid))
+            .cloned()
+        else {
+            continue;
+        };
+        let desc = ctx.tables.aper_types[tid.index()];
+        let start = desc.payload_start as usize;
+        let cname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        flat_enum_assert_types.push(cname_static.clone());
+        let variants_start = field_entries.len() as u32;
+        let ext_items_start = flat_ie_items.len() as u32;
+
+        for &off in &ch.regular_member_offsets {
+            let m = ctx.tables.members[start + off];
+            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(off));
+            let base_ty =
+                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, false, "'static");
+            if base_ty == "()" && !boxed {
+                field_entries.push(
+                    "    FieldLayoutEntry { offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::Null.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: 0 },".to_owned(),
+                );
+            } else {
+                let (sk_str, aux, type_id_expr) = resolve_aper_field_tuple(ctx, m.type_id, false);
+                let opt_flag = if boxed {
+                    "FieldOptionalKind::MANDATORY_ARENA_REF"
+                } else {
+                    "FieldOptionalKind::MANDATORY"
+                };
+                field_entries.push(format!(
+                    "    FieldLayoutEntry {{ offset: core::mem::align_of::<{cname_static}>() as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_flag}, opt_value_offset: 0, aux: {aux} }},",
+                ));
+            }
+        }
+
+        for entry in &ch.ext_entries {
+            let base_ty = rust_type_expr(
+                ctx.tables,
+                ctx.plan,
+                ctx.names,
+                entry.target_tid,
+                false,
+                "'static",
+            );
+            if base_ty == "()" && !entry.use_arena_ref {
+                field_entries.push(
+                    "    FieldLayoutEntry { offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::Null.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: 0 },".to_owned(),
+                );
+            } else {
+                let (sk_str, aux, type_id_expr) =
+                    resolve_aper_field_tuple(ctx, entry.target_tid, false);
+                let opt_flag = if entry.use_arena_ref {
+                    "FieldOptionalKind::MANDATORY_ARENA_REF"
+                } else {
+                    "FieldOptionalKind::MANDATORY"
+                };
+                field_entries.push(format!(
+                    "    FieldLayoutEntry {{ offset: core::mem::align_of::<{cname_static}>() as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_flag}, opt_value_offset: 0, aux: {aux} }},",
+                ));
+            }
+            flat_ie_items.push(format!(
+                "    FlatIeItemMeta {{ id: {}, criticality: {}, is_mandatory: 0 }},",
+                entry.id, entry.criticality
+            ));
+        }
+
+        let cflags_expr = if ctx.plan.is_recursive(tid) {
+            "ChoiceLayoutFlags::IS_RECURSIVE"
+        } else {
+            "ChoiceLayoutFlags::NONE"
+        };
+        flat_choice_ext_entries.push(format!(
+            "    FlatChoiceExtLayout {{ variants_start: {variants_start}, ext_items_start: {ext_items_start}, wire_root_count: {}, ext_alt_idx: {}, ext_ie_count: {}, choice_size: core::mem::size_of::<{cname_static}>() as u16, choice_align: core::mem::align_of::<{cname_static}>() as u8, flags: {cflags_expr}, _pad: 0 }},",
+            ch.wire_root_count,
+            ch.ext_alt_idx,
+            ch.ext_entries.len()
+        ));
+    }
+
+    // Pass H: Emit top-level PDU envelopes (`FlatPduEnvelopeLayout`).
+    let flat_pdu_envs = ctx.flat_pdu_envs.clone();
+    for tid in flat_pdu_envs {
+        let Some(env) = ctx
+            .plan
+            .flat_ie
+            .as_ref()
+            .and_then(|fp| fp.pdu_envelopes.get(&tid))
+            .cloned()
+        else {
+            continue;
+        };
+        let ename_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        flat_enum_assert_types.push(ename_static.clone());
+        let variants_start = field_entries.len() as u32;
+        let items_start = flat_ie_items.len() as u32;
+        let has_sorted_keys = env.entries.len() > 8;
+        let keys_start = if has_sorted_keys {
+            ioc_keys_u16.len() as u32
+        } else {
+            0
+        };
+
+        for entry in &env.entries {
+            if has_sorted_keys {
+                ioc_keys_u16.push(entry.id);
+            }
+            let base_ty = rust_type_expr(
+                ctx.tables,
+                ctx.plan,
+                ctx.names,
+                entry.target_tid,
+                false,
+                "'static",
+            );
+            if base_ty == "()" && !entry.use_arena_ref {
+                field_entries.push(
+                    "    FieldLayoutEntry { offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::Null.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: 0 },".to_owned(),
+                );
+            } else {
+                let (sk_str, aux, type_id_expr) =
+                    resolve_aper_field_tuple(ctx, entry.target_tid, false);
+                let opt_flag = if entry.use_arena_ref {
+                    "FieldOptionalKind::MANDATORY_ARENA_REF"
+                } else {
+                    "FieldOptionalKind::MANDATORY"
+                };
+                field_entries.push(format!(
+                    "    FieldLayoutEntry {{ offset: core::mem::align_of::<{ename_static}>() as u32, type_id: {type_id_expr}, storage_kind: {sk_str}.as_u8(), is_optional: {opt_flag}, opt_value_offset: 0, aux: {aux} }},",
+                ));
+            }
+            flat_ie_items.push(format!(
+                "    FlatIeItemMeta {{ id: {}, criticality: {}, is_mandatory: 0 }},",
+                entry.id, entry.criticality
+            ));
+        }
+
+        let mut pflags: Vec<&'static str> = Vec::new();
+        if env.key_u16 {
+            pflags.push("FlatPduEnvelopeFlags::KEY_U16");
+        }
+        if has_sorted_keys {
+            pflags.push("FlatPduEnvelopeFlags::HAS_SORTED_KEYS");
+        }
+        let pflags_expr = if pflags.is_empty() {
+            "FlatPduEnvelopeFlags::NONE".to_owned()
+        } else {
+            pflags.join(" | ")
+        };
+        flat_pdu_env_entries.push(format!(
+            "    FlatPduEnvelopeLayout {{ variants_start: {variants_start}, items_start: {items_start}, keys_start: {keys_start}, entry_count: {}, enum_size: core::mem::size_of::<{ename_static}>() as u16, enum_align: core::mem::align_of::<{ename_static}>() as u8, flags: {pflags_expr}, _pad: 0 }},",
+            env.entries.len()
         ));
     }
 
@@ -782,8 +1113,102 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         "&[]"
     };
 
-    // Compile-time layout assertions proving `decode_{struct,choice}_trusted` / `encode_*_trusted`
-    // size, alignment, and key offset preconditions without any runtime checks.
+    let flat_containers_ref = if !flat_container_entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_FLAT_CONTAINERS: [FlatIeContainerLayout; {}] = [",
+            flat_container_entries.len()
+        );
+        for line in &flat_container_entries {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_FLAT_CONTAINERS"
+    } else {
+        "&[]"
+    };
+
+    let flat_ie_items_ref = if !flat_ie_items.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_FLAT_IE_ITEMS: [FlatIeItemMeta; {}] = [",
+            flat_ie_items.len()
+        );
+        for line in &flat_ie_items {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_FLAT_IE_ITEMS"
+    } else {
+        "&[]"
+    };
+
+    let flat_sorted_remap_ref = if !flat_sorted_remap.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_FLAT_SORTED_REMAP: [u8; {}] = [",
+            flat_sorted_remap.len()
+        );
+        for chunk in flat_sorted_remap.chunks(24) {
+            let _ = write!(out, "    ");
+            for &idx in chunk {
+                let _ = write!(out, "{idx}, ");
+            }
+            out.push('\n');
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_FLAT_SORTED_REMAP"
+    } else {
+        "&[]"
+    };
+
+    let flat_single_ies_ref = if !flat_single_ie_entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_FLAT_SINGLE_IES: [FlatSingleIeDesc; {}] = [",
+            flat_single_ie_entries.len()
+        );
+        for line in &flat_single_ie_entries {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_FLAT_SINGLE_IES"
+    } else {
+        "&[]"
+    };
+
+    let flat_choices_ref = if !flat_choice_ext_entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_FLAT_CHOICES: [FlatChoiceExtLayout; {}] = [",
+            flat_choice_ext_entries.len()
+        );
+        for line in &flat_choice_ext_entries {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_FLAT_CHOICES"
+    } else {
+        "&[]"
+    };
+
+    let flat_pdu_envs_ref = if !flat_pdu_env_entries.is_empty() {
+        let _ = writeln!(
+            out,
+            "static APER_FLAT_PDU_ENVELOPES: [FlatPduEnvelopeLayout; {}] = [",
+            flat_pdu_env_entries.len()
+        );
+        for line in &flat_pdu_env_entries {
+            let _ = writeln!(out, "{line}");
+        }
+        let _ = writeln!(out, "];\n");
+        "&APER_FLAT_PDU_ENVELOPES"
+    } else {
+        "&[]"
+    };
+
+    // Compile-time layout assertions proving `decode_{struct,choice,flat_*}_trusted` /
+    // `encode_*_trusted` size, alignment, and key offset preconditions without any runtime checks.
     let _ = writeln!(out, "const _: () = {{");
     for sname in &struct_static_types {
         let _ = writeln!(
@@ -803,6 +1228,31 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
             "    assert!(core::mem::size_of::<{ot_ty}>() <= u16::MAX as usize && core::mem::align_of::<{ot_ty}>().is_power_of_two() && core::mem::align_of::<{ot_ty}>() <= 16 && core::mem::offset_of!({parent_ty}, {key_fname}) <= u16::MAX as usize);"
         );
     }
+    for inner_ty in &flat_single_assert_types {
+        let _ = writeln!(
+            out,
+            "    assert!(core::mem::size_of::<{inner_ty}>() <= u16::MAX as usize && core::mem::align_of::<{inner_ty}>().is_power_of_two() && core::mem::align_of::<{inner_ty}>() <= u8::MAX as usize);"
+        );
+    }
+    for (sname, extensible) in &flat_container_asserts {
+        if *extensible {
+            let _ = writeln!(
+                out,
+                "    assert!(core::mem::size_of::<{sname}>() <= u16::MAX as usize && core::mem::align_of::<{sname}>().is_power_of_two() && core::mem::align_of::<{sname}>() <= u8::MAX as usize && core::mem::offset_of!({sname}, unknown_ies) <= u16::MAX as usize);"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    assert!(core::mem::size_of::<{sname}>() <= u16::MAX as usize && core::mem::align_of::<{sname}>().is_power_of_two() && core::mem::align_of::<{sname}>() <= u8::MAX as usize);"
+            );
+        }
+    }
+    for ename in &flat_enum_assert_types {
+        let _ = writeln!(
+            out,
+            "    assert!(core::mem::size_of::<{ename}>() <= u16::MAX as usize && core::mem::align_of::<{ename}>().is_power_of_two() && core::mem::align_of::<{ename}>() >= 8 && core::mem::align_of::<{ename}>() <= u8::MAX as usize);"
+        );
+    }
     for entry in &ctx.custom_entries {
         let _ = writeln!(
             out,
@@ -811,6 +1261,13 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         );
     }
     let _ = writeln!(out, "}};\n");
+
+    let has_flat_tables = !flat_container_entries.is_empty()
+        || !flat_ie_items.is_empty()
+        || !flat_sorted_remap.is_empty()
+        || !flat_single_ie_entries.is_empty()
+        || !flat_choice_ext_entries.is_empty()
+        || !flat_pdu_env_entries.is_empty();
 
     let _ = writeln!(
         out,
@@ -832,6 +1289,18 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     let _ = writeln!(out, "    ioc_tables: {ioc_tables_ref},");
     let _ = writeln!(out, "    ioc_keys_u16: {ioc_keys_u16_ref},");
     let _ = writeln!(out, "    ioc_keys_i64: {ioc_keys_i64_ref},");
+    if has_flat_tables {
+        let _ = writeln!(out, "    flat_ie: AperFlatIeTables {{");
+        let _ = writeln!(out, "        containers: {flat_containers_ref},");
+        let _ = writeln!(out, "        ie_items: {flat_ie_items_ref},");
+        let _ = writeln!(out, "        sorted_remap: {flat_sorted_remap_ref},");
+        let _ = writeln!(out, "        single_ies: {flat_single_ies_ref},");
+        let _ = writeln!(out, "        choices: {flat_choices_ref},");
+        let _ = writeln!(out, "        pdu_envelopes: {flat_pdu_envs_ref},");
+        let _ = writeln!(out, "    }},");
+    } else {
+        let _ = writeln!(out, "    flat_ie: AperFlatIeTables::EMPTY,");
+    }
     let _ = writeln!(out, "}};\n");
     out
 }

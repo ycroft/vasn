@@ -32,6 +32,7 @@ use crate::primitives::{
 };
 use super::choice::*;
 use super::fields_ir::*;
+use super::flat_ie::*;
 use super::ioc::*;
 use super::micro_ops::*;
 use super::schema::*;
@@ -146,6 +147,49 @@ pub(super) unsafe fn decode_field_trusted<'a>(
         FieldStorageKind::NestedSeq => {
             // SAFETY: Caller guarantees `p` matches `schema.structs[field.aux]`.
             unsafe { decode_struct_into_trusted(reader, arena, schema, field.aux, p, depth + 1) }
+        }
+        FieldStorageKind::FlatIeContainer => {
+            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.containers[field.aux]`.
+            unsafe {
+                decode_flat_ie_container_into_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field.aux,
+                    p,
+                    depth + 1,
+                )
+            }
+        }
+        FieldStorageKind::OptRawExtContainer => {
+            // SAFETY: Caller guarantees `p` is aligned and writable for `RawExtContainer<'a>`.
+            unsafe { decode_raw_ext_container_into(reader, arena, p) }
+        }
+        FieldStorageKind::FlatChoiceWithExt => {
+            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.choices[field.aux]`.
+            unsafe {
+                decode_flat_choice_ext_into_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field.aux,
+                    p,
+                    depth + 1,
+                )
+            }
+        }
+        FieldStorageKind::FlatPduEnvelope => {
+            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.pdu_envelopes[field.aux]`.
+            unsafe {
+                decode_flat_pdu_envelope_into_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field.aux,
+                    p,
+                    depth + 1,
+                )
+            }
         }
         FieldStorageKind::Custom => {
             if let Some(dispatch_fn) = schema.custom_decode_dispatch {
@@ -282,6 +326,49 @@ pub(super) unsafe fn encode_field_trusted(
         FieldStorageKind::NestedSeq => {
             // SAFETY: Caller guarantees `p` matches `schema.structs[field.aux]`.
             unsafe { encode_struct_from_trusted(writer, predictor, schema, field.aux, p, depth + 1) }
+        }
+        FieldStorageKind::FlatIeContainer => {
+            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.containers[field.aux]`.
+            unsafe {
+                encode_flat_ie_container_from_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    field.aux,
+                    p,
+                    depth + 1,
+                )
+            }
+        }
+        FieldStorageKind::OptRawExtContainer => {
+            // SAFETY: Caller guarantees `p` points to an initialized `RawExtContainer`.
+            unsafe { encode_raw_ext_container_from(writer, p) }
+        }
+        FieldStorageKind::FlatChoiceWithExt => {
+            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.choices[field.aux]`.
+            unsafe {
+                encode_flat_choice_ext_from_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    field.aux,
+                    p,
+                    depth + 1,
+                )
+            }
+        }
+        FieldStorageKind::FlatPduEnvelope => {
+            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.pdu_envelopes[field.aux]`.
+            unsafe {
+                encode_flat_pdu_envelope_from_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    field.aux,
+                    p,
+                    depth + 1,
+                )
+            }
         }
         FieldStorageKind::Custom => {
             if let Some(dispatch_fn) = schema.custom_encode_dispatch {

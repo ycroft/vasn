@@ -92,6 +92,7 @@ mod tests {
                 member_names: &self.member_names,
                 enum_names: &[],
                 ioc_set_names: &[],
+                ioc_key_names: &[],
             }
         }
     }

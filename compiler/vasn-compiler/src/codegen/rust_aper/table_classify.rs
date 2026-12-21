@@ -167,6 +167,10 @@ pub(super) enum AperFieldMapping {
         lb: u32,
         ub: u32,
     },
+    FlatIeContainer { container_idx: u32 },
+    OptRawExtContainer,
+    FlatChoiceWithExt { choice_idx: u32 },
+    FlatPduEnvelope { env_idx: u32 },
     Custom,
 }
 
@@ -179,6 +183,46 @@ pub(super) fn classify_aper_table_field(
         return AperFieldMapping::Custom;
     }
     let concrete = resolve_alias(ctx.tables, field_tid);
+    if let Some(&container_idx) = ctx.flat_container_indices.get(&concrete) {
+        return AperFieldMapping::FlatIeContainer { container_idx };
+    }
+    if ctx
+        .plan
+        .flat_ie
+        .as_ref()
+        .is_some_and(|fp| fp.is_empty_ext(concrete))
+    {
+        return AperFieldMapping::OptRawExtContainer;
+    }
+    if let Some(&choice_idx) = ctx.flat_choice_ext_indices.get(&concrete) {
+        return AperFieldMapping::FlatChoiceWithExt { choice_idx };
+    }
+    if let Some(&env_idx) = ctx.flat_pdu_env_indices.get(&concrete) {
+        return AperFieldMapping::FlatPduEnvelope { env_idx };
+    }
+    if let Some(&single_idx) = ctx.flat_single_ie_indices.get(&concrete) {
+        if let Some(single) = ctx
+            .plan
+            .flat_ie
+            .as_ref()
+            .and_then(|fp| fp.single_ie_lists.get(&concrete))
+        {
+            let mut flags = 1u8 << 3; // SeqOfTableFlags::SINGLE_IE
+            if single.size_extensible {
+                flags |= 1 << 0; // SeqOfTableFlags::EXTENSIBLE
+            }
+            let inner_concrete = resolve_alias(ctx.tables, single.inner_tid);
+            if ctx.plan.is_recursive(inner_concrete) {
+                flags |= 1 << 1; // SeqOfTableFlags::ELEM_RECURSIVE
+            }
+            return AperFieldMapping::SeqOfTableStruct {
+                elem_struct_idx: single_idx,
+                flags,
+                lb: single.lb,
+                ub: single.ub,
+            };
+        }
+    }
     let Some(desc) = ctx.tables.aper_type(concrete) else {
         return AperFieldMapping::Custom;
     };
@@ -426,6 +470,26 @@ pub(super) fn resolve_aper_field_tuple(
                 )
             }
         }
+        AperFieldMapping::FlatIeContainer { container_idx } => (
+            "FieldStorageKind::FlatIeContainer",
+            container_idx,
+            "TypeId::INVALID".to_owned(),
+        ),
+        AperFieldMapping::OptRawExtContainer => (
+            "FieldStorageKind::OptRawExtContainer",
+            0,
+            "TypeId::INVALID".to_owned(),
+        ),
+        AperFieldMapping::FlatChoiceWithExt { choice_idx } => (
+            "FieldStorageKind::FlatChoiceWithExt",
+            choice_idx,
+            "TypeId::INVALID".to_owned(),
+        ),
+        AperFieldMapping::FlatPduEnvelope { env_idx } => (
+            "FieldStorageKind::FlatPduEnvelope",
+            env_idx,
+            "TypeId::INVALID".to_owned(),
+        ),
         AperFieldMapping::Custom => {
             let cb_idx = ctx.register_custom_entry(field_tid, boxed);
             (
