@@ -41,7 +41,8 @@ use super::sequence::*;
 /// # Safety
 /// `dst` must point to properly aligned, writable storage matching `field` for lifetime `'a`,
 /// and `struct_base` must point to the enclosing struct (for `KeyedOpenType` sibling key reads).
-#[inline]
+// Kept out-of-line in `fields_fast` (no `#[inline]`) so `sequence`/`choice`/`extensions`/`micro_ops`
+// share one canonical dispatch hub instead of duplicating it across CGUs and overflowing LLVM's inline budget.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn decode_field_trusted<'a>(
     reader: &mut BitReader<'a>,
@@ -169,7 +170,7 @@ pub(super) unsafe fn decode_field_trusted<'a>(
 ///
 /// # Safety
 /// `src` must point to an initialized, properly aligned value matching `field`.
-#[inline]
+// Kept out-of-line in `fields_fast` (no `#[inline]`) to avoid cross-CGU duplication.
 pub(super) unsafe fn encode_field_trusted(
     writer: &mut BitWriter<'_>,
     predictor: &mut OpenTypeLenPredictor,
@@ -334,7 +335,7 @@ pub(super) fn encode_fast_constrained_i64(
 ///
 /// # Safety
 /// `dst` must be aligned and writable for the scalar type corresponding to `kind`.
-#[inline]
+// Kept out-of-line so `decode_field_trusted` stays small & tail-calls it with full `read_bits` inline budget.
 pub(super) unsafe fn decode_fast_primitive(
     reader: &mut BitReader<'_>,
     field: &FieldLayoutEntry,
@@ -507,7 +508,7 @@ pub(super) unsafe fn decode_fast_primitive(
 ///
 /// # Safety
 /// `src` must point to an initialized, aligned scalar corresponding to `kind`.
-#[inline]
+// Kept out-of-line so `encode_field_trusted` stays small & tail-calls it with full `write_bits` inline budget.
 pub(super) unsafe fn encode_fast_primitive(
     writer: &mut BitWriter<'_>,
     field: &FieldLayoutEntry,

@@ -43,7 +43,7 @@ use super::sequence::*;
 /// # Safety
 /// `dst` must point to `struct_size` writable bytes valid for `'a`, and `val_off` must be aligned
 /// and in bounds for `field`.
-#[inline]
+// Kept out-of-line in `fields_fast` (no `#[inline]`) to prevent 3x-4x CGU duplication across submodules.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn decode_field_trusted<'a>(
     reader: &mut BitReader<'a>,
@@ -148,48 +148,13 @@ pub(super) unsafe fn decode_field_trusted<'a>(
             // SAFETY: Caller guarantees `p` matches `schema.structs[field.aux]`.
             unsafe { decode_struct_into_trusted(reader, arena, schema, field.aux, p, depth + 1) }
         }
-        FieldStorageKind::FlatIeContainer => {
-            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.containers[field.aux]`.
-            unsafe {
-                decode_flat_ie_container_into_trusted(
-                    reader,
-                    arena,
-                    schema,
-                    field.aux,
-                    p,
-                    depth + 1,
-                )
-            }
-        }
-        FieldStorageKind::OptRawExtContainer => {
-            // SAFETY: Caller guarantees `p` is aligned and writable for `RawExtContainer<'a>`.
-            unsafe { decode_raw_ext_container_into(reader, arena, p) }
-        }
-        FieldStorageKind::FlatChoiceWithExt => {
-            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.choices[field.aux]`.
-            unsafe {
-                decode_flat_choice_ext_into_trusted(
-                    reader,
-                    arena,
-                    schema,
-                    field.aux,
-                    p,
-                    depth + 1,
-                )
-            }
-        }
-        FieldStorageKind::FlatPduEnvelope => {
-            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.pdu_envelopes[field.aux]`.
-            unsafe {
-                decode_flat_pdu_envelope_into_trusted(
-                    reader,
-                    arena,
-                    schema,
-                    field.aux,
-                    p,
-                    depth + 1,
-                )
-            }
+        FieldStorageKind::FlatIeContainer
+        | FieldStorageKind::OptRawExtContainer
+        | FieldStorageKind::FlatChoiceWithExt
+        | FieldStorageKind::FlatPduEnvelope => {
+            let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
+            // SAFETY: Caller guarantees `p` matches `field` and `skind` for lifetime `'a`.
+            unsafe { (ops.decode_field_trusted)(reader, arena, schema, field, skind, p, depth) }
         }
         FieldStorageKind::Custom => {
             if let Some(dispatch_fn) = schema.custom_decode_dispatch {
@@ -227,7 +192,7 @@ pub(super) unsafe fn decode_field_trusted<'a>(
 /// # Safety
 /// `src` must point to `struct_size` initialized bytes, and `val_off` must be aligned and in bounds
 /// for `field`.
-#[inline]
+// Kept out-of-line in `fields_fast` (no `#[inline]`) to prevent 3x-4x CGU duplication across submodules.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn encode_field_trusted(
     writer: &mut BitWriter<'_>,
@@ -327,48 +292,13 @@ pub(super) unsafe fn encode_field_trusted(
             // SAFETY: Caller guarantees `p` matches `schema.structs[field.aux]`.
             unsafe { encode_struct_from_trusted(writer, predictor, schema, field.aux, p, depth + 1) }
         }
-        FieldStorageKind::FlatIeContainer => {
-            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.containers[field.aux]`.
-            unsafe {
-                encode_flat_ie_container_from_trusted(
-                    writer,
-                    predictor,
-                    schema,
-                    field.aux,
-                    p,
-                    depth + 1,
-                )
-            }
-        }
-        FieldStorageKind::OptRawExtContainer => {
-            // SAFETY: Caller guarantees `p` points to an initialized `RawExtContainer`.
-            unsafe { encode_raw_ext_container_from(writer, p) }
-        }
-        FieldStorageKind::FlatChoiceWithExt => {
-            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.choices[field.aux]`.
-            unsafe {
-                encode_flat_choice_ext_from_trusted(
-                    writer,
-                    predictor,
-                    schema,
-                    field.aux,
-                    p,
-                    depth + 1,
-                )
-            }
-        }
-        FieldStorageKind::FlatPduEnvelope => {
-            // SAFETY: Caller guarantees `p` matches `schema.flat_ie.pdu_envelopes[field.aux]`.
-            unsafe {
-                encode_flat_pdu_envelope_from_trusted(
-                    writer,
-                    predictor,
-                    schema,
-                    field.aux,
-                    p,
-                    depth + 1,
-                )
-            }
+        FieldStorageKind::FlatIeContainer
+        | FieldStorageKind::OptRawExtContainer
+        | FieldStorageKind::FlatChoiceWithExt
+        | FieldStorageKind::FlatPduEnvelope => {
+            let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
+            // SAFETY: Caller guarantees `p` points to an initialized value matching `field` and `skind`.
+            unsafe { (ops.encode_field_trusted)(writer, predictor, schema, field, skind, p, depth) }
         }
         FieldStorageKind::Custom => {
             if let Some(dispatch_fn) = schema.custom_encode_dispatch {
@@ -428,7 +358,7 @@ pub(super) const fn fast_prim_size_align(skind: FieldStorageKind) -> (usize, usi
 ///
 /// # Safety
 /// `dst` must be aligned and writable for the scalar type corresponding to `skind`.
-#[inline]
+// Kept out-of-line so `decode_field_trusted` stays small & tail-calls it cleanly.
 pub(super) unsafe fn decode_fast_primitive(
     reader: &mut BitReader<'_>,
     field: &FieldLayoutEntry,
@@ -566,7 +496,7 @@ pub(super) unsafe fn decode_fast_primitive(
 ///
 /// # Safety
 /// `src` must point to an initialized, aligned scalar corresponding to `skind`.
-#[inline]
+// Kept out-of-line so `encode_field_trusted` stays small & tail-calls it cleanly.
 pub(super) unsafe fn encode_fast_primitive(
     writer: &mut BitWriter<'_>,
     field: &FieldLayoutEntry,

@@ -42,6 +42,7 @@ use super::sequence::*;
 ///
 /// # Safety
 /// `dst` must point to `struct_size` writable bytes valid for lifetime `'a`.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn decode_field_value<'a>(
     reader: &mut BitReader<'a>,
@@ -207,72 +208,24 @@ pub(super) unsafe fn decode_field_value<'a>(
             }
             return Ok(());
         }
-        FieldStorageKind::FlatIeContainer => {
-            let c = schema
-                .flat_ie
-                .containers
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let csize = c.struct_size as usize;
-            let calign = c.struct_align as usize;
-            if calign == 0 || !calign.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + csize]` is in bounds and aligned.
-            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, csize, calign)? };
-            // SAFETY: `p` satisfies bounds & alignment preconditions for `decode_flat_ie_container_into`.
+        FieldStorageKind::FlatIeContainer
+        | FieldStorageKind::OptRawExtContainer
+        | FieldStorageKind::FlatChoiceWithExt
+        | FieldStorageKind::FlatPduEnvelope => {
+            let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
+            // SAFETY: `dst` spans `struct_size` writable bytes valid for lifetime `'a`.
             return unsafe {
-                decode_flat_ie_container_into(reader, arena, schema, field.aux, p, depth + 1)
-            };
-        }
-        FieldStorageKind::OptRawExtContainer => {
-            // SAFETY: `checked_mut_ptr` validates bounds & alignment for `RawExtContainer<'a>`.
-            let p = unsafe {
-                checked_mut_ptr(
+                (ops.decode_field_checked)(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    skind,
                     dst,
                     struct_size,
                     val_off,
-                    mem::size_of::<RawExtContainer<'a>>(),
-                    mem::align_of::<RawExtContainer<'a>>(),
-                )?
-            };
-            // SAFETY: `p` is aligned and writable for `RawExtContainer<'a>`.
-            return unsafe { decode_raw_ext_container_into(reader, arena, p) };
-        }
-        FieldStorageKind::FlatChoiceWithExt => {
-            let c = schema
-                .flat_ie
-                .choices
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let csize = c.choice_size as usize;
-            let calign = c.choice_align as usize;
-            if calign == 0 || !calign.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + csize]` is in bounds and aligned.
-            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, csize, calign)? };
-            // SAFETY: `p` satisfies bounds & alignment preconditions for `decode_flat_choice_ext_into`.
-            return unsafe {
-                decode_flat_choice_ext_into(reader, arena, schema, field.aux, p, depth + 1)
-            };
-        }
-        FieldStorageKind::FlatPduEnvelope => {
-            let e = schema
-                .flat_ie
-                .pdu_envelopes
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let esize = e.enum_size as usize;
-            let ealign = e.enum_align as usize;
-            if ealign == 0 || !ealign.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: `checked_mut_ptr` proves `[val_off .. val_off + esize]` is in bounds and aligned.
-            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, esize, ealign)? };
-            // SAFETY: `p` satisfies bounds & alignment preconditions for `decode_flat_pdu_envelope_into`.
-            return unsafe {
-                decode_flat_pdu_envelope_into(reader, arena, schema, field.aux, p, depth + 1)
+                    depth,
+                )
             };
         }
         FieldStorageKind::Custom => {
@@ -525,6 +478,7 @@ pub(super) unsafe fn decode_field_value<'a>(
 ///
 /// # Safety
 /// `src` must point to `struct_size` initialized readable bytes.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn encode_field_value(
     writer: &mut BitWriter<'_>,
@@ -679,72 +633,24 @@ pub(super) unsafe fn encode_field_value(
             }
             return Ok(());
         }
-        FieldStorageKind::FlatIeContainer => {
-            let c = schema
-                .flat_ie
-                .containers
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let csize = c.struct_size as usize;
-            let calign = c.struct_align as usize;
-            if calign == 0 || !calign.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the flat container.
-            let p = unsafe { checked_const_ptr(src, struct_size, val_off, csize, calign)? };
-            // SAFETY: `p` points to an initialized flat container matching `field.aux`.
+        FieldStorageKind::FlatIeContainer
+        | FieldStorageKind::OptRawExtContainer
+        | FieldStorageKind::FlatChoiceWithExt
+        | FieldStorageKind::FlatPduEnvelope => {
+            let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
+            // SAFETY: `src` spans `struct_size` initialized bytes matching `schema`.
             return unsafe {
-                encode_flat_ie_container_from(writer, predictor, schema, field.aux, p, depth + 1)
-            };
-        }
-        FieldStorageKind::OptRawExtContainer => {
-            // SAFETY: `checked_const_ptr` verifies alignment and bounds for `RawExtContainer`.
-            let p = unsafe {
-                checked_const_ptr(
+                (ops.encode_field_checked)(
+                    writer,
+                    predictor,
+                    schema,
+                    field,
+                    skind,
                     src,
                     struct_size,
                     val_off,
-                    mem::size_of::<RawExtContainer<'_>>(),
-                    mem::align_of::<RawExtContainer<'_>>(),
-                )?
-            };
-            // SAFETY: `p` points to an initialized `RawExtContainer`.
-            return unsafe { encode_raw_ext_container_from(writer, p) };
-        }
-        FieldStorageKind::FlatChoiceWithExt => {
-            let c = schema
-                .flat_ie
-                .choices
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let csize = c.choice_size as usize;
-            let calign = c.choice_align as usize;
-            if calign == 0 || !calign.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the flat CHOICE.
-            let p = unsafe { checked_const_ptr(src, struct_size, val_off, csize, calign)? };
-            // SAFETY: `p` points to an initialized `#[repr(C, u16)]` flat CHOICE.
-            return unsafe {
-                encode_flat_choice_ext_from(writer, predictor, schema, field.aux, p, depth + 1)
-            };
-        }
-        FieldStorageKind::FlatPduEnvelope => {
-            let e = schema
-                .flat_ie
-                .pdu_envelopes
-                .get(field.aux as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let esize = e.enum_size as usize;
-            let ealign = e.enum_align as usize;
-            if ealign == 0 || !ealign.is_power_of_two() {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: `checked_const_ptr` verifies alignment and bounds for the flat PDU envelope.
-            let p = unsafe { checked_const_ptr(src, struct_size, val_off, esize, ealign)? };
-            // SAFETY: `p` points to an initialized `#[repr(C, u16)]` flat PDU envelope.
-            return unsafe {
-                encode_flat_pdu_envelope_from(writer, predictor, schema, field.aux, p, depth + 1)
+                    depth,
+                )
             };
         }
         FieldStorageKind::Custom => {

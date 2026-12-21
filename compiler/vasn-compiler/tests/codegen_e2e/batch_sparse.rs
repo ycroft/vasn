@@ -606,8 +606,8 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
 
                 for mode in 0..3 {{
                     let v0 = make_cfg!({c_tbl}, AsnOpt, AsnOpt::some, AsnOpt::none(), mode);
-                    let v1 = make_cfg!({c_simd}, Option, Some, None, mode);
-                    let v2 = make_cfg!({c_unr}, Option, Some, None, mode);
+                    let v1 = make_cfg!({c_simd}, AsnOpt, AsnOpt::some, AsnOpt::none(), mode);
+                    let v2 = make_cfg!({c_unr}, AsnOpt, AsnOpt::some, AsnOpt::none(), mode);
 
                     let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
                     let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
@@ -618,9 +618,9 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
                     let mut a2 = BumpArena::new(&mut a2_mem);
-                    assert_eq!({c_tbl}::HybridSparseConfig::decode_pdu(w0, &mut a0).unwrap(), v0);
-                    assert_eq!({c_simd}::HybridSparseConfig::decode_pdu(w1, &mut a1).unwrap(), v1);
-                    assert_eq!({c_unr}::HybridSparseConfig::decode_pdu(w2, &mut a2).unwrap(), v2);
+                    assert_eq!(*{c_tbl}::HybridSparseConfig::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!(*{c_simd}::HybridSparseConfig::decode_pdu(w1, &mut a1).unwrap(), v1);
+                    assert_eq!(*{c_unr}::HybridSparseConfig::decode_pdu(w2, &mut a2).unwrap(), v2);
                 }}
             }}
             "#
@@ -728,9 +728,9 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
     for idx in 0..72 {
         let v = ((idx * 3 + 7) & 0xFF) as u8;
         init_none_tbl.push_str(&format!("f{idx}: AsnOpt::none(), "));
-        init_none_hot.push_str(&format!("f{idx}: None, "));
+        init_none_hot.push_str(&format!("f{idx}: AsnOpt::none(), "));
         init_all_tbl.push_str(&format!("f{idx}: AsnOpt::some({v}), "));
-        init_all_hot.push_str(&format!("f{idx}: Some({v}), "));
+        init_all_hot.push_str(&format!("f{idx}: AsnOpt::some({v}), "));
     }
 
     let wide_driver = format!(
@@ -754,9 +754,9 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
             sparse_tbl.f35 = AsnOpt::some(123);
             sparse_tbl.f71 = AsnOpt::some(250);
             let mut sparse_hot = empty_hot.clone();
-            sparse_hot.f0 = Some(11);
-            sparse_hot.f35 = Some(123);
-            sparse_hot.f71 = Some(250);
+            sparse_hot.f0 = AsnOpt::some(11);
+            sparse_hot.f35 = AsnOpt::some(123);
+            sparse_hot.f71 = AsnOpt::some(250);
 
             // 3. Dense (all 72 set)
             let dense_tbl = wide_sp_tbl::WideSparseConfig {{ {init_all_tbl} }};
@@ -773,8 +773,8 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
 
                 let mut a0 = BumpArena::new(&mut a0_mem);
                 let mut a1 = BumpArena::new(&mut a1_mem);
-                assert_eq!(&wide_sp_tbl::WideSparseConfig::decode_pdu(w0, &mut a0).unwrap(), v0);
-                assert_eq!(&wide_sp_hot::WideSparseConfig::decode_pdu(w1, &mut a1).unwrap(), v1);
+                assert_eq!(&*wide_sp_tbl::WideSparseConfig::decode_pdu(w0, &mut a0).unwrap(), v0);
+                assert_eq!(&*wide_sp_hot::WideSparseConfig::decode_pdu(w1, &mut a1).unwrap(), v1);
             }}
         }}
         "#

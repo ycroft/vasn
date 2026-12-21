@@ -117,7 +117,7 @@ pub(super) fn emit_enum_codec(
     );
     let _ = writeln!(out, "    }}");
     if export_pub {
-        emit_pdu_convenience_methods(out, false);
+        emit_pdu_convenience_methods(out, false, false);
     }
     let _ = writeln!(out, "}}\n");
 }
@@ -140,15 +140,15 @@ pub(super) fn emit_seq_codec(
     } else {
         format!("impl {name}")
     };
-    let dec_sig = if has_lt {
-        format!("{vis}fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+    let dec_into_sig = if has_lt {
+        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     } else {
-        format!("{vis}fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
 
     let is_recursive = ctx.plan.is_recursive(tid);
 
-    // Table-eligible: 1-line delegation to trusted `decode_struct_trusted` / `encode_struct_trusted`!
+    // Table-eligible: 1-line delegation to trusted `decode_struct_into_trusted` / `encode_struct_trusted`!
     if let Some(&struct_idx) = ctx.struct_indices.get(&tid) {
         let is_root = ctx
             .plan
@@ -164,44 +164,37 @@ pub(super) fn emit_seq_codec(
             let _ = writeln!(out, "#[allow(dead_code)]");
         }
         let _ = writeln!(out, "{impl_hdr} {{");
+        let _ = writeln!(out, "    #[allow(dead_code)]");
         let _ = writeln!(out, "    {wrapper_inline_attr}");
-        let _ = writeln!(out, "    {dec_sig} {{");
+        let _ = writeln!(out, "    {dec_into_sig} {{");
         if is_recursive {
             let _ = writeln!(out, "        reader.enter_depth()?;");
             let _ = writeln!(
                 out,
-                "        // SAFETY: `Self` is `#[repr(C)]` and `APER_TABLE_SCHEMA.structs[{struct_idx}]`, its"
+                "        // SAFETY: `Self` is `#[repr(C)]` and `APER_TABLE_SCHEMA.structs[{struct_idx}]` was"
             );
             let _ = writeln!(
                 out,
-                "        // `FieldLayoutEntry` offsets, `AsnOpt` offsets, field types, and `'a` lifetime were"
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`; caller validated `dst`."
             );
             let _ = writeln!(
                 out,
-                "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
-            );
-            let _ = writeln!(
-                out,
-                "        let __res = unsafe {{ decode_struct_trusted(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}) }};"
+                "        let __res = unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}, dst.cast::<u8>(), 0) }};"
             );
             let _ = writeln!(out, "        reader.exit_depth();");
             let _ = writeln!(out, "        __res");
         } else {
             let _ = writeln!(
                 out,
-                "        // SAFETY: `Self` is `#[repr(C)]` and `APER_TABLE_SCHEMA.structs[{struct_idx}]`, its"
+                "        // SAFETY: `Self` is `#[repr(C)]` and `APER_TABLE_SCHEMA.structs[{struct_idx}]` was"
             );
             let _ = writeln!(
                 out,
-                "        // `FieldLayoutEntry` offsets, `AsnOpt` offsets, field types, and `'a` lifetime were"
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`; caller validated `dst`."
             );
             let _ = writeln!(
                 out,
-                "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
-            );
-            let _ = writeln!(
-                out,
-                "        unsafe {{ decode_struct_trusted(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}) }}"
+                "        unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {struct_idx}, dst.cast::<u8>(), 0) }}"
             );
         }
         let _ = writeln!(out, "    }}\n");
@@ -229,7 +222,7 @@ pub(super) fn emit_seq_codec(
         );
         let _ = writeln!(out, "    }}");
         if export_pub {
-            emit_pdu_convenience_methods(out, has_lt);
+            emit_pdu_convenience_methods(out, has_lt, true);
         }
         let _ = writeln!(out, "}}\n");
         return;
@@ -238,7 +231,6 @@ pub(super) fn emit_seq_codec(
     // Unrolled (SIMD and/or HOT) or Table fallback (known extensions / keyed OpenTypes).
     let desc = ctx.tables.aper_types[tid.index()];
     let tier = ctx.plan.emit_mode_of(tid);
-    let is_table = tier == EmitMode::Table;
     let is_hot = ctx.plan.is_hot(tid);
     let outline_ext = should_outline_extensions(ctx.tables, ctx.plan, tid);
     let start = desc.payload_start as usize;
@@ -248,7 +240,7 @@ pub(super) fn emit_seq_codec(
     let inline_attr = match tier {
         EmitMode::Table => "#[inline(never)]",
         EmitMode::Unrolled => {
-            if is_hot && !ctx.plan.is_recursive(tid) && root_cnt <= 8 && ext_cnt == 0 {
+            if is_hot && !is_recursive && root_cnt <= 8 && ext_cnt == 0 {
                 "#[inline(always)]"
             } else {
                 "#[inline]"
@@ -275,54 +267,20 @@ pub(super) fn emit_seq_codec(
         .map(|r| (r.member_start, r))
         .collect();
 
-    let needs_decode_into = ctx.decode_into_targets.contains(&tid);
-    let primary_decode_into = needs_decode_into && is_table;
-    let dec_into_sig = if has_lt {
-        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
-    } else {
-        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
-    };
-
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "{impl_hdr} {{");
 
-    // --- DECODE ---
-    if primary_decode_into {
-        let _ = writeln!(out, "    #[inline]");
-        let _ = writeln!(out, "    {dec_sig} {{");
-        let _ = writeln!(
-            out,
-            "        let mut __out = core::mem::MaybeUninit::<Self>::uninit();"
-        );
-        let _ = writeln!(
-            out,
-            "        // SAFETY: `__out` is aligned and writable for `Self`; `__decode_into` initializes it on `Ok(())`."
-        );
-        let _ = writeln!(out, "        unsafe {{");
-        let _ = writeln!(
-            out,
-            "            Self::__decode_into(reader, arena, __out.as_mut_ptr())?;"
-        );
-        let _ = writeln!(out, "            Ok(__out.assume_init())");
-        let _ = writeln!(out, "        }}");
-        let _ = writeln!(out, "    }}\n");
-        let _ = writeln!(out, "    #[inline(never)]");
-        let _ = writeln!(out, "    {dec_into_sig} {{");
-        if is_recursive {
-            let _ = writeln!(out, "        reader.enter_depth()?;");
-        }
-        let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
-    } else {
-        let _ = writeln!(out, "    {inline_attr}");
-        let _ = writeln!(out, "    {dec_sig} {{");
-        if is_recursive {
-            let _ = writeln!(out, "        reader.enter_depth()?;");
-            let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
-        }
+    // --- PRIMARY ZERO-COPY IN-PLACE `__decode_into` ---
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {dec_into_sig} {{");
+    if is_recursive {
+        let _ = writeln!(out, "        reader.enter_depth()?;");
+        let _ = writeln!(out, "        let __res: Result<(), CodecError> = (|| {{");
     }
-    let _ = writeln!(out, "        let _ = (&reader, &arena);");
+    let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
 
     // Root extension bit + OPTIONAL/DEFAULT preamble bitmap (fused when 1..=63 opt fields).
     if extensible && opt_count > 0 && opt_count <= 63 {
@@ -374,7 +332,7 @@ pub(super) fn emit_seq_codec(
         }
     }
 
-    // Decode root fields (with FixedBitWindow and SparsePreamble fusion when available).
+    // Decode root fields in-place (with FixedBitWindow and SparsePreamble fusion when available).
     let mut i = 0usize;
     let mut opt_pos_map = BTreeMap::new();
     for (p, &m_idx) in opt_root_indices.iter().enumerate() {
@@ -390,23 +348,39 @@ pub(super) fn emit_seq_codec(
             );
             for f in *run {
                 let fname = &field_names[f.member_offset];
-                emit_fused_field_decode(out, ctx, fname, f, 0);
+                let _ = write!(
+                    out,
+                    "        /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write("
+                );
+                emit_fused_decode_value(out, ctx, f, 0, "        ");
+                let _ = writeln!(out, "); }}");
             }
             i += run.len();
             continue;
         }
 
         if let Some(&srun) = sparse_by_start.get(&i) {
+            let _ = writeln!(
+                out,
+                "        // SAFETY: `dst` is aligned and writable; initialize optional slots as absent."
+            );
+            let _ = writeln!(out, "        unsafe {{");
             for k in 0..srun.member_count {
                 let m_idx = srun.member_start + k;
                 let fname = &field_names[m_idx];
-                let none_ctor = if is_table && !ctx.plan.is_arena_ref_member(tid, m_idx) {
-                    "AsnOpt::none()"
+                if ctx.plan.is_arena_ref_member(tid, m_idx) {
+                    let _ = writeln!(
+                        out,
+                        "            core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
+                    );
                 } else {
-                    "None"
-                };
-                let _ = writeln!(out, "        let mut {fname} = {none_ctor};");
+                    let _ = writeln!(
+                        out,
+                        "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
+                    );
+                }
             }
+            let _ = writeln!(out, "        }}");
             if opt_count <= 64 {
                 let rem_expr = sparse_preamble_u64_rem_expr(opt_count, srun);
                 let _ = writeln!(out, "        let mut __rem: u64 = {rem_expr};");
@@ -419,17 +393,41 @@ pub(super) fn emit_seq_codec(
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
                     let arena_ref = ctx.plan.is_arena_ref_member(tid, m_idx);
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx)) || arena_ref;
-                    let some_ctor = if is_table && !arena_ref {
-                        "AsnOpt::some"
+                    if arena_ref {
+                        let inner_ty = rust_type_expr(
+                            ctx.tables,
+                            ctx.plan,
+                            ctx.names,
+                            m.type_id,
+                            false,
+                            "'a",
+                        );
+                        let inner_stmt = emit_decode_unboxed_into_stmt(
+                            ctx,
+                            resolve_alias(ctx.tables, m.type_id),
+                            "__p",
+                            "reader",
+                            "arena",
+                        );
+                        let _ = writeln!(
+                            out,
+                            "                {k} => {{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(Some(&*__p)); }} }}"
+                        );
                     } else {
-                        "Some"
-                    };
-                    let decode_expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
-                    let _ = writeln!(
-                        out,
-                        "                {k} => {{ {fname} = {some_ctor}({decode_expr}); }}"
-                    );
+                        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                        let into_stmt = emit_decode_into_stmt(
+                            ctx,
+                            m.type_id,
+                            boxed,
+                            "__val_ptr",
+                            "reader",
+                            "arena",
+                        );
+                        let _ = writeln!(
+                            out,
+                            "                {k} => {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
+                        );
+                    }
                 }
                 let _ = writeln!(out, "                _ => unreachable!(),");
                 let _ = writeln!(out, "            }}");
@@ -472,17 +470,41 @@ pub(super) fn emit_seq_codec(
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
                     let arena_ref = ctx.plan.is_arena_ref_member(tid, m_idx);
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx)) || arena_ref;
-                    let some_ctor = if is_table && !arena_ref {
-                        "AsnOpt::some"
+                    if arena_ref {
+                        let inner_ty = rust_type_expr(
+                            ctx.tables,
+                            ctx.plan,
+                            ctx.names,
+                            m.type_id,
+                            false,
+                            "'a",
+                        );
+                        let inner_stmt = emit_decode_unboxed_into_stmt(
+                            ctx,
+                            resolve_alias(ctx.tables, m.type_id),
+                            "__p",
+                            "reader",
+                            "arena",
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{indent}    {k} => {{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(Some(&*__p)); }} }}"
+                        );
                     } else {
-                        "Some"
-                    };
-                    let decode_expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
-                    let _ = writeln!(
-                        out,
-                        "{indent}    {k} => {{ {fname} = {some_ctor}({decode_expr}); }}"
-                    );
+                        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                        let into_stmt = emit_decode_into_stmt(
+                            ctx,
+                            m.type_id,
+                            boxed,
+                            "__val_ptr",
+                            "reader",
+                            "arena",
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{indent}    {k} => {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
+                        );
+                    }
                 }
                 let _ = writeln!(out, "{indent}    _ => unreachable!(),");
                 let _ = writeln!(out, "{indent}}}");
@@ -498,22 +520,33 @@ pub(super) fn emit_seq_codec(
         let m = ctx.tables.members[start + i];
         let fname = &field_names[i];
         let arena_ref = ctx.plan.is_arena_ref_member(tid, i);
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i)) || arena_ref;
-        let decode_expr = if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i)
-        {
-            let key_fname = &field_names[key_idx];
-            let key_m = ctx.tables.members[start + key_idx];
-            let key_expr = open_type_key_expr(ctx.tables, key_fname, &key_m, is_table, false);
-            let ot_tid = resolve_alias(ctx.tables, m.type_id);
-            let ot_name = ctx.names.type_name(ot_tid);
-            let call = format!("{ot_name}::decode_with_key(reader, arena, {key_expr})?");
-            if boxed {
-                format!("{{ let __v = {call}; &*arena.alloc_one(__v)? }}")
+        let boxed_non_arena = ctx.plan.is_boxed(tid, BoxEdge::Member(i)) && !arena_ref;
+
+        let emit_field_into = |target_ptr: &str, force_unboxed: bool| -> String {
+            let eff_boxed = if force_unboxed {
+                false
             } else {
-                call
+                boxed_non_arena || arena_ref
+            };
+            if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i) {
+                let key_fname = &field_names[key_idx];
+                let key_m = ctx.tables.members[start + key_idx];
+                let key_expr = open_type_key_expr(ctx.tables, key_fname, &key_m, false);
+                let ot_tid = resolve_alias(ctx.tables, m.type_id);
+                let ot_name = ctx.names.type_name(ot_tid);
+                if eff_boxed {
+                    let ot_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, false, "'a");
+                    format!(
+                        "{{ let __key = {key_expr}; let __p = arena.alloc_uninit_ptr::<{ot_ty}>()?; /* SAFETY: `__p` is aligned in `arena` for `'a`. */ unsafe {{ {ot_name}::__decode_with_key_into(reader, arena, __key, __p)?; ({target_ptr}).write(&*__p); }} }}"
+                    )
+                } else {
+                    format!(
+                        "{{ let __key = {key_expr}; /* SAFETY: `{target_ptr}` is aligned and writable for `{ot_name}`. */ unsafe {{ {ot_name}::__decode_with_key_into(reader, arena, __key, {target_ptr})?; }} }}"
+                    )
+                }
+            } else {
+                emit_decode_into_stmt(ctx, m.type_id, eff_boxed, target_ptr, "reader", "arena")
             }
-        } else {
-            emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena")
         };
 
         if let Some(&opt_pos) = opt_pos_map.get(&i) {
@@ -526,34 +559,52 @@ pub(super) fn emit_seq_codec(
                     7 - (opt_pos & 7)
                 )
             };
-            let some_ctor = if is_table && !arena_ref {
-                "AsnOpt::some"
+            if arena_ref {
+                let inner_ty =
+                    rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, false, "'a");
+                let inner_stmt = emit_field_into("__p", true);
+                let _ = writeln!(
+                    out,
+                    "        {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; if {pres_cond} {{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ __slot.write(Some(&*__p)); }} }} else {{ unsafe {{ __slot.write(None); }} }} }}"
+                );
             } else {
-                "Some"
-            };
-            let none_ctor = if is_table && !arena_ref {
-                "AsnOpt::none()"
-            } else {
-                "None"
-            };
+                let into_stmt = emit_field_into("__val_ptr", false);
+                let _ = writeln!(
+                    out,
+                    "        {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; if {pres_cond} {{ let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }} else {{ unsafe {{ AsnOpt::write_none_at(__slot); }} }} }}"
+                );
+            }
+        } else {
+            let into_stmt = emit_field_into("__slot", false);
             let _ = writeln!(
                 out,
-                "        let {fname} = if {pres_cond} {{ {some_ctor}({decode_expr}) }} else {{ {none_ctor} }};"
+                "        {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; {into_stmt} }}"
             );
-        } else {
-            let _ = writeln!(out, "        let {fname} = {decode_expr};");
         }
         i += 1;
     }
 
-    // Initialize extension fields to None / AsnOpt::none().
-    for (mo, fname) in field_names.iter().enumerate().take(total).skip(root_cnt) {
-        let none_expr = if is_table && !ctx.plan.is_arena_ref_member(tid, mo) {
-            "AsnOpt::none()"
-        } else {
-            "None"
-        };
-        let _ = writeln!(out, "        let mut {fname} = {none_expr};");
+    // Initialize extension fields as absent (1 byte for AsnOpt, 8 bytes for Option<&'a T>).
+    if root_cnt < total {
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `dst` is aligned and writable; initialize each extension slot as absent."
+        );
+        let _ = writeln!(out, "        unsafe {{");
+        for (mo, fname) in field_names.iter().enumerate().take(total).skip(root_cnt) {
+            if ctx.plan.is_arena_ref_member(tid, mo) {
+                let _ = writeln!(
+                    out,
+                    "            core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
+                );
+            }
+        }
+        let _ = writeln!(out, "        }}");
     }
 
     if extensible {
@@ -562,79 +613,42 @@ pub(super) fn emit_seq_codec(
             let _ = writeln!(out, "            skip_unknown_extensions(reader)?;");
             let _ = writeln!(out, "        }}");
         } else if outline_ext {
-            // Hot-path cold-branch outlining: keep rare extension decoding in a #[cold] helper!
+            // Hot-path cold-branch outlining: pass `dst` directly (only 3 pointer registers!).
             let _ = writeln!(out, "        if has_extensions {{");
-            let mut args = String::from("reader, arena");
-            for fname in &field_names[root_cnt..total] {
-                let _ = write!(args, ", &mut {fname}");
-            }
-            let _ = writeln!(out, "            Self::__decode_extensions_cold({args})?;");
+            let _ = writeln!(
+                out,
+                "            // SAFETY: `dst` is aligned and writable for `Self` and all extension slots are absent."
+            );
+            let _ = writeln!(
+                out,
+                "            unsafe {{ Self::__decode_extensions_cold(reader, arena, dst)?; }}"
+            );
             let _ = writeln!(out, "        }}");
         } else {
             let _ = writeln!(out, "        if has_extensions {{");
-            emit_seq_extensions_decode_body(out, ctx, tid, &ext_items, is_table, "            ");
+            emit_seq_extensions_decode_inner(out, ctx, tid, &ext_items, "            ");
             let _ = writeln!(out, "        }}");
         }
     }
 
-    let _ = writeln!(out, "        Ok(Self {{");
-    for fname in field_names.iter().take(total) {
-        let _ = writeln!(out, "            {fname},");
-    }
-    let _ = writeln!(out, "        }})");
-    if primary_decode_into {
+    let _ = writeln!(out, "        Ok(())");
+    if is_recursive {
         let _ = writeln!(out, "        }})();");
-        if is_recursive {
-            let _ = writeln!(out, "        reader.exit_depth();");
-        }
-        let _ = writeln!(out, "        let __val = __res?;");
-        let _ = writeln!(
-            out,
-            "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
-        );
-        let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
-        let _ = writeln!(out, "        Ok(())");
-        let _ = writeln!(out, "    }}\n");
-    } else {
-        if is_recursive {
-            let _ = writeln!(out, "        }})();");
-            let _ = writeln!(out, "        reader.exit_depth();");
-            let _ = writeln!(out, "        __res");
-        }
-        let _ = writeln!(out, "    }}\n");
-        if needs_decode_into {
-            let _ = writeln!(out, "    #[inline(never)]");
-            let _ = writeln!(out, "    {dec_into_sig} {{");
-            let _ = writeln!(out, "        let __val = Self::decode(reader, arena)?;");
-            let _ = writeln!(
-                out,
-                "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
-            );
-            let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
-            let _ = writeln!(out, "        Ok(())");
-            let _ = writeln!(out, "    }}\n");
-        }
+        let _ = writeln!(out, "        reader.exit_depth();");
+        let _ = writeln!(out, "        __res");
     }
+    let _ = writeln!(out, "    }}\n");
 
     // Emit #[cold] #[inline(never)] extension decode helper when outlining is active.
     if outline_ext && extensible && !ext_items.is_empty() {
         let _ = writeln!(out, "    #[cold]");
         let _ = writeln!(out, "    #[inline(never)]");
         let lt_gen = if has_lt { "" } else { "<'a>" };
-        let mut params =
-            String::from("reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>");
-        for offset in root_cnt..total {
-            let m = ctx.tables.members[start + offset];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset))
-                || ctx.plan.is_arena_ref_member(tid, offset);
-            let base_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
-            let _ = write!(params, ", {}: &mut Option<{base_ty}>", field_names[offset]);
-        }
         let _ = writeln!(
             out,
-            "    fn __decode_extensions_cold{lt_gen}({params}) -> Result<(), CodecError> {{"
+            "    unsafe fn __decode_extensions_cold{lt_gen}(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError> {{"
         );
-        emit_seq_extensions_decode_body_ref(out, ctx, tid, &ext_items, "        ");
+        emit_seq_extensions_decode_inner(out, ctx, tid, &ext_items, "        ");
         let _ = writeln!(out, "        Ok(())");
         let _ = writeln!(out, "    }}\n");
     }
@@ -844,7 +858,7 @@ pub(super) fn emit_seq_codec(
         if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i) {
             let key_fname = &field_names[key_idx];
             let key_m = ctx.tables.members[start + key_idx];
-            let key_expr = open_type_key_expr(ctx.tables, key_fname, &key_m, is_table, true);
+            let key_expr = open_type_key_expr(ctx.tables, key_fname, &key_m, true);
             if m.has_preamble_bit() {
                 let _ = writeln!(out, "        if let Some(v) = self.{fname}.as_ref() {{");
                 let _ = writeln!(
@@ -917,30 +931,9 @@ pub(super) fn emit_seq_codec(
     }
 
     if export_pub {
-        emit_pdu_convenience_methods(out, has_lt);
+        emit_pdu_convenience_methods(out, has_lt, true);
     }
     let _ = writeln!(out, "}}\n");
-}
-
-pub(super) fn emit_seq_extensions_decode_body(
-    out: &mut String,
-    ctx: &AperEmitCtx<'_, '_, '_>,
-    tid: TypeId,
-    ext_items: &[SeqExtItem],
-    is_table_layout: bool,
-    indent: &str,
-) {
-    emit_seq_extensions_decode_inner(out, ctx, tid, ext_items, is_table_layout, false, indent);
-}
-
-pub(super) fn emit_seq_extensions_decode_body_ref(
-    out: &mut String,
-    ctx: &AperEmitCtx<'_, '_, '_>,
-    tid: TypeId,
-    ext_items: &[SeqExtItem],
-    indent: &str,
-) {
-    emit_seq_extensions_decode_inner(out, ctx, tid, ext_items, false, true, indent);
 }
 
 pub(super) fn emit_seq_extensions_decode_inner(
@@ -948,15 +941,12 @@ pub(super) fn emit_seq_extensions_decode_inner(
     ctx: &AperEmitCtx<'_, '_, '_>,
     tid: TypeId,
     ext_items: &[SeqExtItem],
-    is_table_layout: bool,
-    via_mut_ref: bool,
     indent: &str,
 ) {
     let desc = ctx.tables.aper_types[tid.index()];
     let start = desc.payload_start as usize;
     let field_names = &ctx.names.field_names[&tid];
     let n_known = ext_items.len();
-    let deref = if via_mut_ref { "*" } else { "" };
 
     let _ = writeln!(
         out,
@@ -979,6 +969,32 @@ pub(super) fn emit_seq_extensions_decode_inner(
     let _ = writeln!(out, "{indent}    }}");
     let _ = writeln!(out, "{indent}}}");
 
+    let emit_ext_member_decode = |mo: usize| -> String {
+        let m = ctx.tables.members[start + mo];
+        let fname = &field_names[mo];
+        let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
+        if arena_ref {
+            let inner_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, false, "'a");
+            let inner_stmt = emit_decode_unboxed_into_stmt(
+                ctx,
+                resolve_alias(ctx.tables, m.type_id),
+                "__p",
+                "&mut __sub",
+                "arena",
+            );
+            format!(
+                "{{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(Some(&*__p)); }} }}"
+            )
+        } else {
+            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
+            let into_stmt =
+                emit_decode_into_stmt(ctx, m.type_id, boxed, "__val_ptr", "&mut __sub", "arena");
+            format!(
+                "{{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
+            )
+        }
+    };
+
     for (idx, item) in ext_items.iter().enumerate() {
         let _ = writeln!(out, "{indent}if __ext_present[{idx}] {{");
         let _ = writeln!(
@@ -988,18 +1004,8 @@ pub(super) fn emit_seq_extensions_decode_inner(
         let _ = writeln!(out, "{indent}    let mut __sub = BitReader::new_with_depth(__raw, reader.depth());");
         match item {
             SeqExtItem::Standalone { member_offset } => {
-                let mo = *member_offset;
-                let m = ctx.tables.members[start + mo];
-                let fname = &field_names[mo];
-                let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
-                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo)) || arena_ref;
-                let some_ctor = if is_table_layout && !arena_ref {
-                    "AsnOpt::some"
-                } else {
-                    "Some"
-                };
-                let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
-                let _ = writeln!(out, "{indent}    {deref}{fname} = {some_ctor}({expr});");
+                let stmt = emit_ext_member_decode(*member_offset);
+                let _ = writeln!(out, "{indent}    {stmt}");
             }
             SeqExtItem::Group {
                 member_offsets,
@@ -1016,25 +1022,16 @@ pub(super) fn emit_seq_extensions_decode_inner(
                 let mut g_opt = 0usize;
                 for &mo in member_offsets {
                     let m = ctx.tables.members[start + mo];
-                    let fname = &field_names[mo];
-                    let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo)) || arena_ref;
-                    let some_ctor = if is_table_layout && !arena_ref {
-                        "AsnOpt::some"
-                    } else {
-                        "Some"
-                    };
-                    let expr =
-                        emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
+                    let stmt = emit_ext_member_decode(mo);
                     if m.has_preamble_bit() {
                         let shift = pb - 1 - g_opt;
                         g_opt += 1;
                         let _ = writeln!(
                             out,
-                            "{indent}    if ((__gp >> {shift}) & 1) != 0 {{ {deref}{fname} = {some_ctor}({expr}); }}"
+                            "{indent}    if ((__gp >> {shift}) & 1) != 0 {stmt}"
                         );
                     } else {
-                        let _ = writeln!(out, "{indent}    {deref}{fname} = {some_ctor}({expr});");
+                        let _ = writeln!(out, "{indent}    {stmt}");
                     }
                 }
             }

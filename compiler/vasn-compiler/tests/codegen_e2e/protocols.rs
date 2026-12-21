@@ -142,13 +142,13 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
             let enc0 = root0.encode_pdu(&mut buf0, &mut pred).unwrap();
             let mut a0 = BumpArena::new(&mut arena0_mem);
             let dec0 = rec_tbl::TreeNode::decode_pdu(enc0, &mut a0).unwrap();
-            assert_eq!(dec0, root0);
+            assert_eq!(*dec0, root0);
 
             let mut a1 = BumpArena::new(&mut arena1_mem);
             let dec1 = rec_unr::TreeNode::decode_pdu(enc0, &mut a1).unwrap();
             assert_eq!(dec1.id, 7);
-            assert_eq!(dec1.child.unwrap().id, 99);
-            assert_eq!(dec1.branch.as_ref().unwrap().back.unwrap().id, 99);
+            assert_eq!(dec1.child.get().unwrap().id, 99);
+            assert_eq!(dec1.branch.as_ref().unwrap().back.get().unwrap().id, 99);
             let enc1 = dec1.encode_pdu(&mut buf1, &mut pred).unwrap();
             assert_eq!(enc1, enc0);
         }
@@ -282,7 +282,7 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
                     let mut arena = BumpArena::new(&mut arena_mem);
                     let pdu = $mod_name::S1apPdu::decode_pdu(&S1_35B, &mut arena)
                         .expect("decode 35B S1SetupRequest");
-                    let $mod_name::S1apPdu::InitiatingMessage(ref init) = pdu else {
+                    let $mod_name::S1apPdu::InitiatingMessage(init) = pdu else {
                         panic!("expected InitiatingMessage");
                     };
                     assert_eq!(init.procedure_code, 17);
@@ -308,7 +308,7 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
                     let mut arena = BumpArena::new(&mut arena_mem);
                     let pdu = $mod_name::S1apPdu::decode_pdu(&S1_55B, &mut arena)
                         .expect("decode 55B S1SetupRequest");
-                    let $mod_name::S1apPdu::InitiatingMessage(ref init) = pdu else {
+                    let $mod_name::S1apPdu::InitiatingMessage(init) = pdu else {
                         panic!("expected InitiatingMessage");
                     };
                     assert_eq!(init.procedure_code, 17);
@@ -640,9 +640,9 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
             let fe2 = fcb2.encode_pdu(&mut fb2, &mut pred).unwrap();
             assert_eq!(fe0, fe1);
             assert_eq!(fe1, fe2);
-            assert_eq!(mini_tbl::MiniFastControlBlock::decode_pdu(fe0, &mut a0).unwrap(), fcb0);
-            assert_eq!(mini_simd::MiniFastControlBlock::decode_pdu(fe1, &mut a1).unwrap(), fcb1);
-            assert_eq!(mini_unr::MiniFastControlBlock::decode_pdu(fe2, &mut a2).unwrap(), fcb2);
+            assert_eq!(*mini_tbl::MiniFastControlBlock::decode_pdu(fe0, &mut a0).unwrap(), fcb0);
+            assert_eq!(*mini_simd::MiniFastControlBlock::decode_pdu(fe1, &mut a1).unwrap(), fcb1);
+            assert_eq!(*mini_unr::MiniFastControlBlock::decode_pdu(fe2, &mut a2).unwrap(), fcb2);
 
             // 3. Nested `[[ ... ]]` extension addition groups in MiniCellGroupConfig across Table / SIMD / Unrolled!
             let sec_cells: &[u16] = &[100, 504, 1007];
@@ -651,15 +651,15 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
                 serving_cell: mini_unr::MiniCellGroupConfigServingCell {
                     phys_cell_id: 504,
                     carrier_freq: 632_256,
-                    subcarrier_spacing: Some(mini_unr::MiniCellGroupConfigServingCellSubcarrierSpacing::KHz30),
-                    bwp_config: Some(mini_unr::MiniCellGroupConfigServingCellBwpConfig {
+                    subcarrier_spacing: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellSubcarrierSpacing::KHz30),
+                    bwp_config: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellBwpConfig {
                         bwp_id: 3,
-                        cyclic_prefix: Some(mini_unr::MiniCellGroupConfigServingCellBwpConfigCyclicPrefix::Extended),
-                        power_boost_db: Some(-6),
+                        cyclic_prefix: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellBwpConfigCyclicPrefix::Extended),
+                        power_boost_db: AsnOpt::some(-6),
                     }),
-                    beam_failure_timer: Some(mini_unr::MiniCellGroupConfigServingCellBeamFailureTimer::Ms50),
+                    beam_failure_timer: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellBeamFailureTimer::Ms50),
                 },
-                secondary_cells: Some(sec_cells),
+                secondary_cells: AsnOpt::some(sec_cells),
             };
 
             let mut cg2_buf = [0u8; 128];
@@ -691,7 +691,7 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
 
             let dec_cg2 = mini_unr::MiniCellGroupConfig::decode_pdu(wire_unr, &mut a2)
                 .expect("Unrolled decode nested [[...]]");
-            assert_eq!(dec_cg2, cfg_unr);
+            assert_eq!(*dec_cg2, cfg_unr);
             let mut cg2_rt_buf = [0u8; 128];
             let reenc_unr = dec_cg2.encode_pdu(&mut cg2_rt_buf, &mut pred).expect("Unrolled re-encode");
             assert_eq!(reenc_unr, wire_unr);
@@ -780,7 +780,7 @@ fn e2e_recursive_depth_guard_16kb_0xff_aper_and_uper_all_tiers() {
 
                 let mut a0 = BumpArena::new(&mut arena_mem);
                 let d0 = {m0}::RecNode::decode_pdu(enc0, &mut a0).unwrap();
-                assert_eq!(d0, top);
+                assert_eq!(*d0, top);
 
                 let mut arena_mem1 = [0u8; 4096];
                 let mut a1 = BumpArena::new(&mut arena_mem1);
@@ -863,13 +863,13 @@ fn e2e_semi_ext_int_and_wide_i128_uper_all_tiers() {
                 let wire = s_root.encode_pdu(&mut buf, &mut pred).expect("encode SemiExtInt root");
                 assert_eq!(wire, &[0x80, 0x4A, 0x80]);
                 let mut a = BumpArena::new(&mut arena_mem);
-                assert_eq!($m::SemiExtInt::decode_pdu(wire, &mut a).unwrap(), s_root);
+                assert_eq!(*$m::SemiExtInt::decode_pdu(wire, &mut a).unwrap(), s_root);
 
                 // SemiExtInt extension value (< lb = 0)
                 let s_ext = $m::SemiExtInt { flag: false, v: -7 };
                 let wire_ext = s_ext.encode_pdu(&mut buf, &mut pred).expect("encode SemiExtInt ext");
                 let mut a = BumpArena::new(&mut arena_mem);
-                assert_eq!($m::SemiExtInt::decode_pdu(wire_ext, &mut a).unwrap(), s_ext);
+                assert_eq!(*$m::SemiExtInt::decode_pdu(wire_ext, &mut a).unwrap(), s_ext);
 
                 // 2. Lossless wide i128 values beyond i64::MIN..=i64::MAX across root & extension branches
                 let cases: [(i128, i128, i128); 4] = [
@@ -904,7 +904,7 @@ fn e2e_semi_ext_int_and_wide_i128_uper_all_tiers() {
                     let enc = pdu.encode_pdu(&mut buf, &mut pred).expect("encode WideI128Pdu");
                     let mut a = BumpArena::new(&mut arena_mem);
                     let dec = $m::WideI128Pdu::decode_pdu(enc, &mut a).expect("decode WideI128Pdu");
-                    assert_eq!(dec, pdu);
+                    assert_eq!(*dec, pdu);
                 }
             }};
         }
@@ -990,8 +990,9 @@ fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
             ];
             let mut arena_mem = [0u8; 16384];
             let mut arena = BumpArena::new(&mut arena_mem);
-            let pdu = s1ap_api_roots::S1apPdu::decode_pdu(&wire, &mut arena)
-                .expect("decode S1AP-PDU with --api-roots-only");
+            let pdu: &mut s1ap_api_roots::S1apPdu<'_> =
+                s1ap_api_roots::S1apPdu::decode_pdu(&wire, &mut arena)
+                    .expect("decode S1AP-PDU with --api-roots-only");
             let mut out = [0u8; 256];
             let mut pred = OpenTypeLenPredictor::new();
             let enc = pdu.encode_pdu(&mut out, &mut pred).expect("encode S1AP-PDU");

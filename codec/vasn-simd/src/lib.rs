@@ -459,6 +459,51 @@ mod tests {
         let nc2 = nc.clone();
         assert_eq!(nc, nc2);
         assert_eq!(AsnOpt::<CloneOnly>::none().clone(), AsnOpt::none());
+
+        // Verify `write_none_at` only writes byte 0 (leaving sentinel payload untouched) and
+        // `some_payload_ptr` + `mark_some_at` / `write_some_at` initialize cleanly.
+        let mut aligned_none = MaybeUninit::<AsnOpt<[u64; 4]>>::uninit();
+        // SAFETY: Fill with `0xAA` sentinel pattern, then write `None` via `write_none_at`.
+        unsafe {
+            aligned_none
+                .as_mut_ptr()
+                .cast::<u8>()
+                .write_bytes(0xAA, core::mem::size_of::<AsnOpt<[u64; 4]>>());
+            AsnOpt::write_none_at(aligned_none.as_mut_ptr());
+            let bytes = core::slice::from_raw_parts(
+                aligned_none.as_ptr().cast::<u8>(),
+                core::mem::size_of::<AsnOpt<[u64; 4]>>(),
+            );
+            assert_eq!(bytes[0], 0u8);
+            assert!(bytes[AsnOpt::<[u64; 4]>::VALUE_OFFSET..].iter().all(|&b| b == 0xAA));
+            assert_eq!(aligned_none.assume_init(), AsnOpt::none());
+        }
+
+        let mut aligned_some = MaybeUninit::<AsnOpt<[u64; 4]>>::uninit();
+        // SAFETY: Write payload via `some_payload_ptr` and commit via `mark_some_at`.
+        unsafe {
+            AsnOpt::some_payload_ptr(aligned_some.as_mut_ptr()).write([1, 2, 3, 4]);
+            AsnOpt::mark_some_at(aligned_some.as_mut_ptr());
+            assert_eq!(aligned_some.assume_init(), AsnOpt::some([1, 2, 3, 4]));
+        }
+
+        let mut aligned_some2 = MaybeUninit::<AsnOpt<u32>>::uninit();
+        // SAFETY: `write_some_at` initializes both payload and discriminant.
+        unsafe {
+            AsnOpt::write_some_at(aligned_some2.as_mut_ptr(), 0xDEAD_BEEF);
+            assert_eq!(aligned_some2.assume_init(), AsnOpt::some(0xDEAD_BEEF));
+        }
+
+        let mut fv_slot = MaybeUninit::<FixedVec<u32, 4>>::uninit();
+        // SAFETY: Initialize empty, write 2 elements in-place, commit len = 2.
+        unsafe {
+            FixedVec::write_empty_at(fv_slot.as_mut_ptr());
+            FixedVec::elem_ptr_at(fv_slot.as_mut_ptr(), 0).write(11);
+            FixedVec::elem_ptr_at(fv_slot.as_mut_ptr(), 1).write(22);
+            FixedVec::set_len_at(fv_slot.as_mut_ptr(), 2);
+            let fv = fv_slot.assume_init();
+            assert_eq!(fv.as_slice(), &[11, 22]);
+        }
     }
 
     #[test]

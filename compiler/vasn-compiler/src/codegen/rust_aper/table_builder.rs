@@ -1297,6 +1297,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "        single_ies: {flat_single_ies_ref},");
         let _ = writeln!(out, "        choices: {flat_choices_ref},");
         let _ = writeln!(out, "        pdu_envelopes: {flat_pdu_envs_ref},");
+        let _ = writeln!(out, "        ops: Some(&APER_FLAT_IE_OPS),");
         let _ = writeln!(out, "    }},");
     } else {
         let _ = writeln!(out, "    flat_ie: AperFlatIeTables::EMPTY,");

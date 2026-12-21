@@ -186,25 +186,25 @@ impl<'buf> BumpArena<'buf> {
         }
     }
 
+    /// Allocates properly aligned uninitialized storage for a single `T` in the arena and returns
+    /// a raw mutable pointer to it (handling zero-sized types via `NonNull::dangling()`).
+    #[inline]
+    pub fn alloc_uninit_ptr<T>(&mut self) -> Result<*mut T, CodecError> {
+        let size = mem::size_of::<T>();
+        if size == 0 {
+            return Ok(ptr::NonNull::<T>::dangling().as_ptr());
+        }
+        Ok(self.alloc_raw(size, mem::align_of::<T>())?.cast::<T>())
+    }
+
     /// Allocates a single value of type `T` in the arena and returns a mutable reference to it.
     ///
     /// Note: `T::drop` will NOT be run automatically when the arena is dropped or reset.
     #[inline]
     pub fn alloc_one<T>(&mut self, val: T) -> Result<&'buf mut T, CodecError> {
-        let size = mem::size_of::<T>();
-        let align = mem::align_of::<T>();
-        if size == 0 {
-            let ptr = ptr::NonNull::<T>::dangling().as_ptr();
-            // SAFETY: `T` is a ZST, so `dangling()` is properly aligned and valid for a zero-sized
-            // write and lifetime `'buf` mutable reference.
-            unsafe {
-                ptr.write(val);
-                return Ok(&mut *ptr);
-            }
-        }
-        let raw = self.alloc_raw(size, align)?.cast::<T>();
+        let raw = self.alloc_uninit_ptr::<T>()?;
         // SAFETY: `raw` is properly aligned for `T`, points to `size_of::<T>()` disjoint writable
-        // bytes valid for `'buf`, and we initialize it via `ptr::write` before creating `&'buf mut T`.
+        // bytes valid for `'buf` (or `dangling()` when ZST), and we initialize it via `ptr::write`.
         unsafe {
             raw.write(val);
             Ok(&mut *raw)
@@ -410,6 +410,51 @@ impl<T, const CAP: usize> FixedVec<T, CAP> {
             }
         }
     }
+
+    /// Initializes an uninitialized `FixedVec<T, CAP>` slot as empty (`len = 0`) without touching
+    /// the inline `data` buffer.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `FixedVec<T, CAP>`, and must not
+    /// currently hold an initialized `FixedVec` whose elements need dropping.
+    #[inline(always)]
+    pub unsafe fn write_empty_at(slot: *mut Self) {
+        let () = Self::CAP_VALID;
+        // SAFETY: Caller guarantees `slot` is valid and aligned; `LEN_OFFSET` is `0` (`len: u16`).
+        unsafe {
+            slot.cast::<u8>().add(Self::LEN_OFFSET).cast::<u16>().write(0);
+        }
+    }
+
+    /// Returns a raw pointer to inline element slot `idx` inside `slot`.
+    ///
+    /// # Safety
+    /// `slot` must point to allocated storage for `FixedVec<T, CAP>` and `idx < CAP`.
+    #[inline(always)]
+    pub unsafe fn elem_ptr_at(slot: *mut Self, idx: usize) -> *mut T {
+        debug_assert!(idx < CAP);
+        // SAFETY: Caller guarantees `slot` is valid for `FixedVec<T, CAP>` and `idx < CAP`.
+        unsafe {
+            slot.cast::<u8>()
+                .add(Self::DATA_OFFSET)
+                .cast::<T>()
+                .add(idx)
+        }
+    }
+
+    /// Updates the length header at `slot` to `len`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes, `len as usize <= CAP`, and elements `0..len` must already
+    /// be initialized.
+    #[inline(always)]
+    pub unsafe fn set_len_at(slot: *mut Self, len: u16) {
+        debug_assert!((len as usize) <= CAP);
+        // SAFETY: Caller guarantees `slot` is valid and elements `0..len` are initialized.
+        unsafe {
+            slot.cast::<u8>().add(Self::LEN_OFFSET).cast::<u16>().write(len);
+        }
+    }
 }
 
 impl<T, const CAP: usize> Drop for FixedVec<T, CAP> {
@@ -466,12 +511,16 @@ impl<T, const CAP: usize> AsMut<[T]> for FixedVec<T, CAP> {
     }
 }
 
-/// `#[repr(C, u8)]` optional value container for table-mode `SEQUENCE` offset-table structs.
+/// `#[repr(C, u8)]` optional value container for `#[repr(C)]` `SEQUENCE`/`SET` structs.
 ///
 /// Unlike Rust's `Option<T>`, `AsnOpt<T>` guarantees a stable, predictable C layout (RFC 2195)
 /// where [`AsnOpt::PRESENT_OFFSET`] (`0`) holds the `0u8`/`1u8` discriminant and
 /// [`AsnOpt::VALUE_OFFSET`] (`core::mem::align_of::<T>()`) holds the `T` payload, with zero
 /// custom `Drop` glue (`core::mem::needs_drop::<AsnOpt<T>>() == core::mem::needs_drop::<T>()`).
+///
+/// This enables both table-driven offset codecs and unrolled `__decode_into` codecs to write
+/// absent fields as a single 1-byte `0u8` store and decode present payloads directly in-place
+/// with zero intermediate stack copies.
 #[repr(C, u8)]
 pub enum AsnOpt<T> {
     /// Absent value (`0u8` discriminant at offset 0).
@@ -560,6 +609,64 @@ impl<T> AsnOpt<T> {
     #[inline]
     pub fn clear(&mut self) {
         *self = Self::None;
+    }
+
+    /// Initializes an uninitialized `AsnOpt<T>` slot as `AsnOpt::None` via a single 1-byte store
+    /// at offset 0 without touching the payload bytes.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `AsnOpt<T>`, and must not
+    /// currently hold an initialized `AsnOpt::Some(v)` whose payload needs dropping.
+    #[inline(always)]
+    pub unsafe fn write_none_at(slot: *mut Self) {
+        // SAFETY: `AsnOpt<T>` is `#[repr(C, u8)]` with `None = 0` at `PRESENT_OFFSET == 0`.
+        unsafe {
+            slot.cast::<u8>().add(Self::PRESENT_OFFSET).write(0u8);
+        }
+    }
+
+    /// Returns a raw pointer to the aligned `T` payload slot inside `AsnOpt<T>`.
+    ///
+    /// After initializing the payload through the returned pointer, call [`Self::mark_some_at`]
+    /// to commit the `1u8` discriminant.
+    ///
+    /// # Safety
+    /// `slot` must point to allocated, properly aligned storage for `AsnOpt<T>`.
+    #[inline(always)]
+    pub unsafe fn some_payload_ptr(slot: *mut Self) -> *mut T {
+        // SAFETY: By RFC 2195 (`#[repr(C, u8)]`), `Some(T)` payload starts at
+        // `VALUE_OFFSET == align_of::<T>()` within `size_of::<AsnOpt<T>>()`.
+        unsafe { slot.cast::<u8>().add(Self::VALUE_OFFSET).cast::<T>() }
+    }
+
+    /// Commits the `1u8` (`Some`) discriminant at `slot` after its payload has been initialized
+    /// through [`Self::some_payload_ptr`].
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and the `T` payload at `Self::some_payload_ptr(slot)` must
+    /// already be fully initialized.
+    #[inline(always)]
+    pub unsafe fn mark_some_at(slot: *mut Self) {
+        // SAFETY: Caller initialized the payload at `VALUE_OFFSET`; writing `1u8` at offset 0
+        // completes an initialized `#[repr(C, u8)]` `AsnOpt::Some(T)`.
+        unsafe {
+            slot.cast::<u8>().add(Self::PRESENT_OFFSET).write(1u8);
+        }
+    }
+
+    /// Initializes `slot` as `AsnOpt::Some(val)` directly in-place without constructing an
+    /// intermediate `AsnOpt<T>` temporary on the stack.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `AsnOpt<T>`, and must not
+    /// currently hold an initialized `AsnOpt::Some(_)` whose payload needs dropping.
+    #[inline(always)]
+    pub unsafe fn write_some_at(slot: *mut Self, val: T) {
+        // SAFETY: Writes `val` at `VALUE_OFFSET` and commits discriminant `1u8` at offset 0.
+        unsafe {
+            Self::some_payload_ptr(slot).write(val);
+            Self::mark_some_at(slot);
+        }
     }
 }
 

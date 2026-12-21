@@ -389,7 +389,7 @@ macro_rules! bench_s1ap_tier {
                 let mut arena = AperArena::new(&mut arena_mem);
                 let pdu = $mod_name::S1apPdu::decode_pdu(wire, &mut arena)
                     .expect(concat!("decode failed for ", $label));
-                let $mod_name::S1apPdu::InitiatingMessage(ref init) = pdu else {
+                let $mod_name::S1apPdu::InitiatingMessage(init) = pdu else {
                     panic!("expected InitiatingMessage for {}", $label);
                 };
                 assert_eq!(init.procedure_code, $expected_proc);
@@ -959,7 +959,7 @@ macro_rules! bench_mini_fcb_tier {
             {
                 let mut arena = UperArena::new(&mut arena_mem);
                 let dec = $mod_name::MiniFastControlBlock::decode_pdu(wire, &mut arena).unwrap();
-                assert_eq!(dec, fcb);
+                assert_eq!(*dec, fcb);
                 let reenc = dec.encode_pdu(&mut out_buf, &mut pred).unwrap();
                 assert_eq!(reenc, wire);
             }
@@ -1021,7 +1021,7 @@ macro_rules! bench_mini_xlayer_hdr_tier {
                 let mut arena = UperArena::new(&mut arena_mem);
                 let dec = $mod_name::MiniCrossLayerHeader::decode_pdu(wire, &mut arena)
                     .expect(concat!("decode failed for ", $label));
-                assert_eq!(dec, hdr, "decoded struct mismatch for {}", $label);
+                assert_eq!(*dec, hdr, "decoded struct mismatch for {}", $label);
                 let reenc = dec
                     .encode_pdu(&mut out_buf, &mut pred)
                     .expect(concat!("re-encode failed for ", $label));
@@ -1234,7 +1234,7 @@ macro_rules! bench_rrc_mix_tier {
                 let mut arena = UperArena::new(&mut arena_mem);
                 let dec_fcb =
                     $mini_mod::MiniFastControlBlock::decode_pdu(fcb_wire, &mut arena).unwrap();
-                assert_eq!(dec_fcb, fcb);
+                assert_eq!(*dec_fcb, fcb);
             }
 
             let dec_stats = measure_ops($cycles / 10, $cycles, 4, avg_bytes, || {
@@ -1712,23 +1712,24 @@ fn main() {
 
     // Phase C: 1-layer SparsePreamble (`MiniSparseConfig`, 16 OPTIONAL fields, 2/16 present -> 4B)
     let sparse_opt16_wire: [u8; 4] = {
+        use vasn_codec_uper::AsnOpt;
         let sparse_cfg = mini_full::MiniSparseConfig {
-            opt0: None,
-            opt1: None,
-            opt2: Some(0x5A),
-            opt3: None,
-            opt4: None,
-            opt5: None,
-            opt6: None,
-            opt7: None,
-            opt8: None,
-            opt9: None,
-            opt10: None,
-            opt11: None,
-            opt12: None,
-            opt13: None,
-            opt14: Some(0xC3),
-            opt15: None,
+            opt0: AsnOpt::none(),
+            opt1: AsnOpt::none(),
+            opt2: AsnOpt::some(0x5A),
+            opt3: AsnOpt::none(),
+            opt4: AsnOpt::none(),
+            opt5: AsnOpt::none(),
+            opt6: AsnOpt::none(),
+            opt7: AsnOpt::none(),
+            opt8: AsnOpt::none(),
+            opt9: AsnOpt::none(),
+            opt10: AsnOpt::none(),
+            opt11: AsnOpt::none(),
+            opt12: AsnOpt::none(),
+            opt13: AsnOpt::none(),
+            opt14: AsnOpt::some(0xC3),
+            opt15: AsnOpt::none(),
         };
         let mut buf = [0u8; 16];
         let mut pred = UperPred::new();

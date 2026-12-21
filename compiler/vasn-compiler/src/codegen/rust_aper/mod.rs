@@ -73,7 +73,6 @@ pub fn generate_aper_rust(
         custom_entries: Vec::new(),
         custom_dedup: BTreeMap::new(),
         custom_decode_dedup: BTreeMap::new(),
-        decode_into_targets: BTreeSet::new(),
         outlined_decode_helpers: Vec::new(),
         uses_table_slice_helper: false,
         uses_choice_slice_helper: false,
@@ -191,7 +190,7 @@ pub fn generate_aper_rust(
                     &ctx,
                     tid,
                     export_pub,
-                    "decode_flat_ie_container_trusted",
+                    "decode_flat_ie_container_into_trusted",
                     "encode_flat_ie_container_trusted",
                     "flat_ie.containers",
                     cidx,
@@ -206,7 +205,7 @@ pub fn generate_aper_rust(
                     &ctx,
                     tid,
                     export_pub,
-                    "decode_flat_choice_ext_trusted",
+                    "decode_flat_choice_ext_into_trusted",
                     "encode_flat_choice_ext_trusted",
                     "flat_ie.choices",
                     cidx,
@@ -221,7 +220,7 @@ pub fn generate_aper_rust(
                     &ctx,
                     tid,
                     export_pub,
-                    "decode_flat_pdu_envelope_trusted",
+                    "decode_flat_pdu_envelope_into_trusted",
                     "encode_flat_pdu_envelope_trusted",
                     "flat_ie.pdu_envelopes",
                     eidx,
@@ -264,7 +263,7 @@ fn emit_flat_table_codec(
     ctx: &AperEmitCtx<'_, '_, '_>,
     tid: TypeId,
     export_pub: bool,
-    decode_fn: &str,
+    decode_into_fn: &str,
     encode_fn: &str,
     schema_field: &str,
     idx: u32,
@@ -277,10 +276,10 @@ fn emit_flat_table_codec(
     } else {
         format!("impl {name}")
     };
-    let dec_sig = if has_lt {
-        format!("{vis}fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+    let dec_into_sig = if has_lt {
+        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     } else {
-        format!("{vis}fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
     let is_root = ctx
         .plan
@@ -296,16 +295,20 @@ fn emit_flat_table_codec(
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "{impl_hdr} {{");
+    let _ = writeln!(out, "    #[allow(dead_code)]");
     let _ = writeln!(out, "    {inline_attr}");
-    let _ = writeln!(out, "    {dec_sig} {{");
+    let _ = writeln!(out, "    {dec_into_sig} {{");
     let _ = writeln!(
         out,
         "        // SAFETY: `Self` and `APER_TABLE_SCHEMA.{schema_field}[{idx}]` were generated in lockstep"
     );
-    let _ = writeln!(out, "        // and compile-time layout-asserted by `vasn-compiler`.");
     let _ = writeln!(
         out,
-        "        unsafe {{ {decode_fn}(reader, arena, &APER_TABLE_SCHEMA, {idx}) }}"
+        "        // and compile-time layout-asserted by `vasn-compiler`; caller validated `dst`."
+    );
+    let _ = writeln!(
+        out,
+        "        unsafe {{ {decode_into_fn}(reader, arena, &APER_TABLE_SCHEMA, {idx}, dst.cast::<u8>(), 0) }}"
     );
     let _ = writeln!(out, "    }}\n");
     let _ = writeln!(out, "    {inline_attr}");
@@ -324,7 +327,7 @@ fn emit_flat_table_codec(
     );
     let _ = writeln!(out, "    }}");
     if export_pub {
-        emit_pdu_convenience_methods(out, has_lt);
+        emit_pdu_convenience_methods(out, has_lt, true);
     }
     let _ = writeln!(out, "}}\n");
 }
@@ -357,7 +360,6 @@ pub(super) struct AperEmitCtx<'t, 'p, 'n> {
     pub(super) custom_entries: Vec<AperCustomEntry>,
     pub(super) custom_dedup: BTreeMap<(String, String, String), u16>,
     pub(super) custom_decode_dedup: BTreeMap<(String, String), u16>,
-    pub(super) decode_into_targets: BTreeSet<TypeId>,
     pub(super) outlined_decode_helpers: Vec<String>,
     pub(super) uses_table_slice_helper: bool,
     pub(super) uses_choice_slice_helper: bool,
@@ -508,7 +510,6 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                             "// SAFETY: Table-engine `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
                         );
                     }
-                    self.decode_into_targets.insert(concrete);
                     let tname = self.names.type_name(concrete);
                     return format!(
                         "// SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
@@ -520,14 +521,13 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                             "// SAFETY: Table-engine `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_choice_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {cidx}, dst, 0) }}"
                         );
                     }
-                    self.decode_into_targets.insert(concrete);
                     let tname = self.names.type_name(concrete);
                     return format!(
                         "// SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
                     );
                 }
                 // 3. `SEQUENCE OF` / `SET OF`: use non-generic arena slice helpers (0 stack elems)
-                //    or outline `FixedVec` into a dedicated `#[inline(never)]` helper.
+                //    or outline `FixedVec` in-place into a dedicated `#[inline(never)]` helper.
                 Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
                     let elem_tid = TypeId::new(desc.payload_start);
                     let elem_boxed = self.plan.is_boxed(concrete, BoxEdge::SeqOfElem);
@@ -536,23 +536,20 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                     if is_static_cap {
                         let helper_id = self.outlined_decode_helpers.len();
                         let helper_name = format!("__aper_tbl_dec_fv_{helper_id}");
-                        let dec_expr =
-                            emit_decode_aper_seq_of(self, concrete, "reader", "arena");
+                        let into_stmt = emit_decode_unboxed_into_stmt(
+                            self,
+                            concrete,
+                            &format!("dst.cast::<{field_ty_a}>()"),
+                            "reader",
+                            "arena",
+                        );
                         let mut helper = String::new();
                         let _ = writeln!(helper, "#[inline(never)]");
                         let _ = writeln!(
                             helper,
                             "unsafe fn {helper_name}<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
                         );
-                        let _ = writeln!(helper, "    let val: {field_ty_a} = {dec_expr};");
-                        let _ = writeln!(
-                            helper,
-                            "    // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`."
-                        );
-                        let _ = writeln!(
-                            helper,
-                            "    unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}"
-                        );
+                        let _ = writeln!(helper, "    {into_stmt}");
                         let _ = writeln!(helper, "    Ok(())");
                         let _ = writeln!(helper, "}}\n");
                         self.outlined_decode_helpers.push(helper);

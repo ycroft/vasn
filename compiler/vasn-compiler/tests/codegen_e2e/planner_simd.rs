@@ -124,12 +124,12 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
                         ver: 5,
                         flag: true,
                         code: 42,
-                        opt_note: Some(&[0xDE, 0xAD, 0xBE]),
+                        opt_note: AsnOpt::some(&[0xDE, 0xAD, 0xBE]),
                     }}),
                 }};
                 let wire_auto = msg_auto.encode_pdu(&mut buf_auto, &mut pred).unwrap();
                 let mut a_auto = BumpArena::new(&mut a_auto_mem);
-                assert_eq!({cname_auto}::OuterPdu::decode_pdu(wire_auto, &mut a_auto).unwrap(), msg_auto);
+                assert_eq!(*{cname_auto}::OuterPdu::decode_pdu(wire_auto, &mut a_auto).unwrap(), msg_auto);
 
                 let mut a_tbl = BumpArena::new(&mut a_tbl_mem);
                 let dec_tbl = {cname_tbl}::OuterPdu::decode_pdu(wire_auto, &mut a_tbl).unwrap();
@@ -225,8 +225,8 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
         "Hot LowCoverageSeq must unconditionally activate FixedBitWindow:\n{hot_impl}"
     );
     assert!(
-        hot_impl.contains("#[inline(always)]\n    pub fn decode"),
-        "Hot small LowCoverageSeq (root=7, ext=0) must get #[inline(always)] on decode:\n{hot_impl}"
+        hot_impl.contains("#[inline(always)]\n    unsafe fn __decode_into"),
+        "Hot small LowCoverageSeq (root=7, ext=0) must get #[inline(always)] on __decode_into:\n{hot_impl}"
     );
 }
 
@@ -327,7 +327,7 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
                 }};
                 let wire_fw = val.encode_pdu(&mut b_fw, &mut pred).unwrap();
                 let mut a_fw = BumpArena::new(&mut a_fw_mem);
-                assert_eq!({cname_fw}::TableExtFreeWin::decode_pdu(wire_fw, &mut a_fw).unwrap(), val);
+                assert_eq!(*{cname_fw}::TableExtFreeWin::decode_pdu(wire_fw, &mut a_fw).unwrap(), val);
 
                 let mut a_base = BumpArena::new(&mut a_base_mem);
                 let dec_base = {cname_base}::TableExtFreeWin::decode_pdu(wire_fw, &mut a_base).unwrap();
@@ -817,17 +817,17 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
                     let mut a2 = BumpArena::new(&mut a2_mem);
-                    assert_eq!({c_tbl}::Parent3::decode_pdu(w_tbl, &mut a0).unwrap(), v_tbl);
-                    assert_eq!({c_simd}::Parent3::decode_pdu(w_simd, &mut a1).unwrap(), v_simd);
-                    assert_eq!({c_unr}::Parent3::decode_pdu(w_unr, &mut a2).unwrap(), v_unr);
+                    assert_eq!(*{c_tbl}::Parent3::decode_pdu(w_tbl, &mut a0).unwrap(), v_tbl);
+                    assert_eq!(*{c_simd}::Parent3::decode_pdu(w_simd, &mut a1).unwrap(), v_simd);
+                    assert_eq!(*{c_unr}::Parent3::decode_pdu(w_unr, &mut a2).unwrap(), v_unr);
                 }}
 
                 // 2. 2-layer Parent2 (with OPTIONAL trailing field) round-trip
-                for opt in [None, Some(&[0xABu8, 0xCDu8][..])] {{
+                for opt in [AsnOpt::none(), AsnOpt::some(&[0xABu8, 0xCDu8][..])] {{
                     let v_tbl = {c_tbl}::Parent2 {{
                         child: {c_tbl}::InnerSeq {{ flag: true, code: -2 }},
                         count: 10,
-                        opt_note: match opt {{ Some(s) => AsnOpt::some(s), None => AsnOpt::none() }},
+                        opt_note: opt,
                     }};
                     let v_simd = {c_simd}::Parent2 {{
                         child: {c_simd}::InnerSeq {{ flag: true, code: -2 }},
@@ -848,9 +848,9 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
                     let mut a2 = BumpArena::new(&mut a2_mem);
-                    assert_eq!({c_tbl}::Parent2::decode_pdu(w_tbl, &mut a0).unwrap(), v_tbl);
-                    assert_eq!({c_simd}::Parent2::decode_pdu(w_simd, &mut a1).unwrap(), v_simd);
-                    assert_eq!({c_unr}::Parent2::decode_pdu(w_unr, &mut a2).unwrap(), v_unr);
+                    assert_eq!(*{c_tbl}::Parent2::decode_pdu(w_tbl, &mut a0).unwrap(), v_tbl);
+                    assert_eq!(*{c_simd}::Parent2::decode_pdu(w_simd, &mut a1).unwrap(), v_simd);
+                    assert_eq!(*{c_unr}::Parent2::decode_pdu(w_unr, &mut a2).unwrap(), v_unr);
                 }}
 
                 // 3. Nested out-of-range integer rejection on BOTH decode and encode!

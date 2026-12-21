@@ -353,6 +353,8 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "FlatPduEnvelopeFlags",
     "FlatPduEnvelopeLayout",
     "AperFlatIeTables",
+    "FlatIeOps",
+    "APER_FLAT_IE_OPS",
 ];
 
 /// Splits an ASN.1 identifier (including 3GPP camelCase acronyms like `pLMNidentity`, `eNB-ID`,
@@ -1132,6 +1134,56 @@ pub fn emit_arena_slice_helper(out: &mut String) {
     );
     let _ = writeln!(out, "    Ok(unsafe {{ core::slice::from_raw_parts(raw, len) }})");
     let _ = writeln!(out, "}}\n");
+
+    let _ = writeln!(out, "#[allow(dead_code)]");
+    let _ = writeln!(out, "#[inline]");
+    let _ = writeln!(
+        out,
+        "fn __vasn_decode_slice_into<'a, T, F>(arena: &mut BumpArena<'a>, len: usize, mut decode_slot: F) -> Result<&'a [T], CodecError>"
+    );
+    let _ = writeln!(out, "where");
+    let _ = writeln!(
+        out,
+        "    F: FnMut(&mut BumpArena<'a>, *mut T) -> Result<(), CodecError>,"
+    );
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "    if len == 0 {{");
+    let _ = writeln!(out, "        return Ok(&[]);");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "    let elem_size = core::mem::size_of::<T>();");
+    let _ = writeln!(
+        out,
+        "    let total_size = len.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;"
+    );
+    let _ = writeln!(out, "    let align = core::mem::align_of::<T>();");
+    let _ = writeln!(
+        out,
+        "    let raw = if total_size == 0 {{ core::ptr::NonNull::<T>::dangling().as_ptr() }} else {{ arena.alloc_raw(total_size, align)?.cast::<T>() }};"
+    );
+    let _ = writeln!(out, "    for i in 0..len {{");
+    let _ = writeln!(
+        out,
+        "        // SAFETY: `alloc_raw` reserved `len` aligned slots for `T` strictly before subsequent `decode_slot` bumps."
+    );
+    let _ = writeln!(out, "        let slot = unsafe {{ raw.add(i) }};");
+    let _ = writeln!(out, "        if let Err(e) = decode_slot(arena, slot) {{");
+    let _ = writeln!(
+        out,
+        "            // SAFETY: Elements `0..i` were initialized above; drop them before returning `Err`."
+    );
+    let _ = writeln!(
+        out,
+        "            unsafe {{ for j in 0..i {{ core::ptr::drop_in_place(raw.add(j)); }} }}"
+    );
+    let _ = writeln!(out, "            return Err(e);");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(
+        out,
+        "    // SAFETY: All `len` elements at `raw` were initialized in-place and are valid for lifetime `'a`."
+    );
+    let _ = writeln!(out, "    Ok(unsafe {{ core::slice::from_raw_parts(raw, len) }})");
+    let _ = writeln!(out, "}}\n");
 }
 
 /// Emits all Rust type definitions (`struct`, `enum`, `type` alias) for `plan`.
@@ -1387,13 +1439,9 @@ fn emit_struct_def(
 ) {
     let desc = tables.aper_types[tid.index()];
     let name = names.type_name(tid);
-    let tier = plan.emit_mode_of(tid);
-    let is_table = tier == EmitMode::Table;
     let lt_decl = if plan.has_lifetime(tid) { "<'a>" } else { "" };
 
-    if is_table {
-        let _ = writeln!(out, "#[repr(C)]");
-    }
+    let _ = writeln!(out, "#[repr(C)]");
     let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
     let _ = writeln!(out, "pub struct {name}{lt_decl} {{");
 
@@ -1414,11 +1462,7 @@ fn emit_struct_def(
                 format!("&'a {base_ty}")
             }
         } else if is_opt {
-            if is_table {
-                format!("AsnOpt<{base_ty}>")
-            } else {
-                format!("Option<{base_ty}>")
-            }
+            format!("AsnOpt<{base_ty}>")
         } else {
             base_ty
         };
@@ -1441,8 +1485,8 @@ fn emit_choice_def(
     let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
     let variants = &names.choice_variants[&tid];
 
-    let table_choice = plan.uses_table_choice(tid);
-    if table_choice {
+    let repr_c_u16 = total < usize::from(u16::MAX);
+    if repr_c_u16 {
         let has_payload = desc.is_extensible()
             || (0..total).any(|offset| {
                 let m = tables.members[start + offset];
@@ -1461,7 +1505,7 @@ fn emit_choice_def(
         let m = tables.members[start + offset];
         let boxed = plan.is_boxed(tid, BoxEdge::Member(offset));
         let payload_ty = rust_type_expr(tables, plan, names, m.type_id, boxed, "'a");
-        if table_choice {
+        if repr_c_u16 {
             if payload_ty == "()" {
                 let _ = writeln!(out, "    {vname} = {offset},");
             } else {
@@ -1474,7 +1518,7 @@ fn emit_choice_def(
         }
     }
     if desc.is_extensible() {
-        if table_choice {
+        if repr_c_u16 {
             let _ = writeln!(
                 out,
                 "    UnknownExt {{ index: u64, raw: &'a [u8] }} = {total},"
@@ -1503,17 +1547,26 @@ fn emit_open_type_enum_def(
         .ioc
         .set(sid)
         .is_some_and(vasn_ir::IocSetEntry::is_extensible);
-    let table_ot = plan.uses_table_open_type(tid);
+    let repr_c_u16 = variants.len() < usize::from(u16::MAX);
 
-    if table_ot {
-        let _ = writeln!(out, "#[repr(C, u16)]");
+    if repr_c_u16 {
+        let has_payload = extensible
+            || variants.iter().any(|&(key, target_tid, _)| {
+                let boxed = plan.is_boxed(tid, BoxEdge::IocKey(key));
+                rust_type_expr(tables, plan, names, target_tid, boxed, "'a") != "()"
+            });
+        if has_payload {
+            let _ = writeln!(out, "#[repr(C, u16)]");
+        } else {
+            let _ = writeln!(out, "#[repr(u16)]");
+        }
     }
     let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
     let _ = writeln!(out, "pub enum {name}{lt_decl} {{");
     for (idx, &(key, target_tid, ref vname)) in variants.iter().enumerate() {
         let boxed = plan.is_boxed(tid, BoxEdge::IocKey(key));
         let payload_ty = rust_type_expr(tables, plan, names, target_tid, boxed, "'a");
-        if table_ot {
+        if repr_c_u16 {
             if payload_ty == "()" {
                 let _ = writeln!(out, "    {vname} = {idx},");
             } else {
@@ -1526,7 +1579,7 @@ fn emit_open_type_enum_def(
         }
     }
     if extensible {
-        if table_ot {
+        if repr_c_u16 {
             let _ = writeln!(
                 out,
                 "    Unknown {{ key: i64, raw: &'a [u8] }} = {},",

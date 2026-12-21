@@ -43,13 +43,13 @@ pub(super) fn emit_choice_codec(
     } else {
         format!("impl {name}")
     };
-    let dec_sig = if has_lt {
-        format!("{vis}fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+    let dec_into_sig = if has_lt {
+        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     } else {
-        format!("{vis}fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
+        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
 
-    // Table-eligible CHOICE: 1-line delegation to trusted `decode_choice_trusted` / `encode_choice_trusted`!
+    // Table-eligible CHOICE: 1-line delegation to trusted `decode_choice_into_trusted` / `encode_choice_trusted`!
     if let Some(&choice_idx) = ctx.choice_indices.get(&tid) {
         let is_root = ctx
             .plan
@@ -65,20 +65,20 @@ pub(super) fn emit_choice_codec(
             let _ = writeln!(out, "#[allow(dead_code)]");
         }
         let _ = writeln!(out, "{impl_hdr} {{");
+        let _ = writeln!(out, "    #[allow(dead_code)]");
         let _ = writeln!(out, "    {wrapper_inline_attr}");
-        let _ = writeln!(out, "    {dec_sig} {{");
+        let _ = writeln!(out, "    {dec_into_sig} {{");
         let _ = writeln!(
             out,
-            "        // SAFETY: `Self` is `#[repr(C, u16)]` and `APER_TABLE_SCHEMA.choices[{choice_idx}]`, its"
+            "        // SAFETY: `Self` is `#[repr(C, u16)]` and `APER_TABLE_SCHEMA.choices[{choice_idx}]` was"
         );
         let _ = writeln!(
             out,
-            "        // variant descriptors, payloads, and `'a` lifetime were generated in lockstep and"
+            "        // generated in lockstep and compile-time asserted by `vasn-compiler`; caller validated `dst`."
         );
-        let _ = writeln!(out, "        // compile-time asserted by `vasn-compiler`.");
         let _ = writeln!(
             out,
-            "        unsafe {{ decode_choice_trusted(reader, arena, &APER_TABLE_SCHEMA, {choice_idx}) }}"
+            "        unsafe {{ decode_choice_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {choice_idx}, dst.cast::<u8>(), 0) }}"
         );
         let _ = writeln!(out, "    }}\n");
 
@@ -101,7 +101,7 @@ pub(super) fn emit_choice_codec(
         );
         let _ = writeln!(out, "    }}");
         if export_pub {
-            emit_pdu_convenience_methods(out, has_lt);
+            emit_pdu_convenience_methods(out, has_lt, true);
         }
         let _ = writeln!(out, "}}\n");
         return;
@@ -113,10 +113,12 @@ pub(super) fn emit_choice_codec(
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
     let ext_cnt = usize::from(desc.ext_count);
+    let repr_c_u16 = (root_cnt + ext_cnt) < usize::from(u16::MAX);
+    let is_recursive = ctx.plan.is_recursive(tid);
     let inline_attr = match tier {
         EmitMode::Table => "#[inline(never)]",
         EmitMode::Unrolled => {
-            if is_hot && !ctx.plan.is_recursive(tid) && root_cnt <= 4 && ext_cnt == 0 {
+            if is_hot && !is_recursive && root_cnt <= 4 && ext_cnt == 0 {
                 "#[inline(always)]"
             } else {
                 "#[inline]"
@@ -124,69 +126,38 @@ pub(super) fn emit_choice_codec(
         }
     };
     let cold_dec_sig = if has_lt {
-        "fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+        "unsafe fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     } else {
-        "fn __decode_ext_cold<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+        "unsafe fn __decode_ext_cold<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
 
     let extensible = desc.is_extensible();
     let variants = &ctx.names.choice_variants[&tid];
 
-    let is_recursive = ctx.plan.is_recursive(tid);
-    let needs_decode_into = ctx.decode_into_targets.contains(&tid);
-    let primary_decode_into = needs_decode_into && tier == EmitMode::Table;
-    let dec_into_sig = if has_lt {
-        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
-    } else {
-        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
-    };
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "{impl_hdr} {{");
-    if primary_decode_into {
-        let _ = writeln!(out, "    #[inline]");
-        let _ = writeln!(out, "    {dec_sig} {{");
-        let _ = writeln!(
-            out,
-            "        let mut __out = core::mem::MaybeUninit::<Self>::uninit();"
-        );
-        let _ = writeln!(
-            out,
-            "        // SAFETY: `__out` is aligned and writable for `Self`; `__decode_into` initializes it on `Ok(())`."
-        );
-        let _ = writeln!(out, "        unsafe {{");
-        let _ = writeln!(
-            out,
-            "            Self::__decode_into(reader, arena, __out.as_mut_ptr())?;"
-        );
-        let _ = writeln!(out, "            Ok(__out.assume_init())");
-        let _ = writeln!(out, "        }}");
-        let _ = writeln!(out, "    }}\n");
-        let _ = writeln!(out, "    #[inline(never)]");
-        let _ = writeln!(out, "    {dec_into_sig} {{");
-        if is_recursive {
-            let _ = writeln!(out, "        reader.enter_depth()?;");
-        }
-        let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
-    } else {
-        let _ = writeln!(out, "    {inline_attr}");
-        let _ = writeln!(out, "    {dec_sig} {{");
-        if is_recursive {
-            let _ = writeln!(out, "        reader.enter_depth()?;");
-            let _ = writeln!(out, "        let __res: Result<Self, CodecError> = (|| {{");
-        }
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {dec_into_sig} {{");
+    if is_recursive {
+        let _ = writeln!(out, "        reader.enter_depth()?;");
+        let _ = writeln!(out, "        let __res: Result<(), CodecError> = (|| {{");
     }
-    let _ = writeln!(out, "        let _ = (&reader, &arena);");
+    let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
 
     if extensible {
         if outline_ext {
             let _ = writeln!(out, "        if decode_bool(reader)? {{");
-            let _ = writeln!(out, "            return Self::__decode_ext_cold(reader, arena);");
+            let _ = writeln!(
+                out,
+                "            return unsafe {{ Self::__decode_ext_cold(reader, arena, dst) }};"
+            );
             let _ = writeln!(out, "        }}");
         } else {
             let _ = writeln!(out, "        if decode_bool(reader)? {{");
-            emit_choice_ext_decode_body(out, ctx, tid, "            ");
+            emit_choice_ext_decode_body(out, ctx, tid, repr_c_u16, "            ");
             let _ = writeln!(out, "        }}");
         }
     }
@@ -198,11 +169,29 @@ pub(super) fn emit_choice_codec(
         let vname = &variants[0];
         let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(0));
         let payload_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
-        if payload_ty == "()" {
-            let _ = writeln!(out, "        Ok(Self::{vname})");
+        if repr_c_u16 {
+            if payload_ty == "()" {
+                let _ = writeln!(out, "        unsafe {{ dst.cast::<u16>().write(0u16); }}");
+                let _ = writeln!(out, "        Ok(())");
+            } else {
+                let into_stmt =
+                    emit_decode_into_stmt(ctx, m.type_id, boxed, "__p", "reader", "arena");
+                let _ = writeln!(
+                    out,
+                    "        let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }};"
+                );
+                let _ = writeln!(out, "        {into_stmt}");
+                let _ = writeln!(out, "        unsafe {{ dst.cast::<u16>().write(0u16); }}");
+                let _ = writeln!(out, "        Ok(())");
+            }
+        } else if payload_ty == "()" {
+            let _ = writeln!(out, "        unsafe {{ dst.write(Self::{vname}); }}");
+            let _ = writeln!(out, "        Ok(())");
         } else {
             let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
-            let _ = writeln!(out, "        Ok(Self::{vname}({expr}))");
+            let _ = writeln!(out, "        let __v = Self::{vname}({expr});");
+            let _ = writeln!(out, "        unsafe {{ dst.write(__v); }}");
+            let _ = writeln!(out, "        Ok(())");
         }
     } else {
         let _ = writeln!(
@@ -215,56 +204,49 @@ pub(super) fn emit_choice_codec(
             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
             let payload_ty =
                 rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
-            if payload_ty == "()" {
-                let _ = writeln!(out, "            {offset} => Ok(Self::{vname}),");
+            if repr_c_u16 {
+                if payload_ty == "()" {
+                    let _ = writeln!(
+                        out,
+                        "            {offset} => {{ unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
+                    );
+                } else {
+                    let into_stmt =
+                        emit_decode_into_stmt(ctx, m.type_id, boxed, "__p", "reader", "arena");
+                    let _ = writeln!(
+                        out,
+                        "            {offset} => {{ let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }}; {into_stmt} unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
+                    );
+                }
+            } else if payload_ty == "()" {
+                let _ = writeln!(
+                    out,
+                    "            {offset} => {{ unsafe {{ dst.write(Self::{vname}); }} Ok(()) }}"
+                );
             } else {
                 let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "reader", "arena");
-                let _ = writeln!(out, "            {offset} => Ok(Self::{vname}({expr})),");
+                let _ = writeln!(
+                    out,
+                    "            {offset} => {{ let __v = Self::{vname}({expr}); unsafe {{ dst.write(__v); }} Ok(()) }}"
+                );
             }
         }
         let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
         let _ = writeln!(out, "        }}");
     }
-    if primary_decode_into {
+    if is_recursive {
         let _ = writeln!(out, "        }})();");
-        if is_recursive {
-            let _ = writeln!(out, "        reader.exit_depth();");
-        }
-        let _ = writeln!(out, "        let __val = __res?;");
-        let _ = writeln!(
-            out,
-            "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
-        );
-        let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
-        let _ = writeln!(out, "        Ok(())");
-        let _ = writeln!(out, "    }}\n");
-    } else {
-        if is_recursive {
-            let _ = writeln!(out, "        }})();");
-            let _ = writeln!(out, "        reader.exit_depth();");
-            let _ = writeln!(out, "        __res");
-        }
-        let _ = writeln!(out, "    }}\n");
-        if needs_decode_into {
-            let _ = writeln!(out, "    #[inline(never)]");
-            let _ = writeln!(out, "    {dec_into_sig} {{");
-            let _ = writeln!(out, "        let __val = Self::decode(reader, arena)?;");
-            let _ = writeln!(
-                out,
-                "        // SAFETY: Caller validated `dst` is aligned and writable for `Self`."
-            );
-            let _ = writeln!(out, "        unsafe {{ dst.write(__val); }}");
-            let _ = writeln!(out, "        Ok(())");
-            let _ = writeln!(out, "    }}\n");
-        }
+        let _ = writeln!(out, "        reader.exit_depth();");
+        let _ = writeln!(out, "        __res");
     }
+    let _ = writeln!(out, "    }}\n");
 
     if extensible && outline_ext {
         let _ = writeln!(out, "    #[cold]");
         let _ = writeln!(out, "    #[inline(never)]");
         let _ = writeln!(out, "    {cold_dec_sig} {{");
-        let _ = writeln!(out, "        let _ = (&reader, &arena);");
-        emit_choice_ext_decode_body(out, ctx, tid, "        ");
+        let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
+        emit_choice_ext_decode_body(out, ctx, tid, repr_c_u16, "        ");
         let _ = writeln!(out, "    }}\n");
     }
 
@@ -376,7 +358,7 @@ pub(super) fn emit_choice_codec(
     }
 
     if export_pub {
-        emit_pdu_convenience_methods(out, has_lt);
+        emit_pdu_convenience_methods(out, has_lt, true);
     }
     let _ = writeln!(out, "}}\n");
 }
@@ -385,12 +367,14 @@ pub(super) fn emit_choice_ext_decode_body(
     out: &mut String,
     ctx: &AperEmitCtx<'_, '_, '_>,
     tid: TypeId,
+    repr_c_u16: bool,
     indent: &str,
 ) {
     let desc = ctx.tables.aper_types[tid.index()];
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
     let ext_cnt = usize::from(desc.ext_count);
+    let total = root_cnt + ext_cnt;
     let variants = &ctx.names.choice_variants[&tid];
     let _ = writeln!(
         out,
@@ -409,26 +393,63 @@ pub(super) fn emit_choice_ext_decode_body(
             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
             let payload_ty =
                 rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
-            if payload_ty == "()" {
-                let _ = writeln!(out, "{indent}    {e} => Ok(Self::{vname}),");
+            if repr_c_u16 {
+                if payload_ty == "()" {
+                    let _ = writeln!(
+                        out,
+                        "{indent}    {e} => {{ unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
+                    );
+                } else {
+                    let into_stmt = emit_decode_into_stmt(
+                        ctx,
+                        m.type_id,
+                        boxed,
+                        "__p",
+                        "&mut __sub",
+                        "arena",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }}; {into_stmt} unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
+                    );
+                }
+            } else if payload_ty == "()" {
+                let _ = writeln!(
+                    out,
+                    "{indent}    {e} => {{ unsafe {{ dst.write(Self::{vname}); }} Ok(()) }}"
+                );
             } else {
                 let expr = emit_decode_value_expr(ctx, m.type_id, boxed, "&mut __sub", "arena");
                 let _ = writeln!(
                     out,
-                    "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); Ok(Self::{vname}({expr})) }}"
+                    "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); let __v = Self::{vname}({expr}); unsafe {{ dst.write(__v); }} Ok(()) }}"
                 );
             }
         }
+        if repr_c_u16 {
+            let _ = writeln!(
+                out,
+                "{indent}    idx => {{ unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<ChoiceUnknownExtPayload<'a>>().write(ChoiceUnknownExtPayload {{ index: idx, raw: __raw }}); dst.cast::<u16>().write({total}u16); }} Ok(()) }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{indent}    idx => {{ unsafe {{ dst.write(Self::UnknownExt {{ index: idx, raw: __raw }}); }} Ok(()) }}"
+            );
+        }
+        let _ = writeln!(out, "{indent}}};");
+    } else if repr_c_u16 {
         let _ = writeln!(
             out,
-            "{indent}    idx => Ok(Self::UnknownExt {{ index: idx, raw: __raw }}),"
+            "{indent}unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<ChoiceUnknownExtPayload<'a>>().write(ChoiceUnknownExtPayload {{ index: __ext_idx, raw: __raw }}); dst.cast::<u16>().write({total}u16); }}"
         );
-        let _ = writeln!(out, "{indent}}};");
+        let _ = writeln!(out, "{indent}return Ok(());");
     } else {
         let _ = writeln!(
             out,
-            "{indent}return Ok(Self::UnknownExt {{ index: __ext_idx, raw: __raw }});"
+            "{indent}unsafe {{ dst.write(Self::UnknownExt {{ index: __ext_idx, raw: __raw }}); }}"
         );
+        let _ = writeln!(out, "{indent}return Ok(());");
     }
 }
 
@@ -510,12 +531,13 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '
     } else {
         format!("impl {name}")
     };
-    let dec_sig = if has_lt {
-        "pub fn decode_with_key(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, key: i64) -> Result<Self, CodecError>"
+    let dec_into_sig = if has_lt {
+        "unsafe fn __decode_with_key_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, key: i64, dst: *mut Self) -> Result<(), CodecError>"
     } else {
-        "pub fn decode_with_key<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, key: i64) -> Result<Self, CodecError>"
+        "unsafe fn __decode_with_key_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, key: i64, dst: *mut Self) -> Result<(), CodecError>"
     };
     let variants = &ctx.names.open_type_variants[&tid];
+    let repr_c_u16 = variants.len() < usize::from(u16::MAX);
     let extensible = ctx
         .tables
         .ioc
@@ -528,30 +550,59 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '
         "decode_open_type_reader_outlined"
     };
     let _ = writeln!(out, "{impl_hdr} {{");
+    let _ = writeln!(out, "    #[allow(dead_code)]");
     let _ = writeln!(out, "    {inline_attr}");
-    let _ = writeln!(out, "    {dec_sig} {{");
+    let _ = writeln!(out, "    {dec_into_sig} {{");
     let _ = writeln!(
         out,
         "        let (mut __sub, __raw) = {ot_reader_fn}(reader, arena)?;"
     );
-    let _ = writeln!(out, "        let _ = (&mut __sub, __raw, &arena);");
+    let _ = writeln!(out, "        let _ = (&mut __sub, __raw, &arena, dst);");
     let _ = writeln!(out, "        match key {{");
-    for &(key, target_tid, ref vname) in variants {
+    for (idx, &(key, target_tid, ref vname)) in variants.iter().enumerate() {
         let boxed = ctx.plan.is_boxed(tid, BoxEdge::IocKey(key));
         let payload_ty =
             rust_type_expr(ctx.tables, ctx.plan, ctx.names, target_tid, boxed, "'a");
-        if payload_ty == "()" {
-            let _ = writeln!(out, "            {key} => Ok(Self::{vname}),");
+        if repr_c_u16 {
+            if payload_ty == "()" {
+                let _ = writeln!(
+                    out,
+                    "            {key} => {{ unsafe {{ dst.cast::<u16>().write({idx}u16); }} Ok(()) }}"
+                );
+            } else {
+                let into_stmt =
+                    emit_decode_into_stmt(ctx, target_tid, boxed, "__p", "&mut __sub", "arena");
+                let _ = writeln!(
+                    out,
+                    "            {key} => {{ let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }}; {into_stmt} unsafe {{ dst.cast::<u16>().write({idx}u16); }} Ok(()) }}"
+                );
+            }
+        } else if payload_ty == "()" {
+            let _ = writeln!(
+                out,
+                "            {key} => {{ unsafe {{ dst.write(Self::{vname}); }} Ok(()) }}"
+            );
         } else {
             let expr = emit_decode_value_expr(ctx, target_tid, boxed, "&mut __sub", "arena");
-            let _ = writeln!(out, "            {key} => Ok(Self::{vname}({expr})),");
+            let _ = writeln!(
+                out,
+                "            {key} => {{ let __v = Self::{vname}({expr}); unsafe {{ dst.write(__v); }} Ok(()) }}"
+            );
         }
     }
     if extensible {
-        let _ = writeln!(
-            out,
-            "            _ => Ok(Self::Unknown {{ key, raw: __raw }}),"
-        );
+        if repr_c_u16 {
+            let unk_tag = variants.len();
+            let _ = writeln!(
+                out,
+                "            _ => {{ unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<OpenTypeUnknownPayload<'a>>().write(OpenTypeUnknownPayload {{ key, raw: __raw }}); dst.cast::<u16>().write({unk_tag}u16); }} Ok(()) }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "            _ => {{ unsafe {{ dst.write(Self::Unknown {{ key, raw: __raw }}); }} Ok(()) }}"
+            );
+        }
     } else {
         let _ = writeln!(
             out,

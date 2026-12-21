@@ -482,6 +482,7 @@ fn flat_ie_container_l1_l2_l3_and_pdu_envelope_end_to_end() {
             single_ies: &single_ies,
             choices: &flat_choices,
             pdu_envelopes: &pdu_envelopes,
+            ops: Some(&crate::table::APER_FLAT_IE_OPS),
         },
     };
 

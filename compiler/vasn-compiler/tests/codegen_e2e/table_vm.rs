@@ -106,23 +106,15 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
 
         // 5. Non-root Table-mode struct (`ChildWithOpen`) uses `#[inline]` forwarding wrappers,
         //    while root Table-mode struct (`RootMsg`) retains `#[inline(never)]`.
-        let child_impl = tbl_gen
-            .source
-            .find("impl<'a> ChildWithOpen<'a> {")
-            .expect("ChildWithOpen impl");
-        let child_slice = &tbl_gen.source[child_impl..child_impl + 220];
+        let child_impl = extract_impl_block(&tbl_gen.source, "ChildWithOpen");
         assert!(
-            child_slice.contains("#[inline]\n    pub fn decode"),
-            "{suffix}: non-root Table struct must use #[inline] on decode:\n{child_slice}"
+            child_impl.contains("#[inline]\n    unsafe fn __decode_into"),
+            "{suffix}: non-root Table struct must use #[inline] on __decode_into:\n{child_impl}"
         );
-        let root_impl = tbl_gen
-            .source
-            .find("impl<'a> RootMsg<'a> {")
-            .expect("RootMsg impl");
-        let root_slice = &tbl_gen.source[root_impl..root_impl + 220];
+        let root_impl = extract_impl_block(&tbl_gen.source, "RootMsg");
         assert!(
-            root_slice.contains("#[inline(never)]\n    pub fn decode"),
-            "{suffix}: root Table struct must keep #[inline(never)] on decode:\n{root_slice}"
+            root_impl.contains("#[inline(never)]\n    unsafe fn __decode_into"),
+            "{suffix}: root Table struct must keep #[inline(never)] on __decode_into:\n{root_impl}"
         );
 
         let tbl_crate = format!("s1b_{suffix}_tbl");
@@ -169,7 +161,7 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
                         ke: {unr_crate}::KnownExtEnum::K2,
                         tag: 42,
                     }},
-                    second: Some({unr_crate}::ChildWithOpen {{
+                    second: AsnOpt::some({unr_crate}::ChildWithOpen {{
                         raw_payload: &[0x01],
                         ch: {unr_crate}::SharedChoice::B(true),
                         ke: {unr_crate}::KnownExtEnum::K0,
@@ -177,7 +169,7 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
                     }}),
                     ch2: {unr_crate}::SharedChoice::B(false),
                     ke2: {unr_crate}::KnownExtEnum::UnknownExt(5),
-                    extra_raw: Some(&[0xCA, 0xFE]),
+                    extra_raw: AsnOpt::some(&[0xCA, 0xFE]),
                 }};
 
                 let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
@@ -186,8 +178,8 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
 
                 let mut a0 = BumpArena::new(&mut a0_mem);
                 let mut a1 = BumpArena::new(&mut a1_mem);
-                assert_eq!({tbl_crate}::RootMsg::decode_pdu(w0, &mut a0).unwrap(), v0);
-                assert_eq!({unr_crate}::RootMsg::decode_pdu(w1, &mut a1).unwrap(), v1);
+                assert_eq!(*{tbl_crate}::RootMsg::decode_pdu(w0, &mut a0).unwrap(), v0);
+                assert_eq!(*{unr_crate}::RootMsg::decode_pdu(w1, &mut a1).unwrap(), v1);
             }}
             "#
         );
@@ -267,7 +259,7 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
 
         // Verify Stage 3A trusted entrypoints + compile-time layout assertions + micro-ops.
         assert!(
-            tbl_gen.source.contains("decode_struct_trusted")
+            tbl_gen.source.contains("decode_struct_into_trusted")
                 && tbl_gen.source.contains("encode_struct_trusted")
                 && tbl_gen.source.contains("const _: () = {"),
             "{suffix}: expected trusted entrypoints and const layout assertions"
@@ -368,10 +360,10 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
                     f_bits: 0b11001,
                     tac: [0x12, 0x34],
                     plmn: [0x00, 0xF1, 0x10],
-                    opt_fast_u16: Some(499),
-                    opt_fast_i16: Some(-177),
-                    opt_fast_enum: Some({unr_crate}::ModeEnum::Gamma),
-                    opt_fast_bits20: Some(0xA_BCDE),
+                    opt_fast_u16: AsnOpt::some(499),
+                    opt_fast_i16: AsnOpt::some(-177),
+                    opt_fast_enum: AsnOpt::some({unr_crate}::ModeEnum::Gamma),
+                    opt_fast_bits20: AsnOpt::some(0xA_BCDE),
                     items: &items_unr,
                     batch_u8: &[0, 5, 12, 1, 9, 11],
                     batch_u16: &[100, 512, 1123],
@@ -385,8 +377,8 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
                     assert_eq!(w0, w1, "{suffix}: populated Table vs Unrolled wire mismatch");
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::VmPdu::decode_pdu(w0, &mut a0).unwrap(), v0);
-                    assert_eq!({unr_crate}::VmPdu::decode_pdu(w1, &mut a1).unwrap(), v1);
+                    assert_eq!(*{tbl_crate}::VmPdu::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!(*{unr_crate}::VmPdu::decode_pdu(w1, &mut a1).unwrap(), v1);
                 }}
 
                 // 2. All-absent optionals + empty slices roundtrip
@@ -414,10 +406,10 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
                     f_bits: 0,
                     tac: [0xAA, 0xBB],
                     plmn: [0x11, 0x22, 0x33],
-                    opt_fast_u16: None,
-                    opt_fast_i16: None,
-                    opt_fast_enum: None,
-                    opt_fast_bits20: None,
+                    opt_fast_u16: AsnOpt::none(),
+                    opt_fast_i16: AsnOpt::none(),
+                    opt_fast_enum: AsnOpt::none(),
+                    opt_fast_bits20: AsnOpt::none(),
                     items: &[],
                     batch_u8: &[],
                     batch_u16: &[],
@@ -434,8 +426,8 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
                     bad_wire[..bad_len].copy_from_slice(we0);
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::VmPdu::decode_pdu(we0, &mut a0).unwrap(), e0);
-                    assert_eq!({unr_crate}::VmPdu::decode_pdu(we1, &mut a1).unwrap(), e1);
+                    assert_eq!(*{tbl_crate}::VmPdu::decode_pdu(we0, &mut a0).unwrap(), e0);
+                    assert_eq!(*{unr_crate}::VmPdu::decode_pdu(we1, &mut a1).unwrap(), e1);
                 }}
 
                 // 3. Negative out-of-range checks inside BitWindowRun (encode & decode)
@@ -567,13 +559,13 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
 
         // Verify TRUE Pure Table-mode:
         // - `StructExtDesc`, `ExtItemDesc` (standalone + group), `ChoiceLayout`, `IocTableLayout`,
-        //   `FastExtEnum`, `SeqOfTableFlags::IS_CHOICE`, `decode_choice_trusted`, `encode_choice_trusted`
+        //   `FastExtEnum`, `SeqOfTableFlags::IS_CHOICE`, `decode_choice_into_trusted`, `encode_choice_trusted`
         // - ZERO `CUSTOM_META` arms and ZERO unrolled `decode_with_key` methods!
         assert!(
             tbl_gen.source.contains("StructExtDesc")
                 && tbl_gen.source.contains("ExtItemFlags::IS_GROUP")
                 && tbl_gen.source.contains("ChoiceLayout")
-                && tbl_gen.source.contains("decode_choice_trusted")
+                && tbl_gen.source.contains("decode_choice_into_trusted")
                 && tbl_gen.source.contains("encode_choice_trusted")
                 && tbl_gen.source.contains("FieldStorageKind::Choice")
                 && tbl_gen.source.contains("SeqOfTableFlags::IS_CHOICE")
@@ -672,9 +664,9 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
                     nested_ch: {unr_crate}::InnerChoice::ExtVal([0x55, 0xAA]),
                     ch_list: &ch_list_unr,
                     ies: &ies_unr,
-                    standalone_ext: Some(200),
-                    grp_mand: Some(42),
-                    grp_opt: Some(true),
+                    standalone_ext: AsnOpt::some(200),
+                    grp_mand: AsnOpt::some(42),
+                    grp_opt: AsnOpt::some(true),
                 }};
 
                 {{
@@ -683,8 +675,8 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
                     assert_eq!(w0, w1, "{suffix}: full Stage 3B Table vs Unrolled wire mismatch");
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), v0);
-                    assert_eq!({unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), v1);
+                    assert_eq!(*{tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!(*{unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), v1);
                 }}
 
                 // Case 2: No extensions (`ext_bit == 0`), root variants, grp_opt absent vs all absent
@@ -708,9 +700,9 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
                     nested_ch: {unr_crate}::InnerChoice::Flag(true),
                     ch_list: &[],
                     ies: &[],
-                    standalone_ext: None,
-                    grp_mand: None,
-                    grp_opt: None,
+                    standalone_ext: AsnOpt::none(),
+                    grp_mand: AsnOpt::none(),
+                    grp_opt: AsnOpt::none(),
                 }};
                 {{
                     let w0 = r0.encode_pdu(&mut b0, &mut pred).unwrap();
@@ -718,8 +710,8 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
                     assert_eq!(w0, w1, "{suffix}: no-ext Stage 3B Table vs Unrolled wire mismatch");
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), r0);
-                    assert_eq!({unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), r1);
+                    assert_eq!(*{tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), r0);
+                    assert_eq!(*{unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), r1);
                 }}
 
                 // Case 3: Group present with mandatory member present and optional member absent
@@ -730,9 +722,9 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
                     ..r0.clone()
                 }};
                 let g1 = {unr_crate}::PureTablePdu {{
-                    standalone_ext: None,
-                    grp_mand: Some(19),
-                    grp_opt: None,
+                    standalone_ext: AsnOpt::none(),
+                    grp_mand: AsnOpt::some(19),
+                    grp_opt: AsnOpt::none(),
                     ..r1.clone()
                 }};
                 {{
@@ -741,8 +733,8 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
                     assert_eq!(w0, w1, "{suffix}: group-only Stage 3B Table vs Unrolled wire mismatch");
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), g0);
-                    assert_eq!({unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), g1);
+                    assert_eq!(*{tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), g0);
+                    assert_eq!(*{unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), g1);
                 }}
             }}
             "#

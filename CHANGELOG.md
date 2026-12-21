@@ -6,7 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+### Changed
+- **Single Zero-Copy PDU Decode Entrypoint (`decode_pdu -> Result<&'a mut Self, CodecError>`)**:
+  - Unified all generated UPER and APER codecs around a single high-performance `decode_pdu(bytes, arena) -> Result<&'a mut Self, CodecError>` entrypoint that decodes directly into `BumpArena` storage (allowing zero-copy read access as well as in-place mutation before `encode_pdu`), removing legacy by-value `decode` / `decode_with_key` wrappers.
+- **Unified `#[repr(C)]` + `AsnOpt<T>` / `#[repr(C, u16)]` Memory Layout Across All `--unroll` Modes**:
+  - Unified `Table` and `Unrolled` generated structs onto `#[repr(C)]` + `AsnOpt<T>` (retaining 8 B `Option<&'a T>` for APER `--flatten-protocol-ie` arena-ref fields) and all `CHOICE` / keyed `OpenType` enums onto `#[repr(C, u16)]` (`#[repr(u16)]` when fieldless), ensuring identical Rust field types regardless of `--unroll=none|auto|all`.
+
+### Performance
+- **Full-Chain Zero-`memcpy` In-Place Decoding (`__decode_into`)**:
+  - Converted UPER and APER unrolled & table-driven codecs (`SEQUENCE`, `SparsePreamble`, cold extensions, `CHOICE`, `KeyedOpenType`, `StaticCapVec`, and arena slices via `__vasn_decode_slice_into`) to write directly into `dst: *mut Self` using new `vasn-simd` in-place primitives (`BumpArena::alloc_uninit_ptr`, `AsnOpt::{write_none_at, some_payload_ptr, mark_some_at, write_some_at}`, `FixedVec::{write_empty_at, elem_ptr_at, set_len_at}`).
+  - Eliminated 100% of `>= 512 B` decode stack frames across all 1,779 NR-RRC, LTE-RRC, and S1AP decode functions in `bench_avx2` (max stack frame `81,920 B -> 440 B`), fixing all unrolled decode inversions (`NR CellGroupConfig` **3.71×**, `LTE RRCConnectionReconfiguration` **2.00×**, `NR UE-NR-Capability` **1.58×**) while shrinking `lte_uu_auto` / `nr_uu_auto` minimal stripped `.so` binaries by **-11.3% / -12.3%** (`-121 KB / -127 KB`).
+- **Table Engine CGU Deduplication & On-Demand `flat_ie` Dead-Stripping**:
+  - Removed cross-CGU `#[inline]` duplication on `fields_fast::{decode,encode}_field_trusted` and `{decode,encode}_fast_primitive` in `vasn-codec-uper` and `vasn-codec-aper` (`23.2 KB -> 7.1 KB` L1i footprint) and routed APER `--flatten-protocol-ie` hooks through opt-in `FlatIeOps` (`APER_FLAT_IE_OPS`), dead-stripping 100% of the `flat_ie` runtime engine (`-79 KB`) when flattening is disabled.
 
 ## [0.4.0] - 2026-12-21
 

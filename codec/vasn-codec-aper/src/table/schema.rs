@@ -950,6 +950,86 @@ pub struct FlatPduEnvelopeLayout {
     pub _pad: u16,
 }
 
+/// Opt-in function-pointer dispatch table for `--flatten-protocol-ie` runtime hooks.
+///
+/// Kept behind `Option<&'s FlatIeOps>` on [`AperFlatIeTables`] so APER crates generated without
+/// `--flatten-protocol-ie` (`AperFlatIeTables::EMPTY`, `ops: None`) hold zero symbol references
+/// to `flat_ie` and let the linker dead-strip the entire flattening runtime (~30–40 KB `.text`).
+#[derive(Copy, Clone)]
+#[allow(clippy::type_complexity)]
+pub struct FlatIeOps {
+    /// Trusted decoder for `FlatIeContainer`, `OptRawExtContainer`, `FlatChoiceWithExt`, `FlatPduEnvelope`.
+    pub decode_field_trusted: for<'a> unsafe fn(
+        &mut BitReader<'a>,
+        &mut BumpArena<'a>,
+        &AperTableSchema<'_>,
+        &FieldLayoutEntry,
+        FieldStorageKind,
+        *mut u8,
+        usize,
+    ) -> Result<(), CodecError>,
+    /// Trusted encoder for `FlatIeContainer`, `OptRawExtContainer`, `FlatChoiceWithExt`, `FlatPduEnvelope`.
+    pub encode_field_trusted: unsafe fn(
+        &mut BitWriter<'_>,
+        &mut OpenTypeLenPredictor,
+        &AperTableSchema<'_>,
+        &FieldLayoutEntry,
+        FieldStorageKind,
+        *const u8,
+        usize,
+    ) -> Result<(), CodecError>,
+    /// Checked decoder for `FlatIeContainer`, `OptRawExtContainer`, `FlatChoiceWithExt`, `FlatPduEnvelope`.
+    pub decode_field_checked: for<'a> unsafe fn(
+        &mut BitReader<'a>,
+        &mut BumpArena<'a>,
+        &AperTableSchema<'_>,
+        &FieldLayoutEntry,
+        FieldStorageKind,
+        *mut u8,
+        usize,
+        usize,
+        usize,
+    ) -> Result<(), CodecError>,
+    /// Checked encoder for `FlatIeContainer`, `OptRawExtContainer`, `FlatChoiceWithExt`, `FlatPduEnvelope`.
+    pub encode_field_checked: unsafe fn(
+        &mut BitWriter<'_>,
+        &mut OpenTypeLenPredictor,
+        &AperTableSchema<'_>,
+        &FieldLayoutEntry,
+        FieldStorageKind,
+        *const u8,
+        usize,
+        usize,
+        usize,
+    ) -> Result<(), CodecError>,
+    /// L1-List (`SeqOfTableFlags::SINGLE_IE`) decoder hook.
+    pub decode_seq_of_single_ie: for<'a> unsafe fn(
+        &mut BitReader<'a>,
+        &mut BumpArena<'a>,
+        &AperTableSchema<'_>,
+        &SeqOfTableDesc,
+        *mut u8,
+        usize,
+        bool,
+    ) -> Result<(), CodecError>,
+    /// L1-List (`SeqOfTableFlags::SINGLE_IE`) encoder hook.
+    pub encode_seq_of_single_ie: unsafe fn(
+        &mut BitWriter<'_>,
+        &mut OpenTypeLenPredictor,
+        &AperTableSchema<'_>,
+        &SeqOfTableDesc,
+        *const u8,
+        usize,
+        bool,
+    ) -> Result<(), CodecError>,
+}
+
+impl core::fmt::Debug for FlatIeOps {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FlatIeOps { .. }")
+    }
+}
+
 /// Borrowed `.rodata` sub-tables for opt-in 3GPP ProtocolIE structural flattening
 /// (`--flatten-protocol-ie`). Empty (`AperFlatIeTables::EMPTY`) when flattening is disabled.
 #[derive(Copy, Clone, Debug)]
@@ -966,6 +1046,8 @@ pub struct AperFlatIeTables<'s> {
     pub choices: &'s [FlatChoiceExtLayout],
     /// Flattened top-level PDU envelope (`InitiatingMessage` / `SuccessfulOutcome` / `UnsuccessfulOutcome`) layouts.
     pub pdu_envelopes: &'s [FlatPduEnvelopeLayout],
+    /// Opt-in runtime dispatch table (`Some(&APER_FLAT_IE_OPS)` when flattening is enabled; `None` in `EMPTY`).
+    pub ops: Option<&'s FlatIeOps>,
 }
 
 impl AperFlatIeTables<'static> {
@@ -977,6 +1059,7 @@ impl AperFlatIeTables<'static> {
         single_ies: &[],
         choices: &[],
         pdu_envelopes: &[],
+        ops: None,
     };
 }
 

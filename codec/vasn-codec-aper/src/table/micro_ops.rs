@@ -401,9 +401,10 @@ pub(super) unsafe fn decode_seq_of_table_struct<'a>(
         .get(desc_idx as usize)
         .ok_or(CodecError::InvalidLayout)?;
     if (desc.flags & SeqOfTableFlags::SINGLE_IE) != 0 {
+        let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
         // SAFETY: Caller guarantees `dst` is aligned and writable for `&'a [Item]`.
         return unsafe {
-            decode_seq_of_single_ie(reader, arena, schema, desc, dst, depth, trusted)
+            (ops.decode_seq_of_single_ie)(reader, arena, schema, desc, dst, depth, trusted)
         };
     }
     let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;
@@ -509,9 +510,10 @@ pub(super) unsafe fn encode_seq_of_table_struct(
         .get(desc_idx as usize)
         .ok_or(CodecError::InvalidLayout)?;
     if (desc.flags & SeqOfTableFlags::SINGLE_IE) != 0 {
+        let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
         // SAFETY: Caller guarantees `src` holds an initialized `&[Item]`.
         return unsafe {
-            encode_seq_of_single_ie(writer, predictor, schema, desc, src, depth, trusted)
+            (ops.encode_seq_of_single_ie)(writer, predictor, schema, desc, src, depth, trusted)
         };
     }
     let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;

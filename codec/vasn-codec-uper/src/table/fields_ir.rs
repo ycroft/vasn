@@ -156,6 +156,7 @@ pub(super) unsafe fn decode_field_raw<'a>(
 ///
 /// # Safety
 /// `dst` must point to writable, properly aligned memory for `kind`.
+#[inline(never)]
 pub(super) unsafe fn decode_field_ir<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
@@ -450,6 +451,7 @@ pub(super) unsafe fn encode_field_raw(
 ///
 /// # Safety
 /// `src` must point to an initialized, properly aligned value for `kind`.
+#[inline(never)]
 pub(super) unsafe fn encode_field_ir(
     writer: &mut BitWriter<'_>,
     schema: &UperTableSchema<'_>,

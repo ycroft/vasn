@@ -73,7 +73,6 @@ pub fn generate_uper_rust(
         custom_entries: Vec::new(),
         custom_dedup: BTreeMap::new(),
         custom_decode_dedup: BTreeMap::new(),
-        decode_into_targets: BTreeSet::new(),
         outlined_decode_helpers: Vec::new(),
         uses_table_slice_helper: false,
         uses_choice_slice_helper: false,
@@ -196,7 +195,6 @@ pub(super) struct UperEmitCtx<'t, 'p, 'n> {
     pub(super) custom_entries: Vec<UperCustomEntry>,
     pub(super) custom_dedup: BTreeMap<(String, String, String), u16>,
     pub(super) custom_decode_dedup: BTreeMap<(String, String), u16>,
-    pub(super) decode_into_targets: BTreeSet<TypeId>,
     pub(super) outlined_decode_helpers: Vec<String>,
     pub(super) uses_table_slice_helper: bool,
     pub(super) uses_choice_slice_helper: bool,
@@ -363,7 +361,6 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                             "// SAFETY: Table-engine `UperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into_trusted(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
                         );
                     }
-                    self.decode_into_targets.insert(concrete);
                     let tname = self.names.type_name(concrete);
                     return format!(
                         "// SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
@@ -375,7 +372,6 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                             "// SAFETY: Table-engine `UperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_choice_into_trusted(reader, arena, &UPER_TABLE_SCHEMA, {cidx}, dst, 0) }}"
                         );
                     }
-                    self.decode_into_targets.insert(concrete);
                     let tname = self.names.type_name(concrete);
                     return format!(
                         "// SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
@@ -406,23 +402,20 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                     if is_static_cap || self.plan.batch_struct_of(concrete).is_some() {
                         let helper_id = self.outlined_decode_helpers.len();
                         let helper_name = format!("__uper_tbl_dec_out_{helper_id}");
-                        let dec_expr =
-                            emit_decode_uper_seq_of(self, concrete, "reader", "arena");
+                        let into_stmt = emit_decode_unboxed_into_stmt(
+                            self,
+                            concrete,
+                            &format!("dst.cast::<{field_ty_a}>()"),
+                            "reader",
+                            "arena",
+                        );
                         let mut helper = String::new();
                         let _ = writeln!(helper, "#[inline(never)]");
                         let _ = writeln!(
                             helper,
                             "unsafe fn {helper_name}<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
                         );
-                        let _ = writeln!(helper, "    let val: {field_ty_a} = {dec_expr};");
-                        let _ = writeln!(
-                            helper,
-                            "    // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`."
-                        );
-                        let _ = writeln!(
-                            helper,
-                            "    unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}"
-                        );
+                        let _ = writeln!(helper, "    {into_stmt}");
                         let _ = writeln!(helper, "    Ok(())");
                         let _ = writeln!(helper, "}}\n");
                         self.outlined_decode_helpers.push(helper);
