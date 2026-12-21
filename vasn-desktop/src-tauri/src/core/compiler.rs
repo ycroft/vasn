@@ -70,6 +70,7 @@ fn resolve_profile_and_compiler_config(
             },
             hot_types,
             hot_depth: p.optimization.hot_depth.clamp(1, 32),
+            ..CodegenProfile::default()
         };
 
         let comp_cfg = match p.memory.mode {

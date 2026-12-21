@@ -749,6 +749,9 @@ pub(super) fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool) {
 
 pub(super) fn emit_alias_root_helpers(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>) {
     for &tid in &ctx.names.type_aliases {
+        if !ctx.plan.is_api_exported(tid) {
+            continue;
+        }
         let concrete = resolve_alias(ctx.tables, tid);
         let Some(desc) = ctx.tables.aper_type(concrete) else {
             continue;

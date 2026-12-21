@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::{SimdPatternKind, UnrollReason};
 use vasn_compiler::{
-    CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
-    generate_rust, plan_codegen,
+    ApiExportPolicy, CodegenConfig, CodegenProfile, CodegenRule, CompilerConfig, UnrollPolicy,
+    compile_files, compile_sources, generate_rust, plan_codegen,
 };
 use vasn_ir::EmitMode;
 
 
 #[test]
 fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
-    // 1. Verify `.vasn-profile` parsing for orthogonal `unroll` + `hot` directives.
+    // 1. Verify `.vasn-profile` parsing for orthogonal `unroll`, `hot`, and `api` directives.
     let profile = CodegenProfile::parse(
         r#"
         # Hot paths
@@ -24,6 +24,7 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
         hot = S1SetupRequest -- inline comment
         hot_depth = 5
         unroll = all // Pareto override
+        api = roots, S1SetupRequest
         "#,
     )
     .expect("parse valid .vasn-profile");
@@ -33,6 +34,22 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
     );
     assert_eq!(profile.hot_depth, 5);
     assert_eq!(profile.unroll, UnrollPolicy::All);
+    assert_eq!(
+        profile.api_export,
+        ApiExportPolicy::Allowlist {
+            include_roots: true,
+            types: vec!["S1SetupRequest".to_owned()],
+        }
+    );
+    assert_eq!(
+        CodegenProfile::parse("api = all").unwrap().api_export,
+        ApiExportPolicy::All
+    );
+    assert_eq!(
+        CodegenProfile::parse("api = roots").unwrap().api_export,
+        ApiExportPolicy::roots_only()
+    );
+    assert!(CodegenProfile::parse("api = ").is_err());
 
     for (raw, expected) in [
         ("none", UnrollPolicy::None),
@@ -57,7 +74,7 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
     let legacy_msg = legacy_err.to_string();
     assert!(
         legacy_msg.contains("unknown profile directive `force_tier`")
-            && legacy_msg.contains("expected unroll, hot, or hot_depth"),
+            && legacy_msg.contains("expected unroll, hot, hot_depth, or api"),
         "unexpected legacy force_tier error message: {legacy_msg}"
     );
     assert!(CodegenProfile::parse("force_tier = table").is_err());
@@ -898,4 +915,171 @@ fn e2e_semi_ext_int_and_wide_i128_uper_all_tiers() {
     let refs: Vec<(&str, &Path)> = rlibs.iter().map(|(n, p)| (*n, p.as_path())).collect();
     compile_and_run_driver(&tmp.path, "run_wide", driver, CodegenRule::Uper, &rlib_dir, &refs);
 }
+
+#[test]
+fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
+    let Some(s1ap_files) = collect_asn_files("s1ap") else {
+        return;
+    };
+    let Some(nr_files) = collect_asn_files("nr-rrc") else {
+        return;
+    };
+
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("api_allowlist");
+
+    // 1. S1AP Pure Table with `--api-roots-only`: ONLY S1AP-PDU emits `pub fn decode_pdu` / `encode_pdu`.
+    let s1ap_schema = compile_files(&s1ap_files, &CompilerConfig::default()).expect("compile s1ap");
+    let s1ap_view = s1ap_schema.tables.as_view();
+
+    // Unknown `--api` type name must error cleanly.
+    let bad_cfg = CodegenConfig {
+        rule: CodegenRule::Aper,
+        roots: vec!["S1AP-PDU".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::None,
+            api_export: ApiExportPolicy::only(["NonExistentType"]),
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    assert!(generate_rust(&s1ap_view, &bad_cfg).is_err());
+
+    let s1ap_cfg = CodegenConfig {
+        rule: CodegenRule::Aper,
+        roots: vec!["S1AP-PDU".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::None,
+            api_export: ApiExportPolicy::roots_only(),
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let s1ap_gen = generate_rust(&s1ap_view, &s1ap_cfg).expect("generate s1ap allowlist");
+    assert_eq!(
+        s1ap_gen.source.matches("pub fn decode_pdu").count(),
+        1,
+        "only S1AP-PDU should expose pub fn decode_pdu under --api-roots-only"
+    );
+    assert_eq!(
+        s1ap_gen.source.matches("pub fn encode_pdu").count(),
+        1,
+        "only S1AP-PDU should expose pub fn encode_pdu under --api-roots-only"
+    );
+    let s1ap_rlib = compile_generated_lib(
+        &tmp.path,
+        "s1ap_api_roots",
+        &s1ap_gen.source,
+        CodegenRule::Aper,
+        &rlib_dir,
+    );
+
+    let s1ap_driver = r#"
+        extern crate s1ap_api_roots;
+        extern crate vasn_codec_aper;
+        use vasn_codec_aper::{BumpArena, OpenTypeLenPredictor};
+
+        fn main() {
+            let wire: [u8; 35] = [
+                0x00, 0x11, 0x00, 0x1f, 0x00, 0x00, 0x03, 0x00, 0x3b, 0x00, 0x08, 0x00, 0x00, 0xf1,
+                0x10, 0x00, 0x00, 0x01, 0x90, 0x00, 0x40, 0x00, 0x07, 0x00, 0x00, 0x00, 0x40, 0x00,
+                0xf1, 0x10, 0x00, 0x89, 0x40, 0x01, 0x40,
+            ];
+            let mut arena_mem = [0u8; 16384];
+            let mut arena = BumpArena::new(&mut arena_mem);
+            let pdu = s1ap_api_roots::S1apPdu::decode_pdu(&wire, &mut arena)
+                .expect("decode S1AP-PDU with --api-roots-only");
+            let mut out = [0u8; 256];
+            let mut pred = OpenTypeLenPredictor::new();
+            let enc = pdu.encode_pdu(&mut out, &mut pred).expect("encode S1AP-PDU");
+            assert_eq!(enc, &wire[..]);
+        }
+    "#;
+    compile_and_run_driver(
+        &tmp.path,
+        "run_s1ap_api_roots",
+        s1ap_driver,
+        CodegenRule::Aper,
+        &rlib_dir,
+        &[("s1ap_api_roots", s1ap_rlib.as_path())],
+    );
+
+    // 2. NR-RRC UL-CCCH under BOTH Pure Table and Auto-Unroll with `--api-roots-only`
+    //    (verifying UPER SROA split_encode_pdu delegation still works when child CHOICE is private).
+    let nr_schema = compile_files(&nr_files, &CompilerConfig::default()).expect("compile nr");
+    let nr_view = nr_schema.tables.as_view();
+
+    let mut nr_rlibs = Vec::new();
+    for (crate_name, unroll) in [
+        ("nr_api_tbl", UnrollPolicy::None),
+        ("nr_api_auto", UnrollPolicy::Auto),
+    ] {
+        let cfg = CodegenConfig {
+            rule: CodegenRule::Uper,
+            roots: vec!["UL-CCCH-Message".to_owned()],
+            profile: CodegenProfile {
+                unroll,
+                api_export: ApiExportPolicy::roots_only(),
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let generated = generate_rust(&nr_view, &cfg).expect("generate nr allowlist");
+        assert_eq!(
+            generated.source.matches("pub fn decode_pdu").count(),
+            1,
+            "{crate_name}: only UL-CCCH-Message should expose pub fn decode_pdu"
+        );
+        assert_eq!(
+            generated.source.matches("pub fn encode_pdu").count(),
+            1,
+            "{crate_name}: only UL-CCCH-Message should expose pub fn encode_pdu"
+        );
+        let rlib = compile_generated_lib(
+            &tmp.path,
+            crate_name,
+            &generated.source,
+            CodegenRule::Uper,
+            &rlib_dir,
+        );
+        nr_rlibs.push((crate_name, rlib));
+    }
+
+    let nr_driver = r#"
+        extern crate nr_api_tbl;
+        extern crate nr_api_auto;
+        extern crate vasn_codec_uper;
+        use vasn_codec_uper::{BumpArena, OpenTypeLenPredictor};
+
+        fn main() {
+            let wire: [u8; 6] = [0x15, 0x4a, 0xac, 0xce, 0xf1, 0x08];
+            let mut arena_mem = [0u8; 4096];
+            let mut out = [0u8; 64];
+            let mut pred = OpenTypeLenPredictor::new();
+
+            {
+                let mut a = BumpArena::new(&mut arena_mem);
+                let pdu = nr_api_tbl::UlCcchMessage::decode_pdu(&wire, &mut a).expect("tbl dec");
+                let enc = pdu.encode_pdu(&mut out, &mut pred).expect("tbl enc");
+                assert_eq!(enc, &wire[..]);
+            }
+            {
+                let mut a = BumpArena::new(&mut arena_mem);
+                let pdu = nr_api_auto::UlCcchMessage::decode_pdu(&wire, &mut a).expect("auto dec");
+                let enc = pdu.encode_pdu(&mut out, &mut pred).expect("auto enc");
+                assert_eq!(enc, &wire[..]);
+            }
+        }
+    "#;
+    let nr_refs: Vec<(&str, &Path)> = nr_rlibs.iter().map(|(n, p)| (*n, p.as_path())).collect();
+    compile_and_run_driver(
+        &tmp.path,
+        "run_nr_api_roots",
+        nr_driver,
+        CodegenRule::Uper,
+        &rlib_dir,
+        &nr_refs,
+    );
+}
+
 

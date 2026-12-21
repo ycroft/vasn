@@ -23,8 +23,8 @@ pub use planner::{
     plan_codegen,
 };
 pub use profile::{
-    CodegenConfig, CodegenError, CodegenProfile, CodegenRule, CodegenStats, GeneratedCode,
-    UnrollPolicy,
+    ApiExportPolicy, CodegenConfig, CodegenError, CodegenProfile, CodegenRule, CodegenStats,
+    GeneratedCode, UnrollPolicy,
 };
 pub use rust_common::SparsePreambleRun;
 

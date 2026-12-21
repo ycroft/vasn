@@ -28,19 +28,25 @@ use super::seq::*;
 use super::table_builder::*;
 use super::table_classify::*;
 
-pub(super) fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>, tid: TypeId) {
+pub(super) fn emit_choice_codec(
+    out: &mut String,
+    ctx: &AperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    export_pub: bool,
+) {
     let desc = ctx.tables.aper_types[tid.index()];
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
+    let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
     } else {
         format!("impl {name}")
     };
     let dec_sig = if has_lt {
-        "pub fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+        format!("{vis}fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
     } else {
-        "pub fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+        format!("{vis}fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
     };
 
     // Table-eligible CHOICE: 1-line delegation to trusted `decode_choice_trusted` / `encode_choice_trusted`!
@@ -55,6 +61,9 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>,
         } else {
             "#[inline]"
         };
+        if !export_pub {
+            let _ = writeln!(out, "#[allow(dead_code)]");
+        }
         let _ = writeln!(out, "{impl_hdr} {{");
         let _ = writeln!(out, "    {wrapper_inline_attr}");
         let _ = writeln!(out, "    {dec_sig} {{");
@@ -76,7 +85,7 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>,
         let _ = writeln!(out, "    {wrapper_inline_attr}");
         let _ = writeln!(
             out,
-            "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+            "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -91,7 +100,9 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>,
             "        unsafe {{ encode_choice_trusted(writer, predictor, &APER_TABLE_SCHEMA, {choice_idx}, self) }}"
         );
         let _ = writeln!(out, "    }}");
-        emit_pdu_convenience_methods(out, has_lt);
+        if export_pub {
+            emit_pdu_convenience_methods(out, has_lt);
+        }
         let _ = writeln!(out, "}}\n");
         return;
     }
@@ -129,6 +140,9 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>,
     } else {
         "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
+    if !export_pub {
+        let _ = writeln!(out, "#[allow(dead_code)]");
+    }
     let _ = writeln!(out, "{impl_hdr} {{");
     if primary_decode_into {
         let _ = writeln!(out, "    #[inline]");
@@ -258,7 +272,7 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>,
     let _ = writeln!(out, "    {inline_attr}");
     let _ = writeln!(
         out,
-        "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
     if extensible && outline_ext && root_cnt == 0 && ext_cnt > 0 {
@@ -361,7 +375,9 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '_>,
         }
     }
 
-    emit_pdu_convenience_methods(out, has_lt);
+    if export_pub {
+        emit_pdu_convenience_methods(out, has_lt);
+    }
     let _ = writeln!(out, "}}\n");
 }
 

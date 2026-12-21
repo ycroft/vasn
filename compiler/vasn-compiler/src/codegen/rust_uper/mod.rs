@@ -17,7 +17,10 @@ use std::fmt::Write as _;
 
 use vasn_ir::{IrTables, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind};
 
-use crate::codegen::planner::{BoxEdge, CodegenPlan, open_type_ioc_set, resolve_alias};
+use crate::codegen::planner::{
+    BoxEdge, CodegenPlan, collect_internal_codec_deps, mark_internal_codec_dep, open_type_ioc_set,
+    resolve_alias,
+};
 use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
 use crate::codegen::rust_common::{
     NameRegistry, RuntimeIrTables, compute_stats, emit_arena_slice_helper, emit_runtime_ir_tables,
@@ -91,6 +94,7 @@ pub fn generate_uper_rust(
         },
         uper_type_dedup: BTreeMap::new(),
         wide_range_dedup: BTreeMap::new(),
+        custom_codec_deps: BTreeSet::new(),
     };
 
     for &tid in &plan.reachable {
@@ -123,15 +127,30 @@ pub fn generate_uper_rust(
         out.push_str(&table_tables_src);
     }
 
-    // 5. Emit codec `impl` blocks for every nominal type.
+    // 5. Emit codec `impl` blocks for nominal types.
+    //    When `api_allowlist` is active, omit `impl` blocks for table-mode internal sub-types that are
+    //    neither allowlisted nor internally called by unrolled/custom codecs.
+    let needed_internal = if plan.api_allowlist.is_some() {
+        collect_internal_codec_deps(tables, plan, &ctx.custom_codec_deps)
+    } else {
+        BTreeSet::new()
+    };
     for &tid in &plan.reachable {
         let Some(desc) = tables.uper_type(tid) else {
             continue;
         };
+        let export_pub = plan.is_api_exported(tid);
+        let emit_codec = export_pub || needed_internal.contains(&tid);
         match desc.type_kind() {
-            Some(TypeKind::Enumerated) => emit_enum_codec(&mut out, &ctx, tid),
-            Some(TypeKind::Sequence | TypeKind::Set) => emit_seq_codec(&mut out, &ctx, tid),
-            Some(TypeKind::Choice) => emit_choice_codec(&mut out, &ctx, tid),
+            Some(TypeKind::Enumerated) if emit_codec => {
+                emit_enum_codec(&mut out, &ctx, tid, export_pub);
+            }
+            Some(TypeKind::Sequence | TypeKind::Set) if emit_codec => {
+                emit_seq_codec(&mut out, &ctx, tid, export_pub);
+            }
+            Some(TypeKind::Choice) if emit_codec => {
+                emit_choice_codec(&mut out, &ctx, tid, export_pub);
+            }
             Some(TypeKind::OpenType)
                 if open_type_ioc_set(tables, tid).is_some()
                     && plan.needs_unrolled_open_type_codec(tid) =>
@@ -194,6 +213,7 @@ pub(super) struct UperEmitCtx<'t, 'p, 'n> {
     pub(super) runtime_ir: RuntimeIrTables,
     pub(super) uper_type_dedup: BTreeMap<UperTypeDedupKey, TypeId>,
     pub(super) wide_range_dedup: BTreeMap<(i128, i128), u32>,
+    pub(super) custom_codec_deps: BTreeSet<TypeId>,
 }
 
 pub(super) fn fmt_seq_of_table_flags(flags: u8) -> String {
@@ -458,6 +478,7 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// Registers a decode-only custom entry (used as an element of a `SEQUENCE OF` or `boxed`
     /// field), reusing any existing entry with the same `(field_ty_a, dec_arm)`.
     pub(super) fn register_decode_only_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
+        mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
         let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let dkey = (field_ty_a, dec_arm.clone());
@@ -484,6 +505,7 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// Registers a deduplicated index-dispatched `Custom` field codec arm (decode + encode),
     /// preserving deterministic insertion order.
     pub(super) fn register_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
+        mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
         let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let enc_stmt = emit_encode_value_stmt(

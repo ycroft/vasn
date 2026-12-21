@@ -10,7 +10,9 @@ use vasn_ir::{
     UperTypeDesc, WideRangeEntry,
 };
 
-use crate::codegen::profile::{CodegenConfig, CodegenError, CodegenRule, UnrollPolicy};
+use crate::codegen::profile::{
+    ApiExportPolicy, CodegenConfig, CodegenError, CodegenRule, UnrollPolicy,
+};
 use crate::codegen::rust_common::{
     FusedBitField, IntScalar, SparsePreambleRun, analyze_fixed_width_seq, find_fused_bit_runs,
     find_sparse_preamble_runs, int_scalar_for, size_bounds_of,
@@ -200,11 +202,24 @@ pub struct CodegenPlan {
     /// Keyed `OpenType` enum types referenced by at least one non-table (unrolled) `SEQUENCE`/`SET`
     /// or direct root (requiring unrolled `decode_with_key`/`encode` methods).
     pub unrolled_open_types: BTreeSet<TypeId>,
+    /// Optional public `decode` / `encode` / `decode_pdu` / `encode_pdu` API allowlist.
+    /// `None` exports public APIs on every reachable nominal type (default).
+    pub api_allowlist: Option<BTreeSet<TypeId>>,
     /// Compacted `.rodata` IR tables covering only reachable types and referenced auxiliary tables.
     pub compact: CompactedIr,
 }
 
 impl CodegenPlan {
+    /// Returns `true` if `tid` is permitted to emit public `decode` / `encode` / `decode_pdu` /
+    /// `encode_pdu` APIs under the configured [`ApiExportPolicy`].
+    #[inline]
+    pub fn is_api_exported(&self, tid: TypeId) -> bool {
+        match &self.api_allowlist {
+            None => true,
+            Some(allowed) => allowed.contains(&tid),
+        }
+    }
+
     /// Returns the assigned [`EmitMode`] for `tid` (defaulting to `Table`).
     #[inline]
     pub fn emit_mode_of(&self, tid: TypeId) -> EmitMode {
@@ -580,7 +595,10 @@ pub fn plan_codegen(
     let (table_eligible_open_types, unrolled_open_types) =
         compute_table_open_types(tables, &roots, &reachable, &table_eligible);
 
-    // 7. Compact and remap IR tables for `.rodata` emission.
+    // 7. Resolve optional public encode/decode API allowlist.
+    let api_allowlist = resolve_api_allowlist(tables, &roots, &config.profile.api_export)?;
+
+    // 8. Compact and remap IR tables for `.rodata` emission.
     let compact = compact_ir(tables, config.rule, &roots, &reachable, &emit_modes);
 
     Ok(CodegenPlan {
@@ -602,8 +620,149 @@ pub fn plan_codegen(
         table_eligible_choices,
         table_eligible_open_types,
         unrolled_open_types,
+        api_allowlist,
         compact,
     })
+}
+
+/// Resolves [`ApiExportPolicy`] into an optional set of concrete/alias [`TypeId`]s allowed to emit
+/// public `decode` / `encode` / `decode_pdu` / `encode_pdu` APIs.
+fn resolve_api_allowlist(
+    tables: &IrTables<'_>,
+    roots: &[TypeId],
+    policy: &ApiExportPolicy,
+) -> Result<Option<BTreeSet<TypeId>>, CodegenError> {
+    let ApiExportPolicy::Allowlist {
+        include_roots,
+        types,
+    } = policy
+    else {
+        return Ok(None);
+    };
+
+    let mut allowed = BTreeSet::new();
+    if *include_roots {
+        for &r in roots {
+            allowed.insert(r);
+            allowed.insert(resolve_alias(tables, r));
+        }
+    }
+
+    if !types.is_empty() {
+        let Some(debug) = tables.debug else {
+            return Err(CodegenError::InvalidConfig(
+                "cannot resolve named `--api` allowlist types when IrTables has no DebugMeta"
+                    .to_owned(),
+            ));
+        };
+        for name in types {
+            let mut found = None;
+            for idx in 0..tables.aper_types.len() {
+                let tid = TypeId::new(idx as u32);
+                if debug.type_name(tid) == Some(name.as_str()) {
+                    found = Some(tid);
+                    break;
+                }
+            }
+            let Some(tid) = found else {
+                return Err(CodegenError::InvalidConfig(format!(
+                    "unknown `--api` allowlist ASN.1 type `{name}`"
+                )));
+            };
+            allowed.insert(tid);
+            allowed.insert(resolve_alias(tables, tid));
+        }
+    }
+
+    Ok(Some(allowed))
+}
+
+/// Records any nominal codec [`TypeId`] (`SEQUENCE`/`SET`/`CHOICE`/`ENUMERATED`) that would be
+/// directly called via `Type::decode` / `.encode()` when encoding or decoding `field_tid`
+/// (recursively unwrapping `Alias` and `SEQUENCE OF`/`SET OF` layers).
+pub(crate) fn mark_internal_codec_dep(
+    tables: &IrTables<'_>,
+    out: &mut BTreeSet<TypeId>,
+    mut tid: TypeId,
+) {
+    let mut hops = 0usize;
+    while hops < 64 {
+        hops += 1;
+        tid = resolve_alias(tables, tid);
+        let Some(desc) = tables.aper_type(tid) else {
+            break;
+        };
+        match desc.type_kind() {
+            Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+                tid = TypeId::new(desc.payload_start);
+            }
+            Some(
+                TypeKind::Sequence | TypeKind::Set | TypeKind::Choice | TypeKind::Enumerated,
+            ) => {
+                out.insert(tid);
+                break;
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Collects every nominal [`TypeId`] whose internal `decode`/`encode` codec methods are called by
+/// emitted unrolled types, unrolled keyed `OpenType`s, custom table arms, or exported alias roots.
+pub(crate) fn collect_internal_codec_deps(
+    tables: &IrTables<'_>,
+    plan: &CodegenPlan,
+    custom_deps: &BTreeSet<TypeId>,
+) -> BTreeSet<TypeId> {
+    let mut needed = custom_deps.clone();
+
+    // 1. Exported alias roots / allowlisted SEQUENCE OF aliases call their target type's decode/encode.
+    for &tid in &plan.reachable {
+        if plan.is_api_exported(tid)
+            && tables.aper_type(tid).and_then(|d| d.type_kind()) == Some(TypeKind::Alias)
+        {
+            mark_internal_codec_dep(tables, &mut needed, tid);
+        }
+    }
+
+    // 2. Unrolled SEQUENCE/SET/CHOICE types emit their own decode/encode and call their children.
+    for &tid in &plan.reachable {
+        let Some(desc) = tables.aper_type(tid) else {
+            continue;
+        };
+        match desc.type_kind() {
+            Some(TypeKind::Sequence | TypeKind::Set) if !plan.uses_table_engine(tid) => {
+                needed.insert(tid);
+                let start = desc.payload_start as usize;
+                let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                if let Some(members) = tables.members.get(start..start + total) {
+                    for m in members {
+                        mark_internal_codec_dep(tables, &mut needed, m.type_id);
+                    }
+                }
+            }
+            Some(TypeKind::Choice) if !plan.uses_table_choice(tid) => {
+                needed.insert(tid);
+                let start = desc.payload_start as usize;
+                let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                if let Some(alts) = tables.members.get(start..start + total) {
+                    for a in alts {
+                        mark_internal_codec_dep(tables, &mut needed, a.type_id);
+                    }
+                }
+            }
+            Some(TypeKind::OpenType) if plan.needs_unrolled_open_type_codec(tid) => {
+                if let Some(set_id) = open_type_ioc_set(tables, tid) {
+                    for (_, target_tid) in ioc_entries(tables, set_id) {
+                        mark_internal_codec_dep(tables, &mut needed, target_tid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    needed
 }
 
 fn resolve_roots(

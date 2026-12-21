@@ -81,12 +81,58 @@ impl UnrollPolicy {
     }
 }
 
+/// Controls which reachable nominal types emit public `decode` / `encode` / `decode_pdu` /
+/// `encode_pdu` APIs.
+///
+/// Defaults to [`Self::All`] (preserving the existing behavior where every reachable nominal
+/// type emits public codec APIs). When set to [`Self::Allowlist`], only allowlisted types emit
+/// public codec APIs; internal table-driven sub-types not called by unrolled or custom codecs
+/// omit their `impl` blocks completely to speed up `rustc` compilation and shrink `.rlib` size.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ApiExportPolicy {
+    /// Emit public `decode` / `encode` / `decode_pdu` / `encode_pdu` on all reachable nominal types (default).
+    #[default]
+    All,
+    /// Emit public codec APIs ONLY on allowlisted types (optionally including all `--root` types).
+    Allowlist {
+        /// Automatically include all resolved `--root` types in the allowlist.
+        include_roots: bool,
+        /// Explicit ASN.1 type names permitted to emit public codec APIs.
+        types: Vec<String>,
+    },
+}
+
+impl ApiExportPolicy {
+    /// Convenience constructor allowing only resolved `--root` types to emit public codec APIs.
+    #[inline]
+    pub fn roots_only() -> Self {
+        Self::Allowlist {
+            include_roots: true,
+            types: Vec::new(),
+        }
+    }
+
+    /// Convenience constructor allowing only the given explicit ASN.1 type names.
+    #[inline]
+    pub fn only<I, S>(types: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::Allowlist {
+            include_roots: false,
+            types: types.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
 /// Declarative `.vasn-profile` configuration controlling `Table` vs `Unrolled` code generation.
 ///
-/// Two orthogonal axes:
+/// Orthogonal axes:
 /// - `unroll`: global policy (`none` = Pure Table, `auto` = Auto-Unroll, `all` = Full-Unroll);
 /// - `hot_types` + `hot_depth`: optional **Hot-Guided** overlay (`UnrollReason::HOT`) that
-///   composes cleanly on top of either `unroll = none` or `unroll = auto`.
+///   composes cleanly on top of either `unroll = none` or `unroll = auto`;
+/// - `api_export`: optional public `encode`/`decode` API allowlist (`all`, `roots`, or type names).
 ///
 /// Format example:
 /// ```text
@@ -94,6 +140,8 @@ impl UnrollPolicy {
 /// unroll = auto
 /// hot = S1AP-PDU, InitiatingMessage, S1SetupRequest
 /// hot_depth = 4
+/// # Optional public API allowlist to speed up rustc builds:
+/// # api = roots
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodegenProfile {
@@ -104,6 +152,9 @@ pub struct CodegenProfile {
     /// Maximum propagation depth for hot-path specialization along mandatory/hot paths
     /// (default: `4`). Rare `OPTIONAL` and extension (`...`) branches remain `#[cold]` / `Table`.
     pub hot_depth: u8,
+    /// Public `encode` / `decode` / `encode_pdu` / `decode_pdu` API export allowlist
+    /// (default: [`ApiExportPolicy::All`]).
+    pub api_export: ApiExportPolicy,
 }
 
 impl Default for CodegenProfile {
@@ -112,6 +163,7 @@ impl Default for CodegenProfile {
             unroll: UnrollPolicy::Auto,
             hot_types: Vec::new(),
             hot_depth: 4,
+            api_export: ApiExportPolicy::All,
         }
     }
 }
@@ -154,6 +206,7 @@ impl CodegenProfile {
     /// - `unroll = none | auto | all`
     /// - `hot = TypeA, TypeB` (repeatable; appends to [`Self::hot_types`])
     /// - `hot_depth = <u8>`
+    /// - `api = all | roots | TypeA, TypeB` (repeatable; configures [`Self::api_export`])
     pub fn parse(src: &str) -> Result<Self, CodegenError> {
         let mut profile = Self::default();
 
@@ -198,11 +251,55 @@ impl CodegenProfile {
                             message: format!("invalid `hot_depth` u8 `{val}`"),
                         })?;
                 }
+                "api" => {
+                    if val.eq_ignore_ascii_case("all") {
+                        profile.api_export = ApiExportPolicy::All;
+                    } else {
+                        let (include_roots, types) = match &mut profile.api_export {
+                            ApiExportPolicy::Allowlist {
+                                include_roots,
+                                types,
+                            } => (include_roots, types),
+                            ApiExportPolicy::All => {
+                                profile.api_export = ApiExportPolicy::Allowlist {
+                                    include_roots: false,
+                                    types: Vec::new(),
+                                };
+                                match &mut profile.api_export {
+                                    ApiExportPolicy::Allowlist {
+                                        include_roots,
+                                        types,
+                                    } => (include_roots, types),
+                                    ApiExportPolicy::All => unreachable!(),
+                                }
+                            }
+                        };
+                        let mut saw_item = false;
+                        for item in val.split(',') {
+                            let name = item.trim();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            saw_item = true;
+                            if name.eq_ignore_ascii_case("roots") {
+                                *include_roots = true;
+                            } else if !types.iter().any(|s| s == name) {
+                                types.push(name.to_owned());
+                            }
+                        }
+                        if !saw_item {
+                            return Err(CodegenError::ProfileParse {
+                                line: line_no,
+                                message: "empty `api` allowlist (expected `all`, `roots`, or ASN.1 type names)".to_owned(),
+                            });
+                        }
+                    }
+                }
                 other => {
                     return Err(CodegenError::ProfileParse {
                         line: line_no,
                         message: format!(
-                            "unknown profile directive `{other}` (expected unroll, hot, or hot_depth)"
+                            "unknown profile directive `{other}` (expected unroll, hot, hot_depth, or api)"
                         ),
                     });
                 }

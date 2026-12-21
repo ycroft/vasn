@@ -81,7 +81,7 @@ cargo run --release -p vasn-compiler-cli -- gen-rust \
   --out /tmp/rrc_uper.rs
 ```
 
-Supported `gen-rust` options include `--rule aper|uper`, `--root <Type>`, `--unroll none|auto|all`, `--profile <file.vasn-profile>`, `--hot <Type>`, `--storage pool|static-cap=<N>`, and `--cap <Path>=<N>`.
+Supported `gen-rust` options include `--rule aper|uper`, `--root <Type>`, `--unroll none|auto|all`, `--profile <file.vasn-profile>`, `--hot <Type>`, `--api-roots-only`, `--api <Type>`, `--storage pool|static-cap=<N>`, and `--cap <Path>=<N>`.
 
 ### 3. In-Memory Tracer CLI (`vasn-tracer-cli`)
 

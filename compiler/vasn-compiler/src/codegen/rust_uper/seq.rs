@@ -28,24 +28,33 @@ use super::expr::*;
 use super::table_builder::*;
 use super::table_classify::*;
 
-pub(super) fn emit_enum_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) {
+pub(super) fn emit_enum_codec(
+    out: &mut String,
+    ctx: &UperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    export_pub: bool,
+) {
     let desc = ctx.tables.uper_types[tid.index()];
     let name = ctx.names.type_name(tid);
     let variants = &ctx.names.enum_variants[&tid];
     let root_cnt = desc.payload_count as u32;
     let ext_cnt = desc.ext_count as u32;
     let extensible = desc.is_extensible();
+    let vis = if export_pub { "pub " } else { "" };
     let inline_attr = if ctx.plan.is_hot(tid) {
         "#[inline(always)]"
     } else {
         "#[inline]"
     };
 
+    if !export_pub {
+        let _ = writeln!(out, "#[allow(dead_code)]");
+    }
     let _ = writeln!(out, "impl {name} {{");
     let _ = writeln!(out, "    {inline_attr}");
     let _ = writeln!(
         out,
-        "    pub fn decode<'a>(reader: &mut BitReader<'a>, _arena: &mut BumpArena<'a>) -> Result<Self, CodecError> {{"
+        "    {vis}fn decode<'a>(reader: &mut BitReader<'a>, _arena: &mut BumpArena<'a>) -> Result<Self, CodecError> {{"
     );
     let _ = writeln!(
         out,
@@ -78,7 +87,7 @@ pub(super) fn emit_enum_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, t
     let _ = writeln!(out, "    {inline_attr}");
     let _ = writeln!(
         out,
-        "    pub fn encode(&self, writer: &mut BitWriter<'_>, _predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, _predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
     );
     let _ = writeln!(out, "        let idx = match *self {{");
     for (i, vname) in variants.iter().take(root_cnt as usize).enumerate() {
@@ -107,7 +116,9 @@ pub(super) fn emit_enum_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, t
         "        encode_enumerated(writer, {root_cnt}, {extensible}, idx)"
     );
     let _ = writeln!(out, "    }}");
-    emit_pdu_convenience_methods(out, false);
+    if export_pub {
+        emit_pdu_convenience_methods(out, false);
+    }
     let _ = writeln!(out, "}}\n");
 }
 
@@ -115,18 +126,24 @@ pub(super) fn emit_enum_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, t
 // SEQUENCE / SET Codec Emission (Table / Unrolled)
 // ---------------------------------------------------------------------------
 
-pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) {
+pub(super) fn emit_seq_codec(
+    out: &mut String,
+    ctx: &UperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    export_pub: bool,
+) {
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
+    let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
     } else {
         format!("impl {name}")
     };
     let dec_sig = if has_lt {
-        "pub fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+        format!("{vis}fn decode(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
     } else {
-        "pub fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
+        format!("{vis}fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>")
     };
 
     let is_recursive = ctx.plan.is_recursive(tid);
@@ -143,6 +160,9 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
         } else {
             "#[inline]"
         };
+        if !export_pub {
+            let _ = writeln!(out, "#[allow(dead_code)]");
+        }
         let _ = writeln!(out, "{impl_hdr} {{");
         let _ = writeln!(out, "    {wrapper_inline_attr}");
         let _ = writeln!(out, "    {dec_sig} {{");
@@ -189,7 +209,7 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
         let _ = writeln!(out, "    {wrapper_inline_attr}");
         let _ = writeln!(
             out,
-            "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+            "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -208,7 +228,9 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
             "        unsafe {{ encode_struct_trusted(writer, predictor, &UPER_TABLE_SCHEMA, {struct_idx}, self) }}"
         );
         let _ = writeln!(out, "    }}");
-        emit_pdu_convenience_methods(out, has_lt);
+        if export_pub {
+            emit_pdu_convenience_methods(out, has_lt);
+        }
         emit_batch_struct_window_methods(out, ctx, tid);
         let _ = writeln!(out, "}}\n");
         return;
@@ -271,6 +293,9 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
         "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
 
+    if !export_pub {
+        let _ = writeln!(out, "#[allow(dead_code)]");
+    }
     let _ = writeln!(out, "{impl_hdr} {{");
 
     // --- DECODE ---
@@ -587,7 +612,7 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
     let _ = writeln!(out, "    {enc_inline_attr}");
     let _ = writeln!(
         out,
-        "    pub fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
 
@@ -805,17 +830,19 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
         let _ = writeln!(out, "    }}");
     }
 
-    if let Some(child_fname) = seq_delegates_split_encode_pdu(ctx, tid) {
-        emit_decode_pdu_method(out, has_lt);
-        let _ = writeln!(out, "\n    #[inline]");
-        let _ = writeln!(
-            out,
-            "    pub fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
-        );
-        let _ = writeln!(out, "        self.{child_fname}.encode_pdu(buf, predictor)");
-        let _ = writeln!(out, "    }}");
-    } else {
-        emit_pdu_convenience_methods(out, has_lt);
+    if export_pub {
+        if let Some(child_fname) = seq_delegates_split_encode_pdu(ctx, tid) {
+            emit_decode_pdu_method(out, has_lt);
+            let _ = writeln!(out, "\n    #[inline]");
+            let _ = writeln!(
+                out,
+                "    pub fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
+            );
+            let _ = writeln!(out, "        self.{child_fname}.encode_pdu(buf, predictor)");
+            let _ = writeln!(out, "    }}");
+        } else {
+            emit_pdu_convenience_methods(out, has_lt);
+        }
     }
     emit_batch_struct_window_methods(out, ctx, tid);
     let _ = writeln!(out, "}}\n");
