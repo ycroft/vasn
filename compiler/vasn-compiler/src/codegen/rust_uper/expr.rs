@@ -553,6 +553,21 @@ pub(super) fn uper_seq_of_len_decode_expr(
     }
 }
 
+/// Checks if a UPER `SEQUENCE OF`/`SET OF` qualifies for 6-ISA `decode_batch_bool` /
+/// `decode_batch_bool_transparent` (`vasn_simd::ops::bit_bool`).
+/// Returns `Some(true)` for `&'a [bool]` and `Some(false)` for transparent 1-field `bool` wrapper structs.
+pub(super) fn uper_batch_bool_elem(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> Option<bool> {
+    let desc = ctx.tables.uper_type(tid)?;
+    if desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0 {
+        return None;
+    }
+    if ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem) {
+        return None;
+    }
+    let elem_tid = resolve_alias(ctx.tables, TypeId::new(desc.payload_start));
+    crate::codegen::planner::is_batch_bool_elem(ctx.tables, elem_tid)
+}
+
 pub(super) fn emit_decode_uper_seq_of(
     ctx: &UperEmitCtx<'_, '_, '_>,
     tid: TypeId,
@@ -567,6 +582,17 @@ pub(super) fn emit_decode_uper_seq_of(
     let cap = desc.static_cap;
     let elem_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, elem_tid, elem_boxed, "'a");
     let len_decode = uper_seq_of_len_decode_expr(ctx, tid, reader);
+
+    // 6-ISA SIMD `BatchBool` specialization for `&'a [bool]` & 1-field `bool` wrapper structs!
+    if let Some(direct_bool) = uper_batch_bool_elem(ctx, tid) {
+        return if direct_bool {
+            format!("{{ let __cnt = {len_decode}; decode_batch_bool({reader}, {arena}, __cnt)? }}")
+        } else {
+            format!(
+                "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); let __cnt = {len_decode}; unsafe {{ decode_batch_bool_transparent::<{elem_ty}>({reader}, {arena}, __cnt)? }} }}"
+            )
+        };
+    }
 
     // SIMD `batch_int` specialization for homogeneous constrained-{u8,u16} `SEQUENCE OF`!
     if let Some(params) = uper_batch_int_params(ctx, tid) {
@@ -827,7 +853,17 @@ pub(super) fn emit_encode_uper_seq_of(
     };
 
     let encode_chunk = |sub_slice: &str| -> String {
-        if let Some(params) = uper_batch_int_params(ctx, tid) {
+        if let Some(direct_bool) = uper_batch_bool_elem(ctx, tid) {
+            if direct_bool {
+                format!("encode_batch_bool({writer}, {sub_slice})?;")
+            } else {
+                let elem_ty =
+                    rust_type_expr(ctx.tables, ctx.plan, ctx.names, elem_tid, elem_boxed, "'_");
+                format!(
+                    "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); unsafe {{ encode_batch_bool_transparent({writer}, {sub_slice})?; }} }}"
+                )
+            }
+        } else if let Some(params) = uper_batch_int_params(ctx, tid) {
             match params {
                 UperBatchIntParams::U8 { lb: e_lb, range: e_range } => {
                     format!("encode_batch_constrained_u8({writer}, {sub_slice}, {e_lb}u8, {e_range}u16)?;")

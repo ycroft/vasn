@@ -1264,6 +1264,12 @@ fn analyze_simd_patterns(
                     continue;
                 }
                 let elem_tid = resolve_alias(tables, TypeId::new(uper_desc.payload_start));
+                // Yield 1-field `BOOLEAN` wrapper structs (e.g., LTE `InterFreqBandInfo`) to
+                // 6-ISA `BatchBool` (`bit_bool::unpack_bits_to_u8` / `pack_u8_to_bits`), which
+                // runs in both Table and Unrolled modes at 32/64 bools per vector without unrolling.
+                if is_batch_bool_elem(tables, elem_tid).is_some() {
+                    continue;
+                }
                 let Some((fields, stride_bits)) = analyze_fixed_width_seq(
                     tables,
                     CodegenRule::Uper,
@@ -1305,6 +1311,33 @@ fn analyze_simd_patterns(
         }
     }
     matches
+}
+
+/// Returns `Some(true)` if `elem_concrete` is a direct `BOOLEAN`, `Some(false)` if it is a
+/// non-extensible single-mandatory-`BOOLEAN` `SEQUENCE`/`SET` wrapper struct (guaranteed
+/// `#[repr(C)]`, `size_of == 1`, `align_of == 1`, e.g., LTE `InterFreqBandInfo`), or `None`.
+pub(crate) fn is_batch_bool_elem(tables: &IrTables<'_>, elem_concrete: TypeId) -> Option<bool> {
+    let edesc = tables.uper_type(elem_concrete)?;
+    match edesc.type_kind()? {
+        TypeKind::Boolean => Some(true),
+        TypeKind::Sequence | TypeKind::Set => {
+            if edesc.is_extensible() || edesc.ext_count != 0 || edesc.payload_count != 1 {
+                return None;
+            }
+            let m = tables.members.get(edesc.payload_start as usize)?;
+            if m.is_optional() || m.has_default() {
+                return None;
+            }
+            let inner = resolve_alias(tables, m.type_id);
+            let inner_desc = tables.uper_type(inner)?;
+            if inner_desc.type_kind() == Some(TypeKind::Boolean) {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Pass 2: Propagates `HOT` specialization from `config.profile.hot_types` via BFS up to

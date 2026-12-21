@@ -13,14 +13,15 @@ use vasn_simd::{
 };
 
 use crate::primitives::{
-    EnumIndex, KnownMultiplierKind, LengthDeterminant, decode_batch_constrained_u8, decode_batch_constrained_u16,
+    EnumIndex, KnownMultiplierKind, LengthDeterminant, decode_batch_bool_bytes,
+    decode_batch_constrained_u8, decode_batch_constrained_u16,
     decode_bit_string_fixed_u64, decode_bit_string_fixed_u128, decode_bit_string_slice,
     decode_bool, decode_constrained_int, decode_custom_alphabet_string, decode_enumerated,
     decode_known_multiplier_string, decode_length_constrained, decode_length_unconstrained,
     decode_normally_small_length, decode_normally_small_nonneg_int, decode_octet_string_slice,
     decode_open_type_slice, decode_semi_constrained_int_i128, decode_unconstrained_int_i128,
-    decode_utf8_string, decode_wide_constrained_int, encode_batch_constrained_u8,
-    encode_batch_constrained_u16, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
+    decode_utf8_string, decode_wide_constrained_int, encode_batch_bool_bytes,
+    encode_batch_constrained_u8, encode_batch_constrained_u16, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
     encode_bit_string_slice, encode_bool, encode_constrained_int, encode_custom_alphabet_string,
     encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
     encode_length_constrained, encode_length_unconstrained, encode_normally_small_length,
@@ -697,6 +698,14 @@ pub(super) unsafe fn decode_batch_constrained_int<'a>(
             unsafe { dst.cast::<&'a [i16]>().write(out) };
             Ok(())
         }
+        BatchIntElemKind::Bool => {
+            let slice = decode_batch_bool_bytes(reader, arena, count)?;
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `&'a [bool]` or a
+            // transparent 1-byte `#[repr(C)]` single-`bool` wrapper struct slice (identical
+            // fat-pointer layout to `&'a [u8]`, with every byte strictly `0u8` or `1u8`).
+            unsafe { dst.cast::<&'a [u8]>().write(slice) };
+            Ok(())
+        }
     }
 }
 
@@ -847,6 +856,15 @@ pub(super) unsafe fn encode_batch_constrained_int(
             let slice = unsafe { src.cast::<&[i16]>().read() };
             let mut emit = |w: &mut BitWriter<'_>, s: usize, e: usize| {
                 encode_batch_i16_chunk(w, &slice[s..e], lb, ub, range)
+            };
+            encode_len_and_body(writer, slice.len(), &mut emit)
+        }
+        BatchIntElemKind::Bool => {
+            // SAFETY: Caller guarantees `src` points to an initialized `&[bool]` or transparent
+            // 1-byte `#[repr(C)]` single-`bool` wrapper struct slice (same fat pointer as `&[u8]`).
+            let slice = unsafe { src.cast::<&[u8]>().read() };
+            let mut emit = |w: &mut BitWriter<'_>, s: usize, e: usize| {
+                encode_batch_bool_bytes(w, &slice[s..e])
             };
             encode_len_and_body(writer, slice.len(), &mut emit)
         }

@@ -1376,6 +1376,19 @@ fn emit_flat_pdu_envelope_def(
     let _ = writeln!(out, "}}\n");
 }
 
+/// Returns the compact discriminant width (`8`, `16`, or `32` bits) for a non-extensible
+/// `ENUMERATED` with `root_cnt` variants.
+#[inline]
+pub(crate) const fn non_ext_enum_repr_bits(root_cnt: usize) -> u8 {
+    if root_cnt <= 256 {
+        8
+    } else if root_cnt < 65_536 {
+        16
+    } else {
+        32
+    }
+}
+
 fn emit_enum_def(out: &mut String, tables: &IrTables<'_>, names: &NameRegistry, tid: TypeId) {
     let desc = tables.aper_types[tid.index()];
     let name = names.type_name(tid);
@@ -1387,7 +1400,17 @@ fn emit_enum_def(out: &mut String, tables: &IrTables<'_>, names: &NameRegistry, 
 
     let fast_ext_enum = extensible && ext_cnt == 0 && root_cnt < usize::from(u16::MAX);
     if !extensible {
-        let _ = writeln!(out, "#[repr(u32)]");
+        match non_ext_enum_repr_bits(root_cnt) {
+            8 => {
+                let _ = writeln!(out, "#[repr(u8)]");
+            }
+            16 => {
+                let _ = writeln!(out, "#[repr(u16)]");
+            }
+            _ => {
+                let _ = writeln!(out, "#[repr(u32)]");
+            }
+        }
     } else if fast_ext_enum {
         let _ = writeln!(out, "#[repr(C, u16)]");
     }

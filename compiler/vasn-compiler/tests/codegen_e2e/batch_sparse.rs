@@ -793,3 +793,114 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
     );
 }
 
+#[test]
+fn e2e_uper_batch_bool_table_and_unrolled_bit_exact() {
+    let asn = r#"
+BatchBoolMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    BandGap ::= SEQUENCE {
+        needForGaps BOOLEAN
+    }
+    GapMatrix ::= SEQUENCE {
+        pad INTEGER (0..7),
+        rawFlags SEQUENCE (SIZE(0..128)) OF BOOLEAN,
+        bandGaps SEQUENCE (SIZE(0..128)) OF BandGap
+    }
+END
+"#;
+    let schema = compile_sources(&[("bb.asn", asn)], &CompilerConfig::default()).expect("compile");
+    let tbl_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["GapMatrix".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::None,
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let unr_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["GapMatrix".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::All,
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
+    let unr_gen = generate_rust(&schema.tables.as_view(), &unr_cfg).expect("gen unrolled");
+
+    assert!(
+        tbl_gen.source.contains("BatchIntElemKind::Bool")
+            && !tbl_gen.source.contains("UPER_CUSTOM_META"),
+        "Pure Table must route both BOOLEAN & 1-field bool wrapper lists through BatchIntElemKind::Bool with zero custom thunks:\n{}",
+        tbl_gen.source
+    );
+    assert!(
+        unr_gen.source.contains("decode_batch_bool(")
+            && unr_gen.source.contains("decode_batch_bool_transparent::")
+            && unr_gen.source.contains("encode_batch_bool(")
+            && unr_gen.source.contains("encode_batch_bool_transparent("),
+        "Unrolled must emit decode/encode_batch_bool[_transparent]:\n{}",
+        unr_gen.source
+    );
+
+    let tmp = TempDir::new("batch_bool_e2e");
+    let rlib_dir = ensure_runtime_rlibs();
+    let lib_tbl = compile_generated_lib(&tmp.path, "bb_tbl", &tbl_gen.source, CodegenRule::Uper, &rlib_dir);
+    let lib_unr = compile_generated_lib(&tmp.path, "bb_unr", &unr_gen.source, CodegenRule::Uper, &rlib_dir);
+
+    let driver = r#"
+        use vasn_codec_uper::{BumpArena, OpenTypeLenPredictor};
+
+        fn main() {
+            let mut pred = OpenTypeLenPredictor::new();
+            let mut b_tbl = [0u8; 512];
+            let mut b_unr = [0u8; 512];
+            let mut a0_mem = [0u8; 4096];
+            let mut a1_mem = [0u8; 4096];
+
+            for &n in &[0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64, 65, 97, 128] {
+                let raw: Vec<bool> = (0..n).map(|i| (i * 7 + 3) % 3 == 0).collect();
+                let gaps_tbl: Vec<bb_tbl::BandGap> = (0..n)
+                    .map(|i| bb_tbl::BandGap { need_for_gaps: (i * 5 + 1) % 2 == 0 })
+                    .collect();
+                let gaps_unr: Vec<bb_unr::BandGap> = (0..n)
+                    .map(|i| bb_unr::BandGap { need_for_gaps: (i * 5 + 1) % 2 == 0 })
+                    .collect();
+                for pad in 0u8..8 {
+                    let msg_tbl = bb_tbl::GapMatrix {
+                        pad,
+                        raw_flags: &raw,
+                        band_gaps: &gaps_tbl,
+                    };
+                    let msg_unr = bb_unr::GapMatrix {
+                        pad,
+                        raw_flags: &raw,
+                        band_gaps: &gaps_unr,
+                    };
+                    let w0 = msg_tbl.encode_pdu(&mut b_tbl, &mut pred).unwrap();
+                    let w1 = msg_unr.encode_pdu(&mut b_unr, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "wire mismatch n={n} pad={pad}");
+
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    let d0 = bb_tbl::GapMatrix::decode_pdu(w0, &mut a0).unwrap();
+                    let d1 = bb_unr::GapMatrix::decode_pdu(w1, &mut a1).unwrap();
+                    assert_eq!(*d0, msg_tbl, "table roundtrip failed n={n} pad={pad}");
+                    assert_eq!(*d1, msg_unr, "unrolled roundtrip failed n={n} pad={pad}");
+                }
+            }
+        }
+    "#;
+
+    compile_and_run_driver(
+        &tmp.path,
+        "run_batch_bool",
+        driver,
+        CodegenRule::Uper,
+        &rlib_dir,
+        &[("bb_tbl", lib_tbl.as_path()), ("bb_unr", lib_unr.as_path())],
+    );
+}
+
+

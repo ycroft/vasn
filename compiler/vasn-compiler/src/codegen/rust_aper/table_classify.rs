@@ -17,8 +17,9 @@ use crate::codegen::rust_common::{
     FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
     SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
     emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
-    int_constrained_bounds, int_scalar_for, partition_seq_extensions, rust_type_expr,
-    should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
+    int_constrained_bounds, int_scalar_for, non_ext_enum_repr_bits, partition_seq_extensions,
+    rust_type_expr, should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr,
+    to_snake_case,
 };
 
 
@@ -115,11 +116,16 @@ pub(super) fn classify_aper_bit_window_slot(
             } else {
                 "BitWindowSlotFlags::NONE"
             };
+            let slot_kind = match non_ext_enum_repr_bits(root_cnt as usize) {
+                8 => "BitWindowSlotKind::U8",
+                16 => "BitWindowSlotKind::U16",
+                _ => "BitWindowSlotKind::U32",
+            };
             Some(AperBitWindowSlotInfo {
                 lb: 0,
                 max_raw,
                 bit_width: w,
-                slot_kind: "BitWindowSlotKind::U32",
+                slot_kind,
                 flags,
             })
         }
@@ -282,12 +288,18 @@ pub(super) fn classify_aper_table_field(
             }
         }
         TypeKind::Enumerated => {
-            // Non-extensible enums are `#[repr(u32)]`; extensible root-only enums (`ext_count == 0`)
-            // are `#[repr(C, u16)]` with `UnknownExt(u32) = root_count` (`FastExtEnum`).
+            // Non-extensible enums use adaptive `#[repr(u8/u16/u32)]`; extensible root-only enums
+            // (`ext_count == 0`) are `#[repr(C, u16)]` with `UnknownExt(u32) = root_count`.
             if !desc.is_extensible() {
+                let root_cnt = u32::from(desc.payload_count);
+                let storage_kind = match non_ext_enum_repr_bits(root_cnt as usize) {
+                    8 => "FieldStorageKind::FastRootEnumU8",
+                    16 => "FieldStorageKind::FastRootEnumU16",
+                    _ => "FieldStorageKind::FastRootEnumU32",
+                };
                 AperFieldMapping::FastInline {
-                    storage_kind: "FieldStorageKind::FastRootEnumU32",
-                    aux: u32::from(desc.payload_count),
+                    storage_kind,
+                    aux: root_cnt,
                     type_id_expr: "TypeId::INVALID".to_owned(),
                 }
             } else if desc.ext_count == 0 && desc.payload_count < u16::MAX {

@@ -270,7 +270,7 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
                 && tbl_gen.source.contains("FieldStorageKind::InlineBytes")
                 && tbl_gen.source.contains("FieldStorageKind::FastConstrainedU16")
                 && tbl_gen.source.contains("FieldStorageKind::FastConstrainedI16")
-                && tbl_gen.source.contains("FieldStorageKind::FastRootEnumU32")
+                && tbl_gen.source.contains("FieldStorageKind::FastRootEnumU8")
                 && tbl_gen.source.contains("FieldStorageKind::FastFixedBitsU32")
                 && tbl_gen.source.contains("FieldStorageKind::SeqOfTableStruct"),
             "{suffix}: missing expected Stage 3A VM opcodes in:\n{}",

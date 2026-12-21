@@ -9,7 +9,7 @@
 use vasn_ir::{
     AlphabetEntry, IocDispatchKind, IocLookupResult, IocSetId, IocTables,
 };
-use vasn_simd::ops::{batch_int, bit_window, char_str, ioc_u16};
+use vasn_simd::ops::{batch_int, bit_bool, bit_window, char_str, ioc_u16};
 use vasn_simd::{
     BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor,
 };
@@ -1526,6 +1526,133 @@ fn encode_batch_u8_shifted_lb(
         idx += take;
     }
     Ok(())
+}
+
+// ===========================================================================
+// 11b. Batch BOOLEAN (`SEQUENCE OF BOOLEAN` & 1-field `bool` wrapper structs)
+// ===========================================================================
+
+/// Decodes `count` packed UPER 1-bit `BOOLEAN` values directly into a `BumpArena` byte slice
+/// where every byte is strictly `0u8` or `1u8` using 6-ISA `vasn_simd::ops::bit_bool`
+/// (zero stack staging buffers, zero unaligned byte-copy glue).
+#[inline]
+pub fn decode_batch_bool_bytes<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+) -> Result<&'a [u8], CodecError> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    if count > reader.remaining_bits() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let ptr = arena.alloc_raw(count, 1)?;
+    let mut off = 0usize;
+    while off + 64 <= count {
+        let bits = reader.read_bits(64)?;
+        // SAFETY: `off + 64 <= count`, so `ptr.add(off)` is valid for 64 writable bytes.
+        unsafe {
+            bit_bool::unpack_bits_to_u8(bits, ptr.add(off), 64);
+        }
+        off += 64;
+    }
+    let rem = count - off;
+    if rem > 0 {
+        let bits = reader.read_bits(rem as u32)?;
+        // SAFETY: `off + rem == count`, so `ptr.add(off)` is valid for `rem` writable bytes.
+        unsafe {
+            bit_bool::unpack_bits_to_u8(bits, ptr.add(off), rem);
+        }
+    }
+    // SAFETY: All `count` bytes at `ptr` were initialized to `0u8` or `1u8` in `arena` (`'a`).
+    Ok(unsafe { core::slice::from_raw_parts(ptr, count) })
+}
+
+/// Encodes `values` (`0u8` -> bit 0, non-zero -> bit 1) as packed UPER 1-bit `BOOLEAN` values
+/// using 6-ISA `vasn_simd::ops::bit_bool`.
+#[inline]
+pub fn encode_batch_bool_bytes(
+    writer: &mut BitWriter<'_>,
+    values: &[u8],
+) -> Result<(), CodecError> {
+    let count = values.len();
+    if count == 0 {
+        return Ok(());
+    }
+    let ptr = values.as_ptr();
+    let mut off = 0usize;
+    while off + 64 <= count {
+        // SAFETY: `off + 64 <= count`, so `ptr.add(off)` is valid for 64 readable bytes.
+        let bits = unsafe { bit_bool::pack_u8_to_bits(ptr.add(off), 64) };
+        writer.write_bits(bits, 64)?;
+        off += 64;
+    }
+    let rem = count - off;
+    if rem > 0 {
+        // SAFETY: `off + rem == count`, so `ptr.add(off)` is valid for `rem` readable bytes.
+        let bits = unsafe { bit_bool::pack_u8_to_bits(ptr.add(off), rem) };
+        writer.write_bits(bits, rem as u32)?;
+    }
+    Ok(())
+}
+
+/// Decodes `count` packed UPER `BOOLEAN` values into `&'a [bool]` via 6-ISA `bit_bool`.
+#[inline]
+pub fn decode_batch_bool<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+) -> Result<&'a [bool], CodecError> {
+    let raw = decode_batch_bool_bytes(reader, arena, count)?;
+    // SAFETY: `bool` has `size_of == 1`, `align_of == 1`, and `decode_batch_bool_bytes` strictly
+    // initializes every byte to `0u8` (`false`) or `1u8` (`true`).
+    Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<bool>(), raw.len()) })
+}
+
+/// Encodes a slice of `bool` values as packed UPER 1-bit `BOOLEAN`s via 6-ISA `bit_bool`.
+#[inline]
+pub fn encode_batch_bool(writer: &mut BitWriter<'_>, values: &[bool]) -> Result<(), CodecError> {
+    // SAFETY: `bool` has identical size (`1`) and alignment (`1`) to `u8`, initialized to `0`/`1`.
+    let raw = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
+    encode_batch_bool_bytes(writer, raw)
+}
+
+/// Decodes `count` packed UPER `BOOLEAN` values directly into a slice of transparent 1-field
+/// `#[repr(C)]` `bool` wrapper structs `T` (e.g., LTE `InterFreqBandInfo`).
+///
+/// # Safety
+/// `T` MUST be a `#[repr(C)]` struct of `size_of::<T>() == 1` and `align_of::<T>() == 1` whose
+/// sole field is `bool` (so every byte `0u8` or `1u8` is a valid initialized `T`).
+#[inline]
+pub unsafe fn decode_batch_bool_transparent<'a, T>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+) -> Result<&'a [T], CodecError> {
+    debug_assert_eq!(core::mem::size_of::<T>(), 1);
+    debug_assert_eq!(core::mem::align_of::<T>(), 1);
+    let raw = decode_batch_bool_bytes(reader, arena, count)?;
+    // SAFETY: Caller guarantees `T` is layout-identical to `bool` (`size=1, align=1`, valid for `0|1`).
+    Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<T>(), raw.len()) })
+}
+
+/// Encodes a slice of transparent 1-field `#[repr(C)]` `bool` wrapper structs `T` as packed UPER
+/// 1-bit `BOOLEAN`s via 6-ISA `bit_bool`.
+///
+/// # Safety
+/// `T` MUST be a `#[repr(C)]` struct of `size_of::<T>() == 1` and `align_of::<T>() == 1` whose
+/// sole field is `bool` (initialized to `0u8` or `1u8`).
+#[inline]
+pub unsafe fn encode_batch_bool_transparent<T>(
+    writer: &mut BitWriter<'_>,
+    values: &[T],
+) -> Result<(), CodecError> {
+    debug_assert_eq!(core::mem::size_of::<T>(), 1);
+    debug_assert_eq!(core::mem::align_of::<T>(), 1);
+    // SAFETY: Caller guarantees `T` is layout-identical to `bool` (`size=1, align=1`).
+    let raw = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
+    encode_batch_bool_bytes(writer, raw)
 }
 
 /// Decodes `count` packed UPER constrained `u8` integers in `[lb ..= lb + range - 1]`

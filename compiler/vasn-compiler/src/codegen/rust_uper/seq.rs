@@ -51,6 +51,25 @@ pub(super) fn emit_enum_codec(
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "impl {name} {{");
+    if !extensible && root_cnt == 1 {
+        let vname = &variants[0];
+        let _ = writeln!(out, "    #[inline(always)]");
+        let _ = writeln!(
+            out,
+            "    {vis}fn decode<'a>(_reader: &mut BitReader<'a>, _arena: &mut BumpArena<'a>) -> Result<Self, CodecError> {{"
+        );
+        let _ = writeln!(out, "        Ok(Self::{vname})");
+        let _ = writeln!(out, "    }}\n");
+        let _ = writeln!(out, "    #[inline(always)]");
+        let _ = writeln!(
+            out,
+            "    {vis}fn encode(&self, _writer: &mut BitWriter<'_>, _predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "}}\n");
+        return;
+    }
     let _ = writeln!(out, "    {inline_attr}");
     let _ = writeln!(
         out,

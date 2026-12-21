@@ -296,7 +296,8 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
             0 => "BatchIntElemKind::U8",
             1 => "BatchIntElemKind::U16",
             2 => "BatchIntElemKind::I8",
-            _ => "BatchIntElemKind::I16",
+            3 => "BatchIntElemKind::I16",
+            _ => "BatchIntElemKind::Bool",
         };
         let flags_expr = if flags == 0 {
             "BatchIntFlags::NONE"
@@ -382,6 +383,27 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                 //    - SIMD `BatchStruct` / `FixedVec`: outline into tiny `#[inline(never)]` helper
                 //    - General `Pool`: non-generic slice helper (0 stack elems in dispatcher!)
                 Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+                    if let Some(direct_bool) = uper_batch_bool_elem(self, concrete) {
+                        let len_decode = uper_seq_of_len_decode_expr(self, concrete, "reader");
+                        let elem_ty_a = rust_type_expr(
+                            self.tables,
+                            self.plan,
+                            self.names,
+                            TypeId::new(desc.payload_start),
+                            false,
+                            "'a",
+                        );
+                        let batch_call = if direct_bool {
+                            "decode_batch_bool(reader, arena, __cnt)?".to_owned()
+                        } else {
+                            format!(
+                                "unsafe {{ decode_batch_bool_transparent::<{elem_ty_a}>(reader, arena, __cnt)? }}"
+                            )
+                        };
+                        return format!(
+                            "let __cnt = {len_decode};\n            let val: {field_ty_a} = {batch_call};\n            // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+                        );
+                    }
                     if let Some(params) = uper_batch_int_params(self, concrete) {
                         let len_decode = uper_seq_of_len_decode_expr(self, concrete, "reader");
                         let batch_call = match params {

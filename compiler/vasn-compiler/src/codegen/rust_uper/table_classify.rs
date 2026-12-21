@@ -17,8 +17,9 @@ use crate::codegen::rust_common::{
     FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
     SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
     emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
-    int_constrained_bounds, int_scalar_for, partition_seq_extensions, rust_type_expr,
-    should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
+    int_constrained_bounds, int_scalar_for, non_ext_enum_repr_bits, partition_seq_extensions,
+    rust_type_expr, should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr,
+    to_snake_case,
 };
 
 
@@ -118,11 +119,16 @@ pub(super) fn classify_uper_bit_window_slot(
             } else {
                 "BitWindowSlotFlags::NONE"
             };
+            let slot_kind = match non_ext_enum_repr_bits(root_cnt as usize) {
+                8 => "BitWindowSlotKind::U8",
+                16 => "BitWindowSlotKind::U16",
+                _ => "BitWindowSlotKind::U32",
+            };
             Some(UperBitWindowSlotInfo {
                 lb: 0,
                 max_raw,
                 bit_width: w,
-                slot_kind: "BitWindowSlotKind::U32",
+                slot_kind,
                 flags,
             })
         }
@@ -257,17 +263,36 @@ pub(super) fn classify_uper_table_field(
             }
         }
         TypeKind::Enumerated => {
-            // Non-extensible enums are `#[repr(u32)]`; extensible root-only enums (`ext_count == 0`)
-            // are `#[repr(C, u16)]` with `UnknownExt(u32) = root_count` (`FastExtEnum`).
+            // Non-extensible enums use adaptive `#[repr(u8/u16/u32)]`; extensible root-only enums
+            // (`ext_count == 0`) are `#[repr(C, u16)]` with `UnknownExt(u32) = root_count`.
             if !desc.is_extensible() {
                 let root_cnt = u32::from(desc.payload_count);
-                let (aux, type_id_expr) = if root_cnt > 0 && root_cnt <= u16::MAX as u32 {
-                    (root_cnt as u16, format!("TypeId::new({root_cnt})"))
-                } else {
-                    (0, format!("TypeId::new({root_cnt})"))
+                let (storage_kind, aux, type_id_expr) = match non_ext_enum_repr_bits(root_cnt as usize) {
+                    8 => (
+                        "FieldStorageKind::FastRootEnumU8",
+                        root_cnt as u16,
+                        "TypeId::INVALID".to_owned(),
+                    ),
+                    16 => {
+                        let aux = if root_cnt <= u16::MAX as u32 { root_cnt as u16 } else { 0 };
+                        (
+                            "FieldStorageKind::FastRootEnumU16",
+                            aux,
+                            format!("TypeId::new({root_cnt})"),
+                        )
+                    }
+                    _ => (
+                        "FieldStorageKind::FastRootEnumU32",
+                        if root_cnt > 0 && root_cnt <= u16::MAX as u32 {
+                            root_cnt as u16
+                        } else {
+                            0
+                        },
+                        format!("TypeId::new({root_cnt})"),
+                    ),
                 };
                 UperFieldMapping::FastInline {
-                    storage_kind: "FieldStorageKind::FastRootEnumU32",
+                    storage_kind,
                     aux,
                     type_id_expr,
                 }
@@ -365,7 +390,25 @@ pub(super) fn classify_uper_table_field(
                 let (size_lb, size_ub_opt, size_ext) = size_bounds_of(ctx.tables, concrete);
                 if size_ub_opt != Some(u32::MAX) {
                     let size_ub = size_ub_opt.unwrap_or(u32::MAX);
-                    // 1. Direct 6-ISA SIMD `BatchConstrainedInt` for `&'a [u8|u16|i8|i16]`!
+                    // 1a. Direct 6-ISA SIMD `BatchBool` (`elem_kind = 4`) for `&'a [bool]` and
+                    //     transparent 1-field `#[repr(C)]` `bool` wrapper structs (e.g., LTE
+                    //     `InterFreqBandInfo` / `InterRatBandInfo` 32x32 gap matrices)!
+                    if crate::codegen::planner::is_batch_bool_elem(ctx.tables, elem_concrete)
+                        .is_some()
+                    {
+                        let flags = if size_ext { 1u8 } else { 0u8 };
+                        return UperFieldMapping::BatchConstrainedInt {
+                            lb: 0,
+                            ub: 1,
+                            size_lb,
+                            size_ub,
+                            elem_bits: 1,
+                            elem_kind: 4,
+                            flags,
+                        };
+                    }
+
+                    // 1b. Direct 6-ISA SIMD `BatchConstrainedInt` for `&'a [u8|u16|i8|i16]`!
                     if let Some(edesc) = ctx.tables.uper_type(elem_concrete) {
                         if edesc.type_kind() == Some(TypeKind::Integer)
                             && !edesc.is_extensible()

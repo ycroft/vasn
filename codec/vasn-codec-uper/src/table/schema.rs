@@ -588,6 +588,9 @@ pub enum BatchIntElemKind {
     I8 = 2,
     /// `&'a [i16]` via `u16` batch kernel with signed offset shift.
     I16 = 3,
+    /// `&'a [bool]` or transparent 1-byte `#[repr(C)]` single-`bool` wrapper struct slice
+    /// via 6-ISA `decode_batch_bool_bytes` / `encode_batch_bool_bytes`.
+    Bool = 4,
 }
 
 impl BatchIntElemKind {
@@ -599,6 +602,7 @@ impl BatchIntElemKind {
             1 => Some(Self::U16),
             2 => Some(Self::I8),
             3 => Some(Self::I16),
+            4 => Some(Self::Bool),
             _ => None,
         }
     }

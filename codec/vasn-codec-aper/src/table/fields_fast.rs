@@ -367,6 +367,12 @@ pub(super) unsafe fn decode_fast_primitive(
 ) -> Result<(), CodecError> {
     match skind {
         FieldStorageKind::FastRootEnumU8 => {
+            if field.aux == 1 {
+                // X.691 §14.2: Single-variant non-extensible ENUMERATED occupies 0 bits on wire.
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
+                unsafe { dst.cast::<u8>().write(0u8) };
+                return Ok(());
+            }
             let EnumIndex::Root(v) = decode_enumerated(reader, field.aux, false)? else {
                 return Err(CodecError::InvalidEnumIndex);
             };
@@ -505,6 +511,10 @@ pub(super) unsafe fn encode_fast_primitive(
 ) -> Result<(), CodecError> {
     match skind {
         FieldStorageKind::FastRootEnumU8 => {
+            if field.aux == 1 {
+                // X.691 §14.2: Single-variant non-extensible ENUMERATED encodes 0 bits on wire.
+                return Ok(());
+            }
             // SAFETY: Caller guarantees `src` points to an initialized `u8`.
             let v = unsafe { src.cast::<u8>().read() } as u32;
             encode_enumerated(writer, EnumIndex::Root(v), field.aux, false)

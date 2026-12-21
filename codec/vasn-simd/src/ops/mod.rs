@@ -8,6 +8,7 @@
 //!   `x86_64`.
 
 pub mod batch_int;
+pub mod bit_bool;
 pub mod bit_copy;
 pub mod bit_window;
 pub mod char_str;
