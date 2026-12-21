@@ -127,8 +127,9 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
                 continue;
             }
 
-            // Try collapsing >= 2 consecutive OPTIONAL 1-variant `ENUMERATED` fields (<= 64) into
-            // ONE 6-ISA `UnitEnumRun` entry (shrinks `.rodata` and unpacks/packs 16-32 fields/vec)!
+            // Try collapsing >= 4 consecutive OPTIONAL 1-variant `ENUMERATED` fields (up to 64,
+            // aligned to the 4-lane / 8B minimum vector width on NEON D-reg / SSE4.2 / AVX2-xmm64)
+            // into ONE 6-ISA `UnitEnumRun` entry (shrinks `.rodata` and unpacks/packs 4-32 fields/vec)!
             let mut u_end = offset;
             while u_end < root_cnt && (u_end - offset) < 64 {
                 let m = ctx.tables.members[orig_member_start + u_end];
@@ -138,7 +139,7 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
                 u_end += 1;
             }
             let u_len = u_end - offset;
-            if u_len >= 2 {
+            if u_len >= 4 {
                 let first_fname = field_names[offset].clone();
                 let last_fname = field_names[u_end - 1].clone();
                 let first_m = ctx.tables.members[orig_member_start + offset];
@@ -246,7 +247,7 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
                     } => {
                         let mut gi = 0usize;
                         while gi < member_offsets.len() {
-                            // Collapse >= 2 consecutive OPTIONAL 1-variant `ENUMERATED` fields
+                            // Collapse >= 4 consecutive OPTIONAL 1-variant `ENUMERATED` fields (up to 64)
                             // inside `[[ ... ]]` extension addition groups into ONE `UnitEnumRun`!
                             let mut gj = gi;
                             let base_mo = member_offsets[gi];
@@ -262,7 +263,7 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
                                 gj += 1;
                             }
                             let u_len = gj - gi;
-                            if u_len >= 2 {
+                            if u_len >= 4 {
                                 let first_mo = member_offsets[gi];
                                 let last_mo = member_offsets[gj - 1];
                                 let first_fname = field_names[first_mo].clone();

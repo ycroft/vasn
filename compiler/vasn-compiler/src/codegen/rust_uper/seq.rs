@@ -489,7 +489,8 @@ pub(super) fn emit_seq_codec(
             continue;
         }
 
-        // Collapse >= 2 consecutive OPTIONAL 1-variant `ENUMERATED` root fields (`opt_count <= 64`)
+        // Collapse >= 4 consecutive OPTIONAL 1-variant `ENUMERATED` root fields (up to 64,
+        // aligned to 4-lane / 8B min vector width on NEON D-reg / SSE4.2 / AVX2-xmm64)
         // into ONE 6-ISA `bit_bool::unpack_bits_to_opt_u8` call!
         if opt_count <= 64 {
             let mut u_end = i;
@@ -505,7 +506,7 @@ pub(super) fn emit_seq_codec(
                 u_end += 1;
             }
             let u_len = u_end - i;
-            if u_len >= 2 {
+            if u_len >= 4 {
                 let first_f = &field_names[i];
                 let opt_pos = opt_pos_map[&i];
                 let shift = opt_count - opt_pos - u_len;
@@ -677,10 +678,10 @@ pub(super) fn emit_seq_codec(
                     ej += 1;
                 }
                 let u_len = ej - ei;
-                if u_len >= 2 {
+                if u_len >= 4 {
                     let first_f = &field_names[ei];
                     any_parts.push(format!(
-                        "unsafe {{ vasn_simd::ops::bit_bool::pack_opt_u8_to_bits(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) != 0 }}"
+                        "unsafe {{ vasn_simd::ops::bit_bool::any_opt_u8_present(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) }}"
                     ));
                     ei = ej;
                 } else {
@@ -716,7 +717,7 @@ pub(super) fn emit_seq_codec(
                 oj += 1;
             }
             let u_len = oj - oi;
-            if u_len >= 2 {
+            if u_len >= 4 {
                 let first_f = &field_names[base_m];
                 if u_len == 64 {
                     let _ = writeln!(
@@ -1103,7 +1104,7 @@ pub(super) fn emit_seq_extensions_decode_inner(
                             gj += 1;
                         }
                         let u_len = gj - gi;
-                        if u_len >= 2 {
+                        if u_len >= 4 {
                             let first_f = &field_names[base_mo];
                             let shift = pb - g_opt - u_len;
                             g_opt += u_len;
@@ -1190,10 +1191,10 @@ pub(super) fn emit_seq_extensions_encode_body(
                         gj += 1;
                     }
                     let u_len = gj - gi;
-                    if u_len >= 2 {
+                    if u_len >= 4 {
                         let first_f = &field_names[base_mo];
                         cond.push(format!(
-                            "unsafe {{ vasn_simd::ops::bit_bool::pack_opt_u8_to_bits(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) != 0 }}"
+                            "unsafe {{ vasn_simd::ops::bit_bool::any_opt_u8_present(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) }}"
                         ));
                         gi = gj;
                     } else {
@@ -1269,7 +1270,7 @@ pub(super) fn emit_seq_extensions_encode_body(
                             gj += 1;
                         }
                         let u_len = gj - gi;
-                        if u_len >= 2 {
+                        if u_len >= 4 {
                             let first_f = &field_names[base_mo];
                             if u_len == 64 {
                                 let _ = writeln!(

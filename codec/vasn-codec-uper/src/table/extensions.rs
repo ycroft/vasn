@@ -308,10 +308,12 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
     Ok(())
 }
 
-/// Trusted `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
+/// Trusted `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9) for pure-scalar structs
+/// (structs with `HAS_EXT_UNIT_ENUM_RUN` tail-call into `decode_struct_unit_enum_run_trusted`).
 ///
 /// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
+/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst` and contain
+/// no `UnitEnumRun` entries.
 pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
@@ -321,21 +323,7 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     has_extensions: bool,
     depth: usize,
 ) -> Result<(), CodecError> {
-    if layout.has_ext_unit_enum_run() {
-        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
-        return unsafe {
-            decode_struct_extensions_unit_enum_run_trusted(
-                reader,
-                arena,
-                schema,
-                layout,
-                dst,
-                has_extensions,
-                depth,
-            )
-        };
-    }
-
+    debug_assert!(!layout.has_ext_unit_enum_run());
     debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
     // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
     let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
@@ -459,8 +447,8 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
 ///
 /// # Safety
 /// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
-#[inline(never)]
-unsafe fn decode_struct_extensions_unit_enum_run_trusted<'a>(
+#[inline]
+pub(super) unsafe fn decode_struct_extensions_unit_enum_run_trusted<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     schema: &UperTableSchema<'_>,
@@ -651,7 +639,7 @@ pub(super) unsafe fn scan_struct_extensions_checked(
             let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
             if field.is_unit_enum_run() {
                 // SAFETY: `validate_field_offsets` proved `present_off + 2 * aux_idx <= struct_size`.
-                if unsafe { bit_bool::pack_opt_u8_to_bits(base.add(present_off), field.aux_idx as usize) } != 0 {
+                if unsafe { bit_bool::any_opt_u8_present(base.add(present_off), field.aux_idx as usize) } {
                     any = true;
                 }
             } else {
@@ -665,20 +653,18 @@ pub(super) unsafe fn scan_struct_extensions_checked(
     Ok(any)
 }
 
-/// Trusted scan for whether any known extension item of `layout` is present in `src`.
+/// Trusted pure-scalar scan for whether any known extension item of `layout` is present in `src`.
 ///
 /// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
+/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src` and contain
+/// no `UnitEnumRun` entries.
 #[inline]
 pub(super) unsafe fn scan_struct_extensions_trusted(
     schema: &UperTableSchema<'_>,
     layout: &StructLayout,
     src: *const u8,
 ) -> bool {
-    if layout.has_ext_unit_enum_run() {
-        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
-        return unsafe { scan_struct_extensions_unit_enum_run_trusted(schema, layout, src) };
-    }
+    debug_assert!(!layout.has_ext_unit_enum_run());
     debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
     // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
     let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
@@ -704,12 +690,13 @@ pub(super) unsafe fn scan_struct_extensions_trusted(
     false
 }
 
-/// Outlined extension presence scan for structs whose extensions contain `UnitEnumRun`.
+/// Extension presence scan for structs whose extensions contain `UnitEnumRun` (inlined into the
+/// sibling `encode_struct_unit_enum_run_trusted` path).
 ///
 /// # Safety
 /// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
-#[inline(never)]
-unsafe fn scan_struct_extensions_unit_enum_run_trusted(
+#[inline]
+pub(super) unsafe fn scan_struct_extensions_unit_enum_run_trusted(
     schema: &UperTableSchema<'_>,
     layout: &StructLayout,
     src: *const u8,
@@ -732,7 +719,7 @@ unsafe fn scan_struct_extensions_unit_enum_run_trusted(
         for field in item_fields {
             if field.is_unit_enum_run() {
                 // SAFETY: Caller guarantees `field.byte_offset` spans `2 * aux_idx` initialized `AsnOpt<UnitEnum>` slots.
-                if unsafe { bit_bool::pack_opt_u8_to_bits(src.add(field.byte_offset as usize), field.aux_idx as usize) } != 0 {
+                if unsafe { bit_bool::any_opt_u8_present(src.add(field.byte_offset as usize), field.aux_idx as usize) } {
                     return true;
                 }
             } else {
@@ -794,7 +781,7 @@ pub(super) unsafe fn encode_struct_extensions(
         for field in item_fields {
             if has_ext_uer && field.is_unit_enum_run() {
                 // SAFETY: Caller guarantees `field.byte_offset` spans `2 * aux_idx` `AsnOpt<UnitEnum>` slots.
-                if unsafe { pack_opt_u8_to_bits_cold(src.add(field.byte_offset as usize), field.aux_idx as usize) } != 0 {
+                if unsafe { any_opt_u8_present_cold(src.add(field.byte_offset as usize), field.aux_idx as usize) } {
                     return Ok(true);
                 }
             } else {
@@ -945,9 +932,21 @@ pub(super) unsafe fn encode_struct_extensions(
 ///
 /// # Safety
 /// Caller guarantees `ptr` points to `2 * k` readable bytes (`1 <= k <= 64`).
+#[cold]
 #[inline(never)]
 unsafe fn pack_opt_u8_to_bits_cold(ptr: *const u8, k: usize) -> u64 {
     // SAFETY: Forwarded from caller's invariant.
     unsafe { bit_bool::pack_opt_u8_to_bits(ptr, k) }
+}
+
+/// Outlined `any_opt_u8_present` wrapper so AVX2 `ymm` state stays out of `encode_struct_extensions`'s frame.
+///
+/// # Safety
+/// Caller guarantees `ptr` points to `2 * k` readable bytes (`1 <= k <= 64`).
+#[cold]
+#[inline(never)]
+unsafe fn any_opt_u8_present_cold(ptr: *const u8, k: usize) -> bool {
+    // SAFETY: Forwarded from caller's invariant.
+    unsafe { bit_bool::any_opt_u8_present(ptr, k) }
 }
 
