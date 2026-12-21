@@ -13,12 +13,12 @@ use vasn_compiler::codegen::rust_common::{
     FusedBitField, FusedBitKind, NameRegistry, is_nominal_type,
 };
 use vasn_compiler::{
-    CodegenConfig, CodegenError, CompilerConfig, HotProfile, StoragePolicy,
+    CodegenConfig, CodegenError, CodegenProfile, CompilerConfig, StoragePolicy, UnrollPolicy,
     generate_rust as compiler_generate_rust, plan_codegen,
 };
 use vasn_ir::{
-    AperRegime, DebugMeta, IocDispatchKind, IocSetId, IrTables, MemberId, NO_PAYLOAD, SimdOpHint,
-    StorageRepr, TypeFlags, TypeId, TypeKind, UnrollTier, UperRegime, WideRangeId,
+    AperRegime, DebugMeta, EmitMode, IocDispatchKind, IocSetId, IrTables, MemberId, NO_PAYLOAD,
+    SimdOpHint, StorageRepr, TypeFlags, TypeId, TypeKind, UperRegime, WideRangeId,
 };
 
 use crate::core::dto::{
@@ -40,14 +40,14 @@ const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Resolves structured `BuildProfileDataDto` (or legacy text/storage/cap fallback) into a
-/// [`HotProfile`] and an optional in-memory [`CompilerConfig`] (only returned when non-default
+/// [`CodegenProfile`] and an optional in-memory [`CompilerConfig`] (only returned when non-default
 /// storage policy or path caps require recompiling the workspace IR).
 fn resolve_profile_and_compiler_config(
     profile: Option<&BuildProfileDataDto>,
     fallback_text: &str,
     fallback_storage: Option<&str>,
     fallback_caps: &BTreeMap<String, u16>,
-) -> ApiResult<(HotProfile, Option<CompilerConfig>)> {
+) -> ApiResult<(CodegenProfile, Option<CompilerConfig>)> {
     if let Some(p) = profile {
         let hot_types = if p.optimization.hot_enabled {
             let mut deduped = Vec::new();
@@ -62,11 +62,14 @@ fn resolve_profile_and_compiler_config(
             Vec::new()
         };
 
-        let hot_profile = HotProfile {
-            simd_auto_unroll: p.optimization.simd_auto_unroll,
+        let codegen_profile = CodegenProfile {
+            unroll: if p.optimization.simd_auto_unroll {
+                UnrollPolicy::Auto
+            } else {
+                UnrollPolicy::None
+            },
             hot_types,
             hot_depth: p.optimization.hot_depth.clamp(1, 32),
-            unroll_all: false,
         };
 
         let comp_cfg = match p.memory.mode {
@@ -95,31 +98,31 @@ fn resolve_profile_and_compiler_config(
             }
         };
 
-        return Ok((hot_profile, comp_cfg));
+        return Ok((codegen_profile, comp_cfg));
     }
 
-    let hot_profile = if fallback_text.trim().is_empty() {
-        HotProfile::default()
+    let codegen_profile = if fallback_text.trim().is_empty() {
+        CodegenProfile::default()
     } else {
-        HotProfile::parse(fallback_text).map_err(map_codegen_err)?
+        CodegenProfile::parse(fallback_text).map_err(map_codegen_err)?
     };
     let comp_cfg = if fallback_storage.is_some() || !fallback_caps.is_empty() {
         Some(build_compiler_config(fallback_storage, fallback_caps)?)
     } else {
         None
     };
-    Ok((hot_profile, comp_cfg))
+    Ok((codegen_profile, comp_cfg))
 }
 
 /// Inspects compiled APER or UPER `vasn-ir` descriptors, IOC dispatch sets, and live dry-run
-/// 2-tier SIMD-first planner decisions for the selected root & build profile.
+/// planner decisions for the selected root & build profile.
 pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspectResponse> {
     let ws = state.get_workspace(&req.workspace_id)?;
 
     let empty_caps = BTreeMap::new();
     let (hot_profile, custom_comp_cfg) =
         resolve_profile_and_compiler_config(req.profile.as_ref(), "", None, &empty_caps)?;
-    let simd_auto_unroll = hot_profile.simd_auto_unroll;
+    let simd_auto_unroll = hot_profile.unroll != UnrollPolicy::None;
 
     let custom_schema = match custom_comp_cfg.as_ref() {
         Some(cfg) => Some(compile_dto_sources(&ws.sources, cfg)?),
@@ -313,8 +316,8 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
             type_id: tid.as_u32(),
             name,
             kind: kind_opt.map(type_kind_name).unwrap_or("Unknown").to_owned(),
-            tier: UnrollTierDto::from(plan.tier_of(tid)),
-            is_simd: plan.is_simd_unrolled(tid),
+            tier: UnrollTierDto::from(plan.emit_mode_of(tid)),
+            is_simd: plan.is_auto_unrolled(tid),
             is_hot: plan.is_hot(tid),
             simd_hint: hint_opt.map(simd_hint_name).unwrap_or("None").to_owned(),
             active_ops,
@@ -335,7 +338,7 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         choice_count: generated.stats.emitted_choices,
         table_count: generated.stats.table_count,
         unrolled_count: generated.stats.unrolled_count,
-        simd_unrolled_count: generated.stats.simd_unrolled_count,
+        simd_unrolled_count: generated.stats.auto_unrolled_count,
         hot_unrolled_count: generated.stats.hot_unrolled_count,
         type_tiers,
         summary,
@@ -509,11 +512,11 @@ fn build_optimization_summary(
     for &tid in &plan.reachable {
         if is_nominal_type(tables, tid) {
             summary.total_nominal_types += 1;
-            match plan.tier_of(tid) {
-                UnrollTier::Table => summary.table_count += 1,
-                UnrollTier::Unrolled => {
+            match plan.emit_mode_of(tid) {
+                EmitMode::Table => summary.table_count += 1,
+                EmitMode::Unrolled => {
                     summary.unrolled_count += 1;
-                    match (plan.is_simd_unrolled(tid), plan.is_hot(tid)) {
+                    match (plan.is_auto_unrolled(tid), plan.is_hot(tid)) {
                         (true, true) => summary.hot_and_simd_count += 1,
                         (true, false) => summary.simd_only_count += 1,
                         (false, true) => summary.hot_only_count += 1,
@@ -540,7 +543,7 @@ fn build_optimization_summary(
 
     let mut blocked_anchors = BTreeSet::new();
     for m in plan.simd_matches() {
-        if !m.passes_cold_gain_gate && plan.tier_of(m.anchor) == UnrollTier::Table {
+        if !m.passes_cold_gain_gate && plan.emit_mode_of(m.anchor) == EmitMode::Table {
             blocked_anchors.insert(m.anchor);
         }
     }
@@ -589,7 +592,7 @@ fn build_blocked_reason(
     tid: TypeId,
     simd_auto_unroll: bool,
 ) -> Option<String> {
-    if plan.tier_of(tid) != UnrollTier::Table {
+    if plan.emit_mode_of(tid) != EmitMode::Table {
         return None;
     }
     let mut parts = Vec::new();
@@ -1053,11 +1056,11 @@ fn build_ir_type_entry(
         .unwrap_or_else(|| format!("<anon:{}>", tid.as_u32()));
     let reachable = reachable_set.contains(&tid);
     let tier = if reachable {
-        UnrollTierDto::from(plan.tier_of(tid))
+        UnrollTierDto::from(plan.emit_mode_of(tid))
     } else {
         UnrollTierDto::Table
     };
-    let is_simd = reachable && plan.is_simd_unrolled(tid);
+    let is_simd = reachable && plan.is_auto_unrolled(tid);
     let is_hot = reachable && plan.is_hot(tid);
     let active_ops = if reachable {
         collect_active_ops(tables, plan, rule, tid)

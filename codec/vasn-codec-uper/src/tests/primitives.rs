@@ -772,6 +772,6 @@ fn enumerated_open_type_and_ioc_lookup() {
 // -----------------------------------------------------------------------
 // 7. REAL `tshark 4.2.2` LTE RRC `RRCConnectionRequest` (`412deadbeef6`)
 //    AND NR RRC `RRCSetupRequest` (`154aaccef108`) — BOTH Direct UPER
-//    Primitives AND Tier 0 `#[repr(C)]` `offset_of!` Table Engine!
+//    Primitives AND table-mode `#[repr(C)]` `offset_of!` Table Engine!
 // -----------------------------------------------------------------------
 

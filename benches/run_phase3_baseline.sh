@@ -3,8 +3,8 @@
 #
 # Builds release `vasn` runtime crates & generated 3GPP S1AP / LTE RRC / NR RRC / Mini-RRC
 # codecs in an isolated build directory (`/tmp/vasn_bench_build` by default, never colliding
-# with workspace `target/`), measures `.text`/`.rodata` footprints across Table / SIMD-First /
-# Hybrid / Unrolled, runs release decode/encode microbenchmarks under both `SWAR` and
+# with workspace `target/`), measures `.text`/`.rodata` footprints across Pure Table / Auto-Unroll /
+# Hot-Guided / Full-Unroll, runs release decode/encode microbenchmarks under both `SWAR` and
 # `AVX2+BMI2`, and audits emitted SIMD instructions in `libvasn_simd.rlib` (`x86_64` AVX2+BMI2
 # and `aarch64` NEON).
 #
@@ -96,30 +96,30 @@ LTE_ASN=("$REPO_ROOT"/.specs/3gpp/lte-rrc/*.asn)
 NR_ASN=("$REPO_ROOT"/.specs/3gpp/nr-rrc/*.asn)
 MINI_ASN=("$REPO_ROOT"/tests/fixtures/rrc_mini.asn)
 
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --no-simd-auto-unroll --out "$BUILD_DIR/gen/s1ap_table.rs"
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --out "$BUILD_DIR/gen/s1ap_simd.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --unroll none --out "$BUILD_DIR/gen/s1ap_table.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --out "$BUILD_DIR/gen/s1ap_auto.rs"
 "$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU \
     --hot S1AP-PDU --hot S1SetupRequest --hot Global-ENB-ID --hot SupportedTAs-Item \
-    --out "$BUILD_DIR/gen/s1ap_hybrid.rs"
-"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --unroll-all --out "$BUILD_DIR/gen/s1ap_unrolled.rs"
+    --out "$BUILD_DIR/gen/s1ap_guided.rs"
+"$CLI" gen-rust "${S1AP_ASN[@]}" --rule aper --root S1AP-PDU --unroll all --out "$BUILD_DIR/gen/s1ap_full.rs"
 
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --no-simd-auto-unroll --out "$BUILD_DIR/gen/lte_table.rs"
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/lte_simd.rs"
-"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll-all --out "$BUILD_DIR/gen/lte_unrolled.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll none --out "$BUILD_DIR/gen/lte_table.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/lte_auto.rs"
+"$CLI" gen-rust "${LTE_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll all --out "$BUILD_DIR/gen/lte_full.rs"
 
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --no-simd-auto-unroll --out "$BUILD_DIR/gen/nr_table.rs"
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/nr_simd.rs"
-"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll-all --out "$BUILD_DIR/gen/nr_unrolled.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll none --out "$BUILD_DIR/gen/nr_table.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --out "$BUILD_DIR/gen/nr_auto.rs"
+"$CLI" gen-rust "${NR_ASN[@]}" --rule uper --root UL-CCCH-Message --unroll all --out "$BUILD_DIR/gen/nr_full.rs"
 
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
     --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
-    --no-simd-auto-unroll --out "$BUILD_DIR/gen/mini_table.rs"
+    --unroll none --out "$BUILD_DIR/gen/mini_table.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
     --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
-    --out "$BUILD_DIR/gen/mini_simd.rs"
+    --out "$BUILD_DIR/gen/mini_auto.rs"
 "$CLI" gen-rust "${MINI_ASN[@]}" --rule uper --root MiniMeasurementBatch --root MiniFastControlBlock \
     --root MiniCrossLayerHeader --root MiniMeasCellList --root MiniSparseConfig \
-    --unroll-all --out "$BUILD_DIR/gen/mini_unrolled.rs"
+    --unroll all --out "$BUILD_DIR/gen/mini_full.rs"
 
 # ------------------------------------------------------------------------------
 # 3. Compile generated codec crates (-C opt-level=3 -C codegen-units=1)
@@ -157,18 +157,18 @@ compile_mod() {
 
 MODS=(
     "s1ap_table:aper"
-    "s1ap_simd:aper"
-    "s1ap_hybrid:aper"
-    "s1ap_unrolled:aper"
+    "s1ap_auto:aper"
+    "s1ap_guided:aper"
+    "s1ap_full:aper"
     "lte_table:uper"
-    "lte_simd:uper"
-    "lte_unrolled:uper"
+    "lte_auto:uper"
+    "lte_full:uper"
     "nr_table:uper"
-    "nr_simd:uper"
-    "nr_unrolled:uper"
+    "nr_auto:uper"
+    "nr_full:uper"
     "mini_table:uper"
-    "mini_simd:uper"
-    "mini_unrolled:uper"
+    "mini_auto:uper"
+    "mini_full:uper"
 )
 
 echo
@@ -284,25 +284,25 @@ print_linked_sizes() {
             s = $4
             mod = ""
             if (s ~ /10s1ap_table/) mod = "s1ap_table"
-            else if (s ~ /9s1ap_simd/) mod = "s1ap_simd"
-            else if (s ~ /11s1ap_hybrid/) mod = "s1ap_hybrid"
-            else if (s ~ /13s1ap_unrolled/) mod = "s1ap_unrolled"
+            else if (s ~ /9s1ap_auto/) mod = "s1ap_auto"
+            else if (s ~ /11s1ap_guided/) mod = "s1ap_guided"
+            else if (s ~ /9s1ap_full/) mod = "s1ap_full"
             else if (s ~ /9lte_table/) mod = "lte_table"
-            else if (s ~ /8lte_simd/) mod = "lte_simd"
-            else if (s ~ /12lte_unrolled/) mod = "lte_unrolled"
+            else if (s ~ /8lte_auto/) mod = "lte_auto"
+            else if (s ~ /8lte_full/) mod = "lte_full"
             else if (s ~ /8nr_table/) mod = "nr_table"
-            else if (s ~ /7nr_simd/) mod = "nr_simd"
-            else if (s ~ /11nr_unrolled/) mod = "nr_unrolled"
+            else if (s ~ /7nr_auto/) mod = "nr_auto"
+            else if (s ~ /7nr_full/) mod = "nr_full"
             else if (s ~ /10mini_table/) mod = "mini_table"
-            else if (s ~ /9mini_simd/) mod = "mini_simd"
-            else if (s ~ /13mini_unrolled/) mod = "mini_unrolled"
+            else if (s ~ /9mini_auto/) mod = "mini_auto"
+            else if (s ~ /9mini_full/) mod = "mini_full"
             if (mod != "") {
                 if (t == "T" || t == "t" || t == "W" || t == "w") text[mod] += sz
                 else if (t == "R" || t == "r") ro[mod] += sz
             }
         }
         END {
-            split("s1ap_table s1ap_simd s1ap_hybrid s1ap_unrolled lte_table lte_simd lte_unrolled nr_table nr_simd nr_unrolled mini_table mini_simd mini_unrolled", order, " ")
+            split("s1ap_table s1ap_auto s1ap_guided s1ap_full lte_table lte_auto lte_full nr_table nr_auto nr_full mini_table mini_auto mini_full", order, " ")
             printf "%-16s %10s %10s %10s\n", "Crate", "Linked .T", "Linked .R", "Total"
             for (i = 1; i <= 13; i++) {
                 m = order[i]

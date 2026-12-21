@@ -33,41 +33,46 @@ from typing import Any
 
 GENERATED_MODS: tuple[tuple[str, str], ...] = (
     ("s1ap_table", "aper"),
-    ("s1ap_simd", "aper"),
-    ("s1ap_hybrid", "aper"),
-    ("s1ap_unrolled", "aper"),
+    ("s1ap_auto", "aper"),
+    ("s1ap_guided", "aper"),
+    ("s1ap_full", "aper"),
     ("lte_table", "uper"),
-    ("lte_simd", "uper"),
-    ("lte_unrolled", "uper"),
+    ("lte_auto", "uper"),
+    ("lte_full", "uper"),
     ("lte_biz_table", "uper"),
-    ("lte_biz_simd", "uper"),
-    ("lte_biz_hybrid", "uper"),
+    ("lte_biz_auto", "uper"),
+    ("lte_biz_guided", "uper"),
     ("nr_table", "uper"),
-    ("nr_simd", "uper"),
-    ("nr_unrolled", "uper"),
+    ("nr_auto", "uper"),
+    ("nr_full", "uper"),
     ("nr_biz_table", "uper"),
-    ("nr_biz_simd", "uper"),
-    ("nr_biz_hybrid", "uper"),
+    ("nr_biz_auto", "uper"),
+    ("nr_biz_guided", "uper"),
     ("mini_table", "uper"),
-    ("mini_simd", "uper"),
-    ("mini_unrolled", "uper"),
+    ("mini_auto", "uper"),
+    ("mini_full", "uper"),
 )
 
-# Fallback mapping from 2-Tier+SIMD crate names to legacy 3-tier baseline crate names
-# so `format_asm_diff` compares cleanly against preserved pre-refactor snapshots.
-LEGACY_MOD_ALIASES: dict[str, str] = {
-    "s1ap_table": "s1ap_t0",
-    "s1ap_simd": "s1ap_t1",
-    "s1ap_unrolled": "s1ap_t2",
-    "lte_table": "lte_t0",
-    "lte_simd": "lte_t1",
-    "lte_unrolled": "lte_t2",
-    "nr_table": "nr_t0",
-    "nr_simd": "nr_t1",
-    "nr_unrolled": "nr_t2",
-    "mini_table": "mini_t0",
-    "mini_simd": "mini_t1",
-    "mini_unrolled": "mini_t2",
+# Fallback mapping from Plan 1 crate names (`_table`/`_auto`/`_guided`/`_full`) to legacy
+# snapshot crate names (`_simd`/`_hybrid`/`_unrolled` and `_t0`/`_t1`/`_t2`).
+LEGACY_MOD_ALIASES: dict[str, tuple[str, ...]] = {
+    "s1ap_table": ("s1ap_t0",),
+    "s1ap_auto": ("s1ap_simd", "s1ap_t1"),
+    "s1ap_guided": ("s1ap_hybrid",),
+    "s1ap_full": ("s1ap_unrolled", "s1ap_t2"),
+    "lte_table": ("lte_t0",),
+    "lte_auto": ("lte_simd", "lte_t1"),
+    "lte_full": ("lte_unrolled", "lte_t2"),
+    "lte_biz_auto": ("lte_biz_simd",),
+    "lte_biz_guided": ("lte_biz_hybrid",),
+    "nr_table": ("nr_t0",),
+    "nr_auto": ("nr_simd", "nr_t1"),
+    "nr_full": ("nr_unrolled", "nr_t2"),
+    "nr_biz_auto": ("nr_biz_simd",),
+    "nr_biz_guided": ("nr_biz_hybrid",),
+    "mini_table": ("mini_t0",),
+    "mini_auto": ("mini_simd", "mini_t1"),
+    "mini_full": ("mini_unrolled", "mini_t2"),
 }
 
 RUNTIME_RLIBS: tuple[str, ...] = (
@@ -92,28 +97,28 @@ DEMANGLED_CRATE_RE = re.compile(
 
 # Tracked hot functions for deep x86_64 frame profiling.
 TRACKED_HOT_FUNCTIONS: tuple[tuple[str, str, str], ...] = (
-    ("nr_simd::UlCcchMessage::encode_pdu", "nr_simd", "UlCcchMessage::encode_pdu"),
-    ("nr_simd::UlCcchMessage::decode_pdu", "nr_simd", "UlCcchMessage::decode_pdu"),
-    ("nr_unrolled::UlCcchMessage::encode_pdu", "nr_unrolled", "UlCcchMessage::encode_pdu"),
-    ("nr_unrolled::UlCcchMessage::decode_pdu", "nr_unrolled", "UlCcchMessage::decode_pdu"),
-    ("lte_simd::UlCcchMessage::encode_pdu", "lte_simd", "UlCcchMessage::encode_pdu"),
-    ("lte_simd::UlCcchMessage::decode_pdu", "lte_simd", "UlCcchMessage::decode_pdu"),
-    ("lte_unrolled::UlCcchMessage::encode_pdu", "lte_unrolled", "UlCcchMessage::encode_pdu"),
-    ("lte_unrolled::UlCcchMessage::decode_pdu", "lte_unrolled", "UlCcchMessage::decode_pdu"),
+    ("nr_auto::UlCcchMessage::encode_pdu", "nr_auto", "UlCcchMessage::encode_pdu"),
+    ("nr_auto::UlCcchMessage::decode_pdu", "nr_auto", "UlCcchMessage::decode_pdu"),
+    ("nr_full::UlCcchMessage::encode_pdu", "nr_full", "UlCcchMessage::encode_pdu"),
+    ("nr_full::UlCcchMessage::decode_pdu", "nr_full", "UlCcchMessage::decode_pdu"),
+    ("lte_auto::UlCcchMessage::encode_pdu", "lte_auto", "UlCcchMessage::encode_pdu"),
+    ("lte_auto::UlCcchMessage::decode_pdu", "lte_auto", "UlCcchMessage::decode_pdu"),
+    ("lte_full::UlCcchMessage::encode_pdu", "lte_full", "UlCcchMessage::encode_pdu"),
+    ("lte_full::UlCcchMessage::decode_pdu", "lte_full", "UlCcchMessage::decode_pdu"),
     ("s1ap_table::S1apPdu::decode_pdu", "s1ap_table", "S1apPdu::decode_pdu"),
     ("s1ap_table::S1apPdu::encode_pdu", "s1ap_table", "S1apPdu::encode_pdu"),
-    ("s1ap_simd::S1apPdu::decode_pdu", "s1ap_simd", "S1apPdu::decode_pdu"),
-    ("s1ap_simd::S1apPdu::encode_pdu", "s1ap_simd", "S1apPdu::encode_pdu"),
-    ("s1ap_hybrid::S1apPdu::decode_pdu", "s1ap_hybrid", "S1apPdu::decode_pdu"),
-    ("s1ap_hybrid::S1apPdu::encode_pdu", "s1ap_hybrid", "S1apPdu::encode_pdu"),
-    ("s1ap_unrolled::S1apPdu::decode_pdu", "s1ap_unrolled", "S1apPdu::decode_pdu"),
-    ("s1ap_unrolled::S1apPdu::encode_pdu", "s1ap_unrolled", "S1apPdu::encode_pdu"),
-    ("lte_biz_hybrid::DlDcchMessage::decode_pdu", "lte_biz_hybrid", "DlDcchMessage::decode_pdu"),
-    ("lte_biz_hybrid::DlDcchMessage::encode_pdu", "lte_biz_hybrid", "DlDcchMessage::encode_pdu"),
-    ("nr_biz_hybrid::DlDcchMessage::decode_pdu", "nr_biz_hybrid", "DlDcchMessage::decode_pdu"),
-    ("nr_biz_hybrid::DlDcchMessage::encode_pdu", "nr_biz_hybrid", "DlDcchMessage::encode_pdu"),
-    ("nr_biz_hybrid::UeNrCapability::decode_pdu", "nr_biz_hybrid", "UeNrCapability::decode_pdu"),
-    ("nr_biz_hybrid::UeNrCapability::encode_pdu", "nr_biz_hybrid", "UeNrCapability::encode_pdu"),
+    ("s1ap_auto::S1apPdu::decode_pdu", "s1ap_auto", "S1apPdu::decode_pdu"),
+    ("s1ap_auto::S1apPdu::encode_pdu", "s1ap_auto", "S1apPdu::encode_pdu"),
+    ("s1ap_guided::S1apPdu::decode_pdu", "s1ap_guided", "S1apPdu::decode_pdu"),
+    ("s1ap_guided::S1apPdu::encode_pdu", "s1ap_guided", "S1apPdu::encode_pdu"),
+    ("s1ap_full::S1apPdu::decode_pdu", "s1ap_full", "S1apPdu::decode_pdu"),
+    ("s1ap_full::S1apPdu::encode_pdu", "s1ap_full", "S1apPdu::encode_pdu"),
+    ("lte_biz_guided::DlDcchMessage::decode_pdu", "lte_biz_guided", "DlDcchMessage::decode_pdu"),
+    ("lte_biz_guided::DlDcchMessage::encode_pdu", "lte_biz_guided", "DlDcchMessage::encode_pdu"),
+    ("nr_biz_guided::DlDcchMessage::decode_pdu", "nr_biz_guided", "DlDcchMessage::decode_pdu"),
+    ("nr_biz_guided::DlDcchMessage::encode_pdu", "nr_biz_guided", "DlDcchMessage::encode_pdu"),
+    ("nr_biz_guided::UeNrCapability::decode_pdu", "nr_biz_guided", "UeNrCapability::decode_pdu"),
+    ("nr_biz_guided::UeNrCapability::encode_pdu", "nr_biz_guided", "UeNrCapability::encode_pdu"),
 )
 
 # Regexes for instruction classification (consistent with Entry #0 baseline audit).
@@ -231,11 +236,11 @@ def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
     proc_dem = _run_cmd(["nm", "--print-size", "--size-sort", "-C", str(bin_path)], check=False)
     s1ap_tops: dict[str, list[dict[str, Any]]] = {
         "s1ap_table": [],
-        "s1ap_simd": [],
-        "s1ap_hybrid": [],
-        "s1ap_unrolled": [],
-        "lte_biz_hybrid": [],
-        "nr_biz_hybrid": [],
+        "s1ap_auto": [],
+        "s1ap_guided": [],
+        "s1ap_full": [],
+        "lte_biz_guided": [],
+        "nr_biz_guided": [],
     }
     all_text_syms: list[tuple[int, int, str]] = []
     for line in proc_dem.stdout.splitlines():
@@ -392,8 +397,8 @@ def profile_hot_functions_x86(
             prof["fallback_inner_symbol"] = True
         profiles[label] = prof
 
-    # 2. Top-3 largest symbols in `s1ap_table`, `s1ap_simd`, `s1ap_hybrid`, `s1ap_unrolled` (for bloat tracking).
-    for mod_name in ("s1ap_table", "s1ap_simd", "s1ap_hybrid", "s1ap_unrolled"):
+    # 2. Top-3 largest symbols in `s1ap_table`, `s1ap_auto`, `s1ap_guided`, `s1ap_full` (for bloat tracking).
+    for mod_name in ("s1ap_table", "s1ap_auto", "s1ap_guided", "s1ap_full"):
         mod_syms = [
             (addr, sz, name)
             for addr, sz, name in text_syms
@@ -576,9 +581,9 @@ def _pct_delta(base: float, cand: float) -> float:
 def _lookup_mod_stats(mods: dict[str, Any], mod_name: str) -> dict[str, Any]:
     if mod_name in mods:
         return mods[mod_name]
-    legacy = LEGACY_MOD_ALIASES.get(mod_name)
-    if legacy and legacy in mods:
-        return mods[legacy]
+    for legacy in LEGACY_MOD_ALIASES.get(mod_name, ()):
+        if legacy in mods:
+            return mods[legacy]
     return {"text": 0, "total": 0}
 
 
@@ -586,11 +591,11 @@ def _lookup_hot_fn(fns: dict[str, Any], fn_key: str) -> dict[str, Any]:
     if fn_key in fns:
         return fns[fn_key]
     mod_prefix, sep, rest = fn_key.partition("::")
-    legacy = LEGACY_MOD_ALIASES.get(mod_prefix)
-    if sep and legacy:
-        legacy_key = f"{legacy}::{rest}"
-        if legacy_key in fns:
-            return fns[legacy_key]
+    if sep:
+        for legacy in LEGACY_MOD_ALIASES.get(mod_prefix, ()):
+            legacy_key = f"{legacy}::{rest}"
+            if legacy_key in fns:
+                return fns[legacy_key]
     return {}
 
 

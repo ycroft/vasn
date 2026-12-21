@@ -1152,7 +1152,7 @@ pub fn infer_default_rule(name: &str, modules: &[String], root_types: &[String])
 }
 
 fn build_default_profile(_default_root: &str) -> String {
-    "# VASN 2-Tier SIMD-First Profile\nhot_depth = 4\nsimd_auto_unroll = true\n".to_owned()
+    "# VASN Codegen Profile\nunroll = auto\nhot_depth = 4\n".to_owned()
 }
 
 fn compute_schema_stats(schema: &CompiledSchema, rule: EncodingRuleDto) -> SchemaStatsDto {

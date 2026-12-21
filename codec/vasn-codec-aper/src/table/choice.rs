@@ -33,7 +33,7 @@ use super::fields_fast::*;
 use super::fields_ir::*;
 use super::schema::*;
 
-/// Decodes a Tier 0 `#[repr(C, u16)]` APER `CHOICE` enum `T` (checked).
+/// Decodes a table-mode `#[repr(C, u16)]` APER `CHOICE` enum `T` (checked).
 ///
 /// # Safety
 /// `T` must be a `#[repr(C, u16)]` enum matching `schema.choices[choice_idx]`.
@@ -61,7 +61,7 @@ pub unsafe fn decode_choice<'a, T>(
     }
 }
 
-/// Encodes a Tier 0 `#[repr(C, u16)]` APER `CHOICE` enum `T` (checked).
+/// Encodes a table-mode `#[repr(C, u16)]` APER `CHOICE` enum `T` (checked).
 ///
 /// # Safety
 /// `T` must be a `#[repr(C, u16)]` enum matching `schema.choices[choice_idx]`.
@@ -86,7 +86,7 @@ pub unsafe fn encode_choice<T>(
     unsafe { encode_choice_from(writer, predictor, schema, choice_idx, src, 0) }
 }
 
-/// Fast trusted Tier 0 `#[repr(C, u16)]` APER `CHOICE` decoder (uses `MaybeUninit::uninit()`).
+/// Fast trusted table-mode `#[repr(C, u16)]` APER `CHOICE` decoder (uses `MaybeUninit::uninit()`).
 ///
 /// # Safety
 /// Caller guarantees `schema.choices[choice_idx]` and all referenced variant descriptors are in
@@ -113,7 +113,7 @@ pub unsafe fn decode_choice_trusted<'a, T>(
     }
 }
 
-/// Fast trusted Tier 0 `#[repr(C, u16)]` APER `CHOICE` encoder.
+/// Fast trusted table-mode `#[repr(C, u16)]` APER `CHOICE` encoder.
 ///
 /// # Safety
 /// Caller guarantees `schema.choices[choice_idx]` and all referenced variant descriptors are in

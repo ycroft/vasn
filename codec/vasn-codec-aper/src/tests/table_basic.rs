@@ -145,7 +145,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         ),
     ];
 
-    // Build minimal IR + Tier 0 StructLayouts for `GlobalEnbId` (struct 0) and `SupportedTaItem` (struct 1).
+    // Build minimal IR + table-engine StructLayouts for `GlobalEnbId` (struct 0) and `SupportedTaItem` (struct 1).
     let mut t_plmn =
         AperTypeDesc::new_primitive(TypeKind::OctetString, AperRegime::FixedAligned);
     t_plmn.lb_or_aux = 3;
@@ -323,7 +323,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         let ie_count = decode_length_constrained(&mut sr, 0, 65535).unwrap();
         assert_eq!(ie_count, 3);
 
-        // IE 0: id = 59 (id-Global-ENB-ID), crit = reject(0), decoded via Tier 0 `decode_struct`!
+        // IE 0: id = 59 (id-Global-ENB-ID), crit = reject(0), decoded via table-engine `decode_struct`!
         let ie0_id = decode_constrained_int(&mut sr, 0, 65536).unwrap();
         let ie0_crit = decode_enumerated(&mut sr, 3, false).unwrap();
         let ie0_val = decode_open_type_slice(&mut sr, &mut arena).unwrap();
@@ -343,7 +343,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
             }
         );
 
-        // IE 1: id = 64 (id-SupportedTAs), crit = reject(0), item decoded via Tier 0 `decode_struct`!
+        // IE 1: id = 64 (id-SupportedTAs), crit = reject(0), item decoded via table-engine `decode_struct`!
         let ie1_id = decode_constrained_int(&mut sr, 0, 65536).unwrap();
         let ie1_crit = decode_enumerated(&mut sr, 3, false).unwrap();
         let ie1_val = decode_open_type_slice(&mut sr, &mut arena).unwrap();
@@ -368,7 +368,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         let drx = decode_enumerated(&mut BitReader::new(ie2_val), 4, true).unwrap();
         assert_eq!(drx, EnumIndex::Root(2)); // v128
 
-        // Bit-for-bit re-encode using BOTH direct APER primitives AND Tier 0 `encode_struct`!
+        // Bit-for-bit re-encode using BOTH direct APER primitives AND table-engine `encode_struct`!
         let mut out = [0u8; 64];
         let mut pred = OpenTypeLenPredictor::new();
         let mut w = BitWriter::new(&mut out);
@@ -380,7 +380,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
             encode_bool(sub, false)?;
             encode_length_constrained(sub, 3, 0, 65535)?;
 
-            // IE 0 via Tier 0 `encode_struct`
+            // IE 0 via table-engine `encode_struct`
             encode_constrained_int(sub, 59, 0, 65536)?;
             encode_enumerated(sub, EnumIndex::Root(0), 3, false)?;
             let mut inner_pred = OpenTypeLenPredictor::new();
@@ -397,7 +397,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
                 }
             })?;
 
-            // IE 1 via Tier 0 `encode_struct`
+            // IE 1 via table-engine `encode_struct`
             encode_constrained_int(sub, 64, 0, 65536)?;
             encode_enumerated(sub, EnumIndex::Root(0), 3, false)?;
             encode_open_type_predicted(sub, 64, &mut inner_pred, |ie_w| {
@@ -423,7 +423,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
 }
 
 // -----------------------------------------------------------------------
-// Tier 0 NestedSeq, all scalar/wide/slice kinds, AsnOpt alignment,
+// Table-engine NestedSeq, all scalar/wide/slice kinds, AsnOpt alignment,
 // and unknown extension skipping on decode
 // -----------------------------------------------------------------------
 

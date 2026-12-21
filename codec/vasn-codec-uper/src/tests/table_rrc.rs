@@ -56,7 +56,7 @@ fn real_tshark_lte_rrc_connection_request_direct_and_table_engine() {
     encode_bit_string_fixed_u64(&mut wd, 1, spare).unwrap();
     assert_eq!(finish_uper_pdu(&mut wd).unwrap(), &WIRE);
 
-    // --- B. Tier 0 `#[repr(C)]` `offset_of!` Table Engine Decode & Re-Encode ---
+    // --- B. table-mode `#[repr(C)]` `offset_of!` Table Engine Decode & Re-Encode ---
     #[repr(C)]
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     struct STmsi {
@@ -328,7 +328,7 @@ fn real_tshark_nr_rrc_setup_request_direct_and_table_engine() {
     encode_bit_string_fixed_u64(&mut wd, 1, spare).unwrap();
     assert_eq!(finish_uper_pdu(&mut wd).unwrap(), &WIRE);
 
-    // --- B. Tier 0 `#[repr(C)]` `offset_of!` Table Engine ---
+    // --- B. table-mode `#[repr(C)]` `offset_of!` Table Engine ---
     #[repr(C)]
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
     struct NrUlCcchRrcSetupReq {
@@ -474,7 +474,7 @@ fn real_tshark_nr_rrc_setup_request_direct_and_table_engine() {
 }
 
 // -----------------------------------------------------------------------
-// 8. Tier 0 Engine: `AsnOpt<T>`, Nested Structs, and Skipping Unknown
+// 8. Table Engine: `AsnOpt<T>`, Nested Structs, and Skipping Unknown
 //    `[[ ... ]]` Extension Groups (`x691-uper.md` Example 1: `8E8326718080D000`)
 // -----------------------------------------------------------------------
 

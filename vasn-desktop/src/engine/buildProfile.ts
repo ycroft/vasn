@@ -385,7 +385,7 @@ export function buildLegacyProfileText(profile: BuildProfileDataDto): string {
   }
   lines.push(`hot_depth = ${profile.optimization.hotDepth}`);
   lines.push(
-    `simd_auto_unroll = ${profile.optimization.simdAutoUnroll ? "true" : "false"}`,
+    `unroll = ${profile.optimization.simdAutoUnroll ? "auto" : "none"}`,
   );
   return lines.join("\n");
 }

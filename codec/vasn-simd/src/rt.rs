@@ -4,7 +4,7 @@
 //! - [`CodecError`]: canonical error enum for APER/UPER codecs and SIMD kernels.
 //! - [`BumpArena`]: O(1) linear bump allocator over a caller-owned backing buffer (`&'buf mut [u8]`).
 //! - [`FixedVec`]: `#[repr(C)]` user-capped inline fixed-capacity vector (`CAP <= u16::MAX`).
-//! - [`AsnOpt`]: `#[repr(C)]` optional field wrapper for Tier 0 `offset_of!` table-driven codecs.
+//! - [`AsnOpt`]: `#[repr(C)]` optional field wrapper for table-mode `offset_of!` table-driven codecs.
 //! - [`BitSlice`]: `#[repr(C)]` zero-copy borrowed bit slice.
 //! - [`OpenTypeLenPredictor`]: 128-byte (1024-entry, 1-bit) adaptive Open Type length predictor.
 
@@ -136,7 +136,7 @@ impl<'buf> BumpArena<'buf> {
 
     /// Allocates `size` raw bytes aligned to `align` (must be a power of two).
     ///
-    /// Intended for Tier 0 `#[repr(C)]` table-driven engines that write fields by byte offset.
+    /// Intended for table-mode `#[repr(C)]` table-driven engines that write fields by byte offset.
     #[inline]
     pub fn alloc_raw(&mut self, size: usize, align: usize) -> Result<*mut u8, CodecError> {
         if !align.is_power_of_two() {
@@ -460,7 +460,7 @@ impl<T, const CAP: usize> AsMut<[T]> for FixedVec<T, CAP> {
     }
 }
 
-/// `#[repr(C, u8)]` optional value container for Tier 0 cold `SEQUENCE` offset-table structs.
+/// `#[repr(C, u8)]` optional value container for table-mode `SEQUENCE` offset-table structs.
 ///
 /// Unlike Rust's `Option<T>`, `AsnOpt<T>` guarantees a stable, predictable C layout (RFC 2195)
 /// where [`AsnOpt::PRESENT_OFFSET`] (`0`) holds the `0u8`/`1u8` discriminant and

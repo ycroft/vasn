@@ -8,23 +8,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::{SimdPatternKind, UnrollReason};
 use vasn_compiler::{
-    CodegenConfig, CodegenRule, CompilerConfig, HotProfile, compile_files, compile_sources,
+    CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
     generate_rust, plan_codegen,
 };
-use vasn_ir::UnrollTier;
+use vasn_ir::EmitMode;
 
 
 #[test]
-fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
-    // 1. Verify `.vasn-profile` parsing for 2-Tier + SIMD-First orthogonal directives.
-    let profile = HotProfile::parse(
+fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
+    // 1. Verify `.vasn-profile` parsing for orthogonal `unroll` + `hot` directives.
+    let profile = CodegenProfile::parse(
         r#"
         # Hot paths
         hot = S1AP-PDU, InitiatingMessage
         hot = S1SetupRequest -- inline comment
         hot_depth = 5
-        simd_auto_unroll = false
-        unroll_all = true // Pareto override
+        unroll = all // Pareto override
         "#,
     )
     .expect("parse valid .vasn-profile");
@@ -33,37 +32,35 @@ fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
         vec!["S1AP-PDU", "InitiatingMessage", "S1SetupRequest"]
     );
     assert_eq!(profile.hot_depth, 5);
-    assert!(!profile.simd_auto_unroll);
-    assert!(profile.unroll_all);
+    assert_eq!(profile.unroll, UnrollPolicy::All);
 
     for (raw, expected) in [
-        ("true", true),
-        ("1", true),
-        ("on", true),
-        ("false", false),
-        ("0", false),
-        ("off", false),
+        ("none", UnrollPolicy::None),
+        ("NONE", UnrollPolicy::None),
+        ("auto", UnrollPolicy::Auto),
+        ("Auto", UnrollPolicy::Auto),
+        ("all", UnrollPolicy::All),
+        ("ALL", UnrollPolicy::All),
     ] {
-        let p = HotProfile::parse(&format!("simd_auto_unroll = {raw}")).expect("parse bool");
-        assert_eq!(p.simd_auto_unroll, expected);
-        let u = HotProfile::parse(&format!("unroll_all = {raw}")).expect("parse unroll_all bool");
-        assert_eq!(u.unroll_all, expected);
+        let p = CodegenProfile::parse(&format!("unroll = {raw}")).expect("parse unroll policy");
+        assert_eq!(p.unroll, expected);
     }
 
-    assert!(HotProfile::parse("unknown_key = 1").is_err());
-    assert!(HotProfile::parse("tier1_budget = 64").is_err());
-    assert!(HotProfile::parse("tier1_depth = 2").is_err());
-    assert!(HotProfile::parse("simd_auto_unroll = maybe").is_err());
-    assert!(HotProfile::parse("unroll_all = maybe").is_err());
-    let legacy_err = HotProfile::parse("force_tier = unrolled")
+    assert!(CodegenProfile::parse("unknown_key = 1").is_err());
+    assert!(CodegenProfile::parse("tier1_budget = 64").is_err());
+    assert!(CodegenProfile::parse("tier1_depth = 2").is_err());
+    assert!(CodegenProfile::parse("unroll = maybe").is_err());
+    assert!(CodegenProfile::parse("simd_auto_unroll = false").is_err());
+    assert!(CodegenProfile::parse("unroll_all = true").is_err());
+    let legacy_err = CodegenProfile::parse("force_tier = unrolled")
         .expect_err("legacy force_tier directive must be rejected");
     let legacy_msg = legacy_err.to_string();
     assert!(
         legacy_msg.contains("unknown profile directive `force_tier`")
-            && legacy_msg.contains("expected hot, hot_depth, simd_auto_unroll, or unroll_all"),
+            && legacy_msg.contains("expected unroll, hot, or hot_depth"),
         "unexpected legacy force_tier error message: {legacy_msg}"
     );
-    assert!(HotProfile::parse("force_tier = table").is_err());
+    assert!(CodegenProfile::parse("force_tier = table").is_err());
 
     // 2. Verify recursive ASN.1 types (direct & mutual recursion) compile cleanly and round-trip
     //    via arena-allocated `&'a Node<'a>` across Table and Unrolled!
@@ -87,8 +84,8 @@ fn hot_profile_parser_and_recursive_cycle_breaking_e2e() {
 
     let mut built = Vec::new();
     for (name, profile) in [
-        ("rec_tbl", HotProfile::pure_table()),
-        ("rec_unr", HotProfile::unroll_all()),
+        ("rec_tbl", CodegenProfile::pure_table()),
+        ("rec_unr", CodegenProfile::full_unroll()),
     ] {
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
@@ -153,21 +150,21 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
     let tmp = TempDir::new("s1ap");
 
     let specs = [
-        ("s1ap_tbl", HotProfile::pure_table()),
+        ("s1ap_tbl", CodegenProfile::pure_table()),
         (
             "s1ap_hyb",
-            HotProfile {
+            CodegenProfile {
                 hot_types: vec!["S1AP-PDU".to_owned(), "S1SetupRequest".to_owned()],
-                ..HotProfile::default()
+                ..CodegenProfile::default()
             },
         ),
-        ("s1ap_unr", HotProfile::unroll_all()),
+        ("s1ap_unr", CodegenProfile::full_unroll()),
     ];
 
     let mut generated_list = Vec::new();
     for (name, profile) in specs {
-        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
-        let is_unroll_all = profile.unroll_all;
+        let is_table = profile.is_pure_table();
+        let is_unroll_all = profile.unroll == UnrollPolicy::All;
         let cfg = CodegenConfig {
             rule: CodegenRule::Aper,
             roots: vec!["S1AP-PDU".to_owned()],
@@ -202,8 +199,8 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
         if is_table {
             assert!(generated.source.contains("APER_TABLE_SCHEMA"));
             assert!(generated.source.contains("APER_CUSTOM_META"));
-            assert!(generated.source.contains("__aper_t0_custom_decode"));
-            assert!(generated.source.contains("__aper_t0_custom_encode"));
+            assert!(generated.source.contains("__aper_tbl_custom_decode"));
+            assert!(generated.source.contains("__aper_tbl_custom_encode"));
             assert!(!generated.source.contains("APER_CUSTOM_CODECS"));
             assert!(generated.stats.table_count > 500);
             assert_eq!(generated.stats.unrolled_count, 0);
@@ -222,7 +219,7 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
         generated_list.push((name, generated.source));
     }
 
-    // Compile Tier 0, Tier 1, and Tier 2 S1AP crates in parallel!
+    // Compile Table-mode, Tier 1, and Tier 2 S1AP crates in parallel!
     let rlibs: Vec<(&str, PathBuf)> = std::thread::scope(|s| {
         let handles: Vec<_> = generated_list
             .iter()
@@ -344,12 +341,12 @@ fn e2e_lte_rrc_ul_ccch_across_table_simd_unrolled() {
 
     let mut rlibs = Vec::new();
     for (name, profile) in [
-        ("lte_tbl", HotProfile::pure_table()),
-        ("lte_simd", HotProfile::default()), // Intentionally empty `hot_types` to prove SIMD-first auto-unrolling fuses S-TMSI!
-        ("lte_unr", HotProfile::unroll_all()),
+        ("lte_tbl", CodegenProfile::pure_table()),
+        ("lte_simd", CodegenProfile::default()), // Intentionally empty `hot_types` to prove SIMD-first auto-unrolling fuses S-TMSI!
+        ("lte_unr", CodegenProfile::full_unroll()),
     ] {
-        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
-        let is_default_simd = !profile.unroll_all && profile.simd_auto_unroll && profile.hot_types.is_empty();
+        let is_table = profile.is_pure_table();
+        let is_default_simd = profile.unroll == UnrollPolicy::Auto && profile.hot_types.is_empty();
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["UL-CCCH-Message".to_owned()],
@@ -372,7 +369,7 @@ fn e2e_lte_rrc_ul_ccch_across_table_simd_unrolled() {
         }
         if is_default_simd {
             assert!(
-                generated.stats.simd_unrolled_count > 0 && generated.stats.hot_unrolled_count == 0,
+                generated.stats.auto_unrolled_count > 0 && generated.stats.hot_unrolled_count == 0,
                 "default SIMD-first mode without hot must promote SIMD types without HOT"
             );
         }
@@ -439,11 +436,11 @@ fn e2e_nr_rrc_ul_ccch_across_table_simd_unrolled() {
 
     let mut rlibs = Vec::new();
     for (name, profile) in [
-        ("nr_tbl", HotProfile::pure_table()),
-        ("nr_simd", HotProfile::default()),
-        ("nr_unr", HotProfile::unroll_all()),
+        ("nr_tbl", CodegenProfile::pure_table()),
+        ("nr_simd", CodegenProfile::default()),
+        ("nr_unr", CodegenProfile::full_unroll()),
     ] {
-        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
+        let is_table = profile.is_pure_table();
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["UL-CCCH-Message".to_owned()],
@@ -514,22 +511,22 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
 
     let mut rlibs = Vec::new();
     for (name, profile) in [
-        ("mini_tbl", HotProfile::pure_table()),
-        ("mini_simd", HotProfile::default()),
+        ("mini_tbl", CodegenProfile::pure_table()),
+        ("mini_simd", CodegenProfile::default()),
         (
             "mini_unr",
-            HotProfile {
+            CodegenProfile {
                 hot_types: vec![
                     "Mini-DL-DCCH-Message".to_owned(),
                     "MiniFastControlBlock".to_owned(),
                     "MiniCellGroupConfig".to_owned(),
                 ],
-                unroll_all: true,
-                ..HotProfile::default()
+                unroll: UnrollPolicy::All,
+                ..CodegenProfile::default()
             },
         ),
     ] {
-        let is_table = !profile.unroll_all && !profile.simd_auto_unroll && profile.hot_types.is_empty();
+        let is_table = profile.is_pure_table();
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec![
@@ -703,8 +700,8 @@ fn e2e_recursive_depth_guard_16kb_0xff_aper_and_uper_all_tiers() {
         let prefix = rule.as_str();
         let mut rlibs = Vec::new();
         for (suffix, profile) in [
-            ("tbl", HotProfile::pure_table()),
-            ("unr", HotProfile::unroll_all()),
+            ("tbl", CodegenProfile::pure_table()),
+            ("unr", CodegenProfile::full_unroll()),
         ] {
             let cname = format!("rec_{prefix}_{suffix}");
             let cfg = CodegenConfig {
@@ -807,10 +804,10 @@ fn e2e_semi_ext_int_and_wide_i128_uper_all_tiers() {
 
     let mut rlibs = Vec::new();
     for (name, profile) in [
-        ("wide_tbl", HotProfile::pure_table()),
-        ("wide_unr", HotProfile::unroll_all()),
+        ("wide_tbl", CodegenProfile::pure_table()),
+        ("wide_unr", CodegenProfile::full_unroll()),
     ] {
-        let is_unroll_all = profile.unroll_all;
+        let is_unroll_all = profile.unroll == UnrollPolicy::All;
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["SemiExtInt".to_owned(), "WideI128Pdu".to_owned()],

@@ -876,7 +876,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Encodes an APER Open Type field in-place, passing `predictor` straight through to `body_fn`
-    /// without cloning. Intended for Tier 2 hot Open Types.
+    /// without cloning. Intended for Hot-Guided Open Types.
     #[inline]
     pub fn encode_open_type_aper_with_pred<F>(
         &mut self,
@@ -893,7 +893,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Non-monomorphized APER Open Type encoder (`#[inline(never)]`) passing `predictor` straight
-    /// through to `body_fn` without cloning. Eliminates per-IE code duplication on Tier 0/1 & cold paths.
+    /// through to `body_fn` without cloning. Eliminates per-IE code duplication on Table-mode & cold paths.
     #[inline(never)]
     pub fn encode_open_type_aper_dyn(
         &mut self,
@@ -905,7 +905,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Encodes a UPER Open Type field in-place, passing `predictor` straight through to `body_fn`
-    /// without cloning. Intended for Tier 2 hot Open Types.
+    /// without cloning. Intended for Hot-Guided Open Types.
     #[inline]
     pub fn encode_open_type_uper_with_pred<F>(
         &mut self,
@@ -925,7 +925,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Non-monomorphized UPER Open Type encoder (`#[inline(never)]`) passing `predictor` straight
-    /// through to `body_fn` without cloning. Eliminates per-IE code duplication on Tier 0/1 & cold paths.
+    /// through to `body_fn` without cloning. Eliminates per-IE code duplication on Table-mode & cold paths.
     #[inline(never)]
     pub fn encode_open_type_uper_dyn(
         &mut self,
@@ -985,7 +985,7 @@ impl<'a> BitWriter<'a> {
     }
 
     /// Outlined slow path for aligned Open Type header patching (`>= 128B`, misprediction shifts,
-    /// and `>= 16384B` fragmentation) to keep Tier 2 hot call sites compact in L1i.
+    /// and `>= 16384B` fragmentation) to keep Hot-Guided call sites compact in L1i.
     #[cold]
     #[inline(never)]
     fn finish_open_type_aligned_slow(

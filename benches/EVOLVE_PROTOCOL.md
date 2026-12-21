@@ -36,7 +36,7 @@ Evaluated by `python3 benches/evolve.py run`:
   ```text
   max(2.0%, 1.5 * max(baseline.iqr_pct, candidate.iqr_pct))
   ```
-- **Binary Footprint Guardrail**: `s1ap_hybrid` linked `.text + .rodata` (`total`) must not grow by more than **`+5.0%`**.
+- **Binary Footprint Guardrail**: `s1ap_guided` linked `.text + .rodata` (`total`) must not grow by more than **`+5.0%`**.
 
 ### Gate 3 — Full Cross-Arch & Adversarial Conformance Gate
 Enabled by default (`--conformance`; use `--skip-conformance` **only** for rapid local prototyping, never before keeping a change):

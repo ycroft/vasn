@@ -4,7 +4,7 @@
 //! `vasn-tracer`) to keep UPER hot paths branch-free and zero-allocation (see `AGENTS.md §1`, `§4`).
 //!
 //! Generated Rust codecs only need `use vasn_codec_uper::*;` to access all UPER primitives,
-//! the Tier 0 `#[repr(C)]` `offset_of!` table engine, `BitReader`/`BitWriter`/`PaddedSlice`,
+//! the table-mode `#[repr(C)]` `offset_of!` table engine, `BitReader`/`BitWriter`/`PaddedSlice`,
 //! and runtime containers (`BumpArena`, `FixedVec`, `AsnOpt`, `BitSlice`, `OpenTypeLenPredictor`,
 //! `CodecError`).
 

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::{
     AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
-    TypeKind, UnrollTier, UperRegime, UperTypeDesc,
+    TypeKind, EmitMode, UperRegime, UperTypeDesc,
 };
 
 use crate::codegen::planner::{
@@ -37,7 +37,7 @@ pub(super) struct UperBitWindowSlotInfo {
     pub(super) flags: &'static str,
 }
 
-/// Checks whether a mandatory, non-boxed root field qualifies for a Tier 0 UPER `BitWindowRun`
+/// Checks whether a mandatory, non-boxed root field qualifies for a Table-mode UPER `BitWindowRun`
 /// (`1..=64`-bit unaligned scalar).
 pub(super) fn classify_uper_bit_window_slot(
     ctx: &UperEmitCtx<'_, '_, '_>,
@@ -442,7 +442,7 @@ pub(super) fn classify_uper_table_field(
     }
 }
 
-/// Resolves `(storage_kind, aux_idx, type_id_expr)` for any Tier 0 UPER field/variant.
+/// Resolves `(storage_kind, aux_idx, type_id_expr)` for any Table-mode UPER field/variant.
 pub(super) fn resolve_uper_field_tuple(
     ctx: &mut UperEmitCtx<'_, '_, '_>,
     field_tid: TypeId,
@@ -532,7 +532,7 @@ pub(super) fn resolve_uper_field_tuple(
     }
 }
 
-/// Resolves `(storage_kind, aux_idx, type_id_expr)` for a member of a Tier 0 UPER `SEQUENCE`/`SET`,
+/// Resolves `(storage_kind, aux_idx, type_id_expr)` for a member of a Table-mode UPER `SEQUENCE`/`SET`,
 /// routing keyed `OpenType` members to `FieldStorageKind::KeyedOpenType` (`IocTableLayout`).
 pub(super) fn resolve_uper_seq_member_tuple(
     ctx: &mut UperEmitCtx<'_, '_, '_>,

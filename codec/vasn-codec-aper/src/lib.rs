@@ -4,7 +4,7 @@
 //! `vasn-tracer`) to keep APER hot paths branch-free and zero-allocation (see `AGENTS.md §1`, `§4`).
 //!
 //! Generated Rust codec code only needs `use vasn_codec_aper::*;` to access all APER primitives,
-//! the Tier 0 `#[repr(C)]` `offset_of!` table engine, `BitReader`/`BitWriter`/`PaddedSlice`, and
+//! the table-mode `#[repr(C)]` `offset_of!` table engine, `BitReader`/`BitWriter`/`PaddedSlice`, and
 //! `vasn_simd` runtime containers (`BumpArena`, `FixedVec`, `AsnOpt`, `BitSlice`,
 //! `OpenTypeLenPredictor`, `CodecError`).
 

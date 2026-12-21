@@ -387,7 +387,7 @@ mod tests {
                 assert_eq!(*n_ptr.add(AsnOpt::<T>::PRESENT_OFFSET), 0u8);
             }
 
-            // Construct `AsnOpt::Some(val)` via raw byte pointers (exactly as Tier 0 table engines do).
+            // Construct `AsnOpt::Some(val)` via raw byte pointers (exactly as table engines do).
             let mut raw_some = MaybeUninit::<AsnOpt<T>>::zeroed();
             let dst = raw_some.as_mut_ptr().cast::<u8>();
             // SAFETY: `dst` points to `size_of::<AsnOpt<T>>()` aligned writable bytes; writing

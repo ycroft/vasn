@@ -27,7 +27,7 @@ pub use cold::{DebugMeta, StrSpan};
 pub use hot::{
     AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, EnumValueEntry, ExtGroupEntry,
     ExtGroupFlags, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD,
-    PREAMBLE_BITS_OVERFLOW, SimdOpHint, StorageRepr, TagClass, TypeFlags, TypeKind, UnrollTier,
+    PREAMBLE_BITS_OVERFLOW, SimdOpHint, StorageRepr, TagClass, TypeFlags, TypeKind, EmitMode,
     UperRegime, UperTypeDesc, WideRangeEntry, pack_canonical_tag,
 };
 pub use ids::{AlphabetId, ExtGroupId, IocSetId, MemberId, ModuleId, StrId, TypeId, WideRangeId};
@@ -137,9 +137,9 @@ mod tests {
         assert!(StorageRepr::try_from_u8(5).is_none());
 
         for raw in 0..=1u8 {
-            assert_eq!(UnrollTier::try_from_u8(raw).unwrap().as_u8(), raw);
+            assert_eq!(EmitMode::try_from_u8(raw).unwrap().as_u8(), raw);
         }
-        assert!(UnrollTier::try_from_u8(2).is_none());
+        assert!(EmitMode::try_from_u8(2).is_none());
 
         for raw in 0..=6u8 {
             assert_eq!(SimdOpHint::try_from_u8(raw).unwrap().as_u8(), raw);
@@ -837,14 +837,14 @@ mod tests {
             })
         );
 
-        // 12. Invalid UnrollTier discriminant (>= 2)
-        let mut bad_tier_aper = b_aper;
-        let mut bad_tier_uper = b_uper;
-        bad_tier_aper[0].unroll_tier = 2;
-        bad_tier_uper[0].unroll_tier = 2;
+        // 12. Invalid EmitMode discriminant (>= 2)
+        let mut bad_emit_aper = b_aper;
+        let mut bad_emit_uper = b_uper;
+        bad_emit_aper[0].emit_mode = 2;
+        bad_emit_uper[0].emit_mode = 2;
         let t = IrTables {
-            aper_types: &bad_tier_aper,
-            uper_types: &bad_tier_uper,
+            aper_types: &bad_emit_aper,
+            uper_types: &bad_emit_uper,
             ..IrTables::empty()
         };
         assert_eq!(

@@ -1,23 +1,23 @@
-//! End-to-end compile-and-execute tests for `vasn-compiler` 2-tier (`Table` / `Unrolled`) +
-//! SIMD-first hybrid APER & UPER Rust codegen.
+//! End-to-end compile-and-execute tests for `vasn-compiler` orthogonal `Table` / `Unrolled`
+//! (`--unroll=none|auto|all` + `--hot`) APER & UPER Rust codegen.
 //!
 //! Invokes [`vasn_compiler::generate_rust`], writes generated `#![no_std]` Rust modules into a
 //! cleaned-up temporary directory, compiles them via `rustc --edition 2024 -D warnings` against
 //! the built `vasn-codec-aper`, `vasn-codec-uper`, `vasn-simd`, and `vasn-ir` rlibs, and executes
-//! compiled test binaries proving bit-for-bit decode & re-encode identity across `Table`,
-//! SIMD-first / hybrid, and forced `Unrolled` on:
+//! compiled test binaries proving bit-for-bit decode & re-encode identity across Pure Table,
+//! Auto-Unroll / Hot-Guided, and Full-Unroll on:
 //! 1. Real 3GPP S1AP (`S1AP-PDU`, APER — 35B `tshark 4.2.2` + 55B `S1SetupRequest`);
 //! 2. Real 3GPP LTE RRC (`UL-CCCH-Message`, UPER — `412deadbeef6`);
 //! 3. Real 3GPP NR RRC (`UL-CCCH-Message`, UPER — `154aaccef108`);
 //! 4. Mini-RRC (`tests/fixtures/rrc_mini.asn`, UPER — SIMD `batch_int` + nested `[[ ... ]]` groups);
 //! 5. Recursive ASN.1 types (cycle-breaking arena indirection `&'a Node<'a>`) + `.vasn-profile`;
-//! 6. SIMD-first cold gain gate, `ext_count > 0` free-win fusion on `Table`, and `HOT | SIMD` union.
+//! 6. Auto-Unroll cold gain gate, `ext_count > 0` free-win fusion, and `HOT | AUTO` union.
 
 
 mod batch_sparse;
 mod planner_simd;
 mod protocols;
-mod tier0_vm;
+mod table_vm;
 
 use std::fs;
 use std::path::{Path, PathBuf};

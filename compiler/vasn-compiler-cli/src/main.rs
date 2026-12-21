@@ -4,7 +4,7 @@
 //! - `check <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]`
 //! - `stats <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]`
 //! - `dump-ir <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]`
-//! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--no-simd-auto-unroll] [--unroll-all] [--storage ...] [--cap ...]`
+//! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--storage ...] [--cap ...]`
 
 use std::env;
 use std::fmt::Write as _;
@@ -13,8 +13,8 @@ use std::mem::size_of;
 use std::process::ExitCode;
 
 use vasn_compiler::{
-    CodegenConfig, CodegenRule, CompiledSchema, CompilerConfig, HotProfile, StoragePolicy,
-    compile_files, generate_rust,
+    CodegenConfig, CodegenProfile, CodegenRule, CompiledSchema, CompilerConfig, StoragePolicy,
+    UnrollPolicy, compile_files, generate_rust,
 };
 use vasn_ir::{
     AlphabetEntry, AperTypeDesc, EnumValueEntry, ExtGroupEntry, IocDispatchKind, IocSetEntry,
@@ -54,8 +54,7 @@ enum Command {
         roots: Vec<String>,
         profile_path: Option<String>,
         hot_types: Vec<String>,
-        no_simd_auto_unroll: bool,
-        unroll_all: bool,
+        unroll_override: Option<UnrollPolicy>,
     },
 }
 
@@ -75,7 +74,12 @@ fn usage() -> String {
            vasn-compiler-cli check    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli stats    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli dump-ir  <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n  \
-           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--hot <Type>]... [--no-simd-auto-unroll] [--unroll-all] [--storage ...] [--cap ...]\n\n\
+           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--storage ...] [--cap ...]\n\n\
+         UNROLL OPTIONS (orthogonal to --hot / --profile):\n  \
+           --unroll none               Pure Table: 100% table-driven (smallest BIN; table engine still uses runtime SIMD)\n  \
+           --unroll auto               Auto-Unroll: table-driven base + automatic high-ROI unrolling (default)\n  \
+           --unroll all                Full-Unroll: blanket unrolling across all reachable types\n  \
+           --hot <Type>                Hot-Guided overlay: specialize <Type> along mandatory paths (composes with none|auto)\n\n\
          STORAGE OPTIONS:\n  \
            --storage pool              All SEQUENCE OF / SET OF use BumpArena slices (default)\n  \
            --storage static-hybrid=<N> Auto-staticize non-extensible lists with 1 <= SIZE upper bound <= <N> to FixedVec<T, ub>\n  \
@@ -105,8 +109,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut roots: Vec<String> = Vec::new();
     let mut profile_path: Option<String> = None;
     let mut hot_types: Vec<String> = Vec::new();
-    let mut no_simd_auto_unroll = false;
-    let mut unroll_all = false;
+    let mut unroll_override: Option<UnrollPolicy> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -196,11 +199,16 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             s if s.starts_with("--hot=") => {
                 hot_types.push(s["--hot=".len()..].to_owned());
             }
-            "--no-simd-auto-unroll" => {
-                no_simd_auto_unroll = true;
+            "--unroll" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing `none|auto|all` after `--unroll`".to_owned())?;
+                unroll_override = Some(UnrollPolicy::parse(val).map_err(|e| e.to_string())?);
             }
-            "--unroll-all" => {
-                unroll_all = true;
+            s if s.starts_with("--unroll=") => {
+                let val = &s["--unroll=".len()..];
+                unroll_override = Some(UnrollPolicy::parse(val).map_err(|e| e.to_string())?);
             }
             "--strict-imports" => {
                 config.strict_unused_imports = true;
@@ -245,8 +253,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 roots,
                 profile_path,
                 hot_types,
-                no_simd_auto_unroll,
-                unroll_all,
+                unroll_override,
             })
         }
         other => Err(format!(
@@ -900,26 +907,22 @@ fn run(args: &[String]) -> Result<String, String> {
             roots,
             profile_path,
             hot_types,
-            no_simd_auto_unroll,
-            unroll_all,
+            unroll_override,
         } => {
             let mut profile = if let Some(path) = profile_path {
                 let raw = fs::read_to_string(&path)
                     .map_err(|e| format!("failed to read profile `{path}`: {e}"))?;
-                HotProfile::parse(&raw).map_err(|e| format!("error: {e}"))?
+                CodegenProfile::parse(&raw).map_err(|e| format!("error: {e}"))?
             } else {
-                HotProfile::default()
+                CodegenProfile::default()
             };
             for h in hot_types {
                 if !profile.hot_types.iter().any(|existing| existing == &h) {
                     profile.hot_types.push(h);
                 }
             }
-            if no_simd_auto_unroll {
-                profile.simd_auto_unroll = false;
-            }
-            if unroll_all {
-                profile.unroll_all = true;
+            if let Some(unroll) = unroll_override {
+                profile.unroll = unroll;
             }
 
             let schema = compile_files(&files, &config).map_err(|e| format!("error: {e}"))?;
@@ -935,14 +938,14 @@ fn run(args: &[String]) -> Result<String, String> {
                 .map_err(|e| format!("failed to write `{out_path}`: {e}"))?;
             let st = &generated.stats;
             Ok(format!(
-                "OK: generated `{out_path}` (rule={}, types={}, structs={}, choices={}, table={}, unrolled={} [simd={}, hot={}], bytes={})",
+                "OK: generated `{out_path}` (rule={}, types={}, structs={}, choices={}, table={}, unrolled={} [auto={}, hot={}], bytes={})",
                 rule.as_str(),
                 st.emitted_types,
                 st.emitted_structs,
                 st.emitted_choices,
                 st.table_count,
                 st.unrolled_count,
-                st.simd_unrolled_count,
+                st.auto_unrolled_count,
                 st.hot_unrolled_count,
                 generated.source.len(),
             ))
@@ -1087,8 +1090,8 @@ mod tests {
             "S1AP-PDU",
             "--hot",
             "S1SetupRequest",
-            "--no-simd-auto-unroll",
-            "--unroll-all",
+            "--unroll",
+            "none",
             "--cap",
             "S1SetupRequest.protocolIEs=16",
         ]
@@ -1104,8 +1107,7 @@ mod tests {
                 out_path,
                 roots,
                 hot_types,
-                no_simd_auto_unroll,
-                unroll_all,
+                unroll_override,
                 ..
             } => {
                 assert_eq!(files, vec!["s1ap.asn"]);
@@ -1113,27 +1115,50 @@ mod tests {
                 assert_eq!(out_path, "/tmp/out.rs");
                 assert_eq!(roots, vec!["S1AP-PDU"]);
                 assert_eq!(hot_types, vec!["S1SetupRequest"]);
-                assert!(no_simd_auto_unroll);
-                assert!(unroll_all);
+                assert_eq!(unroll_override, Some(UnrollPolicy::None));
                 assert_eq!(config.path_caps.get("S1SetupRequest.protocolIEs"), Some(&16));
             }
             other => panic!("expected GenRust, got {other:?}"),
         }
 
-        // Legacy `--force-tier` must be rejected cleanly as an unknown option.
-        let legacy_args: Vec<String> = [
+        // `--unroll=all` syntax also works cleanly.
+        let all_args: Vec<String> = [
             "gen-rust",
             "s1ap.asn",
             "--rule",
             "aper",
             "--out",
             "/tmp/out.rs",
-            "--force-tier",
-            "table",
+            "--unroll=all",
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-        assert!(parse_args(&legacy_args).is_err());
+        match parse_args(&all_args).expect("parse --unroll=all") {
+            Command::GenRust {
+                unroll_override, ..
+            } => assert_eq!(unroll_override, Some(UnrollPolicy::All)),
+            other => panic!("expected GenRust, got {other:?}"),
+        }
+
+        // Legacy flags (`--force-tier`, `--no-simd-auto-unroll`, `--unroll-all`) must be rejected.
+        for legacy in ["--force-tier", "--no-simd-auto-unroll", "--unroll-all"] {
+            let legacy_args: Vec<String> = [
+                "gen-rust",
+                "s1ap.asn",
+                "--rule",
+                "aper",
+                "--out",
+                "/tmp/out.rs",
+                legacy,
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+            assert!(
+                parse_args(&legacy_args).is_err(),
+                "expected legacy flag `{legacy}` to be rejected"
+            );
+        }
     }
 }

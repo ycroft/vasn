@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::{
     AlphabetId, AperRegime, AperTypeDesc, IrTables, MemberEntry, NO_PAYLOAD, StorageRepr,
-    TypeFlags, TypeId, TypeKind, UnrollTier,
+    TypeFlags, TypeId, TypeKind, EmitMode,
 };
 
 use crate::codegen::planner::{
@@ -28,7 +28,7 @@ use super::expr::*;
 use super::seq::*;
 use super::table_classify::*;
 
-pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
+pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> String {
     let mut out = String::new();
     let mut field_entries: Vec<String> = Vec::new();
     let mut struct_entries: Vec<String> = Vec::new();
@@ -42,7 +42,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     let mut choice_static_types: Vec<String> = Vec::new();
     let mut ioc_assert_items: Vec<(String, String, String)> = Vec::new();
 
-    // Pass A: Emit root fields for all Tier 0 structs (contiguous slice per struct).
+    // Pass A: Emit root fields for all Table-mode structs (contiguous slice per struct).
     let mut struct_meta: Vec<(TypeId, TypeId, String, u32, u32)> = Vec::new();
     let table_structs = ctx.table_structs.clone();
     for tid in table_structs {
@@ -225,7 +225,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         ));
     }
 
-    // Pass C: Emit Tier 0 `CHOICE` (`#[repr(C, u16)]`) descriptors & variant `FieldLayoutEntry`s.
+    // Pass C: Emit Table-mode `CHOICE` (`#[repr(C, u16)]`) descriptors & variant `FieldLayoutEntry`s.
     let table_choices = ctx.table_choices.clone();
     for tid in table_choices {
         let desc = ctx.tables.aper_types[tid.index()];
@@ -272,7 +272,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         ));
     }
 
-    // Pass D: Emit Tier 0 `KeyedOpenType` (`IocTableLayout` + sorted key slices + variant entries).
+    // Pass D: Emit Table-mode `KeyedOpenType` (`IocTableLayout` + sorted key slices + variant entries).
     let pending_iocs = core::mem::take(&mut ctx.pending_iocs);
     for pending in pending_iocs {
         let parent_desc = ctx.tables.aper_types[pending.parent_tid.index()];
@@ -288,7 +288,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let key_fname = ctx.names.field_names[&pending.parent_tid][pending.key_member_offset].clone();
         let key_m = ctx.tables.members[parent_start + pending.key_member_offset];
         let key_kind_str = table_ioc_key_kind(ctx.tables, key_m.type_id)
-            .expect("Tier 0 KeyedOpenType sibling key must be scalar IocKeyKind");
+            .expect("Table-mode KeyedOpenType sibling key must be scalar IocKeyKind");
         let ot_static = rust_type_expr(
             ctx.tables,
             ctx.plan,
@@ -349,7 +349,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     );
     let _ = writeln!(
         out,
-        "// Tier 0 APER Fast Table VM Layouts & Index-Dispatched Custom Codecs"
+        "// APER Table Engine Layouts & Index-Dispatched Custom Codecs"
     );
     let _ = writeln!(
         out,
@@ -360,7 +360,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[inline(never)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_decode_table_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, struct_idx: u32, recursive: bool) -> Result<*const u8, CodecError> {{"
+            "unsafe fn __aper_tbl_decode_table_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, struct_idx: u32, recursive: bool) -> Result<*const u8, CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -394,7 +394,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[inline(never)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_decode_choice_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, choice_idx: u32) -> Result<*const u8, CodecError> {{"
+            "unsafe fn __aper_tbl_decode_choice_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, choice_idx: u32) -> Result<*const u8, CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -425,7 +425,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[inline(never)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_decode_custom_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, elem_idx: u16) -> Result<*const u8, CodecError> {{"
+            "unsafe fn __aper_tbl_decode_custom_slice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, len: usize, elem_idx: u16) -> Result<*const u8, CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -445,7 +445,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         );
         let _ = writeln!(
             out,
-            "        unsafe {{ __aper_t0_custom_decode(elem_idx, reader, arena, raw.add(i * elem_size))?; }}"
+            "        unsafe {{ __aper_tbl_custom_decode(elem_idx, reader, arena, raw.add(i * elem_size))?; }}"
         );
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    Ok(raw as *const u8)");
@@ -456,7 +456,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[inline(never)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_decode_boxed_table_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, struct_idx: u32, recursive: bool) -> Result<*const u8, CodecError> {{"
+            "unsafe fn __aper_tbl_decode_boxed_table_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, struct_idx: u32, recursive: bool) -> Result<*const u8, CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -485,7 +485,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[inline(never)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_decode_boxed_choice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, choice_idx: u32) -> Result<*const u8, CodecError> {{"
+            "unsafe fn __aper_tbl_decode_boxed_choice_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, choice_idx: u32) -> Result<*const u8, CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -511,7 +511,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[inline(never)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_decode_boxed_custom_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, inner_idx: u16) -> Result<*const u8, CodecError> {{"
+            "unsafe fn __aper_tbl_decode_boxed_custom_raw<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, inner_idx: u16) -> Result<*const u8, CodecError> {{"
         );
         let _ = writeln!(
             out,
@@ -527,7 +527,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         );
         let _ = writeln!(
             out,
-            "    unsafe {{ __aper_t0_custom_decode(inner_idx, reader, arena, raw)?; }}"
+            "    unsafe {{ __aper_tbl_custom_decode(inner_idx, reader, arena, raw)?; }}"
         );
         let _ = writeln!(out, "    Ok(raw as *const u8)");
         let _ = writeln!(out, "}}\n");
@@ -542,7 +542,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[allow(unused_variables)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_custom_decode<'a>(idx: u16, reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
+            "unsafe fn __aper_tbl_custom_decode<'a>(idx: u16, reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
         );
         let _ = writeln!(out, "    match idx {{");
         for (i, entry) in ctx.custom_entries.iter().enumerate() {
@@ -558,7 +558,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "#[allow(unused_variables)]");
         let _ = writeln!(
             out,
-            "unsafe fn __aper_t0_custom_encode(idx: u16, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, src: *const u8) -> Result<(), CodecError> {{"
+            "unsafe fn __aper_tbl_custom_encode(idx: u16, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, src: *const u8) -> Result<(), CodecError> {{"
         );
         let _ = writeln!(out, "    match idx {{");
         for (i, entry) in ctx.custom_entries.iter().enumerate() {
@@ -568,7 +568,7 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
             let _ = writeln!(out, "        {i} => {{");
             let _ = writeln!(
                 out,
-                "            // SAFETY: Tier 0 `AperTableSchema` validated alignment and initialization of `{}` at `src`.",
+                "            // SAFETY: Table-engine `AperTableSchema` validated alignment and initialization of `{}` at `src`.",
                 entry.field_ty_elided
             );
             let _ = writeln!(
@@ -602,8 +602,8 @@ pub(super) fn build_tier0_aper_tables(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let _ = writeln!(out, "];\n");
         (
             "&APER_CUSTOM_META",
-            "Some(__aper_t0_custom_decode)",
-            "Some(__aper_t0_custom_encode)",
+            "Some(__aper_tbl_custom_decode)",
+            "Some(__aper_tbl_custom_encode)",
         )
     } else {
         ("&[]", "None", "None")

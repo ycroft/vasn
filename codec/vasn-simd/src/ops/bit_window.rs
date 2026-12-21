@@ -1,6 +1,6 @@
 //! MSB-first 64-bit bit-window field extraction and packing helpers.
 //!
-//! Used by Tier 2 fused codecs (`AGENTS.md §3.2`) to collapse consecutive fixed-width fields
+//! Used by Auto-Unroll / Hot-Guided fused codecs (`AGENTS.md §3.2`) to collapse consecutive fixed-width fields
 //! into a single 64-bit load/store window with zero per-field bounds checks.
 
 /// Portable 64-bit SWAR reference oracle for MSB-first bit-window operations.

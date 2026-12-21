@@ -33,7 +33,7 @@ use crate::primitives::{
 /// Maximum `TypeKind::Alias` indirection hops before reporting [`CodecError::DepthExceeded`].
 const MAX_ALIAS_HOPS: usize = 16;
 
-/// Rust in-memory storage representation for a field inside a `#[repr(C)]` Tier 0 struct.
+/// Rust in-memory storage representation for a field inside a `#[repr(C)]` table-mode struct.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FieldStorageKind {
@@ -77,10 +77,10 @@ pub enum FieldStorageKind {
     OctetSlice = 18,
     /// Character string stored as `&'a str`.
     StrSlice = 19,
-    /// Nested Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct (index into `AperTableSchema::structs` in `aux`).
+    /// Nested table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct (index into `AperTableSchema::structs` in `aux`).
     NestedSeq = 20,
     /// Custom callback codec (index into `AperTableSchema::custom_meta` / `custom_codecs` in `aux`)
-    /// for safe Rust `CHOICE` enums, `SEQUENCE OF` containers, typed `OPEN TYPE` fields, or Tier 1/2 children.
+    /// for safe Rust `CHOICE` enums, `SEQUENCE OF` containers, typed `OPEN TYPE` fields, or unrolled children.
     Custom = 21,
     /// Open Type (`OPEN TYPE`) raw payload stored as `&'a [u8]`.
     OpenTypeSlice = 22,
@@ -119,9 +119,9 @@ pub enum FieldStorageKind {
     SeqOfTableStruct = 38,
     /// `()` unit value (`NULL`, X.691 §18 — 0 bytes, 0 bits on wire).
     Null = 39,
-    /// Tier 0 `#[repr(C, u16)]` `CHOICE` enum (`aux` indexes `schema.choices`).
+    /// table-mode `#[repr(C, u16)]` `CHOICE` enum (`aux` indexes `schema.choices`).
     Choice = 40,
-    /// Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` (`aux` indexes `schema.ioc_tables`).
+    /// table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` (`aux` indexes `schema.ioc_tables`).
     KeyedOpenType = 41,
     /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux` = `root_count`, 8B / align 4).
     FastExtEnum = 42,
@@ -199,7 +199,7 @@ impl FieldOptionalKind {
     pub const EXT_GROUP_MANDATORY: u8 = 2;
 }
 
-/// 16-byte `#[repr(C)]` layout descriptor for one field inside a Tier 0 `SEQUENCE`/`SET` struct.
+/// 16-byte `#[repr(C)]` layout descriptor for one field inside a table-mode `SEQUENCE`/`SET` struct.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FieldLayoutEntry {
@@ -229,7 +229,7 @@ const _: () = {
 /// Sentinel [`StructLayout::ext_desc_idx`] indicating no known extension additions.
 pub const NO_EXT_DESC: u16 = u16::MAX;
 
-/// 20-byte `#[repr(C)]` descriptor for a Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct.
+/// 20-byte `#[repr(C)]` descriptor for a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StructLayout {
@@ -254,8 +254,8 @@ const _: () = {
     assert!(mem::align_of::<StructLayout>() == 4);
 };
 
-/// Callback pair for Tier 0 [`FieldStorageKind::Custom`] fields (e.g., safe Rust `CHOICE` enums,
-/// `SEQUENCE OF` containers, `OPEN TYPE` payloads, or Tier 1/2 child codecs).
+/// Callback pair for table-mode [`FieldStorageKind::Custom`] fields (e.g., safe Rust `CHOICE` enums,
+/// `SEQUENCE OF` containers, `OPEN TYPE` payloads, or unrolled child codecs).
 #[derive(Copy, Clone)]
 pub struct CustomCodecEntry {
     /// Decodes a field value directly into uninitialized memory at `dst`.
@@ -463,7 +463,7 @@ impl SeqOfTableFlags {
     pub const EXTENSIBLE: u8 = 1 << 0;
     /// Element is recursive — track nesting depth via `reader.enter_depth()`/`exit_depth()`.
     pub const ELEM_RECURSIVE: u8 = 1 << 1;
-    /// Element is a Tier 0 `CHOICE` indexed by `elem_struct_idx` in `schema.choices` (instead of `schema.structs`).
+    /// Element is a table-mode `CHOICE` indexed by `elem_struct_idx` in `schema.choices` (instead of `schema.structs`).
     pub const IS_CHOICE: u8 = 1 << 2;
 }
 
@@ -554,7 +554,7 @@ impl ChoiceLayoutFlags {
     pub const IS_RECURSIVE: u8 = 1 << 1;
 }
 
-/// Compact 12-byte `#[repr(C)]` layout descriptor for a Tier 0 `#[repr(C, u16)]` `CHOICE`.
+/// Compact 12-byte `#[repr(C)]` layout descriptor for a table-mode `#[repr(C, u16)]` `CHOICE`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ChoiceLayout {
@@ -677,7 +677,7 @@ impl IocTableFlags {
     pub const ALIGN_16: u8 = 1 << 1;
 }
 
-/// Compact 16-byte `#[repr(C)]` layout descriptor for a Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum`.
+/// Compact 16-byte `#[repr(C)]` layout descriptor for a table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IocTableLayout {
@@ -744,7 +744,7 @@ const _: () = {
     );
 };
 
-/// Complete borrowed schema bundle consumed by the Tier 0 APER table engine.
+/// Complete borrowed schema bundle consumed by the APER table engine.
 #[derive(Copy, Clone)]
 pub struct AperTableSchema<'s> {
     /// Compiled `vasn-ir` tables.
@@ -772,9 +772,9 @@ pub struct AperTableSchema<'s> {
     pub struct_exts: &'s [StructExtDesc],
     /// Known extension item descriptors sliced by [`StructExtDesc::items_start`].
     pub ext_items: &'s [ExtItemDesc],
-    /// Tier 0 `#[repr(C, u16)]` `CHOICE` layout descriptors indexed by `FieldStorageKind::Choice`.
+    /// table-mode `#[repr(C, u16)]` `CHOICE` layout descriptors indexed by `FieldStorageKind::Choice`.
     pub choices: &'s [ChoiceLayout],
-    /// Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` descriptors indexed by `FieldStorageKind::KeyedOpenType`.
+    /// table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` descriptors indexed by `FieldStorageKind::KeyedOpenType`.
     pub ioc_tables: &'s [IocTableLayout],
     /// Sorted `u16` IOC key slices searched via 6-ISA `vasn_simd::ops::ioc_u16::find_u16_sorted`.
     pub ioc_keys_u16: &'s [u16],
@@ -816,7 +816,7 @@ impl<'s> AperTableSchema<'s> {
 }
 
 // ---------------------------------------------------------------------------
-// Public generic Tier 0 entrypoints
+// Public generic table-engine entrypoints
 // ---------------------------------------------------------------------------
 
 

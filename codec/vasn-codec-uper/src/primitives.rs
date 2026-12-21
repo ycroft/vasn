@@ -2717,7 +2717,7 @@ where
     writer.encode_open_type_uper_with_pred(id, predictor, |sub, _| body_fn(sub))
 }
 
-/// Encodes a Tier 2 hot UPER Open Type field (`X.691 §11.2`, `§11.1.3.1`) in-place, passing
+/// Encodes a Unrolled hot UPER Open Type field (`X.691 §11.2`, `§11.1.3.1`) in-place, passing
 /// `predictor` directly to `body_fn` without cloning.
 #[inline]
 pub fn encode_open_type_predicted_in_place<F>(
@@ -2734,7 +2734,7 @@ where
 
 /// Non-monomorphized UPER Open Type encoder passing `predictor` directly to `body_fn` without
 /// cloning. Delegates directly to `#[inline(never)] BitWriter::encode_open_type_uper_dyn` to
-/// eliminate per-IE monomorphization `.text` bloat on Tier 0/1 & cold paths with a single call hop.
+/// eliminate per-IE monomorphization `.text` bloat on Table-mode & cold paths with a single call hop.
 #[inline]
 pub fn encode_open_type_predicted_dyn(
     writer: &mut BitWriter<'_>,

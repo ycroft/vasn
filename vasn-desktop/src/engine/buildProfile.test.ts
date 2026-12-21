@@ -239,7 +239,7 @@ describe("buildProfile helpers", () => {
     };
     expect(deriveStoragePolicy(profile.memory)).toBe("static-hybrid=48");
     expect(buildLegacyProfileText(profile)).toBe(
-      "hot = S1AP-PDU\nhot_depth = 6\nsimd_auto_unroll = false",
+      "hot = S1AP-PDU\nhot_depth = 6\nunroll = none",
     );
   });
 });

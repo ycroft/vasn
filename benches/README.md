@@ -23,7 +23,7 @@ python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
 
 # 2. Evaluate a candidate optimization against baseline (full 4-gate Tiered Pareto Judge)
 python3 benches/evolve.py run \
-  --target nr_ulccch_6b_unrolled \
+  --target nr_ulccch_6b_full \
   --goal latency \
   --hypothesis "Outline cold CHOICE arms in Unrolled UPER encode for zero-frame SROA" \
   --baseline benches/snapshots/baseline.json \
@@ -38,7 +38,7 @@ python3 benches/asm_profile.py diff benches/snapshots/baseline.json benches/snap
 
 ## Benchmark Corpus (51 Tracked Benchmarks)
 
-*(Codec mode suffixes: `table` = `Table`, `simd` = `SIMD Auto-Unroll`, `hybrid` = `Hybrid HOT`, `unrolled` = `Unrolled`.)*
+*(Codec mode suffixes: `table` = `Pure Table` (`--unroll none`), `auto` = `Auto-Unroll` (`--unroll auto`), `guided` = `Hot-Guided` (`--unroll auto --hot ...`), `full` = `Full-Unroll` (`--unroll all`).)*
 
 - **3GPP S1AP APER (`S1AP-PDU`, 16 benchmarks)**:
   - `s1ap_35b_{table,simd,hybrid,unrolled}` — 35B 3-IE `S1SetupRequest` (`tshark 4.2.2` verified)

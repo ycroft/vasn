@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::{SimdPatternKind, UnrollReason};
 use vasn_compiler::{
-    CodegenConfig, CodegenRule, CompilerConfig, HotProfile, compile_files, compile_sources,
+    CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
     generate_rust, plan_codegen,
 };
-use vasn_ir::UnrollTier;
+use vasn_ir::EmitMode;
 
 
 #[test]
@@ -51,11 +51,11 @@ fn e2e_batch_struct_2_layer_simd_uper() {
 
     let roots = vec!["MeasList".to_owned(), "ShortList".to_owned()];
 
-    // 1. Default SIMD-first (`simd_auto_unroll = true`, empty `hot_types`):
+    // 1. Default SIMD-first (`unroll = auto`, empty `hot_types`):
     let simd_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots: roots.clone(),
-        profile: HotProfile::default(),
+        profile: CodegenProfile::default(),
         no_std_header: true,
     };
     let plan = plan_codegen(&view, &simd_cfg).expect("plan batch_struct");
@@ -67,13 +67,13 @@ fn e2e_batch_struct_2_layer_simd_uper() {
         ("Inner2", inner2_tid),
     ] {
         assert_eq!(
-            plan.tier_of(tid),
-            UnrollTier::Unrolled,
+            plan.emit_mode_of(tid),
+            EmitMode::Unrolled,
             "{label} must be promoted to Unrolled via BatchStruct SIMD"
         );
         assert!(
-            plan.is_simd_unrolled(tid) && !plan.is_hot(tid),
-            "{label} must have UnrollReason::SIMD without HOT"
+            plan.is_auto_unrolled(tid) && !plan.is_hot(tid),
+            "{label} must have UnrollReason::AUTO without HOT"
         );
     }
     assert_eq!(
@@ -110,13 +110,13 @@ fn e2e_batch_struct_2_layer_simd_uper() {
     let tbl_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots: roots.clone(),
-        profile: HotProfile::pure_table(),
+        profile: CodegenProfile::pure_table(),
         no_std_header: true,
     };
     let unr_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots,
-        profile: HotProfile::unroll_all(),
+        profile: CodegenProfile::full_unroll(),
         no_std_header: true,
     };
     let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan batch_struct pure table");
@@ -503,12 +503,12 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         let simd_cfg = CodegenConfig {
             rule,
             roots: vec!["HybridSparseConfig".to_owned()],
-            profile: HotProfile::default(), // simd_auto_unroll = true, hot_types = []
+            profile: CodegenProfile::default(), // unroll = auto, hot_types = []
             no_std_header: true,
         };
         let plan = plan_codegen(&hview, &simd_cfg).expect("plan HybridSparseConfig");
-        assert_eq!(plan.tier_of(htid), UnrollTier::Unrolled);
-        assert!(plan.is_simd_unrolled(htid) && !plan.is_hot(htid));
+        assert_eq!(plan.emit_mode_of(htid), EmitMode::Unrolled);
+        assert!(plan.is_auto_unrolled(htid) && !plan.is_hot(htid));
         assert_eq!(
             plan.fused_runs_of(htid).len(),
             2,
@@ -532,13 +532,13 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["HybridSparseConfig".to_owned()],
-            profile: HotProfile::pure_table(),
+            profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
             roots: vec!["HybridSparseConfig".to_owned()],
-            profile: HotProfile::unroll_all(),
+            profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };
         let gen_tbl = generate_rust(&hview, &tbl_cfg).expect("generate table");
@@ -663,11 +663,11 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
     let cold_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots: vec!["WideSparseConfig".to_owned()],
-        profile: HotProfile::default(),
+        profile: CodegenProfile::default(),
         no_std_header: true,
     };
     let cold_plan = plan_codegen(&wview, &cold_cfg).expect("plan wide cold");
-    assert_eq!(cold_plan.tier_of(wtid), UnrollTier::Table);
+    assert_eq!(cold_plan.emit_mode_of(wtid), EmitMode::Table);
     assert!(cold_plan.sparse_preamble_runs_of(wtid).is_empty());
     assert!(
         cold_plan.simd_matches().iter().any(|m| {
@@ -684,15 +684,15 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
     let hot_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots: vec!["WideSparseConfig".to_owned()],
-        profile: HotProfile {
+        profile: CodegenProfile {
             hot_types: vec!["WideSparseConfig".to_owned()],
-            ..HotProfile::default()
+            ..CodegenProfile::default()
         },
         no_std_header: true,
     };
     let hot_plan = plan_codegen(&wview, &hot_cfg).expect("plan wide hot");
-    assert_eq!(hot_plan.tier_of(wtid), UnrollTier::Unrolled);
-    assert!(hot_plan.is_hot(wtid) && hot_plan.is_simd_unrolled(wtid));
+    assert_eq!(hot_plan.emit_mode_of(wtid), EmitMode::Unrolled);
+    assert!(hot_plan.is_hot(wtid) && hot_plan.is_auto_unrolled(wtid));
     assert_eq!(hot_plan.sparse_preamble_runs_of(wtid).len(), 1);
     assert_eq!(hot_plan.sparse_preamble_runs_of(wtid)[0].member_count, 72);
 

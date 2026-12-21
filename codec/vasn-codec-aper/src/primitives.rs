@@ -1985,7 +1985,7 @@ fn decode_open_type_slice_slow<'a>(
 /// Decodes an APER Open Type field (`X.691 §11.2`) into `(sub_reader, raw_slice)`.
 ///
 /// On the `< 128`-byte fast path, slices zero-copy and constructs `sub_reader` inheriting outer
-/// tail-padding availability and recursion depth from `reader`. Intended for Tier 2 hot Open Types.
+/// tail-padding availability and recursion depth from `reader`. Intended for Hot-Guided Open Types.
 #[inline]
 pub fn decode_open_type_reader<'a>(
     reader: &mut BitReader<'a>,
@@ -2001,7 +2001,7 @@ pub fn decode_open_type_reader<'a>(
     decode_open_type_reader_slow(reader, arena, first)
 }
 
-/// Outlined (`#[inline(never)]`) APER Open Type reader decoder for Tier 0/1 cold Open Types,
+/// Outlined (`#[inline(never)]`) APER Open Type reader decoder for Table-mode / cold Open Types,
 /// preventing per-IE `.text` duplication across large 3GPP schemas while keeping the same fast path.
 #[inline(never)]
 pub fn decode_open_type_reader_outlined<'a>(
@@ -2067,7 +2067,7 @@ where
     writer.encode_open_type_aper_with_pred(id, predictor, |sub, _| body_fn(sub))
 }
 
-/// Encodes a Tier 2 hot APER Open Type field (`X.691 §11.2`) in-place, passing `predictor`
+/// Encodes a Unrolled hot APER Open Type field (`X.691 §11.2`) in-place, passing `predictor`
 /// directly to `body_fn` without cloning.
 #[inline]
 pub fn encode_open_type_predicted_in_place<F>(
@@ -2084,7 +2084,7 @@ where
 
 /// Non-monomorphized APER Open Type encoder passing `predictor` directly to `body_fn` without
 /// cloning. Delegates directly to `#[inline(never)] BitWriter::encode_open_type_aper_dyn` to
-/// eliminate per-IE monomorphization `.text` bloat on Tier 0/1 & cold paths with a single call hop.
+/// eliminate per-IE monomorphization `.text` bloat on Table-mode & cold paths with a single call hop.
 #[inline]
 pub fn encode_open_type_predicted_dyn(
     writer: &mut BitWriter<'_>,

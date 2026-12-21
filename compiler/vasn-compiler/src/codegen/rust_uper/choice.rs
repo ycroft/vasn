@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::{
     AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
-    TypeKind, UnrollTier, UperRegime, UperTypeDesc,
+    TypeKind, EmitMode, UperRegime, UperTypeDesc,
 };
 
 use crate::codegen::planner::{
@@ -43,7 +43,7 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>,
         "pub fn decode<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
     };
 
-    // Tier 0 table-eligible CHOICE: 1-line delegation to trusted `decode_choice_trusted` / `encode_choice_trusted`!
+    // Table-eligible CHOICE: 1-line delegation to trusted `decode_choice_trusted` / `encode_choice_trusted`!
     if let Some(&choice_idx) = ctx.choice_indices.get(&tid) {
         let is_root = ctx
             .plan
@@ -96,15 +96,15 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>,
         return;
     }
 
-    let tier = ctx.plan.tier_of(tid);
+    let tier = ctx.plan.emit_mode_of(tid);
     let is_hot = ctx.plan.is_hot(tid);
     let outline_ext = should_outline_extensions(ctx.tables, ctx.plan, tid);
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
     let ext_cnt = usize::from(desc.ext_count);
     let dec_inline_attr = match tier {
-        UnrollTier::Table => "#[inline(never)]",
-        UnrollTier::Unrolled => {
+        EmitMode::Table => "#[inline(never)]",
+        EmitMode::Unrolled => {
             if is_hot && !ctx.plan.is_recursive(tid) && root_cnt <= 4 && ext_cnt == 0 {
                 "#[inline(always)]"
             } else {
@@ -113,8 +113,8 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>,
         }
     };
     let enc_inline_attr = match tier {
-        UnrollTier::Table => "#[inline(never)]",
-        UnrollTier::Unrolled => "#[inline]",
+        EmitMode::Table => "#[inline(never)]",
+        EmitMode::Unrolled => "#[inline]",
     };
     let cold_dec_sig = if has_lt {
         "fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>) -> Result<Self, CodecError>"
@@ -127,7 +127,7 @@ pub(super) fn emit_choice_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>,
 
     let is_recursive = ctx.plan.is_recursive(tid);
     let needs_decode_into = ctx.decode_into_targets.contains(&tid);
-    let primary_decode_into = needs_decode_into && tier == UnrollTier::Table;
+    let primary_decode_into = needs_decode_into && tier == EmitMode::Table;
     let dec_into_sig = if has_lt {
         "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     } else {
@@ -575,7 +575,7 @@ pub(super) fn is_pure_leaf_uper_seq(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) 
 }
 
 /// Returns `true` if encoding `raw_tid` in UPER uses only inline fixed-bitfield writes
-/// (no variable slices, no `SEQUENCE OF`, no `OpenType`, no Tier 0 table calls, no extensions),
+/// (no variable slices, no `SEQUENCE OF`, no `OpenType`, no Table-engine calls, no extensions),
 /// guaranteeing zero `&mut BitWriter` escapes and full register SROA.
 pub(super) fn is_pure_uper_bitwriter_type(ctx: &UperEmitCtx<'_, '_, '_>, raw_tid: TypeId, depth: usize) -> bool {
     if depth > 8 {
@@ -583,7 +583,7 @@ pub(super) fn is_pure_uper_bitwriter_type(ctx: &UperEmitCtx<'_, '_, '_>, raw_tid
     }
     let tid = resolve_alias(ctx.tables, raw_tid);
     if ctx.struct_indices.contains_key(&tid)
-        || ctx.plan.tier_of(tid) == UnrollTier::Table
+        || ctx.plan.emit_mode_of(tid) == EmitMode::Table
         || ctx.plan.is_recursive(tid)
     {
         return false;
@@ -743,11 +743,11 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '
     };
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.plan.has_lifetime(tid);
-    let tier = ctx.plan.tier_of(tid);
+    let tier = ctx.plan.emit_mode_of(tid);
     let is_hot = ctx.plan.is_hot(tid);
     let dec_inline_attr = match tier {
-        UnrollTier::Table => "#[inline(never)]",
-        UnrollTier::Unrolled => {
+        EmitMode::Table => "#[inline(never)]",
+        EmitMode::Unrolled => {
             if is_hot {
                 "#[inline(always)]"
             } else {
@@ -756,8 +756,8 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '
         }
     };
     let enc_inline_attr = match tier {
-        UnrollTier::Table => "#[inline(never)]",
-        UnrollTier::Unrolled => "#[inline]",
+        EmitMode::Table => "#[inline(never)]",
+        EmitMode::Unrolled => "#[inline]",
     };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")

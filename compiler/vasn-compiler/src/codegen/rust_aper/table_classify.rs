@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::{
     AlphabetId, AperRegime, AperTypeDesc, IrTables, MemberEntry, NO_PAYLOAD, StorageRepr,
-    TypeFlags, TypeId, TypeKind, UnrollTier,
+    TypeFlags, TypeId, TypeKind, EmitMode,
 };
 
 use crate::codegen::planner::{
@@ -37,7 +37,7 @@ pub(super) struct AperBitWindowSlotInfo {
     pub(super) flags: &'static str,
 }
 
-/// Checks whether a mandatory, non-boxed root field qualifies for a Tier 0 APER `BitWindowRun`
+/// Checks whether a mandatory, non-boxed root field qualifies for a Table-mode APER `BitWindowRun`
 /// (`1..=64`-bit unaligned scalar with zero APER octet-alignment padding).
 pub(super) fn classify_aper_bit_window_slot(
     ctx: &AperEmitCtx<'_, '_, '_>,
@@ -145,7 +145,7 @@ pub(super) fn classify_aper_bit_window_slot(
     }
 }
 
-/// Classifies a field/variant of a Tier 0 APER struct, `CHOICE`, or `OpenTypeEnum`.
+/// Classifies a field/variant of a Table-mode APER struct, `CHOICE`, or `OpenTypeEnum`.
 pub(super) enum AperFieldMapping {
     /// Inline zero-IR primitive (`Bool`, `InlineBytes`, `FastRootEnumU32`, `FastExtEnum`,
     /// `FastFixedBits*`, `FastConstrained*`).
@@ -372,7 +372,7 @@ pub(super) fn classify_aper_table_field(
     }
 }
 
-/// Resolves `(storage_kind, aux, type_id_expr)` for any Tier 0 APER field/variant (shared by
+/// Resolves `(storage_kind, aux, type_id_expr)` for any Table-mode APER field/variant (shared by
 /// root struct fields, extension fields, `CHOICE` variants, and `IOC` variants).
 pub(super) fn resolve_aper_field_tuple(
     ctx: &mut AperEmitCtx<'_, '_, '_>,
@@ -437,7 +437,7 @@ pub(super) fn resolve_aper_field_tuple(
     }
 }
 
-/// Resolves `(storage_kind, aux, type_id_expr)` for a member of a Tier 0 APER `SEQUENCE`/`SET`,
+/// Resolves `(storage_kind, aux, type_id_expr)` for a member of a Table-mode APER `SEQUENCE`/`SET`,
 /// routing keyed `OpenType` members to `FieldStorageKind::KeyedOpenType` (`IocTableLayout`).
 pub(super) fn resolve_aper_seq_member_tuple(
     ctx: &mut AperEmitCtx<'_, '_, '_>,

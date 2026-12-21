@@ -323,29 +323,29 @@ def _build_isolated_workspace(
 
     gen_dir = build_dir / "gen"
     gen_jobs: list[list[str]] = [
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--no-simd-auto-unroll", "--out", str(gen_dir / "s1ap_table.rs")],
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--out", str(gen_dir / "s1ap_simd.rs")],
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU",
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--unroll", "none", "--out", str(gen_dir / "s1ap_table.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--unroll", "auto", "--out", str(gen_dir / "s1ap_auto.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--unroll", "auto",
          "--hot", "S1AP-PDU", "--hot", "S1SetupRequest", "--hot", "Global-ENB-ID", "--hot", "SupportedTAs-Item",
          "--hot", "InitialUEMessage", "--hot", "InitialContextSetupRequest", "--hot", "HandoverRequest",
          "--hot", "E-RABToBeSetupItemCtxtSUReq", "--hot", "E-RABToBeSetupItemHOReq", "--hot", "E-RABLevelQoSParameters",
-         "--out", str(gen_dir / "s1ap_hybrid.rs")],
-        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--unroll-all", "--out", str(gen_dir / "s1ap_unrolled.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--no-simd-auto-unroll", "--out", str(gen_dir / "lte_table.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "lte_simd.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll-all", "--out", str(gen_dir / "lte_unrolled.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, "--no-simd-auto-unroll", "--out", str(gen_dir / "lte_biz_table.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, "--out", str(gen_dir / "lte_biz_simd.rs")],
-        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, *lte_biz_hot, "--out", str(gen_dir / "lte_biz_hybrid.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--no-simd-auto-unroll", "--out", str(gen_dir / "nr_table.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--out", str(gen_dir / "nr_simd.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll-all", "--out", str(gen_dir / "nr_unrolled.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, "--no-simd-auto-unroll", "--out", str(gen_dir / "nr_biz_table.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, "--out", str(gen_dir / "nr_biz_simd.rs")],
-        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, *nr_biz_hot, "--out", str(gen_dir / "nr_biz_hybrid.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--no-simd-auto-unroll", "--out", str(gen_dir / "mini_table.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--out", str(gen_dir / "mini_simd.rs")],
-        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--unroll-all", "--out", str(gen_dir / "mini_unrolled.rs")],
+         "--out", str(gen_dir / "s1ap_guided.rs")],
+        [cli, "gen-rust", *s1ap_asn, "--rule", "aper", "--root", "S1AP-PDU", "--unroll", "all", "--out", str(gen_dir / "s1ap_full.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll", "none", "--out", str(gen_dir / "lte_table.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll", "auto", "--out", str(gen_dir / "lte_auto.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll", "all", "--out", str(gen_dir / "lte_full.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, "--unroll", "none", "--out", str(gen_dir / "lte_biz_table.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, "--unroll", "auto", "--out", str(gen_dir / "lte_biz_auto.rs")],
+        [cli, "gen-rust", *lte_asn, "--rule", "uper", *lte_biz_roots, "--unroll", "auto", *lte_biz_hot, "--out", str(gen_dir / "lte_biz_guided.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll", "none", "--out", str(gen_dir / "nr_table.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll", "auto", "--out", str(gen_dir / "nr_auto.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", "--root", "UL-CCCH-Message", "--unroll", "all", "--out", str(gen_dir / "nr_full.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, "--unroll", "none", "--out", str(gen_dir / "nr_biz_table.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, "--unroll", "auto", "--out", str(gen_dir / "nr_biz_auto.rs")],
+        [cli, "gen-rust", *nr_asn, "--rule", "uper", *nr_biz_roots, "--unroll", "auto", *nr_biz_hot, "--out", str(gen_dir / "nr_biz_guided.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--unroll", "none", "--out", str(gen_dir / "mini_table.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--unroll", "auto", "--out", str(gen_dir / "mini_auto.rs")],
+        [cli, "gen-rust", *mini_asn, "--rule", "uper", "--root", "MiniMeasurementBatch", "--root", "MiniFastControlBlock", "--root", "MiniCrossLayerHeader", "--root", "MiniMeasCellList", "--root", "MiniSparseConfig", "--unroll", "all", "--out", str(gen_dir / "mini_full.rs")],
     ]
 
     max_workers = min(4, os.cpu_count() or 2)
@@ -568,23 +568,26 @@ def _pct_change(base: float, cand: float) -> float:
     return ((cand - base) / base) * 100.0
 
 
-LEGACY_TIER_SUFFIX_MAP: dict[str, str] = {
+LEGACY_SUFFIX_MAP: dict[str, str] = {
     "_t0": "_table",
-    "_t1": "_simd",
-    "_t2": "_unrolled",
+    "_t1": "_auto",
+    "_t2": "_full",
+    "_simd": "_auto",
+    "_hybrid": "_guided",
+    "_unrolled": "_full",
 }
 
 
 def _normalize_legacy_key(key: str) -> str:
-    for old_sfx, new_sfx in LEGACY_TIER_SUFFIX_MAP.items():
+    for old_sfx, new_sfx in LEGACY_SUFFIX_MAP.items():
         if key.endswith(old_sfx):
             return key[: -len(old_sfx)] + new_sfx
     return key
 
 
 def _alias_legacy_map(src_map: dict[str, Any], target_map: dict[str, Any]) -> dict[str, Any]:
-    """Alias legacy `_t0`/`_t1`/`_t2` keys to `_table`/`_simd`/`_unrolled` when comparing
-    against a 2-Tier+SIMD snapshot, preserving exact keys when both snapshots match."""
+    """Alias legacy `_t0/_t1/_t2` and `_simd/_hybrid/_unrolled` keys to Plan 1
+    `_table/_auto/_guided/_full` when comparing against older snapshots."""
     out = dict(src_map)
     for k, v in src_map.items():
         nk = _normalize_legacy_key(k)
@@ -597,18 +600,25 @@ def _resolve_target_bench_keys(all_keys: list[str], target: str, goal: str) -> l
     """Resolve `--target` (exact key, prefix, or module name) to matching benchmark keys."""
     if target in all_keys:
         return [target]
-    prefixed = [k for k in all_keys if k.startswith(target)]
+    norm_target = _normalize_legacy_key(target)
+    if norm_target in all_keys:
+        return [norm_target]
+    prefixed = [k for k in all_keys if k.startswith(target) or k.startswith(norm_target)]
     if prefixed:
         return prefixed
-    # Map module names like `s1ap_table`, `s1ap_simd`, `s1ap_hybrid`, `nr_unrolled`
-    # (plus legacy `t0`/`t1`/`t2` names) to their benchmark keys.
-    mod_match = re.match(r"^(s1ap|lte|nr|mini)_(table|simd|hybrid|unrolled|t0|t1|t2)$", target)
+    # Map module names like `s1ap_table`, `s1ap_auto`, `s1ap_guided`, `nr_full`
+    # (plus legacy `simd`/`hybrid`/`unrolled`/`t0`/`t1`/`t2` names) to their benchmark keys.
+    mod_match = re.match(
+        r"^(s1ap|lte|nr|mini)_(table|auto|guided|full|simd|hybrid|unrolled|t0|t1|t2)$",
+        target,
+    )
     if mod_match:
-        fam, tier = mod_match.group(1), mod_match.group(2)
-        matched = [k for k in all_keys if k.startswith(f"{fam}_") and k.endswith(f"_{tier}")]
+        fam, mode = mod_match.group(1), mod_match.group(2)
+        mode = _normalize_legacy_key(f"_{mode}")[1:]
+        matched = [k for k in all_keys if k.startswith(f"{fam}_") and k.endswith(f"_{mode}")]
         if matched:
             return matched
-    substr = [k for k in all_keys if target in k]
+    substr = [k for k in all_keys if target in k or norm_target in k]
     if substr:
         return substr
     if goal == "size":
@@ -620,16 +630,23 @@ def _resolve_target_modules(all_mods: list[str], target: str) -> list[str]:
     """Resolve `--target` to linked module names (for `--goal size`)."""
     if target in all_mods:
         return [target]
-    prefixed = [m for m in all_mods if m.startswith(target)]
+    norm_target = _normalize_legacy_key(target)
+    if norm_target in all_mods:
+        return [norm_target]
+    prefixed = [m for m in all_mods if m.startswith(target) or m.startswith(norm_target)]
     if prefixed:
         return prefixed
-    # Map bench key like `s1ap_35b_table` -> `s1ap_table` (plus legacy `_t0`/`_t1`/`_t2`).
-    m = re.match(r"^(s1ap|lte|nr|mini)_.*_(table|simd|hybrid|unrolled|t0|t1|t2)$", target)
+    # Map bench key like `s1ap_35b_table` -> `s1ap_table` (plus legacy suffixes).
+    m = re.match(
+        r"^(s1ap|lte|nr|mini)_.*_(table|auto|guided|full|simd|hybrid|unrolled|t0|t1|t2)$",
+        target,
+    )
     if m:
-        candidate_mod = f"{m.group(1)}_{m.group(2)}"
+        mode = _normalize_legacy_key(f"_{m.group(2)}")[1:]
+        candidate_mod = f"{m.group(1)}_{mode}"
         if candidate_mod in all_mods:
             return [candidate_mod]
-    return [m for m in all_mods if target in m]
+    return [m for m in all_mods if target in m or norm_target in m]
 
 
 def run_conformance_gate() -> dict[str, Any]:
@@ -864,8 +881,11 @@ def judge_candidate(
                         }
                     )
 
-    b_hyb = int(baseline["asm_profile"]["linked_avx2"]["modules"]["s1ap_hybrid"]["total"])
-    c_hyb = int(candidate["asm_profile"]["linked_avx2"]["modules"]["s1ap_hybrid"]["total"])
+    c_mods_g = candidate["asm_profile"]["linked_avx2"]["modules"]
+    b_mods_g = _alias_legacy_map(baseline["asm_profile"]["linked_avx2"]["modules"], c_mods_g)
+    guided_key = "s1ap_guided" if "s1ap_guided" in c_mods_g else "s1ap_hybrid"
+    b_hyb = int(b_mods_g[guided_key]["total"])
+    c_hyb = int(c_mods_g[guided_key]["total"])
     hyb_growth_pct = _pct_change(b_hyb, c_hyb)
     hyb_ok = hyb_growth_pct <= GUARDRAIL_HYBRID_FOOTPRINT_MAX_GROWTH_PCT
 
@@ -874,7 +894,7 @@ def judge_candidate(
         guardrail_reasons.append(f"{len(regressions)} non-target benchmark regression(s) exceeded noise-aware floor.")
     if not hyb_ok:
         guardrail_reasons.append(
-            f"s1ap_hybrid linked .text+.rodata grew {hyb_growth_pct:+.2f}% (> +{GUARDRAIL_HYBRID_FOOTPRINT_MAX_GROWTH_PCT:.1f}%)."
+            f"{guided_key} linked .text+.rodata grew {hyb_growth_pct:+.2f}% (> +{GUARDRAIL_HYBRID_FOOTPRINT_MAX_GROWTH_PCT:.1f}%)."
         )
     guardrail_passed = (len(regressions) == 0) and hyb_ok
 
@@ -909,7 +929,7 @@ def judge_candidate(
         "guardrails": {
             "passed": guardrail_passed,
             "non_target_regressions": regressions,
-            "s1ap_hybrid_footprint": {
+            "s1ap_guided_footprint": {
                 "base_total_bytes": b_hyb,
                 "cand_total_bytes": c_hyb,
                 "growth_pct": round(hyb_growth_pct, 2),
@@ -1003,28 +1023,28 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
     lines.append(f"Benchmarks collected: {len(avx2_b)} (AVX2 noisy after retry: {len(noisy)})")
 
     key_highlights = [
-        "s1ap_35b_hybrid",
-        "s1ap_117b_init_ue_hybrid",
-        "s1ap_186b_hybrid",
-        "s1ap_546b_init_ctx_hybrid",
-        "s1ap_1148b_ho_req_hybrid",
-        "s1ap_mix_hybrid",
-        "lte_ulccch_6b_unrolled",
-        "lte_sib1_31b_hybrid",
-        "lte_meas_rpt_77b_hybrid",
-        "lte_ue_cap_250b_hybrid",
-        "lte_reconfig_452b_hybrid",
-        "lte_biz_mix_hybrid",
-        "nr_ulccch_6b_unrolled",
-        "nr_sib1_75b_hybrid",
-        "nr_meas_rpt_321b_hybrid",
-        "nr_cell_group_611b_hybrid",
-        "nr_reconfig_908b_hybrid",
-        "nr_ue_cap_1323b_hybrid",
-        "nr_biz_mix_hybrid",
-        "mini_batch_32x10b_unrolled",
-        "mini_batch_struct_32x24b_simd",
-        "mini_sparse_opt16_simd",
+        "s1ap_35b_guided",
+        "s1ap_117b_init_ue_guided",
+        "s1ap_186b_guided",
+        "s1ap_546b_init_ctx_guided",
+        "s1ap_1148b_ho_req_guided",
+        "s1ap_mix_guided",
+        "lte_ulccch_6b_full",
+        "lte_sib1_31b_guided",
+        "lte_meas_rpt_77b_guided",
+        "lte_ue_cap_250b_guided",
+        "lte_reconfig_452b_guided",
+        "lte_biz_mix_guided",
+        "nr_ulccch_6b_full",
+        "nr_sib1_75b_guided",
+        "nr_meas_rpt_321b_guided",
+        "nr_cell_group_611b_guided",
+        "nr_reconfig_908b_guided",
+        "nr_ue_cap_1323b_guided",
+        "nr_biz_mix_guided",
+        "mini_batch_32x10b_full",
+        "mini_batch_struct_32x24b_auto",
+        "mini_sparse_opt16_auto",
         "simd_batch_int_32x10b_off5",
         "simd_bit_copy_64b_unaligned",
         "simd_preamble_64b",
@@ -1051,9 +1071,9 @@ def _format_baseline_summary(snap: dict[str, Any]) -> str:
         + ", ".join(
             f"{m}={mods[m]['text']:,}"
             for m in (
-                "s1ap_table", "s1ap_hybrid", "s1ap_unrolled",
-                "lte_biz_table", "lte_biz_simd", "lte_biz_hybrid",
-                "nr_biz_table", "nr_biz_simd", "nr_biz_hybrid",
+                "s1ap_table", "s1ap_guided", "s1ap_full",
+                "lte_biz_table", "lte_biz_auto", "lte_biz_guided",
+                "nr_biz_table", "nr_biz_auto", "nr_biz_guided",
             )
             if m in mods
         )
@@ -1087,7 +1107,7 @@ def append_to_ledger(
     date_str = str(c_meta.get("timestamp_utc", ""))[:10] or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     commit = c_meta.get("git_commit", "unknown")
 
-    # Summarize primary latency & footprint deltas from verdict (if present) or s1ap_hybrid.
+    # Summarize primary latency & footprint deltas from verdict (if present) or s1ap_guided.
     verdict = candidate.get("verdict")
     lat_summary = "See detailed section"
     tp_summary = "See detailed section"
@@ -1106,13 +1126,14 @@ def append_to_ledger(
 
     c_mods = candidate["asm_profile"]["linked_avx2"]["modules"]
     b_mods = _alias_legacy_map(baseline["asm_profile"]["linked_avx2"]["modules"], c_mods)
-    b_hyb = b_mods["s1ap_hybrid"]["total"]
-    c_hyb = c_mods["s1ap_hybrid"]["total"]
+    guided_mod = "s1ap_guided" if "s1ap_guided" in c_mods else "s1ap_hybrid"
+    b_hyb = b_mods[guided_mod]["total"]
+    c_hyb = c_mods[guided_mod]["total"]
     table_mod = "s1ap_table" if "s1ap_table" in c_mods else "s1ap_t0"
     b_tbl = b_mods.get(table_mod, b_mods.get("s1ap_t0", {"text": 0}))["text"]
     c_tbl = c_mods[table_mod]["text"]
     fp_summary = (
-        f"`{table_mod}` `.T` `{b_tbl:,}`->`{c_tbl:,}`; `s1ap_hybrid` tot `{b_hyb:,}`->`{c_hyb:,}` "
+        f"`{table_mod}` `.T` `{b_tbl:,}`->`{c_tbl:,}`; `{guided_mod}` tot `{b_hyb:,}`->`{c_hyb:,}` "
         f"(`{_pct_change(b_hyb, c_hyb):+.1f}%`)"
     )
 

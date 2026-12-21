@@ -1600,119 +1600,119 @@ fn main() {
     let mut cfg = RunConfig::from_args();
 
     // 1. 3GPP S1AP `S1AP-PDU` (APER): 35B..1148B across 4 Procedures + 6-PDU Multi-Procedure L1i Mix
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_35b_table", "S1AP S1Setup 35B (Table)", S1AP_35B, 17, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_35b_simd", "S1AP S1Setup 35B (SIMD-First)", S1AP_35B, 17, 60_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_35b_hybrid", "S1AP S1Setup 35B (Hybrid hot)", S1AP_35B, 17, 60_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_35b_unrolled", "S1AP S1Setup 35B (Unrolled)", S1AP_35B, 17, 60_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_35b_table", "S1AP S1Setup 35B (Pure Table)", S1AP_35B, 17, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_auto, "s1ap_35b_auto", "S1AP S1Setup 35B (Auto-Unroll)", S1AP_35B, 17, 60_000);
+    bench_s1ap_tier!(cfg, s1ap_guided, "s1ap_35b_guided", "S1AP S1Setup 35B (Hot-Guided)", S1AP_35B, 17, 60_000);
+    bench_s1ap_tier!(cfg, s1ap_full, "s1ap_35b_full", "S1AP S1Setup 35B (Full-Unroll)", S1AP_35B, 17, 60_000);
 
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_55b_table", "S1AP S1Setup 55B (Table)", S1AP_55B, 17, 40_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_55b_simd", "S1AP S1Setup 55B (SIMD-First)", S1AP_55B, 17, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_55b_hybrid", "S1AP S1Setup 55B (Hybrid hot)", S1AP_55B, 17, 50_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_55b_unrolled", "S1AP S1Setup 55B (Unrolled)", S1AP_55B, 17, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_55b_table", "S1AP S1Setup 55B (Pure Table)", S1AP_55B, 17, 40_000);
+    bench_s1ap_tier!(cfg, s1ap_auto, "s1ap_55b_auto", "S1AP S1Setup 55B (Auto-Unroll)", S1AP_55B, 17, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_guided, "s1ap_55b_guided", "S1AP S1Setup 55B (Hot-Guided)", S1AP_55B, 17, 50_000);
+    bench_s1ap_tier!(cfg, s1ap_full, "s1ap_55b_full", "S1AP S1Setup 55B (Full-Unroll)", S1AP_55B, 17, 50_000);
 
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_117b_init_ue_table", "S1AP InitialUE 117B (Table)", S1AP_INIT_UE, 12, 25_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_117b_init_ue_simd", "S1AP InitialUE 117B (SIMD-First)", S1AP_INIT_UE, 12, 30_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_117b_init_ue_hybrid", "S1AP InitialUE 117B (Hybrid hot)", S1AP_INIT_UE, 12, 35_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_117b_init_ue_unrolled", "S1AP InitialUE 117B (Unrolled)", S1AP_INIT_UE, 12, 35_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_117b_init_ue_table", "S1AP InitialUE 117B (Pure Table)", S1AP_INIT_UE, 12, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_auto, "s1ap_117b_init_ue_auto", "S1AP InitialUE 117B (Auto-Unroll)", S1AP_INIT_UE, 12, 30_000);
+    bench_s1ap_tier!(cfg, s1ap_guided, "s1ap_117b_init_ue_guided", "S1AP InitialUE 117B (Hot-Guided)", S1AP_INIT_UE, 12, 35_000);
+    bench_s1ap_tier!(cfg, s1ap_full, "s1ap_117b_init_ue_full", "S1AP InitialUE 117B (Full-Unroll)", S1AP_INIT_UE, 12, 35_000);
 
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_186b_table", "S1AP S1Setup 186B (Table)", S1AP_186B, 17, 20_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_186b_simd", "S1AP S1Setup 186B (SIMD-First)", S1AP_186B, 17, 25_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_186b_hybrid", "S1AP S1Setup 186B (Hybrid hot)", S1AP_186B, 17, 25_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_186b_unrolled", "S1AP S1Setup 186B (Unrolled)", S1AP_186B, 17, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_186b_table", "S1AP S1Setup 186B (Pure Table)", S1AP_186B, 17, 20_000);
+    bench_s1ap_tier!(cfg, s1ap_auto, "s1ap_186b_auto", "S1AP S1Setup 186B (Auto-Unroll)", S1AP_186B, 17, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_guided, "s1ap_186b_guided", "S1AP S1Setup 186B (Hot-Guided)", S1AP_186B, 17, 25_000);
+    bench_s1ap_tier!(cfg, s1ap_full, "s1ap_186b_full", "S1AP S1Setup 186B (Full-Unroll)", S1AP_186B, 17, 25_000);
 
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_546b_init_ctx_table", "S1AP InitCtxSetup 546B (Table)", S1AP_INIT_CTX_SETUP, 9, 8_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_546b_init_ctx_simd", "S1AP InitCtxSetup 546B (SIMD-First)", S1AP_INIT_CTX_SETUP, 9, 10_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_546b_init_ctx_hybrid", "S1AP InitCtxSetup 546B (Hybrid hot)", S1AP_INIT_CTX_SETUP, 9, 12_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_546b_init_ctx_unrolled", "S1AP InitCtxSetup 546B (Unrolled)", S1AP_INIT_CTX_SETUP, 9, 12_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_546b_init_ctx_table", "S1AP InitCtxSetup 546B (Pure Table)", S1AP_INIT_CTX_SETUP, 9, 8_000);
+    bench_s1ap_tier!(cfg, s1ap_auto, "s1ap_546b_init_ctx_auto", "S1AP InitCtxSetup 546B (Auto-Unroll)", S1AP_INIT_CTX_SETUP, 9, 10_000);
+    bench_s1ap_tier!(cfg, s1ap_guided, "s1ap_546b_init_ctx_guided", "S1AP InitCtxSetup 546B (Hot-Guided)", S1AP_INIT_CTX_SETUP, 9, 12_000);
+    bench_s1ap_tier!(cfg, s1ap_full, "s1ap_546b_init_ctx_full", "S1AP InitCtxSetup 546B (Full-Unroll)", S1AP_INIT_CTX_SETUP, 9, 12_000);
 
-    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_1148b_ho_req_table", "S1AP HandoverReq 1148B (Table)", S1AP_HANDOVER_REQ, 1, 5_000);
-    bench_s1ap_tier!(cfg, s1ap_simd, "s1ap_1148b_ho_req_simd", "S1AP HandoverReq 1148B (SIMD-First)", S1AP_HANDOVER_REQ, 1, 6_000);
-    bench_s1ap_tier!(cfg, s1ap_hybrid, "s1ap_1148b_ho_req_hybrid", "S1AP HandoverReq 1148B (Hybrid hot)", S1AP_HANDOVER_REQ, 1, 8_000);
-    bench_s1ap_tier!(cfg, s1ap_unrolled, "s1ap_1148b_ho_req_unrolled", "S1AP HandoverReq 1148B (Unrolled)", S1AP_HANDOVER_REQ, 1, 8_000);
+    bench_s1ap_tier!(cfg, s1ap_table, "s1ap_1148b_ho_req_table", "S1AP HandoverReq 1148B (Pure Table)", S1AP_HANDOVER_REQ, 1, 5_000);
+    bench_s1ap_tier!(cfg, s1ap_auto, "s1ap_1148b_ho_req_auto", "S1AP HandoverReq 1148B (Auto-Unroll)", S1AP_HANDOVER_REQ, 1, 6_000);
+    bench_s1ap_tier!(cfg, s1ap_guided, "s1ap_1148b_ho_req_guided", "S1AP HandoverReq 1148B (Hot-Guided)", S1AP_HANDOVER_REQ, 1, 8_000);
+    bench_s1ap_tier!(cfg, s1ap_full, "s1ap_1148b_ho_req_full", "S1AP HandoverReq 1148B (Full-Unroll)", S1AP_HANDOVER_REQ, 1, 8_000);
 
-    bench_s1ap_mix_tier!(cfg, s1ap_table, "s1ap_mix_table", "S1AP Mix 6-PDU 35..1148B (Table)", 2_500);
-    bench_s1ap_mix_tier!(cfg, s1ap_simd, "s1ap_mix_simd", "S1AP Mix 6-PDU 35..1148B (SIMD-First)", 3_000);
-    bench_s1ap_mix_tier!(cfg, s1ap_hybrid, "s1ap_mix_hybrid", "S1AP Mix 6-PDU 35..1148B (Hybrid)", 3_500);
-    bench_s1ap_mix_tier!(cfg, s1ap_unrolled, "s1ap_mix_unrolled", "S1AP Mix 6-PDU 35..1148B (Unrolled)", 3_500);
+    bench_s1ap_mix_tier!(cfg, s1ap_table, "s1ap_mix_table", "S1AP Mix 6-PDU 35..1148B (Pure Table)", 2_500);
+    bench_s1ap_mix_tier!(cfg, s1ap_auto, "s1ap_mix_auto", "S1AP Mix 6-PDU 35..1148B (Auto-Unroll)", 3_000);
+    bench_s1ap_mix_tier!(cfg, s1ap_guided, "s1ap_mix_guided", "S1AP Mix 6-PDU 35..1148B (Hot-Guided)", 3_500);
+    bench_s1ap_mix_tier!(cfg, s1ap_full, "s1ap_mix_full", "S1AP Mix 6-PDU 35..1148B (Full-Unroll)", 3_500);
 
     // 2. 3GPP LTE RRC (UPER): Short UL-CCCH (6B) + Full Business Channels (SIB1, MeasReport, UE-Cap, Reconfig, Mix)
-    bench_lte_rrc_tier!(cfg, lte_table, "lte_ulccch_6b_table", "LTE RRC UL-CCCH 6B (Table)", 120_000);
-    bench_lte_rrc_tier!(cfg, lte_simd, "lte_ulccch_6b_simd", "LTE RRC UL-CCCH 6B (SIMD-First)", 300_000);
-    bench_lte_rrc_tier!(cfg, lte_unrolled, "lte_ulccch_6b_unrolled", "LTE RRC UL-CCCH 6B (Unrolled)", 300_000);
+    bench_lte_rrc_tier!(cfg, lte_table, "lte_ulccch_6b_table", "LTE RRC UL-CCCH 6B (Pure Table)", 120_000);
+    bench_lte_rrc_tier!(cfg, lte_auto, "lte_ulccch_6b_auto", "LTE RRC UL-CCCH 6B (Auto-Unroll)", 300_000);
+    bench_lte_rrc_tier!(cfg, lte_full, "lte_ulccch_6b_full", "LTE RRC UL-CCCH 6B (Full-Unroll)", 300_000);
 
-    bench_uper_pdu_tier!(cfg, lte_biz_table, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_table", "LTE SIB1 31B (Table)", LTE_BCCH_SIB1, 25_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_simd, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_simd", "LTE SIB1 31B (SIMD-First)", LTE_BCCH_SIB1, 30_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_hybrid", "LTE SIB1 31B (Hybrid)", LTE_BCCH_SIB1, 40_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_table, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_table", "LTE SIB1 31B (Pure Table)", LTE_BCCH_SIB1, 25_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_auto, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_auto", "LTE SIB1 31B (Auto-Unroll)", LTE_BCCH_SIB1, 30_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_guided, BcchDlSchMessage, "lte_biz", "lte_sib1_31b_guided", "LTE SIB1 31B (Hot-Guided)", LTE_BCCH_SIB1, 40_000);
 
-    bench_uper_pdu_tier!(cfg, lte_biz_table, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_table", "LTE MeasReport 77B (Table)", LTE_ULDCCH_MEAS_RPT, 15_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_simd, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_simd", "LTE MeasReport 77B (SIMD-First)", LTE_ULDCCH_MEAS_RPT, 20_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_hybrid", "LTE MeasReport 77B (Hybrid)", LTE_ULDCCH_MEAS_RPT, 30_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_table, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_table", "LTE MeasReport 77B (Pure Table)", LTE_ULDCCH_MEAS_RPT, 15_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_auto, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_auto", "LTE MeasReport 77B (Auto-Unroll)", LTE_ULDCCH_MEAS_RPT, 20_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_guided, UlDcchMessage, "lte_biz", "lte_meas_rpt_77b_guided", "LTE MeasReport 77B (Hot-Guided)", LTE_ULDCCH_MEAS_RPT, 30_000);
 
-    bench_uper_pdu_tier!(cfg, lte_biz_table, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_table", "LTE UE-Cap 250B (Table)", LTE_UE_CAP, 3_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_simd, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_simd", "LTE UE-Cap 250B (SIMD-First)", LTE_UE_CAP, 4_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_hybrid", "LTE UE-Cap 250B (Hybrid)", LTE_UE_CAP, 5_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_table, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_table", "LTE UE-Cap 250B (Pure Table)", LTE_UE_CAP, 3_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_auto, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_auto", "LTE UE-Cap 250B (Auto-Unroll)", LTE_UE_CAP, 4_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_guided, UeEutraCapability, "lte_biz", "lte_ue_cap_250b_guided", "LTE UE-Cap 250B (Hot-Guided)", LTE_UE_CAP, 5_000);
 
-    bench_uper_pdu_tier!(cfg, lte_biz_table, DlDcchMessage, "lte_biz", "lte_reconfig_452b_table", "LTE Reconfig 452B (Table)", LTE_DLDCCH_RECONFIG, 3_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_simd, DlDcchMessage, "lte_biz", "lte_reconfig_452b_simd", "LTE Reconfig 452B (SIMD-First)", LTE_DLDCCH_RECONFIG, 4_000);
-    bench_uper_pdu_tier!(cfg, lte_biz_hybrid, DlDcchMessage, "lte_biz", "lte_reconfig_452b_hybrid", "LTE Reconfig 452B (Hybrid)", LTE_DLDCCH_RECONFIG, 6_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_table, DlDcchMessage, "lte_biz", "lte_reconfig_452b_table", "LTE Reconfig 452B (Pure Table)", LTE_DLDCCH_RECONFIG, 3_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_auto, DlDcchMessage, "lte_biz", "lte_reconfig_452b_auto", "LTE Reconfig 452B (Auto-Unroll)", LTE_DLDCCH_RECONFIG, 4_000);
+    bench_uper_pdu_tier!(cfg, lte_biz_guided, DlDcchMessage, "lte_biz", "lte_reconfig_452b_guided", "LTE Reconfig 452B (Hot-Guided)", LTE_DLDCCH_RECONFIG, 6_000);
 
-    bench_lte_biz_mix_tier!(cfg, lte_biz_table, "lte_biz_mix_table", "LTE Biz Mix 4-PDU 31..452B (Table)", 1_500);
-    bench_lte_biz_mix_tier!(cfg, lte_biz_simd, "lte_biz_mix_simd", "LTE Biz Mix 4-PDU 31..452B (SIMD-First)", 2_000);
-    bench_lte_biz_mix_tier!(cfg, lte_biz_hybrid, "lte_biz_mix_hybrid", "LTE Biz Mix 4-PDU 31..452B (Hybrid)", 2_500);
+    bench_lte_biz_mix_tier!(cfg, lte_biz_table, "lte_biz_mix_table", "LTE Biz Mix 4-PDU 31..452B (Pure Table)", 1_500);
+    bench_lte_biz_mix_tier!(cfg, lte_biz_auto, "lte_biz_mix_auto", "LTE Biz Mix 4-PDU 31..452B (Auto-Unroll)", 2_000);
+    bench_lte_biz_mix_tier!(cfg, lte_biz_guided, "lte_biz_mix_guided", "LTE Biz Mix 4-PDU 31..452B (Hot-Guided)", 2_500);
 
     // 3. 3GPP NR RRC (UPER): Short UL-CCCH (6B) + Full Business Channels (SIB1, MeasReport, CellGroup, Reconfig, UE-Cap, Mix)
-    bench_nr_rrc_tier!(cfg, nr_table, "nr_ulccch_6b_table", "NR RRC UL-CCCH 6B (Table)", 150_000);
-    bench_nr_rrc_tier!(cfg, nr_simd, "nr_ulccch_6b_simd", "NR RRC UL-CCCH 6B (SIMD-First)", 400_000);
-    bench_nr_rrc_tier!(cfg, nr_unrolled, "nr_ulccch_6b_unrolled", "NR RRC UL-CCCH 6B (Unrolled)", 400_000);
+    bench_nr_rrc_tier!(cfg, nr_table, "nr_ulccch_6b_table", "NR RRC UL-CCCH 6B (Pure Table)", 150_000);
+    bench_nr_rrc_tier!(cfg, nr_auto, "nr_ulccch_6b_auto", "NR RRC UL-CCCH 6B (Auto-Unroll)", 400_000);
+    bench_nr_rrc_tier!(cfg, nr_full, "nr_ulccch_6b_full", "NR RRC UL-CCCH 6B (Full-Unroll)", 400_000);
 
-    bench_uper_pdu_tier!(cfg, nr_biz_table, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_table", "NR SIB1 75B (Table)", NR_BCCH_SIB1, 15_000);
-    bench_uper_pdu_tier!(cfg, nr_biz_simd, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_simd", "NR SIB1 75B (SIMD-First)", NR_BCCH_SIB1, 20_000);
-    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_hybrid", "NR SIB1 75B (Hybrid)", NR_BCCH_SIB1, 30_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_table, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_table", "NR SIB1 75B (Pure Table)", NR_BCCH_SIB1, 15_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_auto, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_auto", "NR SIB1 75B (Auto-Unroll)", NR_BCCH_SIB1, 20_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_guided, BcchDlSchMessage, "nr_biz", "nr_sib1_75b_guided", "NR SIB1 75B (Hot-Guided)", NR_BCCH_SIB1, 30_000);
 
-    bench_uper_pdu_tier!(cfg, nr_biz_table, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_table", "NR MeasReport 321B (Table)", NR_ULDCCH_MEAS_RPT, 4_000);
-    bench_uper_pdu_tier!(cfg, nr_biz_simd, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_simd", "NR MeasReport 321B (SIMD-First)", NR_ULDCCH_MEAS_RPT, 6_000);
-    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_hybrid", "NR MeasReport 321B (Hybrid)", NR_ULDCCH_MEAS_RPT, 10_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_table, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_table", "NR MeasReport 321B (Pure Table)", NR_ULDCCH_MEAS_RPT, 4_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_auto, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_auto", "NR MeasReport 321B (Auto-Unroll)", NR_ULDCCH_MEAS_RPT, 6_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_guided, UlDcchMessage, "nr_biz", "nr_meas_rpt_321b_guided", "NR MeasReport 321B (Hot-Guided)", NR_ULDCCH_MEAS_RPT, 10_000);
 
-    bench_uper_pdu_tier!(cfg, nr_biz_table, CellGroupConfig, "nr_biz", "nr_cell_group_611b_table", "NR CellGroupCfg 611B (Table)", NR_CELL_GROUP_CFG, 2_500);
-    bench_uper_pdu_tier!(cfg, nr_biz_simd, CellGroupConfig, "nr_biz", "nr_cell_group_611b_simd", "NR CellGroupCfg 611B (SIMD-First)", NR_CELL_GROUP_CFG, 3_500);
-    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, CellGroupConfig, "nr_biz", "nr_cell_group_611b_hybrid", "NR CellGroupCfg 611B (Hybrid)", NR_CELL_GROUP_CFG, 5_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_table, CellGroupConfig, "nr_biz", "nr_cell_group_611b_table", "NR CellGroupCfg 611B (Pure Table)", NR_CELL_GROUP_CFG, 2_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_auto, CellGroupConfig, "nr_biz", "nr_cell_group_611b_auto", "NR CellGroupCfg 611B (Auto-Unroll)", NR_CELL_GROUP_CFG, 3_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_guided, CellGroupConfig, "nr_biz", "nr_cell_group_611b_guided", "NR CellGroupCfg 611B (Hot-Guided)", NR_CELL_GROUP_CFG, 5_000);
 
-    bench_uper_pdu_tier!(cfg, nr_biz_table, DlDcchMessage, "nr_biz", "nr_reconfig_908b_table", "NR Reconfig 908B (Table)", NR_DLDCCH_RECONFIG, 2_500);
-    bench_uper_pdu_tier!(cfg, nr_biz_simd, DlDcchMessage, "nr_biz", "nr_reconfig_908b_simd", "NR Reconfig 908B (SIMD-First)", NR_DLDCCH_RECONFIG, 3_500);
-    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, DlDcchMessage, "nr_biz", "nr_reconfig_908b_hybrid", "NR Reconfig 908B (Hybrid)", NR_DLDCCH_RECONFIG, 5_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_table, DlDcchMessage, "nr_biz", "nr_reconfig_908b_table", "NR Reconfig 908B (Pure Table)", NR_DLDCCH_RECONFIG, 2_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_auto, DlDcchMessage, "nr_biz", "nr_reconfig_908b_auto", "NR Reconfig 908B (Auto-Unroll)", NR_DLDCCH_RECONFIG, 3_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_guided, DlDcchMessage, "nr_biz", "nr_reconfig_908b_guided", "NR Reconfig 908B (Hot-Guided)", NR_DLDCCH_RECONFIG, 5_000);
 
-    bench_uper_pdu_tier!(cfg, nr_biz_table, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_table", "NR UE-Cap 1323B (Table)", NR_UE_CAP, 1_500);
-    bench_uper_pdu_tier!(cfg, nr_biz_simd, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_simd", "NR UE-Cap 1323B (SIMD-First)", NR_UE_CAP, 2_000);
-    bench_uper_pdu_tier!(cfg, nr_biz_hybrid, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_hybrid", "NR UE-Cap 1323B (Hybrid)", NR_UE_CAP, 3_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_table, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_table", "NR UE-Cap 1323B (Pure Table)", NR_UE_CAP, 1_500);
+    bench_uper_pdu_tier!(cfg, nr_biz_auto, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_auto", "NR UE-Cap 1323B (Auto-Unroll)", NR_UE_CAP, 2_000);
+    bench_uper_pdu_tier!(cfg, nr_biz_guided, UeNrCapability, "nr_biz", "nr_ue_cap_1323b_guided", "NR UE-Cap 1323B (Hot-Guided)", NR_UE_CAP, 3_000);
 
-    bench_nr_biz_mix_tier!(cfg, nr_biz_table, "nr_biz_mix_table", "NR Biz Mix 5-PDU 75..1323B (Table)", 600);
-    bench_nr_biz_mix_tier!(cfg, nr_biz_simd, "nr_biz_mix_simd", "NR Biz Mix 5-PDU 75..1323B (SIMD-First)", 800);
-    bench_nr_biz_mix_tier!(cfg, nr_biz_hybrid, "nr_biz_mix_hybrid", "NR Biz Mix 5-PDU 75..1323B (Hybrid)", 1_000);
+    bench_nr_biz_mix_tier!(cfg, nr_biz_table, "nr_biz_mix_table", "NR Biz Mix 5-PDU 75..1323B (Pure Table)", 600);
+    bench_nr_biz_mix_tier!(cfg, nr_biz_auto, "nr_biz_mix_auto", "NR Biz Mix 5-PDU 75..1323B (Auto-Unroll)", 800);
+    bench_nr_biz_mix_tier!(cfg, nr_biz_guided, "nr_biz_mix_guided", "NR Biz Mix 5-PDU 75..1323B (Hot-Guided)", 1_000);
 
     // 4. Mini-RRC `MiniMeasurementBatch` (32x10-bit UPER, 41B) & `MiniFastControlBlock` (2B)
     let batch_samples: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 33) & 0x3FF);
-    bench_mini_batch_tier!(cfg, mini_table, "mini_batch_32x10b_table", "MiniBatch 32x10b 41B (Table)", batch_samples, 150_000);
-    bench_mini_batch_tier!(cfg, mini_simd, "mini_batch_32x10b_simd", "MiniBatch 32x10b 41B (SIMD-First)", batch_samples, 150_000);
-    bench_mini_batch_tier!(cfg, mini_unrolled, "mini_batch_32x10b_unrolled", "MiniBatch 32x10b 41B (Unrolled)", batch_samples, 150_000);
+    bench_mini_batch_tier!(cfg, mini_table, "mini_batch_32x10b_table", "MiniBatch 32x10b 41B (Pure Table)", batch_samples, 150_000);
+    bench_mini_batch_tier!(cfg, mini_auto, "mini_batch_32x10b_auto", "MiniBatch 32x10b 41B (Auto-Unroll)", batch_samples, 150_000);
+    bench_mini_batch_tier!(cfg, mini_full, "mini_batch_32x10b_full", "MiniBatch 32x10b 41B (Full-Unroll)", batch_samples, 150_000);
 
-    bench_mini_fcb_tier!(cfg, mini_table, "mini_fast_ctrl_2b_table", "MiniFastCtrlBlock 2B (Table)", 180_000);
-    bench_mini_fcb_tier!(cfg, mini_simd, "mini_fast_ctrl_2b_simd", "MiniFastCtrlBlock 2B (SIMD-First)", 400_000);
-    bench_mini_fcb_tier!(cfg, mini_unrolled, "mini_fast_ctrl_2b_unrolled", "MiniFastCtrlBlock 2B (Unrolled)", 400_000);
+    bench_mini_fcb_tier!(cfg, mini_table, "mini_fast_ctrl_2b_table", "MiniFastCtrlBlock 2B (Pure Table)", 180_000);
+    bench_mini_fcb_tier!(cfg, mini_auto, "mini_fast_ctrl_2b_auto", "MiniFastCtrlBlock 2B (Auto-Unroll)", 400_000);
+    bench_mini_fcb_tier!(cfg, mini_full, "mini_fast_ctrl_2b_full", "MiniFastCtrlBlock 2B (Full-Unroll)", 400_000);
 
     // 4b. Cross-Layer SIMD Benchmarks (Phases A, B, C)
     // Phase A: 2-layer Cross-Layer FixedBitWindow (`MiniCrossLayerHeader`, 28b -> 4B)
-    bench_mini_xlayer_hdr_tier!(cfg, mini_table, "mini_xlayer_hdr_4b_table", "MiniXLayerHdr 28b 4B (Table)", 180_000);
-    bench_mini_xlayer_hdr_tier!(cfg, mini_simd, "mini_xlayer_hdr_4b_simd", "MiniXLayerHdr 28b 4B (SIMD-First)", 400_000);
-    bench_mini_xlayer_hdr_tier!(cfg, mini_unrolled, "mini_xlayer_hdr_4b_unrolled", "MiniXLayerHdr 28b 4B (Unrolled)", 400_000);
+    bench_mini_xlayer_hdr_tier!(cfg, mini_table, "mini_xlayer_hdr_4b_table", "MiniXLayerHdr 28b 4B (Pure Table)", 180_000);
+    bench_mini_xlayer_hdr_tier!(cfg, mini_auto, "mini_xlayer_hdr_4b_auto", "MiniXLayerHdr 28b 4B (Auto-Unroll)", 400_000);
+    bench_mini_xlayer_hdr_tier!(cfg, mini_full, "mini_xlayer_hdr_4b_full", "MiniXLayerHdr 28b 4B (Full-Unroll)", 400_000);
 
     // Phase B: 2-layer BatchStruct SIMD (`MiniMeasCellList`, 32 x 24b -> 97B)
-    bench_mini_batch_struct_tier!(cfg, mini_table, "mini_batch_struct_32x24b_table", "MiniMeasCellList 32x24b 97B (Table)", 40_000);
-    bench_mini_batch_struct_tier!(cfg, mini_simd, "mini_batch_struct_32x24b_simd", "MiniMeasCellList 32x24b 97B (SIMD-First)", 150_000);
-    bench_mini_batch_struct_tier!(cfg, mini_unrolled, "mini_batch_struct_32x24b_unrolled", "MiniMeasCellList 32x24b 97B (Unrolled)", 150_000);
+    bench_mini_batch_struct_tier!(cfg, mini_table, "mini_batch_struct_32x24b_table", "MiniMeasCellList 32x24b 97B (Pure Table)", 40_000);
+    bench_mini_batch_struct_tier!(cfg, mini_auto, "mini_batch_struct_32x24b_auto", "MiniMeasCellList 32x24b 97B (Auto-Unroll)", 150_000);
+    bench_mini_batch_struct_tier!(cfg, mini_full, "mini_batch_struct_32x24b_full", "MiniMeasCellList 32x24b 97B (Full-Unroll)", 150_000);
 
     // Phase C: 1-layer SparsePreamble (`MiniSparseConfig`, 16 OPTIONAL fields, 2/16 present -> 4B)
     let sparse_opt16_wire: [u8; 4] = {
-        let sparse_cfg = mini_unrolled::MiniSparseConfig {
+        let sparse_cfg = mini_full::MiniSparseConfig {
             opt0: None,
             opt1: None,
             opt2: Some(0x5A),
@@ -1742,14 +1742,14 @@ fn main() {
         );
         [enc[0], enc[1], enc[2], enc[3]]
     };
-    bench_mini_sparse_opt16_tier!(cfg, mini_table, "mini_sparse_opt16_table", "MiniSparseOpt16 2/16 4B (Table)", sparse_opt16_wire, 120_000);
-    bench_mini_sparse_opt16_tier!(cfg, mini_simd, "mini_sparse_opt16_simd", "MiniSparseOpt16 2/16 4B (SIMD-First)", sparse_opt16_wire, 300_000);
-    bench_mini_sparse_opt16_tier!(cfg, mini_unrolled, "mini_sparse_opt16_unrolled", "MiniSparseOpt16 2/16 4B (Unrolled)", sparse_opt16_wire, 300_000);
+    bench_mini_sparse_opt16_tier!(cfg, mini_table, "mini_sparse_opt16_table", "MiniSparseOpt16 2/16 4B (Pure Table)", sparse_opt16_wire, 120_000);
+    bench_mini_sparse_opt16_tier!(cfg, mini_auto, "mini_sparse_opt16_auto", "MiniSparseOpt16 2/16 4B (Auto-Unroll)", sparse_opt16_wire, 300_000);
+    bench_mini_sparse_opt16_tier!(cfg, mini_full, "mini_sparse_opt16_full", "MiniSparseOpt16 2/16 4B (Full-Unroll)", sparse_opt16_wire, 300_000);
 
     // 5. Multi-Message RRC L1i Pressure Mix
-    bench_rrc_mix_tier!(cfg, lte_table, nr_table, mini_table, "rrc_mix_table", "RRC Mix LTE/NR/Mini (Table)", batch_samples, 30_000);
-    bench_rrc_mix_tier!(cfg, lte_simd, nr_simd, mini_simd, "rrc_mix_simd", "RRC Mix LTE/NR/Mini (SIMD-First)", batch_samples, 60_000);
-    bench_rrc_mix_tier!(cfg, lte_unrolled, nr_unrolled, mini_unrolled, "rrc_mix_unrolled", "RRC Mix LTE/NR/Mini (Unrolled)", batch_samples, 60_000);
+    bench_rrc_mix_tier!(cfg, lte_table, nr_table, mini_table, "rrc_mix_table", "RRC Mix LTE/NR/Mini (Pure Table)", batch_samples, 30_000);
+    bench_rrc_mix_tier!(cfg, lte_auto, nr_auto, mini_auto, "rrc_mix_auto", "RRC Mix LTE/NR/Mini (Auto-Unroll)", batch_samples, 60_000);
+    bench_rrc_mix_tier!(cfg, lte_full, nr_full, mini_full, "rrc_mix_full", "RRC Mix LTE/NR/Mini (Full-Unroll)", batch_samples, 60_000);
 
     // 6. Direct `vasn-simd` operator microkernels
     bench_simd_microkernels(&mut cfg);

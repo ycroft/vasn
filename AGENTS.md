@@ -77,23 +77,32 @@ vasn/
   1. **Phase 1 (Syntax -> CST/AST)**: Hand-written zero-copy Lexer + `vasn-peg` parses modules, imports/exports, type/value/class/object-set assignments. For `CLASS` object definitions whose grammar is defined by `WITH SYNTAX`, Phase 1 captures the balanced token slice (`RawSyntaxTokens`).
   2. **Phase 2 (Semantic, IOC & Parameterization Lowering)**: Resolves multi-file `IMPORTS`, monomorphizes X.683 parameterized templates (e.g., `ProtocolIE-Container { ... }`), dynamically compiles each `CLASS`'s `WITH SYNTAX` clause via `vasn-peg` to parse object/object-set definitions, resolves X.682 table & component-relation constraints, and lowers everything into flat, cache-friendly `vasn-ir` tables.
 
-### 3.2 Backend: Separate APER/UPER Spaces & 2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid Codegen
-To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses a **2-Tier (`Table` / `Unrolled`) + SIMD-First Hybrid Strategy** across strictly separate **APER** and **UPER** compilation spaces, driven by a **3-pass planner pipeline**:
+### 3.2 Backend: Separate APER/UPER Spaces & Orthogonal `Table` / `Unrolled` Codegen
+To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses an **orthogonal `Table` / `Unrolled` codegen model** across strictly separate **APER** and **UPER** compilation spaces:
 
-- **Pass 1 (`SimdAnalysisPass`) — Global SIMD Pattern Recognition & Cold Gain Gate**:
-  - Scans all reachable types globally for vectorizable patterns (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `UnalignedBitCopy`, `PreambleScan`, `SimdIocU16`, `RestrictedStringPack`).
-  - Applies the **Plan 2+ cold gain gate** to drive automatic 1..N layer unrolling for non-HOT types:
-    ```text
-    (saved_reads >= 2 || fused_fields * 3 >= root_cnt) && (root_cnt <= 24 || fused_fields * 3 >= root_cnt)
-    ```
-  - Already-unrolled types (`HOT`, or structurally unrolled types with `ext_count > 0` / keyed `OpenType`) unconditionally activate all recognized SIMD operators.
-- **Pass 2 (`HotPathPass`) — Declarative `.vasn-profile` Hot-Path Propagation**:
-  - Driven by orthogonal declarative `.vasn-profile` directives (`simd_auto_unroll = true`, `hot = ...`, `hot_depth = 4`, and `unroll_all = false` for CLI/bench only), running bounded BFS along mandatory root paths from marked PDUs / S1AP ProcedureCodes / RRC branches.
-- **Pass 3 (Monotonic Merge) — Two Execution Tiers (`Table` vs `Unrolled`) & `UnrollReason` Bitflags**:
-  - Merges Pass 1 and Pass 2 monotonically into two execution tiers (`Table` vs `Unrolled`) annotated with monotonic `UnrollReason` bitflags (`SIMD | HOT`):
-    - **`Table`**: Cold / rare types emit zero per-type generated codec functions and execute via compact `#[repr(C)]` `TypeTable` (`T`) and `MemberTable` (`M`) static tables in `.rodata`, minimizing binary size and keeping cold paths out of L1i cache.
-    - **`Unrolled` (Pure `SIMD`)**: Emits specialized unrolled codecs with gentle `#[inline]` to unlock recognized SIMD operators (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `PreambleScan`, `SimdSoaU16`, etc.) without aggressive inlining bloat.
-    - **`Unrolled` (`HOT`, with or without `SIMD`)**: Applies aggressive `#[inline(always)]`, `#[cold]` extension outlining into `.text.unlikely` (strict invariant: skip outlining if any extension member is `HOT` or `SIMD`), OpenType `in_place` encoding (`OpenTypeLenPredictor`), and UPER SROA register promotion.
+- **Canonical Terminology (`UnrollPolicy` + `--hot` Overlay)**:
+  - **`SIMD`** refers strictly to hardware ISAs (`SWAR`, `SSE4.2`, `AVX2`, `AVX-512`, `NEON`, `SVE`) and domain vector operators (`BatchConstrainedInt`, `SimdSoaU16`, `BitWindowRun`, `UnalignedBitCopy`, `PreambleScan`, etc.) — used inside **both** the shared `Table` engine and `Unrolled` codecs, never as a codegen mode name.
+  - **Per-type `EmitMode`**: Every reachable type emits as either **`EmitMode::Table`** (shared table engine + `.rodata` layout descriptors) or **`EmitMode::Unrolled`** (specialized Rust codec).
+  - **Build/CLI Policy (`--unroll=none|auto|all` + orthogonal `--hot` / `.vasn-profile`)**:
+    - **Pure Table (`unroll = none`)**: 100% table-driven, minimal BIN & optimal L1i locality (still uses runtime SIMD operators inside the table engine).
+    - **Auto-Unroll (`unroll = auto`, default)**: Table-driven base + automatic heuristic unrolling (`UnrollReason::AUTO`) for high-ROI patterns passing the cold gain gate.
+    - **Hot-Guided (`unroll = none|auto` + `hot = ...`)**: Composes explicit `.vasn-profile` / `--hot` hot-path specialization (`UnrollReason::HOT`) on top of either `none` or `auto`.
+    - **Full-Unroll (`unroll = all`)**: Blanket unrolling across all reachable types (for Pareto benchmarking).
+
+- **3-Pass Planner Pipeline (`planner.rs`)**:
+  - **Pass 1 (`SimdAnalysisPass`) — Global SIMD Pattern Recognition & Cold Gain Gate**:
+    - Scans all reachable types globally for vectorizable patterns (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `UnalignedBitCopy`, `PreambleScan`, `SimdIocU16`, `RestrictedStringPack`).
+    - Applies the **Plan 2+ cold gain gate** to drive automatic 1..N layer unrolling when `unroll = auto`:
+      ```text
+      (saved_reads >= 2 || fused_fields * 3 >= root_cnt) && (root_cnt <= 24 || fused_fields * 3 >= root_cnt)
+      ```
+    - Already-unrolled types (`HOT`, or naturally non-table types) unconditionally activate all recognized SIMD operators.
+  - **Pass 2 (`HotPathPass`) — Declarative `.vasn-profile` Hot-Path Propagation**:
+    - Driven by orthogonal `.vasn-profile` directives (`unroll = none | auto | all`, `hot = ...`, `hot_depth = 4`), running bounded BFS along mandatory root paths from marked PDUs / S1AP ProcedureCodes / RRC branches.
+  - **Pass 3 (Monotonic Merge) — `EmitMode` (`Table` vs `Unrolled`) & `UnrollReason` Bitflags (`AUTO | HOT`)**:
+    - **`Table`**: Types emit zero per-type generated codec functions and execute via compact `#[repr(C)]` `TypeTable` (`T`), `MemberTable` (`M`), and `StructLayout`/`ChoiceLayout`/`IocTableLayout` static tables in `.rodata` (including `ext_count > 0`, `[[ ... ]]` extension groups, `#[repr(C, u16)]` `CHOICE` & `KeyedOpenType`, and `FastExtEnum`).
+    - **`Unrolled` (`AUTO` only)**: Emits specialized unrolled codecs with gentle `#[inline]` to unlock recognized SIMD operators (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `PreambleScan`, `SimdSoaU16`, etc.) without aggressive inlining bloat.
+    - **`Unrolled` (`HOT`, with or without `AUTO`)**: Applies aggressive `#[inline(always)]`, `#[cold]` extension outlining into `.text.unlikely` (strict invariant: skip outlining if any extension member is `HOT` or `AUTO`), OpenType `in_place` encoding (`OpenTypeLenPredictor`), and UPER SROA register promotion.
 
 #### Implemented Cross-Layer & Structural SIMD Passes (`SimdAnalysisPass`)
 1. **Cross-Layer `FixedBitWindow` (1..N layers, max depth 4)**: Flattens mandatory, non-extensible, zero-preamble, non-recursive fixed-width child `SEQUENCE`/`SET`s directly into parent 64-bit `bit_window` loads/stores across APER & UPER (verified 8 cross-layer runs in NR-RRC `DL-DCCH-Message`, 27 in LTE-RRC `DL-DCCH-Message`).

@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::{
     AlphabetEntry, AperRegime, AperTypeDesc, ExtGroupFlags, IR_SCHEMA_VERSION, IrTables,
-    MemberEntry, NO_EXT_GROUP, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind, UnrollTier,
+    MemberEntry, NO_EXT_GROUP, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind, EmitMode,
     UperRegime, UperTypeDesc, WideRangeEntry, WideRangeId,
 };
 
@@ -827,12 +827,12 @@ pub fn compute_stats(
             continue;
         }
         stats.emitted_types += 1;
-        match plan.tier_of(tid) {
-            UnrollTier::Table => stats.table_count += 1,
-            UnrollTier::Unrolled => {
+        match plan.emit_mode_of(tid) {
+            EmitMode::Table => stats.table_count += 1,
+            EmitMode::Unrolled => {
                 stats.unrolled_count += 1;
-                if plan.is_simd_unrolled(tid) {
-                    stats.simd_unrolled_count += 1;
+                if plan.is_auto_unrolled(tid) {
+                    stats.auto_unrolled_count += 1;
                 }
                 if plan.is_hot(tid) {
                     stats.hot_unrolled_count += 1;
@@ -855,7 +855,7 @@ pub fn compute_stats(
 /// a `#[cold] #[inline(never)]` helper.
 ///
 /// Enabled when `tid` is `HOT`:
-/// - Under blanket `unroll_all = true` (`plan.forced_unrolled == true`), always returns `true`
+/// - Under blanket `unroll = all` (`plan.forced_unrolled == true`), always returns `true`
 ///   so root-path hot code keeps cold extension branches out-of-line.
 /// - Under normal hybrid planning (`plan.forced_unrolled == false`), returns `false` if any
 ///   extension member/alternative itself has `HOT` or `SIMD` unrolling (preserving explicit
@@ -880,7 +880,7 @@ pub fn should_outline_extensions(
     if let Some(ext_members) = tables.members.get(start + root_cnt..start + root_cnt + ext_cnt) {
         for m in ext_members {
             let child = resolve_alias(tables, m.type_id);
-            if plan.is_hot(child) || plan.is_simd_unrolled(child) {
+            if plan.is_hot(child) || plan.is_auto_unrolled(child) {
                 return false;
             }
         }
@@ -1047,8 +1047,8 @@ fn emit_struct_def(
 ) {
     let desc = tables.aper_types[tid.index()];
     let name = names.type_name(tid);
-    let tier = plan.tier_of(tid);
-    let is_table = tier == UnrollTier::Table;
+    let tier = plan.emit_mode_of(tid);
+    let is_table = tier == EmitMode::Table;
     let lt_decl = if plan.has_lifetime(tid) { "<'a>" } else { "" };
 
     if is_table {
@@ -1200,8 +1200,8 @@ fn emit_open_type_enum_def(
 ///
 /// Only tables actually read at runtime by `vasn_codec_{aper,uper}::table` or generated
 /// custom-alphabet string codecs are populated:
-/// - `aper_types` (APER only, alias-resolved & deduplicated for Tier 0 table schemas)
-/// - `uper_types` (UPER only, alias-resolved & deduplicated for Tier 0 leaf fields)
+/// - `aper_types` (APER only, alias-resolved & deduplicated for Table-engine schemas)
+/// - `uper_types` (UPER only, alias-resolved & deduplicated for Table-engine leaf fields)
 /// - `wide_ranges` (only wide integer bounds referenced by surviving `aper_types` / `uper_types`)
 /// - `alphabets` / `alphabet_chars` (custom permitted alphabets referenced at runtime)
 ///
@@ -1258,7 +1258,7 @@ pub fn emit_runtime_ir_tables(
         for d in &runtime_ir.aper_types {
             let _ = writeln!(
                 out,
-                "    vasn_ir::AperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, aper_regime: {}, bit_width: {}, unroll_tier: {}, simd_op_hint: {}, storage_repr: {}, preamble_bits: {} }},",
+                "    vasn_ir::AperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, aper_regime: {}, bit_width: {}, emit_mode: {}, simd_op_hint: {}, storage_repr: {}, preamble_bits: {} }},",
                 d.lb_or_aux,
                 d.payload_start,
                 d.range_or_ub,
@@ -1270,7 +1270,7 @@ pub fn emit_runtime_ir_tables(
                 d.flags,
                 d.aper_regime,
                 d.bit_width,
-                d.unroll_tier,
+                d.emit_mode,
                 d.simd_op_hint,
                 d.storage_repr,
                 d.preamble_bits,
@@ -1291,7 +1291,7 @@ pub fn emit_runtime_ir_tables(
         for d in &runtime_ir.uper_types {
             let _ = writeln!(
                 out,
-                "    vasn_ir::UperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, uper_regime: {}, bit_width: {}, unroll_tier: {}, simd_op_hint: {}, storage_repr: {}, preamble_bits: {} }},",
+                "    vasn_ir::UperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, uper_regime: {}, bit_width: {}, emit_mode: {}, simd_op_hint: {}, storage_repr: {}, preamble_bits: {} }},",
                 d.lb_or_aux,
                 d.payload_start,
                 d.range_or_ub,
@@ -1303,7 +1303,7 @@ pub fn emit_runtime_ir_tables(
                 d.flags,
                 d.uper_regime,
                 d.bit_width,
-                d.unroll_tier,
+                d.emit_mode,
                 d.simd_op_hint,
                 d.storage_repr,
                 d.preamble_bits,

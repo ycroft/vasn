@@ -30,7 +30,7 @@ use crate::primitives::{
     skip_open_type, skip_unknown_extensions,
 };
 
-/// Rust in-memory field storage kind inside a `#[repr(C)]` Tier 0 UPER `SEQUENCE` struct.
+/// Rust in-memory field storage kind inside a `#[repr(C)]` UPER `SEQUENCE` struct.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FieldStorageKind {
@@ -66,7 +66,7 @@ pub enum FieldStorageKind {
     StrSlice = 14,
     /// `()` unit value (`NULL`, X.691 §18 — 0 bits on wire).
     Null = 15,
-    /// Nested Tier 0 `#[repr(C)]` `SEQUENCE` struct (index into `schema.structs` in `aux_idx`).
+    /// Nested table-mode `#[repr(C)]` `SEQUENCE` struct (index into `schema.structs` in `aux_idx`).
     NestedStruct = 16,
     /// Custom codec callback in `schema.custom_codecs[aux_idx]` (for `CHOICE`, `SEQUENCE OF`,
     /// typed `OpenType`, `FixedVec`, etc.).
@@ -107,9 +107,9 @@ pub enum FieldStorageKind {
     SeqOfTableStruct = 34,
     /// `SEQUENCE OF INTEGER (lb..ub)` using 6-ISA SIMD batch kernels (`aux_idx` indexes `schema.batch_ints`).
     BatchConstrainedInt = 35,
-    /// Tier 0 `#[repr(C, u16)]` `CHOICE` enum (`aux_idx` indexes `schema.choices`).
+    /// table-mode `#[repr(C, u16)]` `CHOICE` enum (`aux_idx` indexes `schema.choices`).
     Choice = 36,
-    /// Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` (`aux_idx` indexes `schema.ioc_tables`).
+    /// table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` (`aux_idx` indexes `schema.ioc_tables`).
     KeyedOpenType = 37,
     /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux_idx` = `root_count`, 8B / align 4).
     FastExtEnum = 38,
@@ -317,7 +317,7 @@ impl StructLayoutFlags {
     pub const EXTENSIBLE: u8 = 1 << 0;
 }
 
-/// Compact 20-byte `#[repr(C)]` struct layout descriptor for a Tier 0 cold UPER `SEQUENCE`.
+/// Compact 20-byte `#[repr(C)]` struct layout descriptor for a table-mode UPER `SEQUENCE`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct StructLayout {
@@ -556,7 +556,7 @@ impl SeqOfTableFlags {
     pub const EXTENSIBLE: u8 = 1 << 0;
     /// Element is recursive — track nesting depth via `reader.enter_depth()`/`exit_depth()`.
     pub const ELEM_RECURSIVE: u8 = 1 << 1;
-    /// Element is a Tier 0 `CHOICE` indexed by `elem_struct_idx` in `schema.choices` (instead of `schema.structs`).
+    /// Element is a table-mode `CHOICE` indexed by `elem_struct_idx` in `schema.choices` (instead of `schema.structs`).
     pub const IS_CHOICE: u8 = 1 << 2;
 }
 
@@ -714,7 +714,7 @@ impl ChoiceLayoutFlags {
     pub const IS_RECURSIVE: u8 = 1 << 1;
 }
 
-/// Compact 12-byte `#[repr(C)]` layout descriptor for a Tier 0 `#[repr(C, u16)]` `CHOICE`.
+/// Compact 12-byte `#[repr(C)]` layout descriptor for a table-mode `#[repr(C, u16)]` `CHOICE`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ChoiceLayout {
@@ -837,7 +837,7 @@ impl IocTableFlags {
     pub const ALIGN_16: u8 = 1 << 1;
 }
 
-/// Compact 16-byte `#[repr(C)]` layout descriptor for a Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum`.
+/// Compact 16-byte `#[repr(C)]` layout descriptor for a table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct IocTableLayout {
@@ -906,12 +906,12 @@ const _: () = {
     );
 };
 
-/// Complete static schema binding [`IrTables`] to Tier 0 `#[repr(C)]` UPER struct/CHOICE/IOC layouts.
+/// Complete static schema binding [`IrTables`] to table-mode `#[repr(C)]` UPER struct/CHOICE/IOC layouts.
 #[derive(Copy, Clone)]
 pub struct UperTableSchema<'s> {
     /// Compiled `vasn-ir` tables (`uper_types`, `wide_ranges`, `alphabets`, etc.).
     pub ir: IrTables<'s>,
-    /// Tier 0 `#[repr(C)]` `SEQUENCE` layout descriptors.
+    /// table-mode `#[repr(C)]` `SEQUENCE` layout descriptors.
     pub structs: &'s [StructLayout],
     /// Flat field layout descriptors referenced by [`StructLayout::fields_start`], [`ExtItemDesc::fields_start`],
     /// [`ChoiceLayout::variants_start`], and [`IocTableLayout::variants_start`].
@@ -936,9 +936,9 @@ pub struct UperTableSchema<'s> {
     pub struct_exts: &'s [StructExtDesc],
     /// Known extension item descriptors sliced by [`StructExtDesc::items_start`].
     pub ext_items: &'s [ExtItemDesc],
-    /// Tier 0 `#[repr(C, u16)]` `CHOICE` layout descriptors indexed by `FieldStorageKind::Choice`.
+    /// table-mode `#[repr(C, u16)]` `CHOICE` layout descriptors indexed by `FieldStorageKind::Choice`.
     pub choices: &'s [ChoiceLayout],
-    /// Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` descriptors indexed by `FieldStorageKind::KeyedOpenType`.
+    /// table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` descriptors indexed by `FieldStorageKind::KeyedOpenType`.
     pub ioc_tables: &'s [IocTableLayout],
     /// Sorted `u16` IOC key slices searched via 6-ISA `vasn_simd::ops::ioc_u16::find_u16_sorted`.
     pub ioc_keys_u16: &'s [u16],

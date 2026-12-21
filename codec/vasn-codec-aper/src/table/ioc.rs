@@ -82,7 +82,7 @@ pub(super) unsafe fn read_sibling_ioc_key(
     }
 }
 
-/// Decodes a Tier 0 APER `#[repr(C, u16)]` keyed `OpenTypeEnum` using 6-ISA `find_u16_sorted`
+/// Decodes a APER `#[repr(C, u16)]` keyed `OpenTypeEnum` using 6-ISA `find_u16_sorted`
 /// (default) or sorted `i64` binary search (`IocTableFlags::KEYS_I64`).
 ///
 /// # Safety
@@ -252,7 +252,7 @@ pub(super) unsafe fn decode_keyed_open_type<'a, const TRUSTED: bool>(
     Ok(())
 }
 
-/// Encodes a Tier 0 APER `#[repr(C, u16)]` keyed `OpenTypeEnum` from `src`.
+/// Encodes a APER `#[repr(C, u16)]` keyed `OpenTypeEnum` from `src`.
 ///
 /// # Safety
 /// `src` must point to an initialized `#[repr(C, u16)]` `OpenTypeEnum` matching `schema.ioc_tables[ioc_idx]`.

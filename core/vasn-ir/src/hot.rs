@@ -326,18 +326,18 @@ impl StorageRepr {
     }
 }
 
-/// 2-tier hybrid codegen unrolling classification (`AGENTS.md §3.2`).
+/// Per-type code generation form (`Table` vs `Unrolled`, `AGENTS.md §3.2`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum UnrollTier {
-    /// Compact shared `T/M` table-driven interpreter (`#[repr(C)]` + `AsnOpt<T>`).
+pub enum EmitMode {
+    /// Compact shared `T/M` table-driven engine (`#[repr(C)]` + `AsnOpt<T>`).
     Table = 0,
-    /// Specialized unrolled Rust codec driven by `SIMD` gain analysis and/or `HOT` profile paths.
+    /// Specialized unrolled Rust codec driven by `AUTO` heuristic gain analysis and/or `HOT` profile paths.
     Unrolled = 1,
 }
 
-impl UnrollTier {
-    /// Converts a raw `u8` discriminant into an [`UnrollTier`].
+impl EmitMode {
+    /// Converts a raw `u8` discriminant into an [`EmitMode`].
     #[inline]
     pub const fn try_from_u8(raw: u8) -> Option<Self> {
         match raw {
@@ -558,7 +558,7 @@ pub struct AperTypeDesc {
     pub payload_start: u32,
     /// Integer `range` (`ub - lb + 1`) or `SIZE` upper bound `ub` (`u32::MAX` if unbounded or wide).
     pub range_or_ub: u32,
-    /// Exact constant encoded bit width if statically fixed (for Tier 2 bit-window fusion); `0` if variable.
+    /// Exact constant encoded bit width if statically fixed (for `FixedBitWindow` fusion); `0` if variable.
     pub fixed_bit_width: u16,
     /// Explicit user-configured capacity bound for [`StorageRepr::StaticCapVec`]; `0` for `Pool` / other reprs.
     pub static_cap: u16,
@@ -574,8 +574,8 @@ pub struct AperTypeDesc {
     pub aper_regime: u8,
     /// Bit width (`1..=8` for `ConstrainedBitField`, `b_A` for char strings, `max_octets` for `IndefiniteAligned`).
     pub bit_width: u8,
-    /// Discriminant of [`UnrollTier`].
-    pub unroll_tier: u8,
+    /// Discriminant of [`EmitMode`].
+    pub emit_mode: u8,
     /// Discriminant of [`SimdOpHint`].
     pub simd_op_hint: u8,
     /// Discriminant of [`StorageRepr`].
@@ -600,7 +600,7 @@ impl AperTypeDesc {
             flags: TypeFlags::NONE,
             aper_regime: aper_regime.as_u8(),
             bit_width: 0,
-            unroll_tier: UnrollTier::Table.as_u8(),
+            emit_mode: EmitMode::Table.as_u8(),
             simd_op_hint: SimdOpHint::None.as_u8(),
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,
@@ -619,10 +619,10 @@ impl AperTypeDesc {
         AperRegime::try_from_u8(self.aper_regime)
     }
 
-    /// Decodes [`Self::unroll_tier`] into [`UnrollTier`].
+    /// Decodes [`Self::emit_mode`] into [`EmitMode`].
     #[inline]
-    pub const fn tier(&self) -> Option<UnrollTier> {
-        UnrollTier::try_from_u8(self.unroll_tier)
+    pub const fn emit_mode(&self) -> Option<EmitMode> {
+        EmitMode::try_from_u8(self.emit_mode)
     }
 
     /// Decodes [`Self::simd_op_hint`] into [`SimdOpHint`].
@@ -657,7 +657,7 @@ pub struct UperTypeDesc {
     pub payload_start: u32,
     /// Integer `range` (`ub - lb + 1`) or `SIZE` upper bound `ub` (`u32::MAX` if unbounded or wide).
     pub range_or_ub: u32,
-    /// Exact constant encoded bit width if statically fixed (for Tier 2 bit-window fusion); `0` if variable.
+    /// Exact constant encoded bit width if statically fixed (for `FixedBitWindow` fusion); `0` if variable.
     pub fixed_bit_width: u16,
     /// Explicit user-configured capacity bound for [`StorageRepr::StaticCapVec`]; `0` for `Pool` / other reprs.
     pub static_cap: u16,
@@ -673,8 +673,8 @@ pub struct UperTypeDesc {
     pub uper_regime: u8,
     /// Exact bit width (`ceil(log2(range))` for `ConstrainedBitField`, or `b_U` for known-multiplier char strings).
     pub bit_width: u8,
-    /// Discriminant of [`UnrollTier`].
-    pub unroll_tier: u8,
+    /// Discriminant of [`EmitMode`].
+    pub emit_mode: u8,
     /// Discriminant of [`SimdOpHint`].
     pub simd_op_hint: u8,
     /// Discriminant of [`StorageRepr`].
@@ -699,7 +699,7 @@ impl UperTypeDesc {
             flags: TypeFlags::NONE,
             uper_regime: uper_regime.as_u8(),
             bit_width: 0,
-            unroll_tier: UnrollTier::Table.as_u8(),
+            emit_mode: EmitMode::Table.as_u8(),
             simd_op_hint: SimdOpHint::None.as_u8(),
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,
@@ -718,10 +718,10 @@ impl UperTypeDesc {
         UperRegime::try_from_u8(self.uper_regime)
     }
 
-    /// Decodes [`Self::unroll_tier`] into [`UnrollTier`].
+    /// Decodes [`Self::emit_mode`] into [`EmitMode`].
     #[inline]
-    pub const fn tier(&self) -> Option<UnrollTier> {
-        UnrollTier::try_from_u8(self.unroll_tier)
+    pub const fn emit_mode(&self) -> Option<EmitMode> {
+        EmitMode::try_from_u8(self.emit_mode)
     }
 
     /// Decodes [`Self::simd_op_hint`] into [`SimdOpHint`].

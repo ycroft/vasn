@@ -1,4 +1,4 @@
-//! Independent UPER Tier 0 `#[repr(C)]` `offset_of!` shared table engine.
+//! Independent UPER table-mode `#[repr(C)]` `offset_of!` shared table engine.
 //!
 //! Executes cold/rare UPER `SEQUENCE` structs directly from compact 16-byte static layout tables
 //! ([`StructLayout`] + [`FieldLayoutEntry`]) paired with [`vasn_ir::IrTables`] — eliminating

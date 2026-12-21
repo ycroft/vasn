@@ -1,8 +1,8 @@
-//! Declarative `.vasn-profile` hot-path profile parser and codegen configuration types.
+//! Declarative `.vasn-profile` configuration parser and codegen configuration types.
 //!
-//! Zero external dependencies (`AGENTS.md §7`). Drives the 2-tier (`Table` / `Unrolled`) +
-//! SIMD-first hybrid unrolling planner (`AGENTS.md §3.2`) for both APER and UPER Rust code
-//! generation backends.
+//! Zero external dependencies (`AGENTS.md §7`). Drives the orthogonal `Table` / `Unrolled`
+//! codegen planner (`UnrollPolicy` + `--hot` overlay, `AGENTS.md §3.2`) for both APER and
+//! UPER Rust code generation backends.
 
 use std::fmt;
 
@@ -39,76 +39,121 @@ impl CodegenRule {
     }
 }
 
-/// Declarative `.vasn-profile` configuration controlling the 2-tier (`Table` / `Unrolled`) +
-/// SIMD-first hybrid unrolling planner.
+/// Global codegen unrolling policy (`unroll = none | auto | all`).
 ///
-/// All 4 fields are orthogonal:
-/// - `hot_types` + `hot_depth` drive explicit hot-path unrolling (`UnrollReason::HOT`);
-/// - `simd_auto_unroll` enables automatic SIMD-first unrolling (`UnrollReason::SIMD`);
-/// - `unroll_all` forces blanket unrolling across all reachable types (for Pareto benchmarking).
+/// Orthogonal to explicit hot-path overrides (`hot = TypeA, TypeB`):
+/// - [`Self::None`] (**Pure Table**): 100% table-driven unless `hot_types` is non-empty;
+/// - [`Self::Auto`] (**Auto-Unroll**, default): table-driven base plus compiler heuristic
+///   unrolling (`UnrollReason::AUTO`) for high-ROI patterns passing the cold gain gate;
+/// - [`Self::All`] (**Full-Unroll**): blanket unrolling across all reachable types.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnrollPolicy {
+    /// Pure Table: zero automatic unrolling (runtime table engine still uses SIMD operators).
+    None,
+    /// Auto-Unroll: table-driven base + automatic high-ROI unrolling (default).
+    #[default]
+    Auto,
+    /// Full-Unroll: blanket unrolling across every reachable type.
+    All,
+}
+
+impl UnrollPolicy {
+    /// Parses `"none"`, `"auto"`, or `"all"` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, CodegenError> {
+        match raw.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "auto" => Ok(Self::Auto),
+            "all" => Ok(Self::All),
+            _ => Err(CodegenError::InvalidConfig(format!(
+                "invalid unroll policy `{raw}` (expected `none`, `auto`, or `all`)"
+            ))),
+        }
+    }
+
+    /// Returns the canonical lowercase name (`"none"`, `"auto"`, or `"all"`).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Auto => "auto",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Declarative `.vasn-profile` configuration controlling `Table` vs `Unrolled` code generation.
+///
+/// Two orthogonal axes:
+/// - `unroll`: global policy (`none` = Pure Table, `auto` = Auto-Unroll, `all` = Full-Unroll);
+/// - `hot_types` + `hot_depth`: optional **Hot-Guided** overlay (`UnrollReason::HOT`) that
+///   composes cleanly on top of either `unroll = none` or `unroll = auto`.
 ///
 /// Format example:
 /// ```text
-/// # Hot 3GPP S1AP paths
+/// # Hot-Guided 3GPP S1AP paths on top of Auto-Unroll (or `unroll = none` for pure-table + hot)
+/// unroll = auto
 /// hot = S1AP-PDU, InitiatingMessage, S1SetupRequest
 /// hot_depth = 4
-/// simd_auto_unroll = true
-/// # Optional global override for Pareto benchmarking:
-/// # unroll_all = true
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HotProfile {
+pub struct CodegenProfile {
+    /// Global unrolling policy (`none`, `auto`, or `all`; default: [`UnrollPolicy::Auto`]).
+    pub unroll: UnrollPolicy,
     /// Explicit hot root / inner ASN.1 type names (`hot = TypeA, TypeB`).
     pub hot_types: Vec<String>,
     /// Maximum propagation depth for hot-path specialization along mandatory/hot paths
     /// (default: `4`). Rare `OPTIONAL` and extension (`...`) branches remain `#[cold]` / `Table`.
     pub hot_depth: u8,
-    /// Enable automatic SIMD-first unrolling for types passing the cold gain gate (default: `true`).
-    pub simd_auto_unroll: bool,
-    /// Force blanket unrolling across every reachable type (`Unrolled | HOT`, activating all
-    /// recognized SIMD patterns). Default: `false`.
-    pub unroll_all: bool,
 }
 
-impl Default for HotProfile {
+impl Default for CodegenProfile {
     fn default() -> Self {
         Self {
+            unroll: UnrollPolicy::Auto,
             hot_types: Vec::new(),
             hot_depth: 4,
-            simd_auto_unroll: true,
-            unroll_all: false,
         }
     }
 }
 
-impl HotProfile {
-    /// Returns a pure-table profile (`hot_types = []`, `simd_auto_unroll = false`,
-    /// `unroll_all = false`), assigning every reachable type to `UnrollTier::Table`.
+impl CodegenProfile {
+    /// Returns a Pure Table profile (`unroll = none`, `hot_types = []`), assigning every
+    /// reachable type to `EmitMode::Table`.
     #[inline]
     pub fn pure_table() -> Self {
         Self {
-            simd_auto_unroll: false,
-            unroll_all: false,
+            unroll: UnrollPolicy::None,
             ..Self::default()
         }
     }
 
-    /// Returns a blanket-unrolled profile (`unroll_all = true`) for Pareto benchmarking.
+    /// Returns an Auto-Unroll profile (`unroll = auto`, `hot_types = []`).
     #[inline]
-    pub fn unroll_all() -> Self {
+    pub fn auto_unroll() -> Self {
+        Self::default()
+    }
+
+    /// Returns a Full-Unroll profile (`unroll = all`) for Pareto benchmarking.
+    #[inline]
+    pub fn full_unroll() -> Self {
         Self {
-            unroll_all: true,
+            unroll: UnrollPolicy::All,
             ..Self::default()
         }
     }
 
-    /// Parses a `.vasn-profile` text document into a [`HotProfile`].
+    /// Returns `true` if neither automatic unrolling nor explicit hot paths are enabled.
+    #[inline]
+    pub fn is_pure_table(&self) -> bool {
+        self.unroll == UnrollPolicy::None && self.hot_types.is_empty()
+    }
+
+    /// Parses a `.vasn-profile` text document into a [`CodegenProfile`].
     ///
     /// Supports `#`, `//`, and `--` line comments and `key = value` directives:
+    /// - `unroll = none | auto | all`
     /// - `hot = TypeA, TypeB` (repeatable; appends to [`Self::hot_types`])
     /// - `hot_depth = <u8>`
-    /// - `simd_auto_unroll = true | false | 1 | 0 | on | off`
-    /// - `unroll_all = true | false | 1 | 0 | on | off`
     pub fn parse(src: &str) -> Result<Self, CodegenError> {
         let mut profile = Self::default();
 
@@ -129,6 +174,15 @@ impl HotProfile {
             let val = raw_val.trim();
 
             match key {
+                "unroll" => {
+                    profile.unroll =
+                        UnrollPolicy::parse(val).map_err(|_| CodegenError::ProfileParse {
+                            line: line_no,
+                            message: format!(
+                                "invalid `unroll` policy `{val}` (expected none, auto, or all)"
+                            ),
+                        })?;
+                }
                 "hot" => {
                     for item in val.split(',') {
                         let name = item.trim();
@@ -144,17 +198,11 @@ impl HotProfile {
                             message: format!("invalid `hot_depth` u8 `{val}`"),
                         })?;
                 }
-                "simd_auto_unroll" => {
-                    profile.simd_auto_unroll = parse_profile_bool(key, val, line_no)?;
-                }
-                "unroll_all" => {
-                    profile.unroll_all = parse_profile_bool(key, val, line_no)?;
-                }
                 other => {
                     return Err(CodegenError::ProfileParse {
                         line: line_no,
                         message: format!(
-                            "unknown profile directive `{other}` (expected hot, hot_depth, simd_auto_unroll, or unroll_all)"
+                            "unknown profile directive `{other}` (expected unroll, hot, or hot_depth)"
                         ),
                     });
                 }
@@ -162,21 +210,6 @@ impl HotProfile {
         }
 
         Ok(profile)
-    }
-}
-
-/// Parses a boolean `.vasn-profile` value (`true|false|1|0|on|off`, case-insensitive).
-fn parse_profile_bool(key: &str, val: &str, line: usize) -> Result<bool, CodegenError> {
-    let normalized = val.to_ascii_lowercase();
-    match normalized.as_str() {
-        "true" | "1" | "on" => Ok(true),
-        "false" | "0" | "off" => Ok(false),
-        _ => Err(CodegenError::ProfileParse {
-            line,
-            message: format!(
-                "invalid `{key}` boolean `{val}` (expected true, false, 1, 0, on, or off)"
-            ),
-        }),
     }
 }
 
@@ -200,8 +233,8 @@ pub struct CodegenConfig {
     pub rule: CodegenRule,
     /// Root ASN.1 type names to generate (all exported/named root types if empty).
     pub roots: Vec<String>,
-    /// 2-tier (`Table` / `Unrolled`) + SIMD-first hybrid unrolling profile.
-    pub profile: HotProfile,
+    /// Orthogonal `Table` / `Unrolled` codegen profile (`unroll` policy + optional `--hot` overlay).
+    pub profile: CodegenProfile,
     /// Emit `#![no_std]` crate-level header at the top of the generated file.
     pub no_std_header: bool,
 }
@@ -211,7 +244,7 @@ impl Default for CodegenConfig {
         Self {
             rule: CodegenRule::Aper,
             roots: Vec::new(),
-            profile: HotProfile::default(),
+            profile: CodegenProfile::default(),
             no_std_header: true,
         }
     }
@@ -220,13 +253,13 @@ impl Default for CodegenConfig {
 /// Summary statistics emitted alongside generated Rust source code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodegenStats {
-    /// Number of emitted nominal types assigned to `UnrollTier::Table`.
+    /// Number of emitted nominal types assigned to `EmitMode::Table`.
     pub table_count: usize,
-    /// Number of emitted nominal types assigned to `UnrollTier::Unrolled`.
+    /// Number of emitted nominal types assigned to `EmitMode::Unrolled`.
     pub unrolled_count: usize,
-    /// Number of emitted nominal types with `UnrollReason::SIMD` (may overlap with `hot_unrolled_count`).
-    pub simd_unrolled_count: usize,
-    /// Number of emitted nominal types with `UnrollReason::HOT` (may overlap with `simd_unrolled_count`).
+    /// Number of emitted nominal types with `UnrollReason::AUTO` (may overlap with `hot_unrolled_count`).
+    pub auto_unrolled_count: usize,
+    /// Number of emitted nominal types with `UnrollReason::HOT` (may overlap with `auto_unrolled_count`).
     pub hot_unrolled_count: usize,
     /// Total number of emitted Rust type definitions (structs, choices, enums, open-type enums, aliases).
     pub emitted_types: usize,
@@ -241,7 +274,7 @@ pub struct CodegenStats {
 pub struct GeneratedCode {
     /// Complete, warning-free, `#![no_std]`-compatible Rust module source code.
     pub source: String,
-    /// Emission and 2-tier hybrid planning statistics.
+    /// Emission and unrolling planning statistics.
     pub stats: CodegenStats,
 }
 

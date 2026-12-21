@@ -34,11 +34,11 @@ use super::fields_fast::*;
 use super::fields_ir::*;
 use super::schema::*;
 
-/// Decodes a Tier 0 `#[repr(C)]` UPER `SEQUENCE` struct `T`.
+/// Decodes a table-mode `#[repr(C)]` UPER `SEQUENCE` struct `T`.
 ///
 /// Validates `size_of::<T>()` and `align_of::<T>()` against `schema.structs[struct_idx]`,
 /// validates every field offset, alignment, and bounds before writing, handles root preamble
-/// bitmaps, `AsnOpt<F>` optional fields, nested Tier 0 structs, custom callbacks, and skipping
+/// bitmaps, `AsnOpt<F>` optional fields, nested table-mode structs, custom callbacks, and skipping
 /// unknown `...` extension additions on decode (X.691 §19.7–§19.9).
 ///
 /// # Safety
@@ -54,7 +54,7 @@ use super::schema::*;
 ///    or references produced by custom callbacks) have lifetime `'a` matching `T`'s own borrowed
 ///    lifetime parameter (never smuggling `'a` into a longer lifetime such as `'static`).
 /// 4. If `T` contains fields with non-trivial `Drop`, caller ensures partial failure cannot leak
-///    unowned resources (generated Tier 0 structs contain only `Copy` / arena-borrowed types).
+///    unowned resources (generated table-mode structs contain only `Copy` / arena-borrowed types).
 pub unsafe fn decode_struct<'a, T>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
@@ -82,11 +82,11 @@ pub unsafe fn decode_struct<'a, T>(
     }
 }
 
-/// Encodes a Tier 0 `#[repr(C)]` UPER `SEQUENCE` struct `T`.
+/// Encodes a table-mode `#[repr(C)]` UPER `SEQUENCE` struct `T`.
 ///
 /// Validates `size_of::<T>()` and `align_of::<T>()` against `schema.structs[struct_idx]`,
-/// encodes the optional extension marker (`0` for root-only Tier 0 structs), root preamble
-/// bitmap, mandatory and present optional fields, nested Tier 0 structs, and custom callbacks.
+/// encodes the optional extension marker (`0` for root-only table-mode structs), root preamble
+/// bitmap, mandatory and present optional fields, nested table-mode structs, and custom callbacks.
 ///
 /// # Safety
 /// The caller MUST guarantee that `schema.structs[struct_idx]` and all transitively referenced
@@ -117,7 +117,7 @@ pub unsafe fn encode_struct<T>(
     unsafe { encode_struct_from(writer, predictor, schema, struct_idx, base, 0) }
 }
 
-/// Fast trusted Tier 0 `#[repr(C)]` UPER `SEQUENCE` decoder for compiler-verified schemas.
+/// Fast trusted table-mode `#[repr(C)]` UPER `SEQUENCE` decoder for compiler-verified schemas.
 ///
 /// Eliminates per-field runtime layout validation and avoids zero-filling `MaybeUninit<T>`
 /// (writing only `0u8` discriminant bytes for absent `AsnOpt<F>` fields).
@@ -153,7 +153,7 @@ pub unsafe fn decode_struct_trusted<'a, T>(
     }
 }
 
-/// Fast trusted Tier 0 `#[repr(C)]` UPER `SEQUENCE` encoder for compiler-verified schemas.
+/// Fast trusted table-mode `#[repr(C)]` UPER `SEQUENCE` encoder for compiler-verified schemas.
 ///
 /// Eliminates per-field runtime layout validation and uses bitmap fast paths for sparse/all-mandatory
 /// structs.
@@ -181,7 +181,7 @@ pub unsafe fn encode_struct_trusted<T>(
 }
 
 
-/// Low-level recursive Tier 0 `SEQUENCE` decoder operating on a raw `dst` struct buffer.
+/// Low-level recursive table-mode `SEQUENCE` decoder operating on a raw `dst` struct buffer.
 ///
 /// # Safety
 /// - `dst` must point to at least `schema.structs[struct_idx].struct_size` uniquely owned,
@@ -330,7 +330,7 @@ pub unsafe fn decode_struct_into<'a>(
 }
 
 
-/// Low-level recursive Tier 0 `SEQUENCE` encoder operating on a raw `src` struct pointer.
+/// Low-level recursive table-mode `SEQUENCE` encoder operating on a raw `src` struct pointer.
 ///
 /// # Safety
 /// - `src` must point to an initialized `#[repr(C)]` struct matching `schema.structs[struct_idx]`
@@ -429,7 +429,7 @@ pub unsafe fn encode_struct_from(
 }
 
 
-/// Fast trusted recursive Tier 0 `SEQUENCE` decoder operating on a raw `dst` struct buffer.
+/// Fast trusted recursive table-mode `SEQUENCE` decoder operating on a raw `dst` struct buffer.
 ///
 /// Eliminates per-field runtime layout validation (`debug_assert!`-only) and uses specialized
 /// loops for `preamble_bits == 0` (all mandatory) and sparse optional bitmaps.
@@ -648,7 +648,7 @@ pub unsafe fn decode_struct_into_trusted<'a>(
     Ok(())
 }
 
-/// Fast trusted recursive Tier 0 `SEQUENCE` encoder operating on a raw `src` struct pointer.
+/// Fast trusted recursive table-mode `SEQUENCE` encoder operating on a raw `src` struct pointer.
 ///
 /// # Safety
 /// - `src` must point to an initialized `#[repr(C)]` struct matching `schema.structs[struct_idx]`.

@@ -641,6 +641,6 @@ fn x691_aper_example2_and_skip_unknown_extensions() {
 
 // -----------------------------------------------------------------------
 // Real 35-byte `tshark 4.2.2` S1AP `S1SetupRequest` decode & bit-exact
-// re-encode via BOTH direct APER primitives AND Tier 0 `table::*` structs!
+// re-encode via BOTH direct APER primitives AND table-engine `table::*` structs!
 // -----------------------------------------------------------------------
 

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::{
     AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
-    TypeKind, UnrollTier, UperRegime, UperTypeDesc,
+    TypeKind, EmitMode, UperRegime, UperTypeDesc,
 };
 
 use crate::codegen::planner::{
@@ -827,7 +827,7 @@ pub(super) fn open_type_key_expr(
     tables: &IrTables<'_>,
     key_fname: &str,
     key_member: &MemberEntry,
-    is_tier0: bool,
+    is_table_layout: bool,
     on_self: bool,
 ) -> String {
     let concrete = resolve_alias(tables, key_member.type_id);
@@ -836,7 +836,7 @@ pub(super) fn open_type_key_expr(
         .and_then(UperTypeDesc::type_kind);
     let prefix = if on_self { "self." } else { "" };
     if key_member.has_preamble_bit() {
-        let extract = if is_tier0 {
+        let extract = if is_table_layout {
             format!("{prefix}{key_fname}.get().ok_or(CodecError::InvalidConstraint)?")
         } else {
             format!("{prefix}{key_fname}.ok_or(CodecError::InvalidConstraint)?")

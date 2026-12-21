@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::{
     AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
-    TypeKind, UnrollTier, UperRegime, UperTypeDesc,
+    TypeKind, EmitMode, UperRegime, UperTypeDesc,
 };
 
 use crate::codegen::planner::{
@@ -112,7 +112,7 @@ pub(super) fn emit_enum_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, t
 }
 
 // ---------------------------------------------------------------------------
-// SEQUENCE / SET Codec Emission (Tier 0 Table / Tier 1 Partial / Tier 2 Hot)
+// SEQUENCE / SET Codec Emission (Table / Unrolled)
 // ---------------------------------------------------------------------------
 
 pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) {
@@ -131,7 +131,7 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
 
     let is_recursive = ctx.plan.is_recursive(tid);
 
-    // Tier 0 table-eligible: 1-line delegation to trusted `decode_struct_trusted` / `encode_struct_trusted`!
+    // Table-eligible: 1-line delegation to trusted `decode_struct_trusted` / `encode_struct_trusted`!
     if let Some(&struct_idx) = ctx.struct_indices.get(&tid) {
         let is_root = ctx
             .plan
@@ -215,8 +215,8 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
     }
 
     let desc = ctx.tables.uper_types[tid.index()];
-    let tier = ctx.plan.tier_of(tid);
-    let is_table = tier == UnrollTier::Table;
+    let tier = ctx.plan.emit_mode_of(tid);
+    let is_table = tier == EmitMode::Table;
     let is_hot = ctx.plan.is_hot(tid);
     let outline_ext = should_outline_extensions(ctx.tables, ctx.plan, tid);
     let start = desc.payload_start as usize;
@@ -224,8 +224,8 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
     let ext_cnt = usize::from(desc.ext_count);
     let total = root_cnt + ext_cnt;
     let dec_inline_attr = match tier {
-        UnrollTier::Table => "#[inline(never)]",
-        UnrollTier::Unrolled => {
+        EmitMode::Table => "#[inline(never)]",
+        EmitMode::Unrolled => {
             if is_hot && !ctx.plan.is_recursive(tid) && root_cnt <= 8 && ext_cnt == 0 {
                 "#[inline(always)]"
             } else {
@@ -234,8 +234,8 @@ pub(super) fn emit_seq_codec(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, ti
         }
     };
     let enc_inline_attr = match tier {
-        UnrollTier::Table => "#[inline(never)]",
-        UnrollTier::Unrolled => {
+        EmitMode::Table => "#[inline(never)]",
+        EmitMode::Unrolled => {
             if is_hot && is_pure_leaf_uper_seq(ctx, tid) {
                 "#[inline(always)]"
             } else {
@@ -875,7 +875,7 @@ pub(super) fn emit_seq_extensions_decode_inner(
     ctx: &UperEmitCtx<'_, '_, '_>,
     tid: TypeId,
     ext_items: &[SeqExtItem],
-    is_tier0: bool,
+    is_table_layout: bool,
     via_mut_ref: bool,
     indent: &str,
 ) {
@@ -883,7 +883,7 @@ pub(super) fn emit_seq_extensions_decode_inner(
     let start = desc.payload_start as usize;
     let field_names = &ctx.names.field_names[&tid];
     let n_known = ext_items.len();
-    let some_ctor = if is_tier0 { "AsnOpt::some" } else { "Some" };
+    let some_ctor = if is_table_layout { "AsnOpt::some" } else { "Some" };
     let deref = if via_mut_ref { "*" } else { "" };
 
     let _ = writeln!(

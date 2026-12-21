@@ -81,7 +81,7 @@ pub(super) unsafe fn read_sibling_ioc_key(
     }
 }
 
-/// Decodes a Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` using 6-ISA `find_u16_sorted` (default)
+/// Decodes a table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` using 6-ISA `find_u16_sorted` (default)
 /// or sorted `i64` binary search (`IocTableFlags::KEYS_I64`).
 ///
 /// # Safety
@@ -203,7 +203,7 @@ pub(super) unsafe fn decode_keyed_open_type<'a>(
     Ok(())
 }
 
-/// Encodes a Tier 0 `#[repr(C, u16)]` keyed `OpenTypeEnum` from `src`.
+/// Encodes a table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` from `src`.
 ///
 /// # Safety
 /// `src` must point to an initialized `#[repr(C, u16)]` `OpenTypeEnum` matching `schema.ioc_tables[ioc_idx]`.

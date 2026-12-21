@@ -10,7 +10,7 @@ use core::fmt;
 use crate::IR_SCHEMA_VERSION;
 use crate::hot::{
     AperRegime, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD, SimdOpHint, StorageRepr,
-    TypeKind, UnrollTier, UperRegime,
+    TypeKind, EmitMode, UperRegime,
 };
 use crate::ids::{AlphabetId, ExtGroupId, IocSetId, MemberId, StrId, TypeId, WideRangeId};
 use crate::ioc::{IocDispatchKind, NO_CRITICALITIES};
@@ -59,7 +59,7 @@ pub enum IrValidationError {
         /// Raw invalid `u8` value.
         raw: u8,
     },
-    /// Invalid `UnrollTier`, `SimdOpHint`, or `StorageRepr` discriminant at `type_id`.
+    /// Invalid `EmitMode`, `SimdOpHint`, or `StorageRepr` discriminant at `type_id`.
     InvalidMetadataDiscriminant {
         /// Type index with an invalid metadata enum byte.
         type_id: TypeId,
@@ -241,7 +241,7 @@ impl fmt::Display for IrValidationError {
             Self::InvalidMetadataDiscriminant { type_id } => {
                 write!(
                     f,
-                    "invalid UnrollTier/SimdOpHint/StorageRepr discriminant at {type_id}"
+                    "invalid EmitMode/SimdOpHint/StorageRepr discriminant at {type_id}"
                 )
             }
             Self::TypeIdOutOfBounds { target, type_count } => {
@@ -412,8 +412,8 @@ impl IrValidator {
                 });
             }
 
-            if UnrollTier::try_from_u8(aper.unroll_tier).is_none()
-                || UnrollTier::try_from_u8(uper.unroll_tier).is_none()
+            if EmitMode::try_from_u8(aper.emit_mode).is_none()
+                || EmitMode::try_from_u8(uper.emit_mode).is_none()
                 || SimdOpHint::try_from_u8(aper.simd_op_hint).is_none()
                 || SimdOpHint::try_from_u8(uper.simd_op_hint).is_none()
                 || StorageRepr::try_from_u8(aper.storage_repr).is_none()

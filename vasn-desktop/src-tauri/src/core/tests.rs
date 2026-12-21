@@ -482,7 +482,7 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
     // Default profile has NO hardcoded hot types (owner decision #3)
     assert_eq!(
         ws.default_profile,
-        "# VASN 2-Tier SIMD-First Profile\nhot_depth = 4\nsimd_auto_unroll = true\n"
+        "# VASN Codegen Profile\nunroll = auto\nhot_depth = 4\n"
     );
 
     // 1. Structured profile with hot = S1AP-PDU and simd_auto_unroll = true

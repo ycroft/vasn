@@ -34,7 +34,7 @@ use super::fields_fast::*;
 use super::fields_ir::*;
 use super::schema::*;
 
-/// Decodes a Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct `T` described by
+/// Decodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct `T` described by
 /// `schema.structs[struct_idx]`.
 ///
 /// Validates `size_of::<T>() == layout.struct_size`, `align_of::<T>() == layout.struct_align`,
@@ -51,7 +51,7 @@ use super::schema::*;
 /// - Every non-padding field of `T` must be covered by `schema.structs[struct_idx]` so `T` is
 ///   fully initialized on `Ok(_)`, and `T` must not rely on dropping partially initialized fields
 ///   if decoding returns `Err(_)`.
-/// - These invariants are upheld automatically for `vasn-compiler`-generated Tier 0 structs and
+/// - These invariants are upheld automatically for `vasn-compiler`-generated table-mode structs and
 ///   static `AperTableSchema` tables.
 pub unsafe fn decode_struct<'a, T>(
     reader: &mut BitReader<'a>,
@@ -81,7 +81,7 @@ pub unsafe fn decode_struct<'a, T>(
     }
 }
 
-/// Encodes a Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct `T` described by
+/// Encodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct `T` described by
 /// `schema.structs[struct_idx]`.
 ///
 /// Validates `size_of::<T>() == layout.struct_size`, `align_of::<T>() == layout.struct_align`,
@@ -92,7 +92,7 @@ pub unsafe fn decode_struct<'a, T>(
 ///   `align_of::<T>()`, every field's byte offset, Rust type, optionality `AsnOpt<V>` +
 ///   `VALUE_OFFSET`, nested struct layouts, and `CustomCodecEntry` target types) matches
 ///   `schema.structs[struct_idx]` and all transitively referenced entries in `schema`.
-/// - Satisfied automatically for `vasn-compiler`-generated Tier 0 structs and static
+/// - Satisfied automatically for `vasn-compiler`-generated table-mode structs and static
 ///   `AperTableSchema` tables.
 pub unsafe fn encode_struct<T>(
     writer: &mut BitWriter<'_>,
@@ -118,7 +118,7 @@ pub unsafe fn encode_struct<T>(
     unsafe { encode_struct_from(writer, predictor, schema, struct_idx, src, 0) }
 }
 
-/// Fast trusted Tier 0 `#[repr(C)]` APER `SEQUENCE`/`SET` decoder for compiler-verified schemas.
+/// Fast trusted table-mode `#[repr(C)]` APER `SEQUENCE`/`SET` decoder for compiler-verified schemas.
 ///
 /// Eliminates per-field runtime layout validation and uses `MaybeUninit::<T>::uninit()` (writing
 /// only `0u8` discriminant bytes for absent `AsnOpt<V>` fields without zero-filling payloads).
@@ -152,7 +152,7 @@ pub unsafe fn decode_struct_trusted<'a, T>(
     }
 }
 
-/// Fast trusted Tier 0 `#[repr(C)]` APER `SEQUENCE`/`SET` encoder for compiler-verified schemas.
+/// Fast trusted table-mode `#[repr(C)]` APER `SEQUENCE`/`SET` encoder for compiler-verified schemas.
 ///
 /// Eliminates per-field runtime layout validation and uses bitmap fast paths for all-mandatory
 /// and sparse optional structs.
@@ -184,7 +184,7 @@ pub unsafe fn encode_struct_trusted<T>(
 // ---------------------------------------------------------------------------
 
 
-/// Decodes a Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct directly into `dst`.
+/// Decodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct directly into `dst`.
 ///
 /// # Safety
 /// - `dst` must be non-null, aligned to `schema.structs[struct_idx].struct_align`, and point to
@@ -345,7 +345,7 @@ pub unsafe fn decode_struct_into<'a>(
 }
 
 
-/// Encodes a Tier 0 `#[repr(C)]` `SEQUENCE`/`SET` struct located at `src`.
+/// Encodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct located at `src`.
 ///
 /// # Safety
 /// - `src` must be non-null, aligned to `schema.structs[struct_idx].struct_align`, and point to
@@ -482,7 +482,7 @@ pub unsafe fn encode_struct_from(
 }
 
 
-/// Fast trusted recursive Tier 0 APER `SEQUENCE`/`SET` decoder operating on a raw `dst` buffer.
+/// Fast trusted recursive APER `SEQUENCE`/`SET` decoder operating on a raw `dst` buffer.
 ///
 /// Eliminates per-field runtime layout validation (`debug_assert!`-only) and uses specialized
 /// loops for `preamble_bits == 0` (all mandatory) and sparse optional bitmaps.
@@ -716,7 +716,7 @@ pub unsafe fn decode_struct_into_trusted<'a>(
     Ok(())
 }
 
-/// Fast trusted recursive Tier 0 APER `SEQUENCE`/`SET` encoder operating on a raw `src` pointer.
+/// Fast trusted recursive APER `SEQUENCE`/`SET` encoder operating on a raw `src` pointer.
 ///
 /// # Safety
 /// - `src` must point to an initialized `#[repr(C)]` struct matching `schema.structs[struct_idx]`.

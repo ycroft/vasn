@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::{SimdPatternKind, UnrollReason};
 use vasn_compiler::{
-    CodegenConfig, CodegenRule, CompilerConfig, HotProfile, compile_files, compile_sources,
+    CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
     generate_rust, plan_codegen,
 };
-use vasn_ir::UnrollTier;
+use vasn_ir::EmitMode;
 
 
 #[test]
@@ -46,13 +46,13 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
         let cfg = CodegenConfig {
             rule,
             roots: vec!["OuterPdu".to_owned()],
-            profile: HotProfile::default(), // simd_auto_unroll = true, hot_types = []
+            profile: CodegenProfile::default(), // unroll = auto, hot_types = []
             no_std_header: true,
         };
         let plan = plan_codegen(&view, &cfg).expect("plan");
-        assert_eq!(plan.tier_of(outer_tid), UnrollTier::Table);
-        assert_eq!(plan.tier_of(mid_tid), UnrollTier::Unrolled);
-        assert!(plan.is_simd_unrolled(mid_tid));
+        assert_eq!(plan.emit_mode_of(outer_tid), EmitMode::Table);
+        assert_eq!(plan.emit_mode_of(mid_tid), EmitMode::Unrolled);
+        assert!(plan.is_auto_unrolled(mid_tid));
         assert!(!plan.is_hot(mid_tid));
         assert!(!plan.fused_runs_of(mid_tid).is_empty());
 
@@ -72,13 +72,13 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["OuterPdu".to_owned()],
-            profile: HotProfile::pure_table(),
+            profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
-        // Even in pure-Table mode (`simd_auto_unroll == false`), `CodegenPlan::simd_matches()`
+        // Even in pure-Table mode (`unroll == UnrollPolicy::None`), `CodegenPlan::simd_matches()`
         // exposes recognized SIMD opportunities without activating them!
         let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan pure table");
-        assert_eq!(tbl_plan.tier_of(mid_tid), UnrollTier::Table);
+        assert_eq!(tbl_plan.emit_mode_of(mid_tid), EmitMode::Table);
         assert!(tbl_plan.fused_runs_of(mid_tid).is_empty());
         assert!(
             tbl_plan.simd_matches().iter().any(|m| {
@@ -174,15 +174,15 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
     let view = schema.tables.as_view();
     let tid = find_tid_by_name(&view, "LowCoverageSeq");
 
-    // 1. Default `simd_auto_unroll = true` without `hot`: filtered out -> stays Table, no bit_window!
+    // 1. Default `unroll = auto` without `hot`: filtered out -> stays Table, no bit_window!
     let cold_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots: vec!["LowCoverageSeq".to_owned()],
-        profile: HotProfile::default(),
+        profile: CodegenProfile::default(),
         no_std_header: true,
     };
     let cold_plan = plan_codegen(&view, &cold_cfg).expect("cold plan");
-    assert_eq!(cold_plan.tier_of(tid), UnrollTier::Table);
+    assert_eq!(cold_plan.emit_mode_of(tid), EmitMode::Table);
     assert!(cold_plan.reasons_of(tid).is_empty());
     assert!(cold_plan.fused_runs_of(tid).is_empty());
     assert!(cold_plan.uses_table_engine(tid));
@@ -205,16 +205,16 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
     let hot_cfg = CodegenConfig {
         rule: CodegenRule::Uper,
         roots: vec!["LowCoverageSeq".to_owned()],
-        profile: HotProfile {
+        profile: CodegenProfile {
             hot_types: vec!["LowCoverageSeq".to_owned()],
-            ..HotProfile::default()
+            ..CodegenProfile::default()
         },
         no_std_header: true,
     };
     let hot_plan = plan_codegen(&view, &hot_cfg).expect("hot plan");
-    assert_eq!(hot_plan.tier_of(tid), UnrollTier::Unrolled);
+    assert_eq!(hot_plan.emit_mode_of(tid), EmitMode::Unrolled);
     assert!(hot_plan.is_hot(tid));
-    assert!(hot_plan.is_simd_unrolled(tid));
+    assert!(hot_plan.is_auto_unrolled(tid));
     assert!(!hot_plan.fused_runs_of(tid).is_empty());
 
     let hot_gen = generate_rust(&view, &hot_cfg).expect("generate hot");
@@ -233,7 +233,7 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
 #[test]
 fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_compiles() {
     // 7 root fields with only 2 consecutive fixed-width fields (`a`, `b`) -> fails cold gain gate
-    // so it STAYS `UnrollTier::Table` (with `AsnOpt<T>` for optional & extension fields!),
+    // so it STAYS `EmitMode::Table` (with `AsnOpt<T>` for optional & extension fields!),
     // YET because `ext_count > 0` makes it naturally non-table-eligible, it gets `FixedBitWindow`
     // as a free win!
     let asn = r#"
@@ -262,12 +262,12 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
         let cfg = CodegenConfig {
             rule,
             roots: vec!["TableExtFreeWin".to_owned()],
-            profile: HotProfile::default(), // simd_auto_unroll = true, hot_types = []
+            profile: CodegenProfile::default(), // unroll = auto, hot_types = []
             no_std_header: true,
         };
         let plan = plan_codegen(&view, &cfg).expect("plan");
-        assert_eq!(plan.tier_of(tid), UnrollTier::Table);
-        // Stage 3B: `ext_count > 0` structs are now natively handled by the Tier 0 table VM
+        assert_eq!(plan.emit_mode_of(tid), EmitMode::Table);
+        // Stage 3B: `ext_count > 0` structs are now natively handled by the Table-mode table VM
         // (with `BitWindowRun` + `StructExtDesc`) instead of falling back to unrolled codegen!
         assert!(plan.uses_table_engine(tid));
 
@@ -285,7 +285,7 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["TableExtFreeWin".to_owned()],
-            profile: HotProfile::pure_table(),
+            profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
         let generated_tbl = generate_rust(&view, &tbl_cfg).expect("generate baseline table");
@@ -394,34 +394,34 @@ fn hot_and_simd_monotonic_union_and_extension_outlining_invariant() {
             "ParentWithSimdExt".to_owned(),
             "ParentWithColdExt".to_owned(),
         ],
-        profile: HotProfile {
+        profile: CodegenProfile {
             hot_types: vec![
                 "DualHit".to_owned(),
                 "ParentWithSimdExt".to_owned(),
                 "ParentWithColdExt".to_owned(),
             ],
-            ..HotProfile::default()
+            ..CodegenProfile::default()
         },
         no_std_header: true,
     };
 
     let plan = plan_codegen(&view, &cfg).expect("plan");
     // Monotonic union: DualHit has BOTH HOT and SIMD!
-    assert_eq!(plan.tier_of(dual_tid), UnrollTier::Unrolled);
+    assert_eq!(plan.emit_mode_of(dual_tid), EmitMode::Unrolled);
     assert!(plan.is_hot(dual_tid));
-    assert!(plan.is_simd_unrolled(dual_tid));
+    assert!(plan.is_auto_unrolled(dual_tid));
     assert_eq!(
         plan.reasons_of(dual_tid),
-        UnrollReason::SIMD.union(UnrollReason::HOT)
+        UnrollReason::AUTO.union(UnrollReason::HOT)
     );
-    assert_eq!(plan.tier_of(cold_leaf_tid), UnrollTier::Table);
+    assert_eq!(plan.emit_mode_of(cold_leaf_tid), EmitMode::Table);
     assert!(plan.is_hot(p_simd_tid));
     assert!(plan.is_hot(p_cold_tid));
 
     let generated = generate_rust(&view, &cfg).expect("generate");
-    assert!(generated.stats.simd_unrolled_count >= 1);
+    assert!(generated.stats.auto_unrolled_count >= 1);
     assert!(generated.stats.hot_unrolled_count >= 3);
-    assert!(generated.source.contains("table=1, unrolled=3 [simd=1, hot=3]"));
+    assert!(generated.source.contains("table=1, unrolled=3 [auto=1, hot=3]"));
 
     let simd_ext_impl = extract_impl_block(&generated.source, "ParentWithSimdExt");
     assert!(
@@ -467,7 +467,7 @@ fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
         let forced_cfg = CodegenConfig {
             rule,
             roots: vec!["ExtSeq".to_owned(), "ExtChoice".to_owned()],
-            profile: HotProfile::unroll_all(),
+            profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };
         let forced_plan = plan_codegen(&view, &forced_cfg).expect("forced plan");
@@ -491,13 +491,13 @@ fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
         let hybrid_cfg = CodegenConfig {
             rule,
             roots: vec!["ExtSeq".to_owned(), "ExtChoice".to_owned()],
-            profile: HotProfile {
+            profile: CodegenProfile {
                 hot_types: vec![
                     "ExtSeq".to_owned(),
                     "ExtChoice".to_owned(),
                     "ExtChild".to_owned(),
                 ],
-                ..HotProfile::default()
+                ..CodegenProfile::default()
             },
             no_std_header: true,
         };
@@ -645,12 +645,12 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
             "ParentNoFuseNull".to_owned(),
         ];
 
-        // 1. Default SIMD-first (`simd_auto_unroll = true`, empty `hot_types`):
+        // 1. Default SIMD-first (`unroll = auto`, empty `hot_types`):
         //    Parent3 + MidSeq + InnerSeq + Parent2 must ALL be promoted to Unrolled (SIMD)!
         let simd_cfg = CodegenConfig {
             rule,
             roots: roots.clone(),
-            profile: HotProfile::default(),
+            profile: CodegenProfile::default(),
             no_std_header: true,
         };
         let plan = plan_codegen(&view, &simd_cfg).expect("plan cross_layer");
@@ -661,13 +661,13 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
             ("Parent2", parent2_tid),
         ] {
             assert_eq!(
-                plan.tier_of(tid),
-                UnrollTier::Unrolled,
+                plan.emit_mode_of(tid),
+                EmitMode::Unrolled,
                 "{label} ({rule:?}) must be promoted to Unrolled via cross-layer SIMD"
             );
             assert!(
-                plan.is_simd_unrolled(tid) && !plan.is_hot(tid),
-                "{label} ({rule:?}) must have UnrollReason::SIMD without HOT"
+                plan.is_auto_unrolled(tid) && !plan.is_hot(tid),
+                "{label} ({rule:?}) must have UnrollReason::AUTO without HOT"
             );
         }
 
@@ -721,13 +721,13 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
         let tbl_cfg = CodegenConfig {
             rule,
             roots: roots.clone(),
-            profile: HotProfile::pure_table(),
+            profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
             roots,
-            profile: HotProfile::unroll_all(),
+            profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };
         let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
@@ -958,7 +958,7 @@ fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
         let cfg = CodegenConfig {
             rule: CodegenRule::Uper,
             roots: vec!["DL-DCCH-Message".to_owned()],
-            profile: HotProfile::default(), // simd_auto_unroll = true, hot_types = []
+            profile: CodegenProfile::default(), // unroll = auto, hot_types = []
             no_std_header: true,
         };
         let plan = plan_codegen(&view, &cfg).expect("plan DL-DCCH-Message");

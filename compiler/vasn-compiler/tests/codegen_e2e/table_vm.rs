@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::{SimdPatternKind, UnrollReason};
 use vasn_compiler::{
-    CodegenConfig, CodegenRule, CompilerConfig, HotProfile, compile_files, compile_sources,
+    CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
     generate_rust, plan_codegen,
 };
-use vasn_ir::UnrollTier;
+use vasn_ir::EmitMode;
 
 
 #[test]
@@ -56,13 +56,13 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["RootMsg".to_owned()],
-            profile: HotProfile::pure_table(),
+            profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
             roots: vec!["RootMsg".to_owned()],
-            profile: HotProfile::unroll_all(),
+            profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };
         let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
@@ -104,8 +104,8 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
             tbl_gen.source
         );
 
-        // 5. Non-root Tier 0 struct (`ChildWithOpen`) uses `#[inline]` forwarding wrappers,
-        //    while root Tier 0 struct (`RootMsg`) retains `#[inline(never)]`.
+        // 5. Non-root Table-mode struct (`ChildWithOpen`) uses `#[inline]` forwarding wrappers,
+        //    while root Table-mode struct (`RootMsg`) retains `#[inline(never)]`.
         let child_impl = tbl_gen
             .source
             .find("impl<'a> ChildWithOpen<'a> {")
@@ -253,13 +253,13 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
         let tbl_cfg = CodegenConfig {
             rule,
             roots: vec!["VmPdu".to_owned()],
-            profile: HotProfile::pure_table(),
+            profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
             roots: vec!["VmPdu".to_owned()],
-            profile: HotProfile::unroll_all(),
+            profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };
         let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
@@ -484,9 +484,9 @@ fn e2e_stage3a_fast_table_vm_all_micro_ops_aper_and_uper() {
 }
 
 #[test]
-fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
+fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
     let asn = r#"
-        Stage3bPureTier0 DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        Stage3bPureTable DEFINITIONS AUTOMATIC TAGS ::= BEGIN
             DEMO-IE ::= CLASS {
                 &id   INTEGER (0..65535) UNIQUE,
                 &Val
@@ -526,7 +526,7 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                 extVal OCTET STRING (SIZE(2))
             }
 
-            PureTier0Pdu ::= SEQUENCE {
+            PureTablePdu ::= SEQUENCE {
                 hdrFlag BOOLEAN,
                 hdrCode INTEGER (0..15),
                 extE ExtEnum,
@@ -545,27 +545,27 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
     "#;
 
     let schema = compile_sources(&[("stage3b.asn", asn)], &CompilerConfig::default())
-        .expect("compile Stage3bPureTier0");
+        .expect("compile Stage3bPureTable");
     let rlib_dir = ensure_runtime_rlibs();
-    let tmp = TempDir::new("stage3b_pure_tier0");
+    let tmp = TempDir::new("stage3b_pure_table");
 
     for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
         let tbl_cfg = CodegenConfig {
             rule,
-            roots: vec!["PureTier0Pdu".to_owned()],
-            profile: HotProfile::pure_table(),
+            roots: vec!["PureTablePdu".to_owned()],
+            profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
-            roots: vec!["PureTier0Pdu".to_owned()],
-            profile: HotProfile::unroll_all(),
+            roots: vec!["PureTablePdu".to_owned()],
+            profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };
         let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
         let unr_gen = generate_rust(&schema.tables.as_view(), &unr_cfg).expect("gen unrolled");
 
-        // Verify TRUE Pure Tier 0:
+        // Verify TRUE Pure Table-mode:
         // - `StructExtDesc`, `ExtItemDesc` (standalone + group), `ChoiceLayout`, `IocTableLayout`,
         //   `FastExtEnum`, `SeqOfTableFlags::IS_CHOICE`, `decode_choice_trusted`, `encode_choice_trusted`
         // - ZERO `CUSTOM_META` arms and ZERO unrolled `decode_with_key` methods!
@@ -582,13 +582,13 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                 && tbl_gen.source.contains("FieldStorageKind::FastExtEnum")
                 && tbl_gen.source.contains("#[repr(u16)]")
                 && tbl_gen.source.contains("#[repr(C, u16)]"),
-            "{suffix}: missing Stage 3B Pure Tier 0 structures in:\n{}",
+            "{suffix}: missing Stage 3B Pure Table-mode structures in:\n{}",
             tbl_gen.source
         );
         assert!(
             !tbl_gen.source.contains("CUSTOM_META")
                 && !tbl_gen.source.contains("pub fn decode_with_key"),
-            "{suffix}: PureTier0Pdu MUST have ZERO CustomMeta arms and ZERO unrolled OpenType decode_with_key!"
+            "{suffix}: PureTablePdu MUST have ZERO CustomMeta arms and ZERO unrolled OpenType decode_with_key!"
         );
 
         let tbl_crate = format!("s3b_{suffix}_tbl");
@@ -652,7 +652,7 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                     }},
                 ];
 
-                let v0 = {tbl_crate}::PureTier0Pdu {{
+                let v0 = {tbl_crate}::PureTablePdu {{
                     hdr_flag: true,
                     hdr_code: 13,
                     ext_e: {tbl_crate}::ExtEnum::UnknownExt(7),
@@ -664,7 +664,7 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                     grp_mand: AsnOpt::some(42),
                     grp_opt: AsnOpt::some(true),
                 }};
-                let v1 = {unr_crate}::PureTier0Pdu {{
+                let v1 = {unr_crate}::PureTablePdu {{
                     hdr_flag: true,
                     hdr_code: 13,
                     ext_e: {unr_crate}::ExtEnum::UnknownExt(7),
@@ -683,12 +683,12 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                     assert_eq!(w0, w1, "{suffix}: full Stage 3B Table vs Unrolled wire mismatch");
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::PureTier0Pdu::decode_pdu(w0, &mut a0).unwrap(), v0);
-                    assert_eq!({unr_crate}::PureTier0Pdu::decode_pdu(w1, &mut a1).unwrap(), v1);
+                    assert_eq!({tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!({unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), v1);
                 }}
 
                 // Case 2: No extensions (`ext_bit == 0`), root variants, grp_opt absent vs all absent
-                let r0 = {tbl_crate}::PureTier0Pdu {{
+                let r0 = {tbl_crate}::PureTablePdu {{
                     hdr_flag: false,
                     hdr_code: 0,
                     ext_e: {tbl_crate}::ExtEnum::Beta,
@@ -700,7 +700,7 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                     grp_mand: AsnOpt::none(),
                     grp_opt: AsnOpt::none(),
                 }};
-                let r1 = {unr_crate}::PureTier0Pdu {{
+                let r1 = {unr_crate}::PureTablePdu {{
                     hdr_flag: false,
                     hdr_code: 0,
                     ext_e: {unr_crate}::ExtEnum::Beta,
@@ -718,18 +718,18 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                     assert_eq!(w0, w1, "{suffix}: no-ext Stage 3B Table vs Unrolled wire mismatch");
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::PureTier0Pdu::decode_pdu(w0, &mut a0).unwrap(), r0);
-                    assert_eq!({unr_crate}::PureTier0Pdu::decode_pdu(w1, &mut a1).unwrap(), r1);
+                    assert_eq!({tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), r0);
+                    assert_eq!({unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), r1);
                 }}
 
                 // Case 3: Group present with mandatory member present and optional member absent
-                let g0 = {tbl_crate}::PureTier0Pdu {{
+                let g0 = {tbl_crate}::PureTablePdu {{
                     standalone_ext: AsnOpt::none(),
                     grp_mand: AsnOpt::some(19),
                     grp_opt: AsnOpt::none(),
                     ..r0.clone()
                 }};
-                let g1 = {unr_crate}::PureTier0Pdu {{
+                let g1 = {unr_crate}::PureTablePdu {{
                     standalone_ext: None,
                     grp_mand: Some(19),
                     grp_opt: None,
@@ -741,8 +741,8 @@ fn e2e_stage3b_pure_tier0_ext_choice_ioc_and_fast_ext_enum() {
                     assert_eq!(w0, w1, "{suffix}: group-only Stage 3B Table vs Unrolled wire mismatch");
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
-                    assert_eq!({tbl_crate}::PureTier0Pdu::decode_pdu(w0, &mut a0).unwrap(), g0);
-                    assert_eq!({unr_crate}::PureTier0Pdu::decode_pdu(w1, &mut a1).unwrap(), g1);
+                    assert_eq!({tbl_crate}::PureTablePdu::decode_pdu(w0, &mut a0).unwrap(), g0);
+                    assert_eq!({unr_crate}::PureTablePdu::decode_pdu(w1, &mut a1).unwrap(), g1);
                 }}
             }}
             "#

@@ -1,4 +1,4 @@
-//! Tier 0 `#[repr(C)]` `offset_of!` shared APER table-driven codec engine (`AGENTS.md §3.2, §4.1`).
+//! table-mode `#[repr(C)]` `offset_of!` shared APER table-driven codec engine (`AGENTS.md §3.2, §4.1`).
 //!
 //! Decodes and encodes cold / rare `#[repr(C)]` ASN.1 `SEQUENCE` and `SET` structs directly from
 //! compact static layout descriptors (`StructLayout`, `FieldLayoutEntry`) paired with `vasn-ir`
