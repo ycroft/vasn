@@ -903,4 +903,222 @@ END
     );
 }
 
+#[test]
+fn e2e_uper_unit_enum_run_root_and_ext_group() {
+    let asn = r#"
+UnitEnumRunMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    AllCaps ::= SEQUENCE {
+        c0 ENUMERATED { supported } OPTIONAL,
+        c1 ENUMERATED { supported } OPTIONAL,
+        c2 ENUMERATED { supported } OPTIONAL,
+        c3 ENUMERATED { supported } OPTIONAL,
+        c4 ENUMERATED { supported } OPTIONAL,
+        c5 ENUMERATED { supported } OPTIONAL,
+        c6 ENUMERATED { supported } OPTIONAL,
+        c7 ENUMERATED { supported } OPTIONAL,
+        c8 ENUMERATED { supported } OPTIONAL,
+        c9 ENUMERATED { supported } OPTIONAL,
+        c10 ENUMERATED { supported } OPTIONAL,
+        c11 ENUMERATED { supported } OPTIONAL,
+        c12 ENUMERATED { supported } OPTIONAL,
+        c13 ENUMERATED { supported } OPTIONAL,
+        c14 ENUMERATED { supported } OPTIONAL,
+        c15 ENUMERATED { supported } OPTIONAL,
+        c16 ENUMERATED { supported } OPTIONAL,
+        c17 ENUMERATED { supported } OPTIONAL
+    }
+    BandCaps ::= SEQUENCE {
+        bandNr INTEGER (1..1024),
+        r0 ENUMERATED { supported } OPTIONAL,
+        r1 ENUMERATED { supported } OPTIONAL,
+        r2 ENUMERATED { supported } OPTIONAL,
+        r3 ENUMERATED { supported } OPTIONAL,
+        r4 ENUMERATED { supported } OPTIONAL,
+        r5 ENUMERATED { supported } OPTIONAL,
+        r6 ENUMERATED { supported } OPTIONAL,
+        r7 ENUMERATED { supported } OPTIONAL,
+        r8 ENUMERATED { supported } OPTIONAL,
+        r9 ENUMERATED { supported } OPTIONAL,
+        r10 ENUMERATED { supported } OPTIONAL,
+        r11 ENUMERATED { supported } OPTIONAL,
+        r12 ENUMERATED { supported } OPTIONAL,
+        r13 ENUMERATED { supported } OPTIONAL,
+        r14 ENUMERATED { supported } OPTIONAL,
+        r15 ENUMERATED { supported } OPTIONAL,
+        powerClass INTEGER (0..7) OPTIONAL,
+        ...,
+        [[
+            e0 ENUMERATED { supported } OPTIONAL,
+            e1 ENUMERATED { supported } OPTIONAL,
+            e2 ENUMERATED { supported } OPTIONAL,
+            e3 ENUMERATED { supported } OPTIONAL,
+            e4 ENUMERATED { supported } OPTIONAL,
+            e5 ENUMERATED { supported } OPTIONAL,
+            e6 ENUMERATED { supported } OPTIONAL,
+            e7 ENUMERATED { supported } OPTIONAL,
+            e8 ENUMERATED { supported } OPTIONAL,
+            e9 ENUMERATED { supported } OPTIONAL,
+            extVal INTEGER (0..15) OPTIONAL
+        ]]
+    }
+    TopCaps ::= SEQUENCE {
+        allCaps AllCaps,
+        bandCaps BandCaps
+    }
+END
+"#;
+    let schema = compile_sources(&[("uer.asn", asn)], &CompilerConfig::default()).expect("compile");
+    let tbl_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["TopCaps".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::None,
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let unr_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["TopCaps".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::All,
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let tbl_gen = generate_rust(&schema.tables.as_view(), &tbl_cfg).expect("gen table");
+    let unr_gen = generate_rust(&schema.tables.as_view(), &unr_cfg).expect("gen unrolled");
+
+    assert!(
+        tbl_gen.source.contains("FieldLayoutEntry::unit_enum_run(")
+            && tbl_gen.source.contains("StructLayoutFlags::HAS_UNIT_ENUM_RUN"),
+        "Pure Table must emit FieldLayoutEntry::unit_enum_run and HAS_UNIT_ENUM_RUN:\n{}",
+        tbl_gen.source
+    );
+    assert!(
+        unr_gen.source.contains("vasn_simd::ops::bit_bool::unpack_bits_to_opt_u8(")
+            && unr_gen.source.contains("vasn_simd::ops::bit_bool::pack_opt_u8_to_bits("),
+        "Unrolled must emit 6-ISA bit_bool::{{unpack_bits_to_opt_u8, pack_opt_u8_to_bits}}:\n{}",
+        unr_gen.source
+    );
+
+    let tmp = TempDir::new("unit_enum_run_e2e");
+    let rlib_dir = ensure_runtime_rlibs();
+    let lib_tbl = compile_generated_lib(&tmp.path, "uer_tbl", &tbl_gen.source, CodegenRule::Uper, &rlib_dir);
+    let lib_unr = compile_generated_lib(&tmp.path, "uer_unr", &unr_gen.source, CodegenRule::Uper, &rlib_dir);
+
+    let driver = r#"
+        use vasn_codec_uper::{AsnOpt, BumpArena, OpenTypeLenPredictor};
+
+        fn main() {
+            let mut pred = OpenTypeLenPredictor::new();
+            let mut b0 = [0u8; 256];
+            let mut b1 = [0u8; 256];
+            let mut a0_mem = [0u8; 4096];
+            let mut a1_mem = [0u8; 4096];
+
+            macro_rules! mk_all {
+                ($m:ident, $mask:expr) => {{
+                    let m: u32 = $mask;
+                    $m::AllCaps {
+                        c0: if (m & (1 << 0)) != 0 { AsnOpt::some($m::AllCapsC0::Supported) } else { AsnOpt::none() },
+                        c1: if (m & (1 << 1)) != 0 { AsnOpt::some($m::AllCapsC1::Supported) } else { AsnOpt::none() },
+                        c2: if (m & (1 << 2)) != 0 { AsnOpt::some($m::AllCapsC2::Supported) } else { AsnOpt::none() },
+                        c3: if (m & (1 << 3)) != 0 { AsnOpt::some($m::AllCapsC3::Supported) } else { AsnOpt::none() },
+                        c4: if (m & (1 << 4)) != 0 { AsnOpt::some($m::AllCapsC4::Supported) } else { AsnOpt::none() },
+                        c5: if (m & (1 << 5)) != 0 { AsnOpt::some($m::AllCapsC5::Supported) } else { AsnOpt::none() },
+                        c6: if (m & (1 << 6)) != 0 { AsnOpt::some($m::AllCapsC6::Supported) } else { AsnOpt::none() },
+                        c7: if (m & (1 << 7)) != 0 { AsnOpt::some($m::AllCapsC7::Supported) } else { AsnOpt::none() },
+                        c8: if (m & (1 << 8)) != 0 { AsnOpt::some($m::AllCapsC8::Supported) } else { AsnOpt::none() },
+                        c9: if (m & (1 << 9)) != 0 { AsnOpt::some($m::AllCapsC9::Supported) } else { AsnOpt::none() },
+                        c10: if (m & (1 << 10)) != 0 { AsnOpt::some($m::AllCapsC10::Supported) } else { AsnOpt::none() },
+                        c11: if (m & (1 << 11)) != 0 { AsnOpt::some($m::AllCapsC11::Supported) } else { AsnOpt::none() },
+                        c12: if (m & (1 << 12)) != 0 { AsnOpt::some($m::AllCapsC12::Supported) } else { AsnOpt::none() },
+                        c13: if (m & (1 << 13)) != 0 { AsnOpt::some($m::AllCapsC13::Supported) } else { AsnOpt::none() },
+                        c14: if (m & (1 << 14)) != 0 { AsnOpt::some($m::AllCapsC14::Supported) } else { AsnOpt::none() },
+                        c15: if (m & (1 << 15)) != 0 { AsnOpt::some($m::AllCapsC15::Supported) } else { AsnOpt::none() },
+                        c16: if (m & (1 << 16)) != 0 { AsnOpt::some($m::AllCapsC16::Supported) } else { AsnOpt::none() },
+                        c17: if (m & (1 << 17)) != 0 { AsnOpt::some($m::AllCapsC17::Supported) } else { AsnOpt::none() },
+                    }
+                }};
+            }
+
+            macro_rules! mk_band {
+                ($m:ident, $rmask:expr, $pc:expr, $emask:expr, $ev:expr) => {{
+                    let rm: u32 = $rmask;
+                    let em: u32 = $emask;
+                    $m::BandCaps {
+                        band_nr: 78,
+                        r0: if (rm & (1 << 0)) != 0 { AsnOpt::some($m::BandCapsR0::Supported) } else { AsnOpt::none() },
+                        r1: if (rm & (1 << 1)) != 0 { AsnOpt::some($m::BandCapsR1::Supported) } else { AsnOpt::none() },
+                        r2: if (rm & (1 << 2)) != 0 { AsnOpt::some($m::BandCapsR2::Supported) } else { AsnOpt::none() },
+                        r3: if (rm & (1 << 3)) != 0 { AsnOpt::some($m::BandCapsR3::Supported) } else { AsnOpt::none() },
+                        r4: if (rm & (1 << 4)) != 0 { AsnOpt::some($m::BandCapsR4::Supported) } else { AsnOpt::none() },
+                        r5: if (rm & (1 << 5)) != 0 { AsnOpt::some($m::BandCapsR5::Supported) } else { AsnOpt::none() },
+                        r6: if (rm & (1 << 6)) != 0 { AsnOpt::some($m::BandCapsR6::Supported) } else { AsnOpt::none() },
+                        r7: if (rm & (1 << 7)) != 0 { AsnOpt::some($m::BandCapsR7::Supported) } else { AsnOpt::none() },
+                        r8: if (rm & (1 << 8)) != 0 { AsnOpt::some($m::BandCapsR8::Supported) } else { AsnOpt::none() },
+                        r9: if (rm & (1 << 9)) != 0 { AsnOpt::some($m::BandCapsR9::Supported) } else { AsnOpt::none() },
+                        r10: if (rm & (1 << 10)) != 0 { AsnOpt::some($m::BandCapsR10::Supported) } else { AsnOpt::none() },
+                        r11: if (rm & (1 << 11)) != 0 { AsnOpt::some($m::BandCapsR11::Supported) } else { AsnOpt::none() },
+                        r12: if (rm & (1 << 12)) != 0 { AsnOpt::some($m::BandCapsR12::Supported) } else { AsnOpt::none() },
+                        r13: if (rm & (1 << 13)) != 0 { AsnOpt::some($m::BandCapsR13::Supported) } else { AsnOpt::none() },
+                        r14: if (rm & (1 << 14)) != 0 { AsnOpt::some($m::BandCapsR14::Supported) } else { AsnOpt::none() },
+                        r15: if (rm & (1 << 15)) != 0 { AsnOpt::some($m::BandCapsR15::Supported) } else { AsnOpt::none() },
+                        power_class: $pc,
+                        e0: if (em & (1 << 0)) != 0 { AsnOpt::some($m::BandCapsE0::Supported) } else { AsnOpt::none() },
+                        e1: if (em & (1 << 1)) != 0 { AsnOpt::some($m::BandCapsE1::Supported) } else { AsnOpt::none() },
+                        e2: if (em & (1 << 2)) != 0 { AsnOpt::some($m::BandCapsE2::Supported) } else { AsnOpt::none() },
+                        e3: if (em & (1 << 3)) != 0 { AsnOpt::some($m::BandCapsE3::Supported) } else { AsnOpt::none() },
+                        e4: if (em & (1 << 4)) != 0 { AsnOpt::some($m::BandCapsE4::Supported) } else { AsnOpt::none() },
+                        e5: if (em & (1 << 5)) != 0 { AsnOpt::some($m::BandCapsE5::Supported) } else { AsnOpt::none() },
+                        e6: if (em & (1 << 6)) != 0 { AsnOpt::some($m::BandCapsE6::Supported) } else { AsnOpt::none() },
+                        e7: if (em & (1 << 7)) != 0 { AsnOpt::some($m::BandCapsE7::Supported) } else { AsnOpt::none() },
+                        e8: if (em & (1 << 8)) != 0 { AsnOpt::some($m::BandCapsE8::Supported) } else { AsnOpt::none() },
+                        e9: if (em & (1 << 9)) != 0 { AsnOpt::some($m::BandCapsE9::Supported) } else { AsnOpt::none() },
+                        ext_val: $ev,
+                    }
+                }};
+            }
+
+            let cases = [
+                (0u32, 0u32, AsnOpt::none(), 0u32, AsnOpt::none()),
+                (0x3FFFF, 0xFFFF, AsnOpt::some(3u8), 0x3FF, AsnOpt::some(11u8)),
+                (0x2A555, 0xA001, AsnOpt::none(), 0x201, AsnOpt::none()),
+                (0x00001, 0x0000, AsnOpt::some(7u8), 0x000, AsnOpt::some(15u8)),
+            ];
+            for (idx, &(am, rm, pc, em, ev)) in cases.iter().enumerate() {
+                let v0 = uer_tbl::TopCaps {
+                    all_caps: mk_all!(uer_tbl, am),
+                    band_caps: mk_band!(uer_tbl, rm, pc, em, ev),
+                };
+                let v1 = uer_unr::TopCaps {
+                    all_caps: mk_all!(uer_unr, am),
+                    band_caps: mk_band!(uer_unr, rm, pc, em, ev),
+                };
+                let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
+                let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
+                assert_eq!(w0, w1, "wire mismatch case {idx}");
+
+                let mut a0 = BumpArena::new(&mut a0_mem);
+                let mut a1 = BumpArena::new(&mut a1_mem);
+                let d0 = uer_tbl::TopCaps::decode_pdu(w0, &mut a0).unwrap();
+                let d1 = uer_unr::TopCaps::decode_pdu(w1, &mut a1).unwrap();
+                assert_eq!(*d0, v0, "table roundtrip mismatch case {idx}");
+                assert_eq!(*d1, v1, "unrolled roundtrip mismatch case {idx}");
+            }
+        }
+    "#;
+
+    compile_and_run_driver(
+        &tmp.path,
+        "run_unit_enum_run",
+        driver,
+        CodegenRule::Uper,
+        &rlib_dir,
+        &[("uer_tbl", lib_tbl.as_path()), ("uer_unr", lib_unr.as_path())],
+    );
+}
+
+
 

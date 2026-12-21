@@ -28,6 +28,28 @@ use super::expr::*;
 use super::seq::*;
 use super::table_classify::*;
 
+/// Returns `true` if `SEQUENCE`/`SET` member `m` at `member_offset` is an unboxed `OPTIONAL`
+/// (or `DEFAULT` preamble-bearing) non-extensible 1-variant `#[repr(u8)]` `ENUMERATED`
+/// (`AsnOpt<UnitEnum>` = 2 B `[present: 0|1, payload: 0]`, align 1, 0 wire payload bits).
+pub(super) fn is_opt_unit_enum_member(
+    ctx: &UperEmitCtx<'_, '_, '_>,
+    tid: TypeId,
+    member_offset: usize,
+    m: &MemberEntry,
+) -> bool {
+    if !m.has_preamble_bit() || ctx.plan.is_boxed(tid, BoxEdge::Member(member_offset)) {
+        return false;
+    }
+    let concrete = resolve_alias(ctx.tables, m.type_id);
+    let Some(d) = ctx.tables.uper_type(concrete) else {
+        return false;
+    };
+    d.type_kind() == Some(TypeKind::Enumerated)
+        && !d.is_extensible()
+        && d.payload_count == 1
+        && d.ext_count == 0
+}
+
 pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> String {
     let mut out = String::new();
     let mut field_entries: Vec<String> = Vec::new();
@@ -41,9 +63,11 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
     let mut struct_static_types: Vec<String> = Vec::new();
     let mut choice_static_types: Vec<String> = Vec::new();
     let mut ioc_assert_items: Vec<(String, String, String)> = Vec::new();
+    // `(struct_ty, first_fname, last_fname, first_field_ty, run_len)` for compile-time contiguity proof.
+    let mut unit_enum_run_asserts: Vec<(String, String, String, String, usize)> = Vec::new();
 
     // Pass A: Emit root fields for all Table-mode structs (contiguous slice per struct).
-    let mut struct_meta: Vec<(TypeId, String, u32, u32, u16)> = Vec::new();
+    let mut struct_meta: Vec<(TypeId, String, u32, u32, u16, bool)> = Vec::new();
     let table_structs = ctx.table_structs.clone();
     for tid in table_structs {
         let desc = ctx.tables.uper_types[tid.index()];
@@ -54,6 +78,7 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
         let orig_member_start = desc.payload_start as usize;
         let field_names = ctx.names.field_names[&tid].clone();
         let mut preamble_bits = 0u16;
+        let mut has_unit_enum_run = false;
 
         let mut offset = 0usize;
         while offset < root_cnt {
@@ -102,6 +127,45 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
                 continue;
             }
 
+            // Try collapsing >= 2 consecutive OPTIONAL 1-variant `ENUMERATED` fields (<= 64) into
+            // ONE 6-ISA `UnitEnumRun` entry (shrinks `.rodata` and unpacks/packs 16-32 fields/vec)!
+            let mut u_end = offset;
+            while u_end < root_cnt && (u_end - offset) < 64 {
+                let m = ctx.tables.members[orig_member_start + u_end];
+                if !is_opt_unit_enum_member(ctx, tid, u_end, &m) {
+                    break;
+                }
+                u_end += 1;
+            }
+            let u_len = u_end - offset;
+            if u_len >= 2 {
+                let first_fname = field_names[offset].clone();
+                let last_fname = field_names[u_end - 1].clone();
+                let first_m = ctx.tables.members[orig_member_start + offset];
+                let first_ty = rust_type_expr(
+                    ctx.tables,
+                    ctx.plan,
+                    ctx.names,
+                    first_m.type_id,
+                    false,
+                    "'static",
+                );
+                field_entries.push(format!(
+                    "    FieldLayoutEntry::unit_enum_run(core::mem::offset_of!({sname_static}, {first_fname}), {u_len}),",
+                ));
+                unit_enum_run_asserts.push((
+                    sname_static.clone(),
+                    first_fname,
+                    last_fname,
+                    first_ty,
+                    u_len,
+                ));
+                preamble_bits += u_len as u16;
+                has_unit_enum_run = true;
+                offset = u_end;
+                continue;
+            }
+
             let fname = &field_names[offset];
             let m = ctx.tables.members[orig_member_start + offset];
             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
@@ -134,13 +198,17 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
             fields_start,
             emitted_field_count,
             preamble_bits,
+            has_unit_enum_run,
         ));
     }
 
     // Pass B: Emit known extensions (`StructExtDesc` + `ExtItemDesc` + extension `FieldLayoutEntry`s)
     // and finalize `UPER_STRUCT_LAYOUTS`.
-    for (tid, sname_static, fields_start, emitted_field_count, preamble_bits) in struct_meta {
+    for (tid, sname_static, fields_start, emitted_field_count, preamble_bits, has_unit_enum_run) in
+        struct_meta
+    {
         let desc = ctx.tables.uper_types[tid.index()];
+        let mut has_ext_unit_enum_run = false;
         let ext_desc_expr = if desc.ext_count > 0 {
             let ext_items = partition_seq_extensions(ctx.tables, tid);
             let orig_member_start = desc.payload_start as usize;
@@ -176,7 +244,54 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
                         preamble_bits: grp_pb,
                         ..
                     } => {
-                        for &mo in member_offsets {
+                        let mut gi = 0usize;
+                        while gi < member_offsets.len() {
+                            // Collapse >= 2 consecutive OPTIONAL 1-variant `ENUMERATED` fields
+                            // inside `[[ ... ]]` extension addition groups into ONE `UnitEnumRun`!
+                            let mut gj = gi;
+                            let base_mo = member_offsets[gi];
+                            while gj < member_offsets.len() && (gj - gi) < 64 {
+                                let mo = member_offsets[gj];
+                                if mo != base_mo + (gj - gi) {
+                                    break;
+                                }
+                                let m = ctx.tables.members[orig_member_start + mo];
+                                if !is_opt_unit_enum_member(ctx, tid, mo, &m) {
+                                    break;
+                                }
+                                gj += 1;
+                            }
+                            let u_len = gj - gi;
+                            if u_len >= 2 {
+                                let first_mo = member_offsets[gi];
+                                let last_mo = member_offsets[gj - 1];
+                                let first_fname = field_names[first_mo].clone();
+                                let last_fname = field_names[last_mo].clone();
+                                let first_m = ctx.tables.members[orig_member_start + first_mo];
+                                let first_ty = rust_type_expr(
+                                    ctx.tables,
+                                    ctx.plan,
+                                    ctx.names,
+                                    first_m.type_id,
+                                    false,
+                                    "'static",
+                                );
+                                field_entries.push(format!(
+                                    "    FieldLayoutEntry::unit_enum_run(core::mem::offset_of!({sname_static}, {first_fname}), {u_len}),",
+                                ));
+                                unit_enum_run_asserts.push((
+                                    sname_static.clone(),
+                                    first_fname,
+                                    last_fname,
+                                    first_ty,
+                                    u_len,
+                                ));
+                                has_ext_unit_enum_run = true;
+                                gi = gj;
+                                continue;
+                            }
+
+                            let mo = member_offsets[gi];
                             let m = ctx.tables.members[orig_member_start + mo];
                             let fname = &field_names[mo];
                             let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
@@ -198,11 +313,11 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
                             field_entries.push(format!(
                                 "    {ctor}(core::mem::offset_of!({sname_static}, {fname}), AsnOpt::<{field_ty_static}>::VALUE_OFFSET, {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),",
                             ));
+                            gi += 1;
                         }
+                        let grp_emitted = (field_entries.len() as u32) - item_fields_start;
                         ext_item_entries.push(format!(
-                            "    ExtItemDesc {{ fields_start: {item_fields_start}, field_count: {}, preamble_bits: {}, flags: ExtItemFlags::IS_GROUP }},",
-                            member_offsets.len(),
-                            grp_pb
+                            "    ExtItemDesc {{ fields_start: {item_fields_start}, field_count: {grp_emitted}, preamble_bits: {grp_pb}, flags: ExtItemFlags::IS_GROUP }},",
                         ));
                     }
                 }
@@ -217,10 +332,20 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
             "NO_EXT_DESC".to_owned()
         };
 
-        let sflags = if desc.is_extensible() {
-            "StructLayoutFlags::EXTENSIBLE"
+        let mut sflag_parts: Vec<&'static str> = Vec::new();
+        if desc.is_extensible() {
+            sflag_parts.push("StructLayoutFlags::EXTENSIBLE");
+        }
+        if has_unit_enum_run {
+            sflag_parts.push("StructLayoutFlags::HAS_UNIT_ENUM_RUN");
+        }
+        if has_ext_unit_enum_run {
+            sflag_parts.push("StructLayoutFlags::HAS_EXT_UNIT_ENUM_RUN");
+        }
+        let sflags = if sflag_parts.is_empty() {
+            "StructLayoutFlags::NONE".to_owned()
         } else {
-            "StructLayoutFlags::NONE"
+            sflag_parts.join(" | ")
         };
         // `vasn_codec_uper::table` reads extensibility and `preamble_bits` directly from
         // `StructLayout`, so `type_id` is `TypeId::INVALID` (avoiding dead struct IR entries).
@@ -827,6 +952,13 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
             out,
             "    assert!(core::mem::size_of::<{}>() <= u16::MAX as usize && core::mem::align_of::<{}>().is_power_of_two() && core::mem::align_of::<{}>() <= u16::MAX as usize);",
             entry.field_ty_static, entry.field_ty_static, entry.field_ty_static
+        );
+    }
+    for (sname, first_f, last_f, first_ty, run_len) in &unit_enum_run_asserts {
+        let span = 2 * (*run_len - 1);
+        let _ = writeln!(
+            out,
+            "    assert!(core::mem::size_of::<AsnOpt<{first_ty}>>() == 2 && core::mem::align_of::<AsnOpt<{first_ty}>>() == 1 && core::mem::offset_of!({sname}, {last_f}) - core::mem::offset_of!({sname}, {first_f}) == {span});"
         );
     }
     let _ = writeln!(out, "}};\n");

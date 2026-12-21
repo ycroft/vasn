@@ -91,6 +91,7 @@ pub(super) unsafe fn decode_field_trusted<'a>(
             // SAFETY: Caller guarantees `dst` is aligned and writable for `kind`.
             unsafe { decode_fast_primitive(reader, field, kind, dst) }
         }
+        FieldStorageKind::UnitEnumRun => Err(CodecError::InvalidLayout),
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `dst` and all slots in `bit_window_runs[aux_idx]` are valid.
             unsafe { decode_bit_window_run_trusted(reader, schema, field.aux_idx, dst) }
@@ -215,6 +216,7 @@ pub(super) unsafe fn encode_field_trusted(
             // SAFETY: Caller guarantees `src` points to an initialized value for `kind`.
             unsafe { encode_fast_primitive(writer, field, kind, src) }
         }
+        FieldStorageKind::UnitEnumRun => Err(CodecError::InvalidLayout),
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `src` and all slots in `bit_window_runs[aux_idx]` are valid.
             unsafe { encode_bit_window_run_trusted(writer, schema, field.aux_idx, src) }

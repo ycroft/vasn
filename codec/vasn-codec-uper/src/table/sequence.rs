@@ -6,6 +6,7 @@ use core::slice;
 use vasn_ir::{
     AlphabetId, IrTables, NO_PAYLOAD, TypeId, TypeKind, UperRegime, UperTypeDesc, WideRangeId,
 };
+use vasn_simd::ops::bit_bool;
 use vasn_simd::ops::ioc_u16::find_u16_sorted;
 use vasn_simd::{
     AsnOpt, BitReader, BitSlice, BitWriter, BumpArena, CodecError, MAX_NESTING_DEPTH,
@@ -248,6 +249,29 @@ pub unsafe fn decode_struct_into<'a>(
     for field in fields {
         let (present_off, val_off) =
             validate_field_offsets(layout, field, schema, use_custom_meta)?;
+        if field.is_unit_enum_run() {
+            let k = field.aux_idx as usize;
+            if opt_idx + k > preamble_bits {
+                return Err(CodecError::InvalidLayout);
+            }
+            let run_bits = if preamble_bits <= 64 {
+                small_bitmap >> (preamble_bits - opt_idx - k)
+            } else {
+                let mut acc = 0u64;
+                for bi in 0..k {
+                    let pos = opt_idx + bi;
+                    let b = large_bitmap[pos >> 3];
+                    acc = (acc << 1) | (((b >> (7 - (pos & 7))) & 1) as u64);
+                }
+                acc
+            };
+            opt_idx += k;
+            // SAFETY: `validate_field_offsets` proved `present_off + 2 * k <= struct_size`.
+            unsafe {
+                bit_bool::unpack_bits_to_opt_u8(run_bits, base.add(present_off), k);
+            }
+            continue;
+        }
         if field.has_preamble_bit() {
             if opt_idx >= preamble_bits {
                 return Err(CodecError::InvalidLayout);
@@ -379,7 +403,13 @@ pub unsafe fn encode_struct_from(
     let mut opt_count = 0usize;
     for field in fields {
         let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
-        if field.has_preamble_bit() {
+        if field.is_unit_enum_run() {
+            let k = field.aux_idx as usize;
+            // SAFETY: `validate_field_offsets` proved `present_off + 2 * k <= struct_size`.
+            let run_bits = unsafe { bit_bool::pack_opt_u8_to_bits(base.add(present_off), k) };
+            writer.write_bits(run_bits, k as u32)?;
+            opt_count += k;
+        } else if field.has_preamble_bit() {
             // SAFETY: `validate_field_offsets` proved `present_off < struct_size` and `base`
             // points to an initialized struct where `AsnOpt`'s `#[repr(C, u8)]` tag is `0u8`/`1u8`.
             let present = unsafe { *base.add(present_off) != 0 };
@@ -393,6 +423,10 @@ pub unsafe fn encode_struct_from(
 
     // Pass 2: Encode every mandatory root field and every present optional root field.
     for field in fields {
+        if field.is_unit_enum_run() {
+            // X.691 §14.2: 1-variant ENUMERATED encodes 0 payload bits.
+            continue;
+        }
         let (present_off, val_off) =
             validate_field_offsets(layout, field, schema, use_custom_meta)?;
         if field.has_preamble_bit() {
@@ -485,7 +519,21 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         }
     } else if preamble_bits <= 64 {
         let bitmap = reader.read_bits(preamble_bits as u32)?;
-        if bitmap == 0 {
+        if layout.has_unit_enum_run() {
+            // SAFETY: Caller guarantees `fields` and `dst` match `layout` (with valid `UnitEnumRun` entries).
+            unsafe {
+                decode_struct_root_unit_enum_run_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    fields,
+                    preamble_bits,
+                    bitmap,
+                    dst,
+                    depth,
+                )?;
+            }
+        } else if bitmap == 0 {
             if preamble_bits == fields.len() {
                 // Fast path 2a: All fields optional & all absent — write `0u8` tags only!
                 for field in fields {
@@ -565,66 +613,17 @@ pub unsafe fn decode_struct_into_trusted<'a>(
             }
         }
     } else {
-        // Large preamble (> 64 optional fields): stack buffer up to 512 bits, arena fallback above.
-        let byte_len = preamble_bits.div_ceil(8);
-        let mut stack_buf = [0u8; 64];
-        let buf: &mut [u8] = if byte_len <= stack_buf.len() {
-            &mut stack_buf[..byte_len]
-        } else {
-            arena.alloc_bytes(byte_len, 1)?
-        };
-        let full_bytes = preamble_bits >> 3;
-        let rem_bits = (preamble_bits & 7) as u32;
-        if full_bytes > 0 {
-            reader.read_unaligned_bytes(&mut buf[..full_bytes])?;
-        }
-        if rem_bits > 0 {
-            let tail = reader.read_bits(rem_bits)? as u8;
-            buf[full_bytes] = tail << (8 - rem_bits);
-        }
-        let mut opt_idx = 0usize;
-        for field in fields {
-            let base_off = field.byte_offset as usize;
-            if field.has_preamble_bit() {
-                // SAFETY: `opt_idx < preamble_bits` implies `opt_idx >> 3 < byte_len`.
-                let b = unsafe { *buf.get_unchecked(opt_idx >> 3) };
-                let is_present = ((b >> (7 - (opt_idx & 7))) & 1) != 0;
-                opt_idx += 1;
-                if !is_present {
-                    // SAFETY: `base_off` is the `AsnOpt` discriminant byte.
-                    unsafe {
-                        dst.add(base_off).write(0u8);
-                    }
-                    continue;
-                }
-                let val_off = base_off + field.value_rel_offset as usize;
-                // SAFETY: `val_off` is aligned and in bounds for the inner payload.
-                unsafe {
-                    decode_field_trusted(
-                        reader,
-                        arena,
-                        schema,
-                        field,
-                        dst,
-                        dst.add(val_off),
-                        depth,
-                    )?;
-                    dst.add(base_off).write(1u8);
-                }
-            } else {
-                // SAFETY: `base_off` is aligned and in bounds for this mandatory field.
-                unsafe {
-                    decode_field_trusted(
-                        reader,
-                        arena,
-                        schema,
-                        field,
-                        dst,
-                        dst.add(base_off),
-                        depth,
-                    )?;
-                }
-            }
+        // SAFETY: Caller guarantees `fields` and `dst` match `layout`.
+        unsafe {
+            decode_struct_root_large_preamble_trusted(
+                reader,
+                arena,
+                schema,
+                fields,
+                preamble_bits,
+                dst,
+                depth,
+            )?;
         }
     }
 
@@ -644,6 +643,206 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         }
     } else if has_extensions {
         skip_unknown_extensions(reader)?;
+    }
+    Ok(())
+}
+
+/// Outlined 6-ISA `UnitEnumRun` root decoder (`preamble_bits <= 64`) so AVX2 `ymm` register state
+/// never inflates the stack frame of recursive non-`UnitEnumRun` `decode_struct_into_trusted` calls.
+///
+/// # Safety
+/// Caller guarantees `fields` and `dst` match the target `StructLayout` (with valid `UnitEnumRun` spans).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_struct_root_unit_enum_run_trusted<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &UperTableSchema<'_>,
+    fields: &[FieldLayoutEntry],
+    preamble_bits: usize,
+    bitmap: u64,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if fields.len() == 1 {
+        // Ultra-fast path: entire root SEQUENCE is a single contiguous UnitEnumRun!
+        // SAFETY: `fields.len() == 1` and `fields[0]` is a `UnitEnumRun` covering `preamble_bits` slots.
+        unsafe {
+            let f0 = fields.get_unchecked(0);
+            bit_bool::unpack_bits_to_opt_u8(bitmap, dst.add(f0.byte_offset as usize), preamble_bits);
+        }
+        return Ok(());
+    }
+    if bitmap == 0 {
+        for field in fields {
+            let base_off = field.byte_offset as usize;
+            if field.is_unit_enum_run() {
+                // SAFETY: Caller guarantees `base_off` spans `2 * aux_idx` writable bytes.
+                unsafe {
+                    ptr::write_bytes(dst.add(base_off), 0u8, (field.aux_idx as usize) * 2);
+                }
+            } else if field.has_preamble_bit() {
+                // SAFETY: `base_off` is the `AsnOpt` discriminant byte.
+                unsafe {
+                    dst.add(base_off).write(0u8);
+                }
+            } else {
+                // SAFETY: `base_off` is aligned and in bounds for this mandatory field.
+                unsafe {
+                    decode_field_trusted(
+                        reader,
+                        arena,
+                        schema,
+                        field,
+                        dst,
+                        dst.add(base_off),
+                        depth,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut rem_bits = preamble_bits;
+    for field in fields {
+        let base_off = field.byte_offset as usize;
+        if field.is_unit_enum_run() {
+            let k = field.aux_idx as usize;
+            rem_bits -= k;
+            // SAFETY: Caller guarantees `base_off` spans `2 * k` writable bytes (`AsnOpt<UnitEnum>`).
+            unsafe {
+                bit_bool::unpack_bits_to_opt_u8(bitmap >> rem_bits, dst.add(base_off), k);
+            }
+        } else if field.has_preamble_bit() {
+            rem_bits -= 1;
+            let is_present = ((bitmap >> rem_bits) & 1) != 0;
+            if !is_present {
+                // SAFETY: `base_off` is the `AsnOpt` discriminant byte.
+                unsafe {
+                    dst.add(base_off).write(0u8);
+                }
+                continue;
+            }
+            let val_off = base_off + field.value_rel_offset as usize;
+            // SAFETY: `val_off` is aligned and in bounds for the inner payload.
+            unsafe {
+                decode_field_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    dst.add(val_off),
+                    depth,
+                )?;
+                dst.add(base_off).write(1u8);
+            }
+        } else {
+            // SAFETY: `base_off` is aligned and in bounds for this mandatory field.
+            unsafe {
+                decode_field_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    dst.add(base_off),
+                    depth,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outlined large-preamble (`> 64` bits) root decoder so `[0u8; 64]` stack buffer stays off the hot path.
+///
+/// # Safety
+/// Caller guarantees `fields` and `dst` match the target `StructLayout`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_struct_root_large_preamble_trusted<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &UperTableSchema<'_>,
+    fields: &[FieldLayoutEntry],
+    preamble_bits: usize,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let byte_len = preamble_bits.div_ceil(8);
+    let mut stack_buf = [0u8; 64];
+    let buf: &mut [u8] = if byte_len <= stack_buf.len() {
+        &mut stack_buf[..byte_len]
+    } else {
+        arena.alloc_bytes(byte_len, 1)?
+    };
+    let full_bytes = preamble_bits >> 3;
+    let rem_bits = (preamble_bits & 7) as u32;
+    if full_bytes > 0 {
+        reader.read_unaligned_bytes(&mut buf[..full_bytes])?;
+    }
+    if rem_bits > 0 {
+        let tail = reader.read_bits(rem_bits)? as u8;
+        buf[full_bytes] = tail << (8 - rem_bits);
+    }
+    let mut opt_idx = 0usize;
+    for field in fields {
+        let base_off = field.byte_offset as usize;
+        if field.is_unit_enum_run() {
+            let k = field.aux_idx as usize;
+            let mut acc = 0u64;
+            for bi in 0..k {
+                let pos = opt_idx + bi;
+                // SAFETY: `pos < preamble_bits` implies `pos >> 3 < byte_len`.
+                let b = unsafe { *buf.get_unchecked(pos >> 3) };
+                acc = (acc << 1) | (((b >> (7 - (pos & 7))) & 1) as u64);
+            }
+            opt_idx += k;
+            // SAFETY: Caller guarantees `base_off` spans `2 * k` writable bytes.
+            unsafe {
+                bit_bool::unpack_bits_to_opt_u8(acc, dst.add(base_off), k);
+            }
+        } else if field.has_preamble_bit() {
+            // SAFETY: `opt_idx < preamble_bits` implies `opt_idx >> 3 < byte_len`.
+            let b = unsafe { *buf.get_unchecked(opt_idx >> 3) };
+            let is_present = ((b >> (7 - (opt_idx & 7))) & 1) != 0;
+            opt_idx += 1;
+            if !is_present {
+                // SAFETY: `base_off` is the `AsnOpt` discriminant byte.
+                unsafe {
+                    dst.add(base_off).write(0u8);
+                }
+                continue;
+            }
+            let val_off = base_off + field.value_rel_offset as usize;
+            // SAFETY: `val_off` is aligned and in bounds for the inner payload.
+            unsafe {
+                decode_field_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    dst.add(val_off),
+                    depth,
+                )?;
+                dst.add(base_off).write(1u8);
+            }
+        } else {
+            // SAFETY: `base_off` is aligned and in bounds for this mandatory field.
+            unsafe {
+                decode_field_trusted(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    dst.add(base_off),
+                    depth,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -702,9 +901,22 @@ pub unsafe fn encode_struct_from_trusted(
             }
         }
     } else if preamble_bits <= 64 {
-        let mut bitmap = 0u64;
-        if preamble_bits == fields.len() {
+        if layout.has_unit_enum_run() {
+            // SAFETY: Caller guarantees `fields` and `src` match `layout` (with valid `UnitEnumRun` entries).
+            unsafe {
+                encode_struct_root_unit_enum_run_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    fields,
+                    preamble_bits,
+                    src,
+                    depth,
+                )?;
+            }
+        } else if preamble_bits == fields.len() {
             // Pass 1 (all-optional): build bitmap in tight loop without `has_preamble_bit` check.
+            let mut bitmap = 0u64;
             for field in fields {
                 // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
                 let present = unsafe { *src.add(field.byte_offset as usize) != 0 };
@@ -735,6 +947,7 @@ pub unsafe fn encode_struct_from_trusted(
             }
         } else {
             // Pass 1 (mixed mandatory + optional): collect bitmap in one pass.
+            let mut bitmap = 0u64;
             for field in fields {
                 if field.has_preamble_bit() {
                     // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
@@ -798,30 +1011,16 @@ pub unsafe fn encode_struct_from_trusted(
             }
         }
     } else {
-        // Large preamble (> 64 optional fields).
-        for field in fields {
-            if field.has_preamble_bit() {
-                // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
-                let present = unsafe { *src.add(field.byte_offset as usize) != 0 };
-                writer.write_bit(present)?;
-            }
-        }
-        for field in fields {
-            let base_off = field.byte_offset as usize;
-            let val_off = if field.has_preamble_bit() {
-                // SAFETY: `base_off` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
-                let present = unsafe { *src.add(base_off) != 0 };
-                if !present {
-                    continue;
-                }
-                base_off + field.value_rel_offset as usize
-            } else {
-                base_off
-            };
-            // SAFETY: Field at `val_off` is initialized.
-            unsafe {
-                encode_field_trusted(writer, predictor, schema, field, src.add(val_off), depth)?;
-            }
+        // SAFETY: Caller guarantees `fields` and `src` match `layout`.
+        unsafe {
+            encode_struct_root_large_preamble_trusted(
+                writer,
+                predictor,
+                schema,
+                fields,
+                src,
+                depth,
+            )?;
         }
     }
 
@@ -833,6 +1032,142 @@ pub unsafe fn encode_struct_from_trusted(
         }
     }
 
+    Ok(())
+}
+
+/// Outlined 6-ISA `UnitEnumRun` root encoder (`preamble_bits <= 64`) so AVX2 `ymm` register state
+/// never inflates the stack frame of recursive non-`UnitEnumRun` `encode_struct_from_trusted` calls.
+///
+/// # Safety
+/// Caller guarantees `fields` and `src` match the target `StructLayout` (with valid `UnitEnumRun` spans).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_struct_root_unit_enum_run_trusted(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &UperTableSchema<'_>,
+    fields: &[FieldLayoutEntry],
+    preamble_bits: usize,
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if fields.len() == 1 {
+        // Ultra-fast path: entire root SEQUENCE is a single contiguous UnitEnumRun!
+        // SAFETY: `fields.len() == 1` and `fields[0]` is a `UnitEnumRun` covering `preamble_bits` slots.
+        let bitmap = unsafe {
+            let f0 = fields.get_unchecked(0);
+            bit_bool::pack_opt_u8_to_bits(src.add(f0.byte_offset as usize), preamble_bits)
+        };
+        return writer.write_bits(bitmap, preamble_bits as u32);
+    }
+    let mut bitmap = 0u64;
+    for field in fields {
+        if field.is_unit_enum_run() {
+            let k = field.aux_idx as usize;
+            // SAFETY: Caller guarantees `field.byte_offset` spans `2 * k` `AsnOpt<UnitEnum>` slots.
+            let run_bits = unsafe {
+                bit_bool::pack_opt_u8_to_bits(src.add(field.byte_offset as usize), k)
+            };
+            bitmap = if k == 64 {
+                run_bits
+            } else {
+                (bitmap << k) | run_bits
+            };
+        } else if field.has_preamble_bit() {
+            // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+            let present = unsafe { *src.add(field.byte_offset as usize) != 0 };
+            bitmap = (bitmap << 1) | (present as u64);
+        }
+    }
+    writer.write_bits(bitmap, preamble_bits as u32)?;
+    let mut rem_bits = preamble_bits;
+    for field in fields {
+        if field.is_unit_enum_run() {
+            rem_bits -= field.aux_idx as usize;
+            continue;
+        }
+        let base_off = field.byte_offset as usize;
+        if field.has_preamble_bit() {
+            rem_bits -= 1;
+            if ((bitmap >> rem_bits) & 1) == 0 {
+                continue;
+            }
+            let val_off = base_off + field.value_rel_offset as usize;
+            // SAFETY: Bit was set, so payload at `val_off` is initialized.
+            unsafe {
+                encode_field_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    field,
+                    src.add(val_off),
+                    depth,
+                )?;
+            }
+        } else {
+            // SAFETY: Mandatory field at `base_off` is initialized.
+            unsafe {
+                encode_field_trusted(
+                    writer,
+                    predictor,
+                    schema,
+                    field,
+                    src.add(base_off),
+                    depth,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Outlined large-preamble (`> 64` bits) root encoder.
+///
+/// # Safety
+/// Caller guarantees `fields` and `src` match the target `StructLayout`.
+#[inline(never)]
+unsafe fn encode_struct_root_large_preamble_trusted(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &UperTableSchema<'_>,
+    fields: &[FieldLayoutEntry],
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    for field in fields {
+        if field.is_unit_enum_run() {
+            let k = field.aux_idx as usize;
+            // SAFETY: Caller guarantees `field.byte_offset` spans `2 * k` `AsnOpt<UnitEnum>` slots.
+            let run_bits = unsafe {
+                bit_bool::pack_opt_u8_to_bits(src.add(field.byte_offset as usize), k)
+            };
+            writer.write_bits(run_bits, k as u32)?;
+        } else if field.has_preamble_bit() {
+            // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+            let present = unsafe { *src.add(field.byte_offset as usize) != 0 };
+            writer.write_bit(present)?;
+        }
+    }
+    for field in fields {
+        if field.is_unit_enum_run() {
+            continue;
+        }
+        let base_off = field.byte_offset as usize;
+        let val_off = if field.has_preamble_bit() {
+            // SAFETY: `base_off` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+            let present = unsafe { *src.add(base_off) != 0 };
+            if !present {
+                continue;
+            }
+            base_off + field.value_rel_offset as usize
+        } else {
+            base_off
+        };
+        // SAFETY: Field at `val_off` is initialized.
+        unsafe {
+            encode_field_trusted(writer, predictor, schema, field, src.add(val_off), depth)?;
+        }
+    }
     Ok(())
 }
 
