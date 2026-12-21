@@ -166,38 +166,6 @@ pub mod swar {
         }
         acc
     }
-
-    /// Returns `true` if any of `count` (`0..=64`) contiguous 2-byte `AsnOpt<UnitEnum>` slots at
-    /// `src` has a non-zero even `present` byte (reading ONLY even bytes for MIRI safety).
-    ///
-    /// # Safety
-    /// - `count <= 64`.
-    /// - `src` must be valid for `2 * count` bytes with every even `present` byte initialized.
-    #[inline(always)]
-    pub unsafe fn any_opt_u8_present(src: *const u8, count: usize) -> bool {
-        debug_assert!(count <= 64);
-        let mut i = 0usize;
-        while i + 4 <= count {
-            // Read only even `present` bytes individually so uninitialized odd `MaybeUninit`
-            // payload bytes in user-constructed `AsnOpt::none()` are never read under MIRI.
-            // SAFETY: `i + 4 <= count`, so even offsets `2*i .. 2*i+6` are initialized `present` bytes.
-            let any4 = unsafe {
-                *src.add(i * 2) | *src.add(i * 2 + 2) | *src.add(i * 2 + 4) | *src.add(i * 2 + 6)
-            };
-            if any4 != 0 {
-                return true;
-            }
-            i += 4;
-        }
-        while i < count {
-            // SAFETY: `i < count`, so `src.add(2 * i)` is an initialized `present` byte.
-            if unsafe { *src.add(i * 2) != 0 } {
-                return true;
-            }
-            i += 1;
-        }
-        false
-    }
 }
 
 // ===========================================================================
@@ -218,7 +186,7 @@ mod avx512 {
         _mm512_set1_epi16, _mm512_test_epi8_mask, _mm512_test_epi16_mask,
     };
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -234,7 +202,7 @@ mod avx512 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -249,7 +217,7 @@ mod avx512 {
         mask.reverse_bits() >> (64 - count)
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_opt_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -276,7 +244,7 @@ mod avx512 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_opt_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -305,33 +273,6 @@ mod avx512 {
         };
         (lo_bits << hi_cnt) | hi_bits
     }
-
-    #[inline(always)]
-    pub unsafe fn any_opt_u8_present(src: *const u8, count: usize) -> bool {
-        debug_assert!(count <= 64);
-        if count == 0 {
-            return false;
-        }
-        let lo_cnt = count.min(32);
-        let active_lo: u32 = if lo_cnt == 32 { u32::MAX } else { (1u32 << lo_cnt) - 1 };
-        // SAFETY: AVX-512F/BW/VL statically enabled; `0x00FF` tests only even `present` bytes.
-        let lo_any = unsafe {
-            let low_mask = _mm512_set1_epi16(0x00FF);
-            let v_lo = _mm512_maskz_loadu_epi16(active_lo, src.cast());
-            _mm512_test_epi16_mask(v_lo, low_mask) != 0
-        };
-        if lo_any || count <= 32 {
-            return lo_any;
-        }
-        let hi_cnt = count - 32;
-        let active_hi: u32 = if hi_cnt == 32 { u32::MAX } else { (1u32 << hi_cnt) - 1 };
-        // SAFETY: `count > 32`; `active_hi` restricts load to `src[64..2*count]`.
-        unsafe {
-            let low_mask = _mm512_set1_epi16(0x00FF);
-            let v_hi = _mm512_maskz_loadu_epi16(active_hi, src.add(64).cast());
-            _mm512_test_epi16_mask(v_hi, low_mask) != 0
-        }
-    }
 }
 
 // ===========================================================================
@@ -350,16 +291,12 @@ mod avx512 {
 mod avx2 {
     use super::swar;
     use core::arch::x86_64::{
-        __m128i, __m256i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_loadl_epi64,
-        _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
-        _mm_setzero_si128, _mm_shuffle_epi8, _mm_storel_epi64, _mm_storeu_si128, _mm_testz_si128,
-        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_cmpeq_epi16, _mm256_loadu_si256,
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_cmpeq_epi16, _mm256_loadu_si256,
         _mm256_movemask_epi8, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
         _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256,
-        _mm256_testz_si256,
     };
 
-    #[inline(always)]
+    #[inline]
     unsafe fn unpack_32_u8(bits32: u32, dst: *mut u8) {
         // SAFETY: Caller guarantees AVX2 enabled and `dst` valid for 32 writable bytes.
         unsafe {
@@ -379,7 +316,7 @@ mod avx2 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn pack_32_u8(src: *const u8) -> u32 {
         // SAFETY: Caller guarantees AVX2 enabled and `src` valid for 32 readable bytes.
         unsafe {
@@ -395,7 +332,7 @@ mod avx2 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn unpack_16_opt_u8(bits16: u16, dst: *mut u8) {
         // SAFETY: Caller guarantees AVX2 enabled and `dst` valid for 32 writable bytes.
         unsafe {
@@ -416,39 +353,12 @@ mod avx2 {
         }
     }
 
-    #[inline(always)]
-    unsafe fn unpack_8_opt_u8(bits8: u8, dst: *mut u8) {
-        // SAFETY: Caller guarantees AVX2 enabled and `dst` valid for 16 writable bytes.
-        unsafe {
-            let v = _mm_set1_epi8(bits8 as i8);
-            let shuf = _mm_setr_epi8(0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1, 0, -1);
-            let bit_mask = _mm_setr_epi8(-128, 0, 64, 0, 32, 0, 16, 0, 8, 0, 4, 0, 2, 0, 1, 0);
-            let masked = _mm_and_si128(_mm_shuffle_epi8(v, shuf), bit_mask);
-            let eq = _mm_cmpeq_epi16(masked, bit_mask);
-            let ones = _mm_and_si128(eq, _mm_set1_epi16(1));
-            _mm_storeu_si128(dst.cast::<__m128i>(), ones);
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn unpack_4_opt_u8(bits4: u8, dst: *mut u8) {
-        // SAFETY: Caller guarantees AVX2 enabled and `dst` valid for 8 writable bytes.
-        unsafe {
-            let v = _mm_set1_epi8(bits4 as i8);
-            let shuf = _mm_setr_epi8(0, -1, 0, -1, 0, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-            let bit_mask = _mm_setr_epi8(8, 0, 4, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            let masked = _mm_and_si128(_mm_shuffle_epi8(v, shuf), bit_mask);
-            let eq = _mm_cmpeq_epi16(masked, bit_mask);
-            let ones = _mm_and_si128(eq, _mm_set1_epi16(1));
-            _mm_storel_epi64(dst.cast::<__m128i>(), ones);
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     unsafe fn pack_16_opt_u8(src: *const u8) -> u16 {
         // SAFETY: Caller guarantees AVX2 enabled and `src` valid for 32 readable bytes.
         // Shuffle extracts ONLY even `present` bytes in reversed order inside each 128-bit lane,
         // zeroing upper 8 bytes of each lane and completely ignoring odd payload bytes.
+        // SAFETY: Caller contract & static target-feature invariants verified at entry.
         unsafe {
             let v = _mm256_loadu_si256(src.cast::<__m256i>());
             let shuf = _mm256_setr_epi8(
@@ -462,35 +372,9 @@ mod avx2 {
         }
     }
 
-    #[inline(always)]
-    unsafe fn pack_8_opt_u8(src: *const u8) -> u8 {
-        // SAFETY: Caller guarantees AVX2 enabled and `src` valid for 16 readable bytes.
-        unsafe {
-            let v = _mm_loadu_si128(src.cast::<__m128i>());
-            let shuf = _mm_setr_epi8(14, 12, 10, 8, 6, 4, 2, 0, -1, -1, -1, -1, -1, -1, -1, -1);
-            let evens = _mm_shuffle_epi8(v, shuf);
-            let is_zero = _mm_cmpeq_epi8(evens, _mm_setzero_si128());
-            (!(_mm_movemask_epi8(is_zero) as u16) & 0xFF) as u8
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn pack_4_opt_u8(src: *const u8) -> u8 {
-        // SAFETY: Caller guarantees AVX2 enabled and `src` valid for 8 readable bytes.
-        unsafe {
-            let v = _mm_loadl_epi64(src.cast::<__m128i>());
-            let shuf = _mm_setr_epi8(6, 4, 2, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-            let evens = _mm_shuffle_epi8(v, shuf);
-            let is_zero = _mm_cmpeq_epi8(evens, _mm_setzero_si128());
-            (!(_mm_movemask_epi8(is_zero) as u16) & 0x0F) as u8
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
-        // On x86_64, 64-bit integer SWAR handles 8B/iter with zero GPR<->XMM latency, beating a
-        // 16B XMM + 8B SWAR split for 16..31-byte runs (such as LTE's 24-band boolean matrix).
         if count < 32 {
             // SAFETY: Caller contract forwarded to SWAR.
             unsafe { swar::unpack_bits_to_u8(bits, dst, count) };
@@ -511,11 +395,9 @@ mod avx2 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
-        // Same as `unpack_bits_to_u8`: keep 16..31-byte runs on 64-bit SWAR (3x8B = 12 ALU ops,
-        // no `vpmovmskb`/XMM split) and use 256-bit YMM for `count >= 32`.
         if count < 32 {
             // SAFETY: Caller contract forwarded to SWAR.
             return unsafe { swar::pack_u8_to_bits(src, count) };
@@ -537,10 +419,10 @@ mod avx2 {
         acc
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_opt_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
-        if count < 4 {
+        if count < 16 {
             // SAFETY: Caller contract forwarded to SWAR.
             unsafe { swar::unpack_bits_to_opt_u8(bits, dst, count) };
             return;
@@ -553,18 +435,6 @@ mod avx2 {
             msb <<= 16;
             off += 16;
         }
-        if off + 8 <= count {
-            // SAFETY: `2 * (off + 8) <= 2 * count`.
-            unsafe { unpack_8_opt_u8((msb >> 56) as u8, dst.add(off * 2)) };
-            msb <<= 8;
-            off += 8;
-        }
-        if off + 4 <= count {
-            // SAFETY: `2 * (off + 4) <= 2 * count`.
-            unsafe { unpack_4_opt_u8((msb >> 60) as u8, dst.add(off * 2)) };
-            msb <<= 4;
-            off += 4;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: `off + rem == count`.
@@ -572,10 +442,10 @@ mod avx2 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_opt_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
-        if count < 4 {
+        if count < 16 {
             // SAFETY: Caller contract forwarded to SWAR.
             return unsafe { swar::pack_opt_u8_to_bits(src, count) };
         }
@@ -587,18 +457,6 @@ mod avx2 {
             acc = (acc << 16) | (chunk as u64);
             off += 16;
         }
-        if off + 8 <= count {
-            // SAFETY: `2 * (off + 8) <= 2 * count`.
-            let chunk = unsafe { pack_8_opt_u8(src.add(off * 2)) };
-            acc = (acc << 8) | (chunk as u64);
-            off += 8;
-        }
-        if off + 4 <= count {
-            // SAFETY: `2 * (off + 4) <= 2 * count`.
-            let chunk = unsafe { pack_4_opt_u8(src.add(off * 2)) };
-            acc = (acc << 4) | (chunk as u64);
-            off += 4;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: `off + rem == count`.
@@ -606,59 +464,6 @@ mod avx2 {
             acc = (acc << rem) | tail;
         }
         acc
-    }
-
-    #[inline(always)]
-    pub unsafe fn any_opt_u8_present(src: *const u8, count: usize) -> bool {
-        debug_assert!(count <= 64);
-        let mut off = 0usize;
-        if count >= 16 {
-            // SAFETY: AVX2 statically enabled; `0x00FF` masks only even `present` bytes.
-            let mask256 = unsafe { _mm256_set1_epi16(0x00FF) };
-            while off + 16 <= count {
-                // SAFETY: `2 * (off + 16) <= 2 * count`.
-                let nz = unsafe {
-                    let v = _mm256_loadu_si256(src.add(off * 2).cast::<__m256i>());
-                    _mm256_testz_si256(v, mask256) == 0
-                };
-                if nz {
-                    return true;
-                }
-                off += 16;
-            }
-        }
-        if off + 8 <= count {
-            // SAFETY: AVX2 statically enabled; `2 * (off + 8) <= 2 * count`.
-            let nz = unsafe {
-                let mask128 = _mm_set1_epi16(0x00FF);
-                let v = _mm_loadu_si128(src.add(off * 2).cast::<__m128i>());
-                _mm_testz_si128(v, mask128) == 0
-            };
-            if nz {
-                return true;
-            }
-            off += 8;
-        }
-        if off + 4 <= count {
-            // SAFETY: AVX2 statically enabled; `_mm_loadl_epi64` reads 8 bytes and zeroes upper 8.
-            let nz = unsafe {
-                let mask128 = _mm_set1_epi16(0x00FF);
-                let v = _mm_loadl_epi64(src.add(off * 2).cast::<__m128i>());
-                _mm_testz_si128(v, mask128) == 0
-            };
-            if nz {
-                return true;
-            }
-            off += 4;
-        }
-        while off < count {
-            // SAFETY: `off < count`.
-            if unsafe { *src.add(off * 2) != 0 } {
-                return true;
-            }
-            off += 1;
-        }
-        false
     }
 }
 
@@ -679,12 +484,12 @@ mod avx2 {
 mod sse42 {
     use super::swar;
     use core::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_loadl_epi64, _mm_loadu_si128,
+        __m128i, _mm_and_si128, _mm_cmpeq_epi8, _mm_cmpeq_epi16, _mm_loadu_si128,
         _mm_movemask_epi8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128,
-        _mm_shuffle_epi8, _mm_storel_epi64, _mm_storeu_si128, _mm_testz_si128,
+        _mm_shuffle_epi8, _mm_storeu_si128,
     };
 
-    #[inline(always)]
+    #[inline]
     unsafe fn unpack_16_u8(bits16: u16, dst: *mut u8) {
         // SAFETY: Caller guarantees SSE4.2 enabled and `dst` valid for 16 writable bytes.
         unsafe {
@@ -698,7 +503,7 @@ mod sse42 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn pack_16_u8(src: *const u8) -> u16 {
         // SAFETY: Caller guarantees SSE4.2 enabled and `src` valid for 16 readable bytes.
         unsafe {
@@ -710,7 +515,7 @@ mod sse42 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     unsafe fn unpack_8_opt_u8(bits8: u8, dst: *mut u8) {
         // SAFETY: Caller guarantees SSE4.2 enabled and `dst` valid for 16 writable bytes.
         unsafe {
@@ -724,21 +529,7 @@ mod sse42 {
         }
     }
 
-    #[inline(always)]
-    unsafe fn unpack_4_opt_u8(bits4: u8, dst: *mut u8) {
-        // SAFETY: Caller guarantees SSE4.2 enabled and `dst` valid for 8 writable bytes.
-        unsafe {
-            let v = _mm_set1_epi8(bits4 as i8);
-            let shuf = _mm_setr_epi8(0, -1, 0, -1, 0, -1, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-            let bit_mask = _mm_setr_epi8(8, 0, 4, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-            let masked = _mm_and_si128(_mm_shuffle_epi8(v, shuf), bit_mask);
-            let eq = _mm_cmpeq_epi16(masked, bit_mask);
-            let ones = _mm_and_si128(eq, _mm_set1_epi16(1));
-            _mm_storel_epi64(dst.cast::<__m128i>(), ones);
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     unsafe fn pack_8_opt_u8(src: *const u8) -> u8 {
         // SAFETY: Caller guarantees SSE4.2 enabled and `src` valid for 16 readable bytes.
         unsafe {
@@ -750,19 +541,7 @@ mod sse42 {
         }
     }
 
-    #[inline(always)]
-    unsafe fn pack_4_opt_u8(src: *const u8) -> u8 {
-        // SAFETY: Caller guarantees SSE4.2 enabled and `src` valid for 8 readable bytes.
-        unsafe {
-            let v = _mm_loadl_epi64(src.cast::<__m128i>());
-            let shuf = _mm_setr_epi8(6, 4, 2, 0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-            let evens = _mm_shuffle_epi8(v, shuf);
-            let is_zero = _mm_cmpeq_epi8(evens, _mm_setzero_si128());
-            (!(_mm_movemask_epi8(is_zero) as u16) & 0x0F) as u8
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
         if count < 16 {
@@ -785,7 +564,7 @@ mod sse42 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
         if count < 16 {
@@ -809,10 +588,10 @@ mod sse42 {
         acc
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_opt_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
-        if count < 4 {
+        if count < 8 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
             unsafe { swar::unpack_bits_to_opt_u8(bits, dst, count) };
             return;
@@ -825,12 +604,6 @@ mod sse42 {
             msb <<= 8;
             off += 8;
         }
-        if off + 4 <= count {
-            // SAFETY: `2 * (off + 4) <= 2 * count`.
-            unsafe { unpack_4_opt_u8((msb >> 60) as u8, dst.add(off * 2)) };
-            msb <<= 4;
-            off += 4;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
@@ -838,10 +611,10 @@ mod sse42 {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_opt_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
-        if count < 4 {
+        if count < 8 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
             return unsafe { swar::pack_opt_u8_to_bits(src, count) };
         }
@@ -853,12 +626,6 @@ mod sse42 {
             acc = (acc << 8) | (chunk as u64);
             off += 8;
         }
-        if off + 4 <= count {
-            // SAFETY: `2 * (off + 4) <= 2 * count`.
-            let chunk = unsafe { pack_4_opt_u8(src.add(off * 2)) };
-            acc = (acc << 4) | (chunk as u64);
-            off += 4;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
@@ -866,44 +633,6 @@ mod sse42 {
             acc = (acc << rem) | tail;
         }
         acc
-    }
-
-    #[inline(always)]
-    pub unsafe fn any_opt_u8_present(src: *const u8, count: usize) -> bool {
-        debug_assert!(count <= 64);
-        let mut off = 0usize;
-        // SAFETY: SSE4.2 statically enabled; `0x00FF` masks only even `present` bytes.
-        let mask128 = unsafe { _mm_set1_epi16(0x00FF) };
-        while off + 8 <= count {
-            // SAFETY: `2 * (off + 8) <= 2 * count`.
-            let nz = unsafe {
-                let v = _mm_loadu_si128(src.add(off * 2).cast::<__m128i>());
-                _mm_testz_si128(v, mask128) == 0
-            };
-            if nz {
-                return true;
-            }
-            off += 8;
-        }
-        if off + 4 <= count {
-            // SAFETY: `_mm_loadl_epi64` reads 8 bytes and zeroes upper 8.
-            let nz = unsafe {
-                let v = _mm_loadl_epi64(src.add(off * 2).cast::<__m128i>());
-                _mm_testz_si128(v, mask128) == 0
-            };
-            if nz {
-                return true;
-            }
-            off += 4;
-        }
-        while off < count {
-            // SAFETY: `off < count`.
-            if unsafe { *src.add(off * 2) != 0 } {
-                return true;
-            }
-            off += 1;
-        }
-        false
     }
 }
 
@@ -919,10 +648,8 @@ mod sse42 {
 mod neon {
     use super::swar;
     use core::arch::aarch64::{
-        vaddv_u8, vaddv_u16, vand_u8, vand_u16, vandq_u8, vandq_u16, vcombine_u8, vdup_n_u8,
-        vdup_n_u16, vdupq_n_u8, vdupq_n_u16, vget_high_u8, vget_low_u8, vld1_u8, vld1_u16,
-        vld1q_u8, vld1q_u16, vmaxv_u16, vmaxvq_u16, vreinterpret_u8_u16, vreinterpret_u16_u8,
-        vreinterpretq_u8_u16, vreinterpretq_u16_u8, vst1_u8, vst1q_u8, vtst_u8, vtst_u16, vtstq_u8,
+        vaddv_u8, vand_u8, vandq_u8, vandq_u16, vcombine_u8, vdup_n_u8, vdupq_n_u8, vdupq_n_u16,
+        vget_high_u8, vget_low_u8, vld1_u8, vld1q_u8, vld1q_u16, vst1q_u8, vtst_u8, vtstq_u8,
         vtstq_u16, vuzp1_u8,
     };
 
@@ -931,9 +658,8 @@ mod neon {
         0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01,
     ];
     static BIT_MASK_8_U16: [u16; 8] = [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01];
-    static BIT_MASK_4_U16: [u16; 4] = [0x08, 0x04, 0x02, 0x01];
 
-    #[inline(always)]
+    #[inline]
     unsafe fn unpack_16_u8(bits16: u16, dst: *mut u8) {
         // SAFETY: NEON statically enabled; `dst` valid for 16 writable bytes.
         unsafe {
@@ -944,18 +670,7 @@ mod neon {
         }
     }
 
-    #[inline(always)]
-    unsafe fn unpack_8_u8(bits8: u8, dst: *mut u8) {
-        // SAFETY: NEON statically enabled; `dst` valid for 8 writable bytes (64-bit D-reg).
-        unsafe {
-            let v = vdup_n_u8(bits8);
-            let mask = vld1_u8(BIT_MASK_16.as_ptr());
-            let ones = vand_u8(vtst_u8(v, mask), vdup_n_u8(1));
-            vst1_u8(dst, ones);
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     unsafe fn pack_16_u8(src: *const u8) -> u16 {
         // SAFETY: NEON statically enabled; `src` valid for 16 readable bytes.
         unsafe {
@@ -968,40 +683,18 @@ mod neon {
         }
     }
 
-    #[inline(always)]
-    unsafe fn pack_8_u8(src: *const u8) -> u8 {
-        // SAFETY: NEON statically enabled; `src` valid for 8 readable bytes (64-bit D-reg).
-        unsafe {
-            let v = vld1_u8(src);
-            let nz = vtst_u8(v, v);
-            let weighted = vand_u8(nz, vld1_u8(BIT_MASK_16.as_ptr()));
-            vaddv_u8(weighted)
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     unsafe fn unpack_8_opt_u8(bits8: u8, dst: *mut u8) {
         // SAFETY: NEON statically enabled; `dst` valid for 16 writable bytes (unaligned-safe via vst1q_u8).
         unsafe {
             let v = vdupq_n_u16(bits8 as u16);
             let mask = vld1q_u16(BIT_MASK_8_U16.as_ptr());
             let ones = vandq_u16(vtstq_u16(v, mask), vdupq_n_u16(1));
-            vst1q_u8(dst, vreinterpretq_u8_u16(ones));
+            vst1q_u8(dst, core::arch::aarch64::vreinterpretq_u8_u16(ones));
         }
     }
 
-    #[inline(always)]
-    unsafe fn unpack_4_opt_u8(bits4: u8, dst: *mut u8) {
-        // SAFETY: NEON statically enabled; `dst` valid for 8 writable bytes (64-bit D-reg, align-1 safe).
-        unsafe {
-            let v = vdup_n_u16(bits4 as u16);
-            let mask = vld1_u16(BIT_MASK_4_U16.as_ptr());
-            let ones = vand_u16(vtst_u16(v, mask), vdup_n_u16(1));
-            vst1_u8(dst, vreinterpret_u8_u16(ones));
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     unsafe fn pack_8_opt_u8(src: *const u8) -> u8 {
         // SAFETY: NEON statically enabled; `vuzp1_u8` selects ONLY even `present` bytes.
         unsafe {
@@ -1013,21 +706,10 @@ mod neon {
         }
     }
 
-    #[inline(always)]
-    unsafe fn pack_4_opt_u8(src: *const u8) -> u8 {
-        // SAFETY: NEON statically enabled; `vld1_u8` is align-1 safe and `0x00FF` tests ONLY even bytes.
-        unsafe {
-            let raw = vreinterpret_u16_u8(vld1_u8(src));
-            let nz = vtst_u16(raw, vdup_n_u16(0x00FF));
-            let weighted = vand_u16(nz, vld1_u16(BIT_MASK_4_U16.as_ptr()));
-            vaddv_u16(weighted) as u8
-        }
-    }
-
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
-        if count < 8 {
+        if count < 16 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
             unsafe { swar::unpack_bits_to_u8(bits, dst, count) };
             return;
@@ -1040,12 +722,6 @@ mod neon {
             msb <<= 16;
             off += 16;
         }
-        if off + 8 <= count {
-            // SAFETY: `off + 8 <= count`.
-            unsafe { unpack_8_u8((msb >> 56) as u8, dst.add(off)) };
-            msb <<= 8;
-            off += 8;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
@@ -1053,10 +729,10 @@ mod neon {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
-        if count < 8 {
+        if count < 16 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
             return unsafe { swar::pack_u8_to_bits(src, count) };
         }
@@ -1068,12 +744,6 @@ mod neon {
             acc = (acc << 16) | (chunk as u64);
             off += 16;
         }
-        if off + 8 <= count {
-            // SAFETY: `off + 8 <= count`.
-            let chunk = unsafe { pack_8_u8(src.add(off)) };
-            acc = (acc << 8) | (chunk as u64);
-            off += 8;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
@@ -1083,10 +753,10 @@ mod neon {
         acc
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_opt_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
-        if count < 4 {
+        if count < 8 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
             unsafe { swar::unpack_bits_to_opt_u8(bits, dst, count) };
             return;
@@ -1099,12 +769,6 @@ mod neon {
             msb <<= 8;
             off += 8;
         }
-        if off + 4 <= count {
-            // SAFETY: `2 * (off + 4) <= 2 * count`.
-            unsafe { unpack_4_opt_u8((msb >> 60) as u8, dst.add(off * 2)) };
-            msb <<= 4;
-            off += 4;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
@@ -1112,10 +776,10 @@ mod neon {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_opt_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
-        if count < 4 {
+        if count < 8 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
             return unsafe { swar::pack_opt_u8_to_bits(src, count) };
         }
@@ -1127,12 +791,6 @@ mod neon {
             acc = (acc << 8) | (chunk as u64);
             off += 8;
         }
-        if off + 4 <= count {
-            // SAFETY: `2 * (off + 4) <= 2 * count`.
-            let chunk = unsafe { pack_4_opt_u8(src.add(off * 2)) };
-            acc = (acc << 4) | (chunk as u64);
-            off += 4;
-        }
         let rem = count - off;
         if rem > 0 {
             // SAFETY: Caller contract & static target-feature invariants verified at entry.
@@ -1140,46 +798,6 @@ mod neon {
             acc = (acc << rem) | tail;
         }
         acc
-    }
-
-    #[inline(always)]
-    pub unsafe fn any_opt_u8_present(src: *const u8, count: usize) -> bool {
-        debug_assert!(count <= 64);
-        let mut off = 0usize;
-        if count >= 8 {
-            // SAFETY: NEON statically enabled; `0x00FF` masks only even `present` bytes.
-            let mask_q = unsafe { vdupq_n_u16(0x00FF) };
-            while off + 8 <= count {
-                // SAFETY: `2 * (off + 8) <= 2 * count`; `vld1q_u8` is align-1 safe.
-                let nz = unsafe {
-                    let v = vreinterpretq_u16_u8(vld1q_u8(src.add(off * 2)));
-                    vmaxvq_u16(vandq_u16(v, mask_q)) != 0
-                };
-                if nz {
-                    return true;
-                }
-                off += 8;
-            }
-        }
-        if off + 4 <= count {
-            // SAFETY: `2 * (off + 4) <= 2 * count`; `vld1_u8` is align-1 safe (64-bit D-reg).
-            let nz = unsafe {
-                let v = vreinterpret_u16_u8(vld1_u8(src.add(off * 2)));
-                vmaxv_u16(vand_u16(v, vdup_n_u16(0x00FF))) != 0
-            };
-            if nz {
-                return true;
-            }
-            off += 4;
-        }
-        while off < count {
-            // SAFETY: `off < count`.
-            if unsafe { *src.add(off * 2) != 0 } {
-                return true;
-            }
-            off += 1;
-        }
-        false
     }
 }
 
@@ -1215,7 +833,7 @@ mod sve {
         t
     };
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -1225,6 +843,7 @@ mod sve {
         let mut idx = 0usize;
         // SAFETY: `target_feature = "sve"` statically enabled; `whilelt p0.b, idx, count`
         // bounds every load from `BYTE_IDX_64`/`BIT_MASK_64` and every store to `dst[0..count]`.
+        // SAFETY: Caller contract & static target-feature invariants verified at entry.
         unsafe {
             core::arch::asm!(
                 "ptrue p2.b, vl8",
@@ -1261,7 +880,7 @@ mod sve {
         let _ = idx;
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -1272,6 +891,7 @@ mod sve {
         let mut tmp = 0u64;
         // SAFETY: `target_feature = "sve"` statically enabled; `whilelt p0.d, idx, count`
         // restricts `ld1b z0.d` strictly to `src[0..count]` and `ld1d` to `WEIGHTS_U64[0..count]`.
+        // SAFETY: Caller contract & static target-feature invariants verified at entry.
         unsafe {
             core::arch::asm!(
                 "1:",
@@ -1303,7 +923,7 @@ mod sve {
         acc >> (64 - count)
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn unpack_bits_to_opt_u8(bits: u64, dst: *mut u8, count: usize) {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -1315,6 +935,7 @@ mod sve {
         // zero-extends the 8 bytes of `be` into the 8 u16 lanes of `z2.h`. `whilelt p0.h, idx, count`
         // bounds loads from `BYTE_IDX_64`/`BIT_MASK_64` to `[0..count)` and `st1h` stores strictly
         // to `dst[0..2*count]` (unaligned-safe).
+        // SAFETY: Caller contract & static target-feature invariants verified at entry.
         unsafe {
             core::arch::asm!(
                 "ptrue p2.h, vl8",
@@ -1351,7 +972,7 @@ mod sve {
         let _ = idx;
     }
 
-    #[inline(always)]
+    #[inline]
     pub unsafe fn pack_opt_u8_to_bits(src: *const u8, count: usize) -> u64 {
         debug_assert!(count <= 64);
         if count == 0 {
@@ -1363,6 +984,7 @@ mod sve {
         // SAFETY: `target_feature = "sve"` statically enabled; `ld1h z0.d` reads `2 * count`
         // bytes and `and z0.d, z0.d, #0xFF` masks out odd payload bytes so only even `present`
         // bytes are tested.
+        // SAFETY: Caller contract & static target-feature invariants verified at entry.
         unsafe {
             core::arch::asm!(
                 "1:",
@@ -1394,46 +1016,6 @@ mod sve {
         let _ = (idx, tmp);
         acc >> (64 - count)
     }
-
-    #[inline(always)]
-    pub unsafe fn any_opt_u8_present(src: *const u8, count: usize) -> bool {
-        debug_assert!(count <= 64);
-        if count == 0 {
-            return false;
-        }
-        let mut idx = 0usize;
-        let mut found = 0usize;
-        // SAFETY: `target_feature = "sve"` statically enabled; `whilelt p0.h, idx, cnt` bounds
-        // `ld1h z0.h` strictly to `src[0..2*count]` and `z1.h = 0x00FF` masks only even bytes.
-        unsafe {
-            core::arch::asm!(
-                "mov z1.h, #0xff",
-                "1:",
-                "whilelt p0.h, {idx}, {cnt}",
-                "b.none 2f",
-                "ld1h z0.h, p0/z, [{src}, {idx}, lsl #1]",
-                "and z0.d, z0.d, z1.d",
-                "cmpne p1.h, p0/z, z0.h, #0",
-                "b.any 3f",
-                "inch {idx}",
-                "b 1b",
-                "3:",
-                "mov {found}, #1",
-                "2:",
-                src = in(reg) src,
-                cnt = in(reg) count,
-                idx = inout(reg) idx,
-                found = inout(reg) found,
-                out("z0") _,
-                out("z1") _,
-                out("p0") _,
-                out("p1") _,
-                options(nostack, readonly),
-            );
-        }
-        let _ = idx;
-        found != 0
-    }
 }
 
 // ===========================================================================
@@ -1446,7 +1028,7 @@ mod sve {
 /// # Safety
 /// - `count <= 64`.
 /// - `dst` must be valid for `count` contiguous writable bytes (align 1).
-#[inline(always)]
+#[inline]
 pub unsafe fn unpack_bits_to_u8(bits: u64, dst: *mut u8, count: usize) {
     #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
     {
@@ -1523,7 +1105,7 @@ pub unsafe fn unpack_bits_to_u8(bits: u64, dst: *mut u8, count: usize) {
 /// # Safety
 /// - `count <= 64`.
 /// - `src` must be valid for `count` contiguous initialized readable bytes (align 1).
-#[inline(always)]
+#[inline]
 pub unsafe fn pack_u8_to_bits(src: *const u8, count: usize) -> u64 {
     #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
     {
@@ -1600,7 +1182,7 @@ pub unsafe fn pack_u8_to_bits(src: *const u8, count: usize) -> u64 {
 /// # Safety
 /// - `count <= 64`.
 /// - `dst` must be valid for `2 * count` contiguous writable bytes (align 1).
-#[inline(always)]
+#[inline]
 pub unsafe fn unpack_bits_to_opt_u8(bits: u64, dst: *mut u8, count: usize) {
     #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
     {
@@ -1677,7 +1259,7 @@ pub unsafe fn unpack_bits_to_opt_u8(bits: u64, dst: *mut u8, count: usize) {
 /// # Safety
 /// - `count <= 64`.
 /// - `src` must be valid for `2 * count` bytes with every even `present` byte initialized.
-#[inline(always)]
+#[inline]
 pub unsafe fn pack_opt_u8_to_bits(src: *const u8, count: usize) -> u64 {
     #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
     {
@@ -1745,86 +1327,6 @@ pub unsafe fn pack_opt_u8_to_bits(src: *const u8, count: usize) -> u64 {
     {
         // SAFETY: Caller contract & static target-feature invariants verified at entry.
         unsafe { swar::pack_opt_u8_to_bits(src, count) }
-    }
-}
-
-/// Returns `true` if any of `count` (`0..=64`) contiguous 2-byte `AsnOpt<UnitEnum>` slots at
-/// `src` has a non-zero even `present` byte (ignoring odd payload bytes).
-///
-/// Faster than [`pack_opt_u8_to_bits`] `!= 0` for extension presence scans (`vptest` / `ptest` /
-/// NEON `vmaxvq_u16` / SVE `b.any`).
-///
-/// # Safety
-/// - `count <= 64`.
-/// - `src` must be valid for `2 * count` bytes with every even `present` byte initialized.
-#[inline(always)]
-pub unsafe fn any_opt_u8_present(src: *const u8, count: usize) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
-    {
-        // SAFETY: Caller contract & static target-feature invariants verified at entry.
-        unsafe { sve::any_opt_u8_present(src, count) }
-    }
-    #[cfg(all(
-        target_arch = "aarch64",
-        target_feature = "neon",
-        not(target_feature = "sve")
-    ))]
-    {
-        // SAFETY: Caller contract & static target-feature invariants verified at entry.
-        unsafe { neon::any_opt_u8_present(src, count) }
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vl"
-    ))]
-    {
-        // SAFETY: Caller contract & static target-feature invariants verified at entry.
-        unsafe { avx512::any_opt_u8_present(src, count) }
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl"
-        ))
-    ))]
-    {
-        // SAFETY: Caller contract & static target-feature invariants verified at entry.
-        unsafe { avx2::any_opt_u8_present(src, count) }
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "sse4.2",
-        not(target_feature = "avx2"),
-        not(all(
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl"
-        ))
-    ))]
-    {
-        // SAFETY: Caller contract & static target-feature invariants verified at entry.
-        unsafe { sse42::any_opt_u8_present(src, count) }
-    }
-    #[cfg(not(any(
-        all(target_arch = "aarch64", target_feature = "sve"),
-        all(target_arch = "aarch64", target_feature = "neon"),
-        all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "avx512vl"
-        ),
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "x86_64", target_feature = "sse4.2"),
-    )))]
-    {
-        // SAFETY: Caller contract & static target-feature invariants verified at entry.
-        unsafe { swar::any_opt_u8_present(src, count) }
     }
 }
 
@@ -1917,7 +1419,7 @@ mod tests {
                     }
                     assert_eq!(simd_buf[off + count * 2], 0xCC);
 
-                    // Poison odd payload bytes to verify `pack_opt_u8_to_bits` & `any_opt_u8_present` ignore them!
+                    // Poison odd payload bytes to verify `pack_opt_u8_to_bits` ignores them!
                     for i in 0..count {
                         simd_buf[off + i * 2 + 1] = 0xA5;
                     }
@@ -1927,39 +1429,6 @@ mod tests {
                     let packed_simd = unsafe { pack_opt_u8_to_bits(simd_buf.as_ptr().add(off), count) };
                     assert_eq!(packed_ref, bits, "swar pack_opt_u8 failed count={count}");
                     assert_eq!(packed_simd, bits, "simd pack_opt_u8 failed count={count} off={off}");
-
-                    // SAFETY: Caller contract & static target-feature invariants verified at entry.
-                    let any_ref = unsafe { swar::any_opt_u8_present(simd_buf.as_ptr().add(off), count) };
-                    // SAFETY: Caller contract & static target-feature invariants verified at entry.
-                    let any_simd = unsafe { any_opt_u8_present(simd_buf.as_ptr().add(off), count) };
-                    assert_eq!(any_ref, bits != 0, "swar any_opt_u8 failed count={count}");
-                    assert_eq!(any_simd, bits != 0, "simd any_opt_u8 failed count={count} off={off}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn any_opt_u8_present_single_bit_all_positions() {
-        for count in 0..=64 {
-            for off in [0usize, 1] {
-                let mut buf = [0u8; 140];
-                // Fill odd bytes with 0xFF and sentinel beyond range with 0xFF.
-                for i in 0..count {
-                    buf[off + i * 2] = 0;
-                    buf[off + i * 2 + 1] = 0xFF;
-                }
-                buf[off + count * 2] = 0xFF;
-                buf[off + count * 2 + 1] = 0xFF;
-                // SAFETY: `buf[off..off + 2*count]` is initialized.
-                let empty = unsafe { any_opt_u8_present(buf.as_ptr().add(off), count) };
-                assert!(!empty);
-                for pos in 0..count {
-                    buf[off + pos * 2] = 1;
-                    // SAFETY: `buf[off..off + 2*count]` is initialized.
-                    let found = unsafe { any_opt_u8_present(buf.as_ptr().add(off), count) };
-                    assert!(found, "missed single bit at pos={pos} count={count} off={off}");
-                    buf[off + pos * 2] = 0;
                 }
             }
         }

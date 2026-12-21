@@ -81,7 +81,6 @@ pub(super) unsafe fn decode_field_raw<'a>(
             // SAFETY: `dst` is validated for `kind` by `validate_field_offsets`.
             return unsafe { decode_fast_primitive(reader, field, kind, dst) };
         }
-        FieldStorageKind::UnitEnumRun => return Err(CodecError::InvalidLayout),
         FieldStorageKind::BitWindowRun => {
             // SAFETY: `dst` spans `rem_bytes` writable bytes; every slot offset/align is verified.
             return unsafe { decode_bit_window_run_checked(reader, schema, field.aux_idx, dst, rem_bytes) };
@@ -374,7 +373,6 @@ pub(super) unsafe fn encode_field_raw(
             // SAFETY: `src` is validated for `kind` by `validate_field_offsets`.
             return unsafe { encode_fast_primitive(writer, field, kind, src) };
         }
-        FieldStorageKind::UnitEnumRun => return Err(CodecError::InvalidLayout),
         FieldStorageKind::BitWindowRun => {
             // SAFETY: `src` spans `rem_bytes` readable bytes; every slot offset/align is verified.
             return unsafe { encode_bit_window_run_checked(writer, schema, field.aux_idx, src, rem_bytes) };

@@ -113,9 +113,6 @@ pub enum FieldStorageKind {
     KeyedOpenType = 37,
     /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux_idx` = `root_count`, 8B / align 4).
     FastExtEnum = 38,
-    /// Collapsed run (`aux_idx` in `2..=64`) of contiguous `OPTIONAL` 1-variant `#[repr(u8)]`
-    /// `ENUMERATED` fields (`AsnOpt<UnitEnum>`, 2 B stride, 0 wire payload bits, 6-ISA `bit_bool`).
-    UnitEnumRun = 39,
 }
 
 impl FieldStorageKind {
@@ -162,7 +159,6 @@ impl FieldStorageKind {
             36 => Some(Self::Choice),
             37 => Some(Self::KeyedOpenType),
             38 => Some(Self::FastExtEnum),
-            39 => Some(Self::UnitEnumRun),
             _ => None,
         }
     }
@@ -301,29 +297,6 @@ impl FieldLayoutEntry {
             != 0
     }
 
-    /// Constructs a collapsed contiguous run (`run_len in 2..=64`) of `OPTIONAL` 1-variant
-    /// non-extensible `#[repr(u8)]` `ENUMERATED` fields (`AsnOpt<UnitEnum>`, 2 B stride, align 1,
-    /// 0 payload bits on wire) accelerated by 6-ISA `vasn_simd::ops::bit_bool`.
-    #[inline]
-    pub const fn unit_enum_run(byte_offset: usize, run_len: u16) -> Self {
-        Self {
-            byte_offset: byte_offset as u32,
-            type_id: TypeId::INVALID,
-            aux_idx: run_len,
-            value_rel_offset: 1,
-            storage_kind: FieldStorageKind::UnitEnumRun.as_u8(),
-            flags: FieldLayoutFlags::OPTIONAL,
-            field_align: 1,
-            _pad: 0,
-        }
-    }
-
-    /// Returns `true` if this entry is a collapsed [`FieldStorageKind::UnitEnumRun`].
-    #[inline(always)]
-    pub const fn is_unit_enum_run(&self) -> bool {
-        self.storage_kind == FieldStorageKind::UnitEnumRun.as_u8()
-    }
-
     /// Decodes [`Self::storage_kind`] into [`FieldStorageKind`].
     #[inline]
     pub const fn kind(&self) -> Option<FieldStorageKind> {
@@ -342,11 +315,6 @@ impl StructLayoutFlags {
     pub const NONE: u8 = 0;
     /// Extensible `SEQUENCE` (`...`, X.691 §19.1) — has a leading 1-bit extension marker.
     pub const EXTENSIBLE: u8 = 1 << 0;
-    /// Root `fields` contains at least one collapsed [`FieldStorageKind::UnitEnumRun`] entry
-    /// (so a single entry consumes `aux_idx >= 2` preamble bits).
-    pub const HAS_UNIT_ENUM_RUN: u8 = 1 << 1;
-    /// Extension `ext_items` contains at least one collapsed [`FieldStorageKind::UnitEnumRun`] entry.
-    pub const HAS_EXT_UNIT_ENUM_RUN: u8 = 1 << 2;
 }
 
 /// Compact 20-byte `#[repr(C)]` struct layout descriptor for a table-mode UPER `SEQUENCE`.
@@ -378,18 +346,6 @@ impl StructLayout {
     #[inline]
     pub const fn is_extensible(&self) -> bool {
         (self.flags & StructLayoutFlags::EXTENSIBLE) != 0
-    }
-
-    /// Returns `true` if root `fields` contains any collapsed [`FieldStorageKind::UnitEnumRun`].
-    #[inline]
-    pub const fn has_unit_enum_run(&self) -> bool {
-        (self.flags & StructLayoutFlags::HAS_UNIT_ENUM_RUN) != 0
-    }
-
-    /// Returns `true` if extension items contain any collapsed [`FieldStorageKind::UnitEnumRun`].
-    #[inline]
-    pub const fn has_ext_unit_enum_run(&self) -> bool {
-        (self.flags & StructLayoutFlags::HAS_EXT_UNIT_ENUM_RUN) != 0
     }
 }
 
@@ -1082,14 +1038,6 @@ pub(super) fn field_inner_size_align(
             (ioc.enum_size as usize, ioc.enum_align())
         }
         FieldStorageKind::FastExtEnum => (8, 4),
-        FieldStorageKind::UnitEnumRun => {
-            let k = field.aux_idx as usize;
-            if k == 0 || k > 64 {
-                return Err(CodecError::InvalidLayout);
-            }
-            // `val_off = byte_offset + 1`, so `val_off + (2*k - 1) == byte_offset + 2*k <= struct_size`.
-            (2 * k - 1, 1)
-        }
     };
     if !align.is_power_of_two() {
         return Err(CodecError::InvalidLayout);

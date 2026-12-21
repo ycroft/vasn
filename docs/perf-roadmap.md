@@ -1,44 +1,44 @@
 # `vasn` 性能优化主路线 (`docs/perf-roadmap.md`)
 
 > **定位**：`vasn` 唯一的性能全景基线与运行时优化路线图（**严格按真实 4G/5G 业务运行时吞吐与时延 ROI 排序**；纯 BIN 体积与极端微基准统一归入 P2，避免抢占速度主线）。
-> **当前基线**：`main`（`cbd56af`，P0-0 全链路零拷贝 + 方向 1 统一 1-bit 6-ISA 算子族：`bit_bool` 4/8/16-lane + `any_opt_u8_present` + 自适应 `#[repr(u8/u16)]` 枚举 + `BatchBool` + `UnitEnumRun` 兄弟尾调用），默认 `-O3`、`AVX2+BMI2`（`Intel Xeon @ 2.00GHz`）。
+> **当前基线**：`main`（P0-0 全链路零拷贝 + 方向 1 Commit 1：自适应 `#[repr(u8/u16)]` 枚举 + 6-ISA `bit_bool` + `BatchBool`；已按实测 ROI 回退窄特例 `UnitEnumRun`），默认 `-O3`、`AVX2+BMI2`（`Intel Xeon @ 2.00GHz`）。
 > **语料范围**：17 条经 Wireshark `tshark 4.2.2` 零错误认证 + `vasn-tracer-cli roundtrip` 比特级一致校验的真实 3GPP 码流（`6 B ~ 1,323 B`，定义见 `benches/corpus/corpus_3gpp.json`）。
 > **模式命名**：全仓统一正交参数 `--unroll=none|auto|all` + `--hot`（**Pure Table** / **Auto-Unroll** / **Hot-Guided** / **Full-Unroll**）。详细实验台账见 [`docs/perf-ledger.md`](perf-ledger.md)。
 
 ---
 
-## 1. 当前性能全景（AVX2 中位数，零拷贝 `decode_pdu -> &mut Self`）
+## 1. 当前性能全景（AVX2 同机背靠背 A/B 中位数，零拷贝 `decode_pdu -> &mut Self`）
 
-> 全 17 条真实 3GPP 码流已 **100% 满足严格单调性 `Pure Table ≥ Auto-Unroll ≥ Hot-Guided`**；`bench_avx2` 全部解码函数中 **0 个函数栈帧 ≥ 512 B**（最大栈帧 `440 B`，原 `81,920 B`）。方向 1 + `cbd56af` 修复落地后，`LTE UE-EUTRA-Cap` 提速 **4.13×–6.31×**（`Guided` 解码 `1.47 Gbps`、`AVX2/SWAR = 1.25×`），`NR UE-NR-Capability` `Pure Table` 解码 **-6.6%**、`Auto` 编码 **-7.8%**（`AVX2/SWAR = 1.14×–1.15×`），`NR MeasReport` `Guided` 编码 **-6.0%**（`AVX2/SWAR = 1.26×`），`NR/LTE Pure Table` `.rlib` 再缩减 **-11.4 / -7.2 KB**。
+> 全 17 条真实 3GPP 码流已 **100% 满足严格单调性 `Pure Table ≥ Auto-Unroll ≥ Hot-Guided`**；`bench_avx2` 全部解码函数中 **0 个函数栈帧 ≥ 512 B**（最大栈帧 `440 B`，原 `81,920 B`）。Commit 1（`#[repr(u8/u16)]` + `bit_bool` + `BatchBool`）经与 `P0-0` 同机同分钟背靠背 A/B 实测坐实：`LTE UE-EUTRA-Cap` 暴涨 **5.38× / 6.01×**（Table）、**4.06× / 5.12×**（Guided，编码 `2.45 Gbps`），拉动 `LTE Biz Mix` 全档提速 **1.20×–2.02×**；其余报文保持零代码回退（注：单二进制链接地址 `mod 32` 偏移可导致 Intel Xeon 紧循环出现 ±3%–11% uop-cache 对齐波动，详见 `perf-ledger.md` Entry #11）。
 
 ### 1.1 真实 4G/5G 业务编解码时延、吞吐与 SIMD 利用率
 
 | 协议与消息 | 长度 | `Pure Table` Dec / Enc (ns) | `Auto-Unroll` Dec / Enc (ns) | `Hot-Guided` Dec / Enc (ns) | `Guided` 吞吐 Dec / Enc (Gbps) | `Auto` Dec 单位成本 | `AVX2/SWAR` | 核心诊断 / 瓶颈定位 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **S1AP `S1SetupRequest` (标准 / Flat)** | 35 B | `728 / 506` · **490 / 390** | `731 / 503` · **483 / 374** | `233 / 89` | `1.20 / 3.15` | `20.9 ns/B` | `1.01×` | Flat 表模式提速 **1.55× / 1.31×**；`S1apPdu` 仅 `40 B` |
-| **S1AP `InitialUEMessage` (标准 / Flat)** | 117 B | `1,185 / 904` · **726 / 652** | `1,183 / 870` · **737 / 670** | `610 / 437` | `1.53 / 2.14` | `10.1 ns/B` | `1.05×` | Flat 提速 **1.96× / 2.11×**；Flat 尚未与 `--hot` 展开叠加（**P1-1**） |
-| **S1AP `InitialContextSetupReq` (标准 / Flat)** | 546 B | `4,142 / 3,469` · **3,491 / 3,046** | `3,924 / 3,291` · **3,296 / 2,845** | `2,476 / 1,969` | `1.76 / 2.22` | `7.2 ns/B` | `1.02×` | 非 Flat `Full` 已达 `1,449 / 1,063 ns`（`3.02 / 4.11 Gbps`），Flat+Hot 潜力大（**P1-1**） |
-| **S1AP `HandoverRequest` (标准 / Flat)** | 1,148 B | `6,836 / 5,606` · **5,830 / 4,876** | `6,411 / 5,203` · **5,508 / 4,469** | `4,317 / 3,275` | `2.13 / 2.80` | `5.6 ns/B` | `1.01×` | 非 Flat `Full` 达 `2,572 / 1,704 ns`（`3.57 / 5.39 Gbps`）（**P1-1**） |
-| **LTE `UE-EUTRA-Cap` (24 频段矩阵)** | 250 B | **`4,233 / 3,477`** *(5.55×/6.31×)* | **`3,364 / 2,733`** *(2.07×/2.20×)* | **`1,361 / 874`** *(4.13×/4.93×)* | **`1.47 / 2.29`** | **`13.5 ns/B`** | **`1.25×`** | **方向 1 已攻克**：6-ISA `BatchBool` + `#[repr(u8)]` + `UnitEnumRun` |
-| **NR `RRCReconfiguration`** | 908 B | `7,600 / 5,541` | `6,093 / 4,412` | `5,717 / 4,256` | `1.27 / 1.71` | `6.7 ns/B` | `1.06–1.12×` | 对照标杆（编码再降 **-2.7% ~ -4.2%**） |
-| **NR `UE-NR-Capability` (24 Band+16 CA)** | 1,323 B | **`45,573 / 36,120`** | **`38,680 / 28,384`** | **`23,252 / 18,276`** | **`0.46 / 0.58`** | **`29.2 ns/B`** | **`1.07–1.15×`** | **P0-1 头号瓶颈**：24×`BandNr`(145 扩展) 零化/扫描风暴；`UnitEnumRun`+`any_opt_u8_present` 已使 Table Dec **-6.6%**、Auto Enc **-7.8%** |
-| **NR `CellGroupConfig` (6 Bearer+2 SCell)** | 611 B | `19,285 / 14,537` | **`12,265 / 8,825`** | **`11,650 / 8,293`** | **`0.42 / 0.59`** | **`20.1 ns/B`** | `1.05–1.12×` | **P0-1 瓶颈**：`34.8 KB` 稀疏巨型结构体（~170 KB Arena），90%+ 字段缺省导致 L1d 抖动 |
-| **NR `MeasReport` (12 邻区×4 SSB)** | 321 B | `9,657 / 7,247` | **`9,217 / 7,267`** | **`7,275 / 4,363`** | **`0.35 / 0.59`** | **`28.7 ns/B`** | **`1.15–1.26×`** | **P0-2 瓶颈**：68 个 `ResultsPerSSB-Index`（7 B，含 `OPTIONAL` 位图）未命中 `BatchStruct` |
-| **NR `SIB1`** | 75 B | `2,598 / 2,124` | `2,109 / 1,600` | `1,971 / 1,463` | `0.30 / 0.41` | `28.1 ns/B` | `1.01–1.06×` | 深度小字段组合，受 P0-1 扩展区整块零化/稀疏跳扫拉动 |
-| **LTE `RRCConnReconfig` (8 DRB)** | 452 B | `11,744 / 9,295` | `6,698 / 5,001` | `6,236 / 4,846` | `0.58 / 0.75` | `14.8 ns/B` | `1.01–1.09×` | 受 P0-1 稀疏大结构（`PhysicalConfigDedicated` 96 字段）拉动 |
-| **LTE `MeasReport` (8 邻区+CGI)** | 77 B | `3,280 / 2,569` | `3,189 / 2,495` | `1,904 / 1,407` | `0.32 / 0.44` | `41.4 ns/B` | `1.01–1.07×` | 受 P0-1/P0-2 稀疏可选位图与列表拉动 |
-| **LTE `SIB1`** | 31 B | `1,515 / 1,146` | `1,424 / 1,077` | `734 / 582` | `0.34 / 0.43` | `45.9 ns/B` | `1.01–1.10×` | 小包结构化路径 |
-| **NR / LTE `UL-CCCH`** | 6 B | `124 / 87` · `183 / 110` | `104 / 65` · `116 / 72` | `24.7 / 4.4` · `31.8 / 4.6` *(Full)* | `1.94 / 10.86` *(NR)* | `17.3 / 19.3 ns/B` | `1.00–1.16×` | 编码已达 `10.4–10.9 Gbps`；短包解码冷臂外提归入 P2-2 |
+| **S1AP `S1SetupRequest` (标准 / Flat)** | 35 B | `728 / 506` · **490 / 390** | `731 / 503` · **483 / 374** | `229 / 88` | `1.22 / 3.19` | `20.9 ns/B` | `1.05×` | Flat 表模式提速 **1.55× / 1.31×**；`S1apPdu` 仅 `40 B` |
+| **S1AP `InitialUEMessage` (标准 / Flat)** | 117 B | `1,185 / 904` · **726 / 652** | `1,183 / 870` · **737 / 670** | `607 / 432` | `1.54 / 2.16` | `10.1 ns/B` | `1.03–1.09×` | Flat 提速 **1.96× / 2.11×**；Flat 尚未与 `--hot` 展开叠加（**P1-1**） |
+| **S1AP `InitialContextSetupReq` (标准 / Flat)** | 546 B | `4,142 / 3,469` · **3,491 / 3,046** | `3,924 / 3,291` · **3,296 / 2,845** | `2,428 / 1,889` | `1.80 / 2.31` | `7.2 ns/B` | `1.02–1.04×` | 非 Flat `Full` 已达 `1,449 / 1,063 ns`（`3.02 / 4.11 Gbps`），Flat+Hot 潜力大（**P1-1**） |
+| **S1AP `HandoverRequest` (标准 / Flat)** | 1,148 B | `6,836 / 5,606` · **5,830 / 4,876** | `6,411 / 5,203` · **5,508 / 4,469** | `4,302 / 3,188` | `2.13 / 2.88` | `5.6 ns/B` | `1.03–1.04×` | 非 Flat `Full` 达 `2,572 / 1,704 ns`（`3.57 / 5.39 Gbps`）（**P1-1**） |
+| **LTE `UE-EUTRA-Cap` (24 频段矩阵)** | 250 B | **`4,293 / 3,564`** *(5.38×/6.01×)* | **`3,413 / 2,780`** *(1.98×/2.08×)* | **`1,371 / 815`** *(4.06×/5.12×)* | **`1.46 / 2.45`** | **`13.7 ns/B`** | **`1.18–1.25×`** | **方向 1 Commit 1 坐实**：`BatchBool` + `bit_bool` + `#[repr(u8)]` 结构级提速 |
+| **NR `RRCReconfiguration`** | 908 B | `7,730 / 5,914` | `6,281 / 4,572` | `5,896 / 4,426` | `1.23 / 1.64` | `6.9 ns/B` | `1.03–1.08×` | 对照标杆（内含透明 `OCTET STRING` 载荷，结构化解析快） |
+| **NR `UE-NR-Capability` (24 Band+16 CA)** | 1,323 B | `48,193 / 35,363` | `42,636 / 29,597` | **`23,518 / 18,050`** | **`0.45 / 0.59`** | **`32.2 ns/B`** | `1.07–1.08×` | **P0-1 头号瓶颈**：24×`BandNr`(145 扩展) 零化/扫描风暴 + 64×`BandCombination`（占总耗时 ~70%） |
+| **NR `CellGroupConfig` (6 Bearer+2 SCell)** | 611 B | `19,403 / 14,702` | `12,859 / 8,891` | **`11,943 / 8,745`** | **`0.41 / 0.56`** | **`21.0 ns/B`** | `1.03–1.05×` | **P0-1 瓶颈**：`34.8 KB` 稀疏巨型结构体（~170 KB Arena），90%+ 字段缺省导致 L1d 抖动 |
+| **NR `MeasReport` (12 邻区×4 SSB)** | 321 B | `10,419 / 7,343` | `10,423 / 7,331` | **`7,937 / 4,421`** | **`0.32 / 0.58`** | **`32.5 ns/B`** | `0.97–1.18×` | **P0-2 瓶颈**：68 个 `ResultsPerSSB-Index`（7 B，含 `OPTIONAL` 位图）未命中 `BatchStruct` |
+| **NR `SIB1`** | 75 B | `2,656 / 2,001` | `2,074 / 1,554` | `1,996 / 1,472` | `0.30 / 0.41` | `27.7 ns/B` | `0.99–1.07×` | 深度小字段组合，受 P0-1 扩展区整块零化/稀疏跳扫拉动 |
+| **LTE `RRCConnReconfig` (8 DRB)** | 452 B | `11,616 / 9,452` | `6,474 / 5,095` | `6,098 / 4,990` | `0.59 / 0.72` | `14.3 ns/B` | `1.04–1.05×` | 受 P0-1 稀疏大结构（`PhysicalConfigDedicated` 96 字段）拉动 |
+| **LTE `MeasReport` (8 邻区+CGI)** | 77 B | `3,380 / 2,564` | `3,287 / 2,499` | `1,954 / 1,416` | `0.32 / 0.43` | `42.7 ns/B` | `0.96–1.03×` | 受 P0-1/P0-2 稀疏可选位图与列表拉动 |
+| **LTE `SIB1`** | 31 B | `1,573 / 1,127` | `1,471 / 1,079` | `743 / 588` | `0.33 / 0.42` | `47.5 ns/B` | `0.97–1.03×` | 小包结构化路径 |
+| **NR / LTE `UL-CCCH`** | 6 B | `124 / 87` · `183 / 110` | `104 / 65` · `116 / 72` | `29.4 / 4.5` · `34.8 / 6.5` *(Full)* | `1.63 / 10.63` *(NR)* | `17.3 / 19.3 ns/B` | `1.00–1.16×` | 编码已达 `10.6 Gbps`；短包解码冷臂外提归入 P2-2 |
 
-> **关键发现**：方向 1 + `cbd56af` 修复已把 `LTE UE-EUTRA-Cap`（`1.25×`）、`NR MeasReport`（`1.15×–1.26×`）、`NR UE-NR-Capability`（`1.07×–1.15×`）的 `AVX2/SWAR` 全面拉升；但 NR `UE-NR-Capability` / `CellGroupConfig` / `MeasReport` 的总时延仍受限于 **P0-1（大稀疏扩展零化/扫描风暴）** 与 **P0-2（半定长 `BatchStruct` + 零拷贝位窗口）**。
+> **关键发现**：`BatchBool`（Commit 1）的 **4×–6×** 提速证明了**结构级批量化**才是决定性杠杆（90% 收益来自把 576 次逐元素分发拍平成 24 次批量位运算，SWAR 与 AVX2 同步提速）；而窄特例微优化（如已回退的 `UnitEnumRun`）占比太小且难以吃满 256-bit 向量宽。下一步应直击占比 70% 的 **P0-1（大稀疏扩展零化/扫描风暴）** 与 **P0-2（半定长 `BatchStruct` + 零拷贝位窗口）**。
 
 ### 1.2 最小业务库 BIN 体积参考（`#![no_std]` stripped `.so`，`-O3` + `panic=abort`；rlib 净变参考）
 
 | 协议库 | `Pure Table` (`--unroll none`) | `.text` / `.rodata` | `Auto-Unroll` (`--unroll auto`) | 状态说明 |
 | :--- | ---: | ---: | ---: | :--- |
 | **`s1` (`S1AP-PDU`, 1,058 types)** | **226.8 KiB** | `134.3 / 64.3 KiB` | **234.7 KiB** | `flat_ie` 未启用时 100% dead-strip；开 `--flatten-protocol-ie` 后 `.rodata` 再降 **-24.7%** |
-| **`lte_uu` (8 逻辑信道, 3,672 types)** | **~345 KiB** *(rlib -7.2 KB)* | `~150 / ~159 KiB` | **~920 KiB** *(rlib -6.4 KB)* | 方向 1 净缩减 `lte_biz_table` `.text -2.5 KB` + `.rodata -4.7 KB` |
-| **`nr_uu` (8 逻辑信道, 3,344 types)** | **~332 KiB** *(rlib -11.4 KB)* | `~149 / ~147 KiB` | **~877 KiB** *(rlib -11.0 KB)* | 方向 1 净缩减 `nr_biz_table` `.text -2.7 KB` + `.rodata -8.6 KB` |
+| **`lte_uu` (8 逻辑信道, 3,672 types)** | **~350 KiB** *(rlib -1.4 KB)* | `~150 / ~164 KiB` | **~925 KiB** *(rlib -2.5 KB)* | `#[repr(u8)]` + 0-bit 单值枚举快捷路径净缩减 `.text -1.6 ~ -4.4 KB` |
+| **`nr_uu` (8 逻辑信道, 3,344 types)** | **~341 KiB** *(rlib -2.7 KB)* | `~149 / ~155 KiB` | **~886 KiB** *(rlib -2.3 KB)* | `#[repr(u8)]` + 0-bit 单值枚举快捷路径净缩减 `.text -2.7 ~ -4.4 KB` |
 
 ---
 
@@ -47,7 +47,7 @@
 ### P0-1：大稀疏 & 多扩展结构体零化/扫描风暴根治
 - **痛点（实测证据）**：
   1. **无效扩展零化与扫描风暴**：NR `BandNr` 含 14 根可选 + **145 个 R16/R17 扩展字段**，`PhyParametersCommon` 含 **102 个可选字段**，LTE `PhysicalConfigDedicated` 含 **96 个字段**。即使线上 `has_extensions == 0`（仅 1 bit），当前解码仍对 145 个字段逐个跨页写 `write_none_at`，编码仍跨多 KB 读取 145 次 `is_some()` 才确认无扩展；24 个 `BandNr` 连续落 Arena 直接刷爆 L1d/L2 缓存行。
-  2. **表引擎稀疏跳扫与大扩展零化**：虽然 0-bit `ENUMERATED { supported }` + `UnitEnumRun`（261 个 NR 连续段 / 211 个 LTE 连续段）已在 `3be36d5` 落地，但非 `UnitEnumRun` 的扩展区仍逐字段写 `0u8` / 逐字段判空，且 `preamble <= 64` 的混合必选+可选结构尚未引入 `leading_zeros` 稀疏跳扫。
+  2. **表引擎稀疏跳扫与大扩展零化**：非紧凑扩展区仍逐字段写 `0u8` / 逐字段判空，且 `preamble <= 64` 的混合必选+可选结构尚未引入 `leading_zeros` 稀疏跳扫。
 - **分层推进方案**：
   - **P0-1A（零 API 变更，立即可落地）**：
     1. **连续扩展区整块零化与 SIMD 判空**：当 `has_extensions == 0` 时对尾部连续扩展区做单次 `write_bytes(0)` 替代上百次散写；编码侧对大扩展区做 64-bit / SIMD 批量非零探测；
@@ -58,7 +58,7 @@
 
 ### P0-2：半定长 `BatchStruct` + 零拷贝 `BitReader`/`BitWriter` 位窗口 + `bit_copy` 矢量尾部（方向 2）
 - **痛点**：
-  1. `NR MeasReport`（`9.6 µs` Auto / `7.2 µs` Guided）中的 68 个 `ResultsPerSSB-Index`（7 B，含 `OPTIONAL` 位图）未命中定长 `BatchStruct`，全程标量循环；
+  1. `NR MeasReport`（`10.4 µs` Auto / `7.9 µs` Guided）中的 68 个 `ResultsPerSSB-Index`（7 B，含 `OPTIONAL` 位图）未命中定长 `BatchStruct`，全程标量循环；
   2. [`vasn-simd/src/ops/bit_copy.rs`](../codec/vasn-simd/src/ops/bit_copy.rs) 非 32/64 B 整倍尾部全回落标量（64 B 非对齐拷贝 AVX2 仅比 SWAR 快 `1.14×`）；
   3. [`vasn-codec-uper/src/primitives.rs`](../codec/vasn-codec-uper/src/primitives.rs) 中 `batch_int` / `BatchStruct` / `BatchBool` 非对齐场景存在栈清零与二次拷贝胶水（占 35%–58% 耗时）。
 - **方案**：
@@ -78,8 +78,8 @@
 - **预期收益**：`simd_preamble_64b` 编码/索引提取 **4×–8×**。
 
 ### P2：非关键优化（BIN 体积精修 & 极端微基准，按需实施）
-- **P2-1：`unroll = auto` 冷展开门控收紧（仅 BIN 体积 / 编译速度优化）**：当前 `Pure Table` 已压缩至 `227–343 KiB` 且 `Auto` 全面提速无倒挂；后续若需把 `lte_uu_auto` / `nr_uu_auto`（`~880–920 KiB`）进一步压向 `~450–550 KiB`，可单独收紧冷结构体自动展开阈值。
-- **P2-2：UPER 6 B 短包 `UL-CCCH` 解码 `CHOICE` 冷臂外提**：对称补齐编码侧已有的冷臂外提，消除 `25.4 ns` vs `4.4 ns` 落差（仅面向极致 RACH 亚 15 ns 场景）。
+- **P2-1：`unroll = auto` 冷展开门控收紧（仅 BIN 体积 / 编译速度优化）**：当前 `Pure Table` 已压缩至 `227–350 KiB` 且 `Auto` 全面提速无倒挂；后续若需把 `lte_uu_auto` / `nr_uu_auto`（`~886–925 KiB`）进一步压向 `~450–550 KiB`，可单独收紧冷结构体自动展开阈值。
+- **P2-2：UPER 6 B 短包 `UL-CCCH` 解码 `CHOICE` 冷臂外提**：对称补齐编码侧已有的冷臂外提，消除 `29.4 ns` vs `4.5 ns` 落差（仅面向极致 RACH 亚 15 ns 场景）。
 
 ---
 
@@ -89,7 +89,7 @@
 - **True Pure Table Engine & Fast Table VM (`Stage 1 → 3B`)**：统一表引擎支持扩展组 `[[ ... ]]`、`CHOICE`、`KeyedOpenType`、`FastExtEnum`、零 `Drop` `AsnOpt<T>`、裁剪 IR、零重定位自定义分派、内联微操作、`BitWindowRun`、`SeqOfTableStruct`、`BatchConstrainedInt`。最小 `.so` 降幅 **-84.4% ~ -87.2%（6.4×–7.8×）**（`s1`: `1,452 → 227 KiB`，`lte_uu`: `2,690 → 352 KiB`，`nr_uu`: `2,718 → 344 KiB`）。
 - **3GPP ProtocolIE 扁平化 (`v0.4.0`)**：`--flatten-protocol-ie` 全自动覆盖 L1/L2/L3/顶层信封，S1AP/X2AP/NGAP 残余 `ProtocolExtensionField*` 与 `APER_IOC_TABLES` 全部归零，S1AP 实测提速 **1.11×–2.11×**，`.rodata` 再降 **24.7%**。
 - **P0-0 全链路零拷贝原地解码 + 单一零拷贝 API + CGU 去重 (`6c7f667`)**：全链路改写为 `__decode_into(dst: *mut Self)` 并统一公开入口为 `decode_pdu -> Result<&'a mut Self, CodecError>`；1,779 个解码函数中 `栈帧 ≥ 512 B` 归零（最大 `81,920 B → 440 B`）；根治全部展开倒挂（`NR CellGroupConfig` **3.71×**、`LTE Reconfig` **2.00×**、`NR UE-Cap` **1.58×**）；`lte_uu_auto` / `nr_uu_auto` 体积再降 **-11.3% / -12.3%**；消除 `fields_fast` 跨 CGU 3×–4× 复制（`23.2 KB → 7.1 KB`）及 `flat_ie` 未启用时 100% dead-strip（`-79 KB`）。
-- **方向 1：统一 1-bit 6-ISA 算子族（`bit_bool` + 自适应 `#[repr(u8/u16)]` 枚举 + `BatchBool` + `UnitEnumRun`）（`2fdeb30` + `3be36d5` + `cbd56af`）**：
-  - 新增 6-ISA `vasn_simd::ops::bit_bool`（`SWAR`/`SSE4.2`/`AVX2`/`AVX-512`/`NEON`/`SVE` 5 个 1-bit↔u8/AsnOpt 向量内核，含 `any_opt_u8_present` 存在性探测、`AVX2` 16/8/4-lane、`SSE4.2` 8/4-lane 与 **ARM `NEON` 128-bit Q + 64-bit D 寄存器多宽度级联**，并全量 `#[inline(always)]` 消除跨 crate `PLT32` 调用）；非可扩展 `ENUMERATED` 自适应收紧至 `#[repr(u8/u16)]` 并特化 0-bit 单值枚举快捷路径；
-  - `BatchBool`（表引擎 + 展开路径双接入，自动识别 `BOOLEAN` 与单 `BOOLEAN` 包装 `SEQUENCE`）：`LTE UE-EUTRA-Cap` 提速 **5.55× / 6.31×**（Pure Table `23,476→4,233 / 21,939→3,477 ns`）、**4.13× / 4.93×**（Guided `5,615→1,361 / 4,311→874 ns`，解码 `1.47 Gbps`，`AVX2/SWAR = 1.25×`），`LTE Biz Mix` Table **1.87× / 2.04×**；
-  - `UnitEnumRun`（根结构体 + `[[ ... ]]` 扩展组内 `min_run=4 / max_run=64` 连续 `OPTIONAL` 单值枚举折叠，表引擎顶部单分支 `#[cold]` 兄弟尾调用彻底消除普通结构体 `encode_struct_from_trusted` 的栈溢出与分支开销）：`nr_biz_table` `.rlib` 再缩减 **-11.4 KB**（`.rodata -8.6 KB`）、`lte_biz_table` **-7.2 KB**，`NR UE-Cap` Table 解码 **-6.6%**、Auto 编码 **-7.8%**（`AVX2/SWAR = 1.14×–1.15×`），`NR MeasReport` Guided 编码 **-6.0%**（`AVX2/SWAR = 1.26×`）。
+- **方向 1 Commit 1：自适应 `#[repr(u8/u16)]` 枚举 + 6-ISA `bit_bool` + `BatchBool` (`2fdeb30`，已回退窄特例 `UnitEnumRun`)**：
+  - 新增 6-ISA `vasn_simd::ops::bit_bool`（`SWAR`/`SSE4.2`/`AVX2`/`AVX-512`/`NEON`/`SVE` 1-bit↔u8/AsnOpt 批量转换内核）；非可扩展 `ENUMERATED` 自适应收紧至 `#[repr(u8/u16)]` 并特化 0-bit 单值枚举快捷路径；
+  - `BatchBool`（表引擎 + 展开路径双接入，自动识别 `SEQUENCE OF BOOLEAN` 与单 `BOOLEAN` 包装 `SEQUENCE`）：同机背靠背 A/B 坐实 `LTE UE-EUTRA-Cap` 提速 **5.38× / 6.01×**（Pure Table `23,091→4,293 / 21,420→3,564 ns`）、**1.98× / 2.08×**（Auto `6,755→3,413 / 5,775→2,780 ns`）、**4.06× / 5.12×**（Guided `5,569→1,371 / 4,173→815 ns`，编码达 `2.45 Gbps`），`LTE Biz Mix` Table **1.87× / 2.02×**、Guided **1.41× / 1.42×**。
+  - 注：Commit 2 `UnitEnumRun` 因覆盖占比仅 ~3%–5% 且给表引擎主路径引入额外标志判断，经实测 ROI 评估已完整回退（详见 [`docs/perf-ledger.md`](perf-ledger.md) Entry #11）。

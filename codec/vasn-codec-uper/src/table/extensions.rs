@@ -6,7 +6,6 @@ use core::slice;
 use vasn_ir::{
     AlphabetId, IrTables, NO_PAYLOAD, TypeId, TypeKind, UperRegime, UperTypeDesc, WideRangeId,
 };
-use vasn_simd::ops::bit_bool;
 use vasn_simd::ops::ioc_u16::find_u16_sorted;
 use vasn_simd::{
     AsnOpt, BitReader, BitSlice, BitWriter, BumpArena, CodecError, MAX_NESTING_DEPTH,
@@ -89,39 +88,6 @@ pub(super) fn bitmap_bit_is_set(
     }
 }
 
-/// Extracts `count` (`1..=64`) contiguous MSB-first bits starting at `start` from a bitmap read
-/// by [`read_uper_bitmap`], returned right-aligned in `u64`.
-#[inline]
-pub(super) fn read_bitmap_bits(
-    bit_count: usize,
-    small: u64,
-    stack_buf: &[u8; 64],
-    arena_buf: Option<&[u8]>,
-    start: usize,
-    count: usize,
-) -> u64 {
-    debug_assert!((1..=64).contains(&count));
-    debug_assert!(start + count <= bit_count);
-    if bit_count <= 64 {
-        let shift = bit_count - start - count;
-        let shifted = small >> shift;
-        if count == 64 {
-            shifted
-        } else {
-            shifted & ((1u64 << count) - 1)
-        }
-    } else {
-        let buf: &[u8] = arena_buf.unwrap_or(stack_buf);
-        let mut acc = 0u64;
-        for i in 0..count {
-            let pos = start + i;
-            let bit = ((buf[pos >> 3] >> (7 - (pos & 7))) & 1) as u64;
-            acc = (acc << 1) | bit;
-        }
-        acc
-    }
-}
-
 /// Checked `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
 ///
 /// # Safety
@@ -165,13 +131,8 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
-                if field.is_unit_enum_run() {
-                    // SAFETY: `validate_field_offsets` proved `present_off + 2 * aux_idx <= struct_size`.
-                    unsafe { ptr::write_bytes(base.add(present_off), 0u8, (field.aux_idx as usize) * 2) };
-                } else {
-                    // SAFETY: `validate_field_offsets` proved `present_off < struct_size`.
-                    unsafe { base.add(present_off).write(0u8) };
-                }
+                // SAFETY: `validate_field_offsets` proved `present_off < struct_size`.
+                unsafe { base.add(present_off).write(0u8) };
             }
         }
         return Ok(());
@@ -202,13 +163,8 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
-                if field.is_unit_enum_run() {
-                    // SAFETY: `validate_field_offsets` proved `present_off + 2 * aux_idx <= struct_size`.
-                    unsafe { ptr::write_bytes(base.add(present_off), 0u8, (field.aux_idx as usize) * 2) };
-                } else {
-                    // SAFETY: `validate_field_offsets` proved `present_off < struct_size`.
-                    unsafe { base.add(present_off).write(0u8) };
-                }
+                // SAFETY: `validate_field_offsets` proved `present_off < struct_size`.
+                unsafe { base.add(present_off).write(0u8) };
             }
             continue;
         }
@@ -252,19 +208,6 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                 }
                 let (present_off, val_off) =
                     validate_field_offsets(layout, field, schema, use_custom_meta)?;
-                if field.is_unit_enum_run() {
-                    let k = field.aux_idx as usize;
-                    if g_opt + k > pb {
-                        return Err(CodecError::InvalidLayout);
-                    }
-                    let run_bits = read_bitmap_bits(pb, grp_small, &grp_stack, grp_arena, g_opt, k);
-                    g_opt += k;
-                    // SAFETY: `validate_field_offsets` proved `present_off + 2 * k <= struct_size`.
-                    unsafe {
-                        bit_bool::unpack_bits_to_opt_u8(run_bits, base.add(present_off), k);
-                    }
-                    continue;
-                }
                 if field.has_preamble_bit() {
                     if g_opt >= pb {
                         return Err(CodecError::InvalidLayout);
@@ -308,12 +251,10 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
     Ok(())
 }
 
-/// Trusted `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9) for pure-scalar structs
-/// (structs with `HAS_EXT_UNIT_ENUM_RUN` tail-call into `decode_struct_unit_enum_run_trusted`).
+/// Trusted `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
 ///
 /// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst` and contain
-/// no `UnitEnumRun` entries.
+/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
 pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
@@ -323,7 +264,6 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     has_extensions: bool,
     depth: usize,
 ) -> Result<(), CodecError> {
-    debug_assert!(!layout.has_ext_unit_enum_run());
     debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
     // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
     let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
@@ -334,7 +274,7 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
 
     if !has_extensions {
-        // 95% hot path (`ext_bit == 0`): zero-tag every extension `AsnOpt` discriminant!
+        // 95% hot path (`ext_bit == 0`): zero-tag every extension `AsnOpt` discriminant only!
         for item in items {
             let fstart = item.fields_start as usize;
             let fend = fstart + item.field_count as usize;
@@ -393,162 +333,6 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
             let mut g_opt = 0usize;
             for field in item_fields {
                 let present_off = field.byte_offset as usize;
-                if field.has_preamble_bit() {
-                    let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
-                    g_opt += 1;
-                    if !present {
-                        // SAFETY: `present_off` is the `AsnOpt` discriminant byte.
-                        unsafe { dst.add(present_off).write(0u8) };
-                        continue;
-                    }
-                }
-                let val_off = present_off + field.value_rel_offset as usize;
-                // SAFETY: Caller guarantees `val_off` and `present_off` match `AsnOpt<F>` in `dst`.
-                unsafe {
-                    decode_field_trusted(
-                        &mut sub,
-                        arena,
-                        schema,
-                        field,
-                        dst,
-                        dst.add(val_off),
-                        depth,
-                    )?;
-                    dst.add(present_off).write(1u8);
-                }
-            }
-        }
-    }
-
-    if ext_n > item_count {
-        if ext_n <= 64 {
-            let rem_bits = ext_n - item_count;
-            let mask = if rem_bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << rem_bits) - 1
-            };
-            let unknown_set = (ext_small & mask).count_ones();
-            for _ in 0..unknown_set {
-                skip_open_type(reader)?;
-            }
-        } else {
-            for k in item_count..ext_n {
-                if bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, k) {
-                    skip_open_type(reader)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Outlined trusted extension decoder for structs whose extension groups contain `UnitEnumRun`.
-///
-/// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
-#[inline]
-pub(super) unsafe fn decode_struct_extensions_unit_enum_run_trusted<'a>(
-    reader: &mut BitReader<'a>,
-    arena: &mut BumpArena<'a>,
-    schema: &UperTableSchema<'_>,
-    layout: &StructLayout,
-    dst: *mut u8,
-    has_extensions: bool,
-    depth: usize,
-) -> Result<(), CodecError> {
-    debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
-    // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
-    let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
-    let items_start = ext_desc.items_start as usize;
-    let items_end = items_start + ext_desc.item_count as usize;
-    debug_assert!(items_end <= schema.ext_items.len());
-    // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
-    let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
-
-    if !has_extensions {
-        for item in items {
-            let fstart = item.fields_start as usize;
-            let fend = fstart + item.field_count as usize;
-            debug_assert!(fend <= schema.fields.len());
-            // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
-            let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
-            for field in item_fields {
-                if field.is_unit_enum_run() {
-                    // SAFETY: Caller guarantees `field.byte_offset` spans `2 * aux_idx` writable bytes.
-                    unsafe {
-                        ptr::write_bytes(dst.add(field.byte_offset as usize), 0u8, (field.aux_idx as usize) * 2);
-                    }
-                } else {
-                    // SAFETY: Caller guarantees `field.byte_offset` is the `AsnOpt` discriminant byte.
-                    unsafe { dst.add(field.byte_offset as usize).write(0u8) };
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    let ext_n = match decode_normally_small_length(reader)? {
-        LengthDeterminant::Complete(n) => n,
-        LengthDeterminant::Fragment(_) => return Err(CodecError::InvalidFragmentation),
-    };
-    let mut ext_stack = [0u8; 64];
-    let (ext_small, ext_arena, _) = read_uper_bitmap(reader, arena, ext_n, &mut ext_stack)?;
-
-    let item_count = items.len();
-    for (idx, item) in items.iter().enumerate() {
-        let fstart = item.fields_start as usize;
-        let fend = fstart + item.field_count as usize;
-        debug_assert!(fend <= schema.fields.len());
-        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
-        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
-        let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
-        if !is_present {
-            for field in item_fields {
-                if field.is_unit_enum_run() {
-                    // SAFETY: Caller guarantees `field.byte_offset` spans `2 * aux_idx` writable bytes.
-                    unsafe {
-                        ptr::write_bytes(dst.add(field.byte_offset as usize), 0u8, (field.aux_idx as usize) * 2);
-                    }
-                } else {
-                    // SAFETY: Caller guarantees `field.byte_offset` is the `AsnOpt` discriminant byte.
-                    unsafe { dst.add(field.byte_offset as usize).write(0u8) };
-                }
-            }
-            continue;
-        }
-
-        let raw = decode_open_type_slice(reader, arena)?;
-        let mut sub = BitReader::new_with_depth(raw, reader.depth());
-        let is_group = (item.flags & ExtItemFlags::IS_GROUP) != 0;
-        if !is_group {
-            debug_assert_eq!(item_fields.len(), 1);
-            // SAFETY: Standalone item has `field_count == 1`.
-            let field = unsafe { item_fields.get_unchecked(0) };
-            let present_off = field.byte_offset as usize;
-            let val_off = present_off + field.value_rel_offset as usize;
-            // SAFETY: Caller guarantees `val_off` and `present_off` match `AsnOpt<F>` in `dst`.
-            unsafe {
-                decode_field_trusted(&mut sub, arena, schema, field, dst, dst.add(val_off), depth)?;
-                dst.add(present_off).write(1u8);
-            }
-        } else {
-            let pb = item.preamble_bits as usize;
-            let mut grp_stack = [0u8; 64];
-            let (grp_small, grp_arena, _) = read_uper_bitmap(&mut sub, arena, pb, &mut grp_stack)?;
-            let mut g_opt = 0usize;
-            for field in item_fields {
-                let present_off = field.byte_offset as usize;
-                if field.is_unit_enum_run() {
-                    let k = field.aux_idx as usize;
-                    let run_bits = read_bitmap_bits(pb, grp_small, &grp_stack, grp_arena, g_opt, k);
-                    g_opt += k;
-                    // SAFETY: Caller guarantees `present_off` spans `2 * k` writable bytes (`AsnOpt<UnitEnum>`).
-                    unsafe {
-                        bit_bool::unpack_bits_to_opt_u8(run_bits, dst.add(present_off), k);
-                    }
-                    continue;
-                }
                 if field.has_preamble_bit() {
                     let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
                     g_opt += 1;
@@ -637,34 +421,25 @@ pub(super) unsafe fn scan_struct_extensions_checked(
                 return Err(CodecError::InvalidLayout);
             }
             let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
-            if field.is_unit_enum_run() {
-                // SAFETY: `validate_field_offsets` proved `present_off + 2 * aux_idx <= struct_size`.
-                if unsafe { bit_bool::any_opt_u8_present(base.add(present_off), field.aux_idx as usize) } {
-                    any = true;
-                }
-            } else {
-                // SAFETY: `present_off < struct_size` and `base` points to an initialized struct.
-                if unsafe { *base.add(present_off) != 0 } {
-                    any = true;
-                }
+            // SAFETY: `present_off < struct_size` and `base` points to an initialized struct.
+            if unsafe { *base.add(present_off) != 0 } {
+                any = true;
             }
         }
     }
     Ok(any)
 }
 
-/// Trusted pure-scalar scan for whether any known extension item of `layout` is present in `src`.
+/// Trusted scan for whether any known extension item of `layout` is present in `src`.
 ///
 /// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src` and contain
-/// no `UnitEnumRun` entries.
+/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
 #[inline]
 pub(super) unsafe fn scan_struct_extensions_trusted(
     schema: &UperTableSchema<'_>,
     layout: &StructLayout,
     src: *const u8,
 ) -> bool {
-    debug_assert!(!layout.has_ext_unit_enum_run());
     debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
     // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
     let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
@@ -684,49 +459,6 @@ pub(super) unsafe fn scan_struct_extensions_trusted(
             // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
             if unsafe { *src.add(field.byte_offset as usize) != 0 } {
                 return true;
-            }
-        }
-    }
-    false
-}
-
-/// Extension presence scan for structs whose extensions contain `UnitEnumRun` (inlined into the
-/// sibling `encode_struct_unit_enum_run_trusted` path).
-///
-/// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
-#[inline]
-pub(super) unsafe fn scan_struct_extensions_unit_enum_run_trusted(
-    schema: &UperTableSchema<'_>,
-    layout: &StructLayout,
-    src: *const u8,
-) -> bool {
-    debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
-    // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
-    let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
-    let items_start = ext_desc.items_start as usize;
-    let items_end = items_start + ext_desc.item_count as usize;
-    debug_assert!(items_end <= schema.ext_items.len());
-    // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
-    let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
-
-    for item in items {
-        let fstart = item.fields_start as usize;
-        let fend = fstart + item.field_count as usize;
-        debug_assert!(fend <= schema.fields.len());
-        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
-        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
-        for field in item_fields {
-            if field.is_unit_enum_run() {
-                // SAFETY: Caller guarantees `field.byte_offset` spans `2 * aux_idx` initialized `AsnOpt<UnitEnum>` slots.
-                if unsafe { bit_bool::any_opt_u8_present(src.add(field.byte_offset as usize), field.aux_idx as usize) } {
-                    return true;
-                }
-            } else {
-                // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
-                if unsafe { *src.add(field.byte_offset as usize) != 0 } {
-                    return true;
-                }
             }
         }
     }
@@ -768,7 +500,6 @@ pub(super) unsafe fn encode_struct_extensions(
     // X.691 §19.7: Encode normally-small length `item_count` (exact match with unrolled codegen).
     let _ = encode_normally_small_length(writer, item_count)?;
 
-    let has_ext_uer = layout.has_ext_unit_enum_run();
     let item_is_present = |item: &ExtItemDesc| -> Result<bool, CodecError> {
         let fstart = item.fields_start as usize;
         let fend = fstart
@@ -779,16 +510,9 @@ pub(super) unsafe fn encode_struct_extensions(
             .get(fstart..fend)
             .ok_or(CodecError::InvalidLayout)?;
         for field in item_fields {
-            if has_ext_uer && field.is_unit_enum_run() {
-                // SAFETY: Caller guarantees `field.byte_offset` spans `2 * aux_idx` `AsnOpt<UnitEnum>` slots.
-                if unsafe { any_opt_u8_present_cold(src.add(field.byte_offset as usize), field.aux_idx as usize) } {
-                    return Ok(true);
-                }
-            } else {
-                // SAFETY: Caller guarantees `field.byte_offset` points to `AsnOpt`'s discriminant byte.
-                if unsafe { *src.add(field.byte_offset as usize) != 0 } {
-                    return Ok(true);
-                }
+            // SAFETY: Caller guarantees `field.byte_offset` points to `AsnOpt`'s discriminant byte.
+            if unsafe { *src.add(field.byte_offset as usize) != 0 } {
+                return Ok(true);
             }
         }
         Ok(false)
@@ -858,12 +582,7 @@ pub(super) unsafe fn encode_struct_extensions(
                 if pb > 0 && pb <= 64 {
                     let mut gp = 0u64;
                     for field in item_fields {
-                        if has_ext_uer && field.is_unit_enum_run() {
-                            let k = field.aux_idx as usize;
-                            // SAFETY: Caller guarantees `field.byte_offset` spans `2 * k` `AsnOpt<UnitEnum>` slots.
-                            let run_bits = unsafe { pack_opt_u8_to_bits_cold(src.add(field.byte_offset as usize), k) };
-                            gp = if k == 64 { run_bits } else { (gp << k) | run_bits };
-                        } else if field.has_preamble_bit() {
+                        if field.has_preamble_bit() {
                             // SAFETY: `field.byte_offset` points to `AsnOpt`'s discriminant byte.
                             let p = unsafe { *src.add(field.byte_offset as usize) != 0 };
                             gp = (gp << 1) | (p as u64);
@@ -872,12 +591,7 @@ pub(super) unsafe fn encode_struct_extensions(
                     sub.write_bits(gp, pb as u32)?;
                 } else if pb > 64 {
                     for field in item_fields {
-                        if has_ext_uer && field.is_unit_enum_run() {
-                            let k = field.aux_idx as usize;
-                            // SAFETY: Caller guarantees `field.byte_offset` spans `2 * k` `AsnOpt<UnitEnum>` slots.
-                            let run_bits = unsafe { pack_opt_u8_to_bits_cold(src.add(field.byte_offset as usize), k) };
-                            sub.write_bits(run_bits, k as u32)?;
-                        } else if field.has_preamble_bit() {
+                        if field.has_preamble_bit() {
                             // SAFETY: `field.byte_offset` points to `AsnOpt`'s discriminant byte.
                             let p = unsafe { *src.add(field.byte_offset as usize) != 0 };
                             sub.write_bit(p)?;
@@ -885,10 +599,6 @@ pub(super) unsafe fn encode_struct_extensions(
                     }
                 }
                 for field in item_fields {
-                    if has_ext_uer && field.is_unit_enum_run() {
-                        // X.691 §14.2: 1-variant ENUMERATED encodes 0 payload bits.
-                        continue;
-                    }
                     let present_off = field.byte_offset as usize;
                     // SAFETY: `present_off` points to `AsnOpt`'s discriminant byte.
                     let is_set = unsafe { *src.add(present_off) != 0 };
@@ -926,27 +636,5 @@ pub(super) unsafe fn encode_struct_extensions(
     }
 
     Ok(())
-}
-
-/// Outlined `pack_opt_u8_to_bits` wrapper so AVX2 `ymm` state stays out of `encode_struct_extensions`'s frame.
-///
-/// # Safety
-/// Caller guarantees `ptr` points to `2 * k` readable bytes (`1 <= k <= 64`).
-#[cold]
-#[inline(never)]
-unsafe fn pack_opt_u8_to_bits_cold(ptr: *const u8, k: usize) -> u64 {
-    // SAFETY: Forwarded from caller's invariant.
-    unsafe { bit_bool::pack_opt_u8_to_bits(ptr, k) }
-}
-
-/// Outlined `any_opt_u8_present` wrapper so AVX2 `ymm` state stays out of `encode_struct_extensions`'s frame.
-///
-/// # Safety
-/// Caller guarantees `ptr` points to `2 * k` readable bytes (`1 <= k <= 64`).
-#[cold]
-#[inline(never)]
-unsafe fn any_opt_u8_present_cold(ptr: *const u8, k: usize) -> bool {
-    // SAFETY: Forwarded from caller's invariant.
-    unsafe { bit_bool::any_opt_u8_present(ptr, k) }
 }
 

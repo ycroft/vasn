@@ -374,28 +374,6 @@ pub(super) fn emit_seq_codec(
         }
 
         if let Some(&srun) = sparse_by_start.get(&i) {
-            let all_unit_enum = opt_count <= 64
-                && srun.member_count <= 64
-                && (0..srun.member_count).all(|k| {
-                    let m_idx = srun.member_start + k;
-                    let m = ctx.tables.members[start + m_idx];
-                    super::table_builder::is_opt_unit_enum_member(ctx, tid, m_idx, &m)
-                });
-            if all_unit_enum {
-                let first_f = &field_names[srun.member_start];
-                let shift = opt_count - srun.opt_bit_start - srun.member_count;
-                let k = srun.member_count;
-                let _ = writeln!(
-                    out,
-                    "        // SAFETY: `{k}` contiguous 2-byte `AsnOpt<UnitEnum>` slots starting at `{first_f}` (0 wire payload bits)."
-                );
-                let _ = writeln!(
-                    out,
-                    "        unsafe {{ vasn_simd::ops::bit_bool::unpack_bits_to_opt_u8(preamble >> {shift}, core::ptr::addr_of_mut!((*dst).{first_f}).cast::<u8>(), {k}); }}"
-                );
-                i += srun.member_count;
-                continue;
-            }
             // Initialize all optional slots in the sparse run with 1-byte `AsnOpt::None` writes
             // (never touching absent field payload bytes!).
             let _ = writeln!(
@@ -489,40 +467,6 @@ pub(super) fn emit_seq_codec(
             continue;
         }
 
-        // Collapse >= 4 consecutive OPTIONAL 1-variant `ENUMERATED` root fields (up to 64,
-        // aligned to 4-lane / 8B min vector width on NEON D-reg / SSE4.2 / AVX2-xmm64)
-        // into ONE 6-ISA `bit_bool::unpack_bits_to_opt_u8` call!
-        if opt_count <= 64 {
-            let mut u_end = i;
-            while u_end < root_cnt
-                && (u_end - i) < 64
-                && !fused_by_start.contains_key(&u_end)
-                && !sparse_by_start.contains_key(&u_end)
-            {
-                let m = ctx.tables.members[start + u_end];
-                if !super::table_builder::is_opt_unit_enum_member(ctx, tid, u_end, &m) {
-                    break;
-                }
-                u_end += 1;
-            }
-            let u_len = u_end - i;
-            if u_len >= 4 {
-                let first_f = &field_names[i];
-                let opt_pos = opt_pos_map[&i];
-                let shift = opt_count - opt_pos - u_len;
-                let _ = writeln!(
-                    out,
-                    "        // SAFETY: `{u_len}` contiguous 2-byte `AsnOpt<UnitEnum>` slots starting at `{first_f}` (0 wire payload bits)."
-                );
-                let _ = writeln!(
-                    out,
-                    "        unsafe {{ vasn_simd::ops::bit_bool::unpack_bits_to_opt_u8(preamble >> {shift}, core::ptr::addr_of_mut!((*dst).{first_f}).cast::<u8>(), {u_len}); }}"
-                );
-                i = u_end;
-                continue;
-            }
-        }
-
         let m = ctx.tables.members[start + i];
         let fname = &field_names[i];
         let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i));
@@ -576,36 +520,14 @@ pub(super) fn emit_seq_codec(
     if root_cnt < total {
         let _ = writeln!(
             out,
-            "        // SAFETY: `dst` is aligned and writable; initializes every extension `AsnOpt` slot as `None` (bulk-zeroing contiguous `UnitEnumRun`s)."
+            "        // SAFETY: `dst` is aligned and writable; `write_none_at` initializes each extension slot as `None` in 1 byte."
         );
         let _ = writeln!(out, "        unsafe {{");
-        let mut ei = root_cnt;
-        while ei < total {
-            let mut ej = ei;
-            while ej < total {
-                let m = ctx.tables.members[start + ej];
-                if !super::table_builder::is_opt_unit_enum_member(ctx, tid, ej, &m) {
-                    break;
-                }
-                ej += 1;
-            }
-            let u_len = ej - ei;
-            if u_len >= 2 {
-                let first_f = &field_names[ei];
-                let _ = writeln!(
-                    out,
-                    "            core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).{first_f}).cast::<u8>(), 0u8, {});",
-                    u_len * 2
-                );
-                ei = ej;
-            } else {
-                let fname = &field_names[ei];
-                let _ = writeln!(
-                    out,
-                    "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
-                );
-                ei += 1;
-            }
+        for fname in &field_names[root_cnt..total] {
+            let _ = writeln!(
+                out,
+                "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
+            );
         }
         let _ = writeln!(out, "        }}");
     }
@@ -667,28 +589,8 @@ pub(super) fn emit_seq_codec(
             let _ = writeln!(out, "        encode_bool(writer, false)?;");
         } else {
             let mut any_parts = Vec::new();
-            let mut ei = root_cnt;
-            while ei < total {
-                let mut ej = ei;
-                while ej < total && (ej - ei) < 64 {
-                    let m = ctx.tables.members[start + ej];
-                    if !super::table_builder::is_opt_unit_enum_member(ctx, tid, ej, &m) {
-                        break;
-                    }
-                    ej += 1;
-                }
-                let u_len = ej - ei;
-                if u_len >= 4 {
-                    let first_f = &field_names[ei];
-                    any_parts.push(format!(
-                        "unsafe {{ vasn_simd::ops::bit_bool::any_opt_u8_present(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) }}"
-                    ));
-                    ei = ej;
-                } else {
-                    let fname = &field_names[ei];
-                    any_parts.push(format!("self.{fname}.is_some()"));
-                    ei += 1;
-                }
+            for fname in &field_names[root_cnt..total] {
+                any_parts.push(format!("self.{fname}.is_some()"));
             }
             let _ = writeln!(
                 out,
@@ -701,44 +603,12 @@ pub(super) fn emit_seq_codec(
 
     if opt_count > 0 && opt_count <= 64 {
         let _ = writeln!(out, "        let mut preamble: u64 = 0;");
-        let mut oi = 0usize;
-        while oi < opt_root_indices.len() {
-            let base_m = opt_root_indices[oi];
-            let mut oj = oi;
-            while oj < opt_root_indices.len() && (oj - oi) < 64 {
-                let mo = opt_root_indices[oj];
-                if mo != base_m + (oj - oi) {
-                    break;
-                }
-                let m = ctx.tables.members[start + mo];
-                if !super::table_builder::is_opt_unit_enum_member(ctx, tid, mo, &m) {
-                    break;
-                }
-                oj += 1;
-            }
-            let u_len = oj - oi;
-            if u_len >= 4 {
-                let first_f = &field_names[base_m];
-                if u_len == 64 {
-                    let _ = writeln!(
-                        out,
-                        "        preamble = unsafe {{ vasn_simd::ops::bit_bool::pack_opt_u8_to_bits(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), 64) }};"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "        preamble = (preamble << {u_len}) | unsafe {{ vasn_simd::ops::bit_bool::pack_opt_u8_to_bits(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) }};"
-                    );
-                }
-                oi = oj;
-            } else {
-                let fname = &field_names[base_m];
-                let _ = writeln!(
-                    out,
-                    "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
-                );
-                oi += 1;
-            }
+        for &m_idx in &opt_root_indices {
+            let fname = &field_names[m_idx];
+            let _ = writeln!(
+                out,
+                "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
+            );
         }
         let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
     } else if opt_count > 64 {
@@ -770,16 +640,6 @@ pub(super) fn emit_seq_codec(
         }
 
         if let Some(&srun) = sparse_by_start.get(&i) {
-            let all_unit_enum = (0..srun.member_count).all(|k| {
-                let m_idx = srun.member_start + k;
-                let m = ctx.tables.members[start + m_idx];
-                super::table_builder::is_opt_unit_enum_member(ctx, tid, m_idx, &m)
-            });
-            if all_unit_enum {
-                // X.691 §14.2: All fields in this run are 1-variant ENUMERATED (0 payload bits).
-                i += srun.member_count;
-                continue;
-            }
             if opt_count <= 64 {
                 let rem_expr = sparse_preamble_u64_rem_expr(opt_count, srun);
                 let _ = writeln!(out, "        let mut __rem: u64 = {rem_expr};");
@@ -792,10 +652,6 @@ pub(super) fn emit_seq_codec(
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
                     let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
-                    if super::table_builder::is_opt_unit_enum_member(ctx, tid, m_idx, &m) {
-                        let _ = writeln!(out, "                {k} => {{}}");
-                        continue;
-                    }
                     let stmt =
                         emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "writer", "predictor");
                     if stmt.is_empty() {
@@ -848,10 +704,6 @@ pub(super) fn emit_seq_codec(
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
                     let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
-                    if super::table_builder::is_opt_unit_enum_member(ctx, tid, m_idx, &m) {
-                        let _ = writeln!(out, "{indent}    {k} => {{}}");
-                        continue;
-                    }
                     let stmt =
                         emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "writer", "predictor");
                     if stmt.is_empty() {
@@ -877,12 +729,6 @@ pub(super) fn emit_seq_codec(
         let m = ctx.tables.members[start + i];
         let fname = &field_names[i];
         let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i));
-
-        if super::table_builder::is_opt_unit_enum_member(ctx, tid, i, &m) {
-            // X.691 §14.2: 1-variant non-extensible ENUMERATED encodes 0 payload bits.
-            i += 1;
-            continue;
-        }
 
         if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i) {
             let key_fname = &field_names[key_idx];
@@ -1087,37 +933,7 @@ pub(super) fn emit_seq_extensions_decode_inner(
                     let _ = writeln!(out, "{indent}    let __gp: u64 = __sub.read_bits({pb})?;");
                 }
                 let mut g_opt = 0usize;
-                let mut gi = 0usize;
-                while gi < member_offsets.len() {
-                    if pb > 0 && pb <= 64 {
-                        let base_mo = member_offsets[gi];
-                        let mut gj = gi;
-                        while gj < member_offsets.len() && (gj - gi) < 64 {
-                            let mo = member_offsets[gj];
-                            if mo != base_mo + (gj - gi) {
-                                break;
-                            }
-                            let m = ctx.tables.members[start + mo];
-                            if !super::table_builder::is_opt_unit_enum_member(ctx, tid, mo, &m) {
-                                break;
-                            }
-                            gj += 1;
-                        }
-                        let u_len = gj - gi;
-                        if u_len >= 4 {
-                            let first_f = &field_names[base_mo];
-                            let shift = pb - g_opt - u_len;
-                            g_opt += u_len;
-                            let _ = writeln!(
-                                out,
-                                "{indent}    unsafe {{ vasn_simd::ops::bit_bool::unpack_bits_to_opt_u8(__gp >> {shift}, core::ptr::addr_of_mut!((*dst).{first_f}).cast::<u8>(), {u_len}); }}"
-                            );
-                            gi = gj;
-                            continue;
-                        }
-                    }
-
-                    let mo = member_offsets[gi];
+                for &mo in member_offsets {
                     let m = ctx.tables.members[start + mo];
                     let fname = &field_names[mo];
                     let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
@@ -1142,7 +958,6 @@ pub(super) fn emit_seq_extensions_decode_inner(
                             "{indent}    {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
                         );
                     }
-                    gi += 1;
                 }
             }
         }
@@ -1174,34 +989,10 @@ pub(super) fn emit_seq_extensions_encode_body(
                 let _ = writeln!(out, "{indent}__ext_present[{idx}] = self.{fname}.is_some();");
             }
             SeqExtItem::Group { member_offsets, .. } => {
-                let mut cond = Vec::new();
-                let mut gi = 0usize;
-                while gi < member_offsets.len() {
-                    let base_mo = member_offsets[gi];
-                    let mut gj = gi;
-                    while gj < member_offsets.len() && (gj - gi) < 64 {
-                        let mo = member_offsets[gj];
-                        if mo != base_mo + (gj - gi) {
-                            break;
-                        }
-                        let m = ctx.tables.members[start + mo];
-                        if !super::table_builder::is_opt_unit_enum_member(ctx, tid, mo, &m) {
-                            break;
-                        }
-                        gj += 1;
-                    }
-                    let u_len = gj - gi;
-                    if u_len >= 4 {
-                        let first_f = &field_names[base_mo];
-                        cond.push(format!(
-                            "unsafe {{ vasn_simd::ops::bit_bool::any_opt_u8_present(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) }}"
-                        ));
-                        gi = gj;
-                    } else {
-                        cond.push(format!("self.{}.is_some()", field_names[base_mo]));
-                        gi += 1;
-                    }
-                }
+                let cond: Vec<String> = member_offsets
+                    .iter()
+                    .map(|&mo| format!("self.{}.is_some()", field_names[mo]))
+                    .collect();
                 let _ = writeln!(
                     out,
                     "{indent}__ext_present[{idx}] = {};",
@@ -1254,55 +1045,20 @@ pub(super) fn emit_seq_extensions_encode_body(
                 let pb = usize::from(*preamble_bits);
                 if pb > 0 {
                     let _ = writeln!(out, "{indent}        let mut __gp: u64 = 0;");
-                    let mut gi = 0usize;
-                    while gi < member_offsets.len() {
-                        let base_mo = member_offsets[gi];
-                        let mut gj = gi;
-                        while gj < member_offsets.len() && (gj - gi) < 64 {
-                            let mo = member_offsets[gj];
-                            if mo != base_mo + (gj - gi) {
-                                break;
-                            }
-                            let m = ctx.tables.members[start + mo];
-                            if !super::table_builder::is_opt_unit_enum_member(ctx, tid, mo, &m) {
-                                break;
-                            }
-                            gj += 1;
-                        }
-                        let u_len = gj - gi;
-                        if u_len >= 4 {
-                            let first_f = &field_names[base_mo];
-                            if u_len == 64 {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}        __gp = unsafe {{ vasn_simd::ops::bit_bool::pack_opt_u8_to_bits(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), 64) }};"
-                                );
-                            } else {
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}        __gp = (__gp << {u_len}) | unsafe {{ vasn_simd::ops::bit_bool::pack_opt_u8_to_bits(core::ptr::addr_of!(self.{first_f}).cast::<u8>(), {u_len}) }};"
-                                );
-                            }
-                            gi = gj;
-                        } else {
-                            let m = ctx.tables.members[start + base_mo];
-                            if m.has_preamble_bit() {
-                                let fname = &field_names[base_mo];
-                                let _ = writeln!(
-                                    out,
-                                    "{indent}        __gp = (__gp << 1) | (self.{fname}.is_some() as u64);"
-                                );
-                            }
-                            gi += 1;
+                    for &mo in member_offsets {
+                        let m = ctx.tables.members[start + mo];
+                        if m.has_preamble_bit() {
+                            let fname = &field_names[mo];
+                            let _ = writeln!(
+                                out,
+                                "{indent}        __gp = (__gp << 1) | (self.{fname}.is_some() as u64);"
+                            );
                         }
                     }
                     let _ = writeln!(out, "{indent}        __sub.write_bits(__gp, {pb})?;");
                 }
                 for &mo in member_offsets {
                     let m = ctx.tables.members[start + mo];
-                    if super::table_builder::is_opt_unit_enum_member(ctx, tid, mo, &m) {
-                        continue;
-                    }
                     let fname = &field_names[mo];
                     let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
                     let stmt = emit_encode_value_stmt(
