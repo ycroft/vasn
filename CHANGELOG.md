@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+
+## [0.5.0] - 2026-12-21
+
 ### Changed
 - **Single Zero-Copy PDU Decode Entrypoint (`decode_pdu -> Result<&'a mut Self, CodecError>`)**:
   - Unified all generated UPER and APER codecs around a single high-performance `decode_pdu(bytes, arena) -> Result<&'a mut Self, CodecError>` entrypoint that decodes directly into `BumpArena` storage (allowing zero-copy read access as well as in-place mutation before `encode_pdu`), removing legacy by-value `decode` / `decode_with_key` wrappers.
