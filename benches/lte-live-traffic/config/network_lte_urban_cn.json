@@ -1,0 +1,52 @@
+{
+  "name": "lte_urban_cn_macro",
+  "description": "Typical live urban China multi-band LTE Macro eNodeB + EPC + Neighbor eNB/gNB configuration",
+  "plmns": [
+    { "mcc": [4, 6, 0], "mnc": [0, 0], "bcd_hex": "64F000", "operator": "CMCC" },
+    { "mcc": [4, 6, 0], "mnc": [0, 1], "bcd_hex": "64F010", "operator": "CUCC" },
+    { "mcc": [4, 6, 0], "mnc": [1, 1], "bcd_hex": "64F011", "operator": "CTCC" }
+  ],
+  "serving_cell": {
+    "enb_id_20b": "00010010001101000101",
+    "cell_id_28b": "0001001000110100010101100111",
+    "pci": 108,
+    "tac_hex": "1A2B",
+    "tac_bits16": "0001101000101011",
+    "band": 41,
+    "earfcn_dl": 38950,
+    "earfcn_ul": 38950,
+    "bandwidth": "n100",
+    "tdd_subframe_assignment": "sa2",
+    "tdd_special_subframe": "ssp7",
+    "c_rnti_bits16": "0100101001101100",
+    "enb_name": "lte-macro-bj-chaoyang-site042-s1-b41-tdd"
+  },
+  "target_cell": {
+    "enb_id_20b": "00010010001101000110",
+    "cell_id_28b": "0001001000110100011000010001",
+    "pci": 216,
+    "tac_hex": "1A2C",
+    "tac_bits16": "0001101000101100",
+    "band": 3,
+    "earfcn_dl": 1850,
+    "earfcn_ul": 19850,
+    "bandwidth": "n100",
+    "new_c_rnti_bits16": "0101010110101010"
+  },
+  "mme": {
+    "mmegi_hex": "8001",
+    "mmegi_bits16": "1000000000000001",
+    "mmec_hex": "3A",
+    "mmec_bits8": "00111010",
+    "m_tmsi_hex": "CAFEBABE",
+    "m_tmsi_bits32": "11001010111111101011101010111110"
+  },
+  "ca_scells": [
+    { "scell_idx": 1, "pci": 109, "band": 3, "earfcn_dl": 1850, "bw": "n100" },
+    { "scell_idx": 2, "pci": 110, "band": 1, "earfcn_dl": 100, "bw": "n100" },
+    { "scell_idx": 3, "pci": 111, "band": 40, "earfcn_dl": 38950, "bw": "n100" }
+  ],
+  "inter_freq_earfcns": [1850, 100, 3650, 38400, 39148, 40936],
+  "nr_neighbor_ssb_arfcn": 504990,
+  "nr_neighbor_band": 41
+}

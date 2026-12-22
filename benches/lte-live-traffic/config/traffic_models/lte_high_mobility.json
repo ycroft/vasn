@@ -1,0 +1,25 @@
+{
+  "name": "lte_high_mobility",
+  "description": "High-Mobility / Highway / Cross-Vendor Border LTE Traffic Model (Elevated HO, S1 HO, and RRC Reestablishment)",
+  "ue_cap_mode": "pure_lte",
+  "ue_shares": {
+    "apple_flagship": 0.25,
+    "huawei_flagship": 0.30,
+    "xiaomi_flagship": 0.25,
+    "lte_cat4_mid": 0.20
+  },
+  "procedures": [
+    { "id": "initial_attach", "name": "Initial Attach", "rate_per_ue_bh": 0.5, "messages": ["lte_rrc_conn_req", "lte_rrc_conn_setup", "lte_rrc_conn_setup_comp_attach", "s1ap_init_ue_attach", "s1ap_init_ctx_setup_no_cap", "lte_ue_cap_enquiry", "lte_ue_cap_info_{UE}", "s1ap_ue_cap_info_ind_{UE}", "lte_sec_mode_cmd", "lte_sec_mode_comp", "lte_reconfig_init_drb", "lte_reconfig_comp", "s1ap_init_ctx_setup_resp"] },
+    { "id": "service_request", "name": "Service Request", "rate_per_ue_bh": 12.0, "messages": ["lte_rrc_conn_req", "lte_rrc_conn_setup", "lte_rrc_conn_setup_comp_sr", "s1ap_init_ue_sr", "s1ap_init_ctx_setup_{UE}", "lte_sec_mode_cmd", "lte_sec_mode_comp", "lte_reconfig_init_drb", "lte_reconfig_comp", "s1ap_init_ctx_setup_resp"] },
+    { "id": "tau", "name": "Mobility TAU", "rate_per_ue_bh": 4.0, "messages": ["lte_rrc_conn_req", "lte_rrc_conn_setup", "lte_rrc_conn_setup_comp_tau", "s1ap_init_ue_tau", "s1ap_dl_nas_transport", "lte_dl_info_transfer"] },
+    { "id": "ue_context_release", "name": "UE Context Release", "rate_per_ue_bh": 15.0, "messages": ["s1ap_ue_ctx_rel_req", "s1ap_ue_ctx_rel_cmd", "lte_rrc_release", "s1ap_ue_ctx_rel_comp"] },
+    { "id": "paging", "name": "Paging", "rate_per_ue_bh": 7.0, "messages": ["s1ap_paging", "lte_pcch_paging"] },
+    { "id": "connected_meas_and_ca", "name": "Connected MeasReport + Reconfig", "rate_per_ue_bh": 18.0, "messages": ["lte_meas_rpt_a3", "lte_reconfig_ca_scell", "lte_reconfig_comp"] },
+    { "id": "dedicated_erab_volte", "name": "Dedicated E-RAB (VoLTE)", "rate_per_ue_bh": 2.5, "messages": ["s1ap_erab_setup_req", "lte_reconfig_volte_drb", "lte_reconfig_comp", "s1ap_erab_setup_resp"] },
+    { "id": "intra_enb_ho", "name": "Intra-eNB HO", "rate_per_ue_bh": 4.0, "messages": ["lte_meas_rpt_a3", "lte_reconfig_ho_cmd", "lte_reconfig_comp"] },
+    { "id": "x2_handover", "name": "Inter-eNB X2 HO", "rate_per_ue_bh": 10.0, "messages": ["lte_meas_rpt_a3", "x2ap_ho_req_{UE}", "x2ap_ho_req_ack", "lte_reconfig_ho_cmd", "x2ap_sn_status_transfer", "lte_reconfig_comp", "s1ap_path_switch_req", "s1ap_path_switch_ack", "x2ap_ue_ctx_release"] },
+    { "id": "s1_handover", "name": "Inter-eNB S1 HO (Border/Cross-Vendor)", "rate_per_ue_bh": 4.0, "messages": ["lte_meas_rpt_a3", "s1ap_ho_required_{UE}", "s1ap_ho_req_{UE}", "s1ap_ho_req_ack", "s1ap_ho_cmd", "lte_reconfig_ho_cmd", "s1ap_enb_status_transfer", "lte_reconfig_comp", "s1ap_ho_notify", "s1ap_ue_ctx_rel_cmd", "s1ap_ue_ctx_rel_comp"] },
+    { "id": "rrc_reest_success", "name": "RRC Reestablishment (Success)", "rate_per_ue_bh": 2.2, "messages": ["lte_reest_req", "x2ap_rlf_indication", "lte_reest", "lte_reest_comp", "lte_reconfig_init_drb", "lte_reconfig_comp"] },
+    { "id": "rrc_reest_reject", "name": "RRC Reestablishment (Reject)", "rate_per_ue_bh": 1.3, "messages": ["lte_reest_req", "x2ap_rlf_indication", "lte_reest_rej"] }
+  ]
+}

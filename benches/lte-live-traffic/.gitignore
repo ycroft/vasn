@@ -1,0 +1,4 @@
+# Generated bitstreams, schedules, reports, and caches are synthesized on demand in ~4.5s
+output/
+__pycache__/
+*.pyc
