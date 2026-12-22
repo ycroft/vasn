@@ -1300,29 +1300,20 @@ fn encode_batch_u16_shifted_lb(
     Ok(())
 }
 
-/// Decodes `count` packed UPER constrained integers in `[lb ..= lb + range - 1]` (`range <= 65536`)
-/// directly via `vasn_simd::ops::batch_int::unpack_kbit_u16_uninit` into `arena` and adds `lb`.
-///
-/// Designed for 3GPP LTE/NR RRC `SEQUENCE (SIZE(1..N)) OF INTEGER (lb..ub)` lists (e.g.,
-/// `PCI-Range`, `PRB-Id`, `MeasObjectNR` cell lists).
-pub fn decode_batch_constrained_u16<'a>(
+/// Internal helper: decodes `count` packed UPER constrained `u16` offsets with pre-validated
+/// `range in 1..=65536` and adds `lb_bits` (`wrapping_add`) in-place inside `arena`.
+fn decode_batch_u16_unchecked<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     count: usize,
-    lb: u16,
+    lb_bits: u16,
     range: u32,
 ) -> Result<&'a [u16], CodecError> {
-    if range == 0 || range > 65536 {
-        return Err(CodecError::InvalidConstraint);
-    }
-    if (lb as u32) + (range - 1) > u16::MAX as u32 {
-        return Err(CodecError::InvalidConstraint);
-    }
     if count == 0 {
         return Ok(&[]);
     }
     if range == 1 {
-        let out = arena.alloc_slice_with(count, |_| Ok(lb))?;
+        let out = arena.alloc_slice_with(count, |_| Ok(lb_bits))?;
         return Ok(out);
     }
 
@@ -1377,12 +1368,87 @@ pub fn decode_batch_constrained_u16<'a>(
             return Err(CodecError::InvalidConstraint);
         }
     }
-    if lb != 0 {
+    if lb_bits != 0 {
         for v in out.iter_mut() {
-            *v = v.wrapping_add(lb);
+            *v = v.wrapping_add(lb_bits);
         }
     }
     Ok(out)
+}
+
+/// Internal helper: validates `values` via modular `wrapping_sub(lb_bits) < range` (sound for both
+/// pre-validated unsigned `u16` and signed `i16` domains) and packs them via 6-ISA `batch_int`.
+fn encode_batch_u16_unchecked(
+    writer: &mut BitWriter<'_>,
+    values: &[u16],
+    lb_bits: u16,
+    range: u32,
+) -> Result<(), CodecError> {
+    if values.is_empty() {
+        return Ok(());
+    }
+
+    // Branchless auto-vectorizable range validation (`lb <= v <= lb + range - 1`).
+    if range == 65536 {
+        // Full 16-bit domain (`u16` 0..=65535 or `i16` -32768..=32767): all values are valid.
+    } else if lb_bits == 0 && (range & (range - 1)) == 0 {
+        let mut acc = 0u16;
+        for &v in values {
+            acc |= v;
+        }
+        if (acc as u32) >= range {
+            return Err(CodecError::InvalidConstraint);
+        }
+    } else {
+        let limit = (range - 1) as u16;
+        let mut max_off = 0u16;
+        for &v in values {
+            max_off = max_off.max(v.wrapping_sub(lb_bits));
+        }
+        if max_off > limit {
+            return Err(CodecError::InvalidConstraint);
+        }
+    }
+
+    if range == 1 {
+        return Ok(());
+    }
+
+    let k = uper_bit_width(range as u64);
+    if lb_bits != 0 {
+        return encode_batch_u16_shifted_lb(writer, values, lb_bits, k);
+    }
+
+    let total_bits = values.len() * (k as usize);
+    if total_bits <= 64 * 8 {
+        let mut small = [0u8; 64];
+        let tile_bytes = total_bits.div_ceil(8);
+        batch_int::pack_kbit_u16(values, k, &mut small[..tile_bytes], 0)?;
+        write_raw_bits_from_bytes(writer, &small[..tile_bytes], total_bits)
+    } else {
+        encode_batch_u16_large_zero_lb(writer, values, k)
+    }
+}
+
+/// Decodes `count` packed UPER constrained integers in `[lb ..= lb + range - 1]` (`range <= 65536`)
+/// directly via `vasn_simd::ops::batch_int::unpack_kbit_u16_uninit` into `arena` and adds `lb`.
+///
+/// Designed for 3GPP LTE/NR RRC `SEQUENCE (SIZE(1..N)) OF INTEGER (lb..ub)` lists (e.g.,
+/// `PCI-Range`, `PRB-Id`, `MeasObjectNR` cell lists).
+pub fn decode_batch_constrained_u16<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    lb: u16,
+    range: u32,
+) -> Result<&'a [u16], CodecError> {
+    if range == 0 || range > 65536 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if (lb as u32) + (range - 1) > u16::MAX as u32 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    decode_batch_u16_unchecked(reader, arena, count, lb, range)
 }
 
 /// Encodes `values` as packed UPER constrained integers in `[lb ..= lb + range - 1]`
@@ -1399,50 +1465,49 @@ pub fn encode_batch_constrained_u16(
     if (lb as u32) + (range - 1) > u16::MAX as u32 {
         return Err(CodecError::InvalidConstraint);
     }
-    if values.is_empty() {
-        return Ok(());
-    }
+    encode_batch_u16_unchecked(writer, values, lb, range)
+}
 
-    // Branchless auto-vectorizable range validation (`lb <= v <= lb + range - 1`).
-    if lb == 0 && range == 65536 {
-        // Full `u16` domain: all values are valid.
-    } else if lb == 0 && (range & (range - 1)) == 0 {
-        let mut acc = 0u16;
-        for &v in values {
-            acc |= v;
-        }
-        if (acc as u32) >= range {
-            return Err(CodecError::InvalidConstraint);
-        }
-    } else {
-        let limit = (range - 1) as u16;
-        let mut max_off = 0u16;
-        for &v in values {
-            max_off = max_off.max(v.wrapping_sub(lb));
-        }
-        if max_off > limit {
-            return Err(CodecError::InvalidConstraint);
-        }
+/// Decodes `count` packed UPER constrained signed `i16` integers in `[lb ..= lb + range - 1]`
+/// (`range <= 65536`) directly via `vasn_simd::ops::batch_int::unpack_kbit_u16_uninit` into `arena`.
+pub fn decode_batch_constrained_i16<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    lb: i16,
+    range: u32,
+) -> Result<&'a [i16], CodecError> {
+    if range == 0 || range > 65536 {
+        return Err(CodecError::InvalidConstraint);
     }
+    if (lb as i32) + ((range - 1) as i32) > i16::MAX as i32 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let raw = decode_batch_u16_unchecked(reader, arena, count, lb as u16, range)?;
+    // SAFETY: `u16` and `i16` have identical size (`2`) and alignment (`2`), and every 16-bit
+    // pattern is a valid `i16` (two's-complement `wrapping_add(lb as u16)` yields exact `lb + off`).
+    Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<i16>(), raw.len()) })
+}
 
-    if range == 1 {
-        return Ok(());
+/// Encodes `values` as packed UPER constrained signed `i16` integers in `[lb ..= lb + range - 1]`
+/// (`range <= 65536`) directly via `vasn_simd::ops::batch_int::pack_kbit_u16`.
+pub fn encode_batch_constrained_i16(
+    writer: &mut BitWriter<'_>,
+    values: &[i16],
+    lb: i16,
+    range: u32,
+) -> Result<(), CodecError> {
+    if range == 0 || range > 65536 {
+        return Err(CodecError::InvalidConstraint);
     }
-
-    let k = uper_bit_width(range as u64);
-    if lb != 0 {
-        return encode_batch_u16_shifted_lb(writer, values, lb, k);
+    if (lb as i32) + ((range - 1) as i32) > i16::MAX as i32 {
+        return Err(CodecError::InvalidConstraint);
     }
-
-    let total_bits = values.len() * (k as usize);
-    if total_bits <= 64 * 8 {
-        let mut small = [0u8; 64];
-        let tile_bytes = total_bits.div_ceil(8);
-        batch_int::pack_kbit_u16(values, k, &mut small[..tile_bytes], 0)?;
-        write_raw_bits_from_bytes(writer, &small[..tile_bytes], total_bits)
-    } else {
-        encode_batch_u16_large_zero_lb(writer, values, k)
-    }
+    // SAFETY: `i16` and `u16` have identical size (`2`) and alignment (`2`); because
+    // `lb + (range - 1) <= i16::MAX`, modular `(v as u16).wrapping_sub(lb as u16) <= range - 1`
+    // is equivalent to `lb <= v <= lb + range - 1`.
+    let raw = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u16>(), values.len()) };
+    encode_batch_u16_unchecked(writer, raw, lb as u16, range)
 }
 
 /// Outlined multi-tile unaligned UPER `u8` batch decoder (`k <= 7`, `total_bits > 512`).
@@ -1655,31 +1720,21 @@ pub unsafe fn encode_batch_bool_transparent<T>(
     encode_batch_bool_bytes(writer, raw)
 }
 
-/// Decodes `count` packed UPER constrained `u8` integers in `[lb ..= lb + range - 1]`
-/// (`range <= 256`, `k in 1..=8`) directly via `vasn_simd::ops::batch_int::unpack_kbit_u8` into
-/// `arena` and adds `lb`.
-///
-/// Zero-copy borrows from the input buffer when `lb == 0 && range == 256` and `reader` is
-/// octet-aligned.
-pub fn decode_batch_constrained_u8<'a>(
+/// Internal helper: decodes `count` packed UPER constrained `u8` offsets with pre-validated
+/// `range in 1..=256` and adds `lb_bits` (`wrapping_add`) in-place inside `arena`.
+fn decode_batch_u8_unchecked<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     count: usize,
-    lb: u8,
+    lb_bits: u8,
     range: u16,
 ) -> Result<&'a [u8], CodecError> {
-    if range == 0 || range > 256 {
-        return Err(CodecError::InvalidConstraint);
-    }
-    if (lb as u16) + (range - 1) > u8::MAX as u16 {
-        return Err(CodecError::InvalidConstraint);
-    }
     if count == 0 {
         return Ok(&[]);
     }
     if range == 1 {
         let out = arena.alloc_bytes(count, 1)?;
-        out.fill(lb);
+        out.fill(lb_bits);
         return Ok(out);
     }
 
@@ -1692,7 +1747,7 @@ pub fn decode_batch_constrained_u8<'a>(
     }
 
     // Zero-copy fast path for full-byte `INTEGER (0..255)` when octet-aligned!
-    if lb == 0 && range == 256 && reader.is_octet_aligned() {
+    if lb_bits == 0 && range == 256 && reader.is_octet_aligned() {
         return reader.read_aligned_bytes(count);
     }
 
@@ -1730,12 +1785,92 @@ pub fn decode_batch_constrained_u8<'a>(
             return Err(CodecError::InvalidConstraint);
         }
     }
-    if lb != 0 {
+    if lb_bits != 0 {
         for v in out.iter_mut() {
-            *v = v.wrapping_add(lb);
+            *v = v.wrapping_add(lb_bits);
         }
     }
     Ok(out)
+}
+
+/// Internal helper: validates `values` via modular `wrapping_sub(lb_bits) < range` (sound for both
+/// pre-validated unsigned `u8` and signed `i8` domains) and packs them via 6-ISA `batch_int`.
+fn encode_batch_u8_unchecked(
+    writer: &mut BitWriter<'_>,
+    values: &[u8],
+    lb_bits: u8,
+    range: u16,
+) -> Result<(), CodecError> {
+    if values.is_empty() {
+        return Ok(());
+    }
+
+    if lb_bits == 0 && range == 256 {
+        return writer.write_unaligned_bytes(values);
+    } else if range == 256 {
+        // Full 8-bit domain (`i8` -128..=127): all values are valid; shifted encoding follows.
+    } else if lb_bits == 0 && (range & (range - 1)) == 0 {
+        let mut acc = 0u8;
+        for &v in values {
+            acc |= v;
+        }
+        if (acc as u16) >= range {
+            return Err(CodecError::InvalidConstraint);
+        }
+    } else {
+        let limit = (range - 1) as u8;
+        let mut max_off = 0u8;
+        for &v in values {
+            max_off = max_off.max(v.wrapping_sub(lb_bits));
+        }
+        if max_off > limit {
+            return Err(CodecError::InvalidConstraint);
+        }
+    }
+
+    if range == 1 {
+        return Ok(());
+    }
+
+    let k = uper_bit_width(range as u64);
+    if lb_bits != 0 {
+        return encode_batch_u8_shifted_lb(writer, values, lb_bits, k);
+    }
+    if k == 8 {
+        return writer.write_unaligned_bytes(values);
+    }
+
+    let total_bits = values.len() * (k as usize);
+    if total_bits <= 64 * 8 {
+        let mut small = [0u8; 64];
+        let tile_bytes = total_bits.div_ceil(8);
+        batch_int::pack_kbit_u8(values, k, &mut small[..tile_bytes], 0)?;
+        write_raw_bits_from_bytes(writer, &small[..tile_bytes], total_bits)
+    } else {
+        encode_batch_u8_large_zero_lb(writer, values, k)
+    }
+}
+
+/// Decodes `count` packed UPER constrained `u8` integers in `[lb ..= lb + range - 1]`
+/// (`range <= 256`, `k in 1..=8`) directly via `vasn_simd::ops::batch_int::unpack_kbit_u8` into
+/// `arena` and adds `lb`.
+///
+/// Zero-copy borrows from the input buffer when `lb == 0 && range == 256` and `reader` is
+/// octet-aligned.
+pub fn decode_batch_constrained_u8<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    lb: u8,
+    range: u16,
+) -> Result<&'a [u8], CodecError> {
+    if range == 0 || range > 256 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if (lb as u16) + (range - 1) > u8::MAX as u16 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    decode_batch_u8_unchecked(reader, arena, count, lb, range)
 }
 
 /// Encodes `values` as packed UPER constrained `u8` integers in `[lb ..= lb + range - 1]`
@@ -1753,52 +1888,49 @@ pub fn encode_batch_constrained_u8(
     if (lb as u16) + (range - 1) > u8::MAX as u16 {
         return Err(CodecError::InvalidConstraint);
     }
-    if values.is_empty() {
-        return Ok(());
-    }
+    encode_batch_u8_unchecked(writer, values, lb, range)
+}
 
-    if lb == 0 && range == 256 {
-        return writer.write_unaligned_bytes(values);
-    } else if lb == 0 && (range & (range - 1)) == 0 {
-        let mut acc = 0u8;
-        for &v in values {
-            acc |= v;
-        }
-        if (acc as u16) >= range {
-            return Err(CodecError::InvalidConstraint);
-        }
-    } else {
-        let limit = (range - 1) as u8;
-        let mut max_off = 0u8;
-        for &v in values {
-            max_off = max_off.max(v.wrapping_sub(lb));
-        }
-        if max_off > limit {
-            return Err(CodecError::InvalidConstraint);
-        }
+/// Decodes `count` packed UPER constrained signed `i8` integers in `[lb ..= lb + range - 1]`
+/// (`range <= 256`, `k in 1..=8`) directly via `vasn_simd::ops::batch_int::unpack_kbit_u8` into `arena`.
+pub fn decode_batch_constrained_i8<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    lb: i8,
+    range: u16,
+) -> Result<&'a [i8], CodecError> {
+    if range == 0 || range > 256 {
+        return Err(CodecError::InvalidConstraint);
     }
+    if (lb as i32) + ((range - 1) as i32) > i8::MAX as i32 {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let raw = decode_batch_u8_unchecked(reader, arena, count, lb as u8, range)?;
+    // SAFETY: `u8` and `i8` have identical size (`1`) and alignment (`1`), and every byte pattern
+    // is a valid `i8` (two's-complement `wrapping_add(lb as u8)` yields exact `lb + off`).
+    Ok(unsafe { core::slice::from_raw_parts(raw.as_ptr().cast::<i8>(), raw.len()) })
+}
 
-    if range == 1 {
-        return Ok(());
+/// Encodes `values` as packed UPER constrained signed `i8` integers in `[lb ..= lb + range - 1]`
+/// (`range <= 256`, `k in 1..=8`) directly via `vasn_simd::ops::batch_int::pack_kbit_u8`.
+pub fn encode_batch_constrained_i8(
+    writer: &mut BitWriter<'_>,
+    values: &[i8],
+    lb: i8,
+    range: u16,
+) -> Result<(), CodecError> {
+    if range == 0 || range > 256 {
+        return Err(CodecError::InvalidConstraint);
     }
-
-    let k = uper_bit_width(range as u64);
-    if lb != 0 {
-        return encode_batch_u8_shifted_lb(writer, values, lb, k);
+    if (lb as i32) + ((range - 1) as i32) > i8::MAX as i32 {
+        return Err(CodecError::InvalidConstraint);
     }
-    if k == 8 {
-        return writer.write_unaligned_bytes(values);
-    }
-
-    let total_bits = values.len() * (k as usize);
-    if total_bits <= 64 * 8 {
-        let mut small = [0u8; 64];
-        let tile_bytes = total_bits.div_ceil(8);
-        batch_int::pack_kbit_u8(values, k, &mut small[..tile_bytes], 0)?;
-        write_raw_bits_from_bytes(writer, &small[..tile_bytes], total_bits)
-    } else {
-        encode_batch_u8_large_zero_lb(writer, values, k)
-    }
+    // SAFETY: `i8` and `u8` have identical size (`1`) and alignment (`1`); because
+    // `lb + (range - 1) <= i8::MAX`, modular `(v as u8).wrapping_sub(lb as u8) <= range - 1`
+    // is equivalent to `lb <= v <= lb + range - 1`.
+    let raw = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
+    encode_batch_u8_unchecked(writer, raw, lb as u8, range)
 }
 
 /// Drop guard ensuring any elements `0..initialized` written into an arena-allocated raw buffer
@@ -2809,6 +2941,57 @@ pub fn decode_open_type_slice<'a>(
         return Err(CodecError::InvalidConstraint);
     }
     Ok(bytes)
+}
+
+/// Decodes a UPER Open Type field (`X.691 §11.2.1`) into `(sub_reader, raw_slice)`.
+///
+/// Unlike APER, UPER does NOT align before an Open Type length determinant; when `reader` already
+/// happens to be octet-aligned on entry, this takes a zero-copy fast path via
+/// `read_aligned_sub_reader` that inherits outer `PaddedSlice` tail-padding availability and
+/// recursion depth. When unaligned (or fragmented `>= 16384B`), falls back seamlessly to
+/// `decode_open_type_slice` + `BitReader::new_with_depth`.
+#[inline]
+pub fn decode_open_type_reader<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+) -> Result<(BitReader<'a>, &'a [u8]), CodecError> {
+    if reader.is_octet_aligned() {
+        let first = reader.read_aligned_u8_no_refill()?;
+        if first < 128 {
+            if first == 0 {
+                return Err(CodecError::InvalidConstraint);
+            }
+            return reader.read_aligned_sub_reader(first as usize);
+        }
+        return decode_open_type_reader_aligned_slow(reader, arena, first);
+    }
+    let raw = decode_open_type_slice(reader, arena)?;
+    Ok((BitReader::new_with_depth(raw, reader.depth()), raw))
+}
+
+#[inline(never)]
+fn decode_open_type_reader_aligned_slow<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    first: u8,
+) -> Result<(BitReader<'a>, &'a [u8]), CodecError> {
+    if (first & 0xC0) == 0x80 {
+        let second = reader.read_aligned_u8_no_refill()?;
+        let len = (((first & 0x3F) as usize) << 8) | (second as usize);
+        if len == 0 {
+            return Err(CodecError::InvalidConstraint);
+        }
+        return reader.read_aligned_sub_reader(len);
+    }
+    let m = (first & 0x3F) as usize;
+    if !(1..=4).contains(&m) {
+        return Err(CodecError::InvalidFragmentation);
+    }
+    let raw = decode_octet_string_fragmented_cold(reader, arena, m * 16384)?;
+    if raw.is_empty() {
+        return Err(CodecError::InvalidConstraint);
+    }
+    Ok((BitReader::new_with_depth(raw, reader.depth()), raw))
 }
 
 /// Skips a UPER Open Type wrapper (including fragmented `>= 16384` payloads) in O(fragments) time

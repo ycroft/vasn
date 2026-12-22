@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use vasn_compiler::{CompiledSchema, CompilerConfig, StoragePolicy, compile_sources};
-use vasn_ir::{NO_PAYLOAD, SimdOpHint, TypeId, TypeKind};
+use vasn_ir::{NO_PAYLOAD, TypeId, TypeKind};
 use vasn_tracer::TracerSession;
 
 use crate::core::dto::{
@@ -17,7 +17,7 @@ use crate::core::dto::{
     DeleteCustomProtocolRequest, DeleteProfileRequest, DeleteProfileResponse, EncodingRuleDto,
     IocKindCountsDto, LoadLocalPathsRequest, LoadProtocolRequest, ProfileListResponse,
     ProtocolEntryDto, ProtocolListResponse, SaveProfileRequest, SavedProfileDto, SchemaStatsDto,
-    SimdHintCountsDto, SourceFileDto, UserConfigDto, WorkspaceLoadedResponse,
+    SourceFileDto, UserConfigDto, WorkspaceLoadedResponse,
 };
 use crate::core::user_store::UserStore;
 
@@ -237,7 +237,7 @@ impl AppState {
             default_profile
         };
 
-        let stats = compute_schema_stats(&schema, default_rule);
+        let stats = compute_schema_stats(&schema);
         let session = Arc::new(TracerSession::from_schema(schema));
 
         let mut reg = self.registry.lock().map_err(|_| {
@@ -1155,31 +1155,7 @@ fn build_default_profile(_default_root: &str) -> String {
     "# VASN Codegen Profile\nunroll = auto\nhot_depth = 4\n".to_owned()
 }
 
-fn compute_schema_stats(schema: &CompiledSchema, rule: EncodingRuleDto) -> SchemaStatsDto {
-    let mut simd = SimdHintCountsDto::default();
-    let count_hint = |hint: Option<SimdOpHint>, s: &mut SimdHintCountsDto| match hint {
-        Some(SimdOpHint::FixedBitWindow) => s.fixed_bit_window += 1,
-        Some(SimdOpHint::BatchConstrainedInt) => s.batch_constrained_int += 1,
-        Some(SimdOpHint::UnalignedBitCopy) => s.unaligned_bit_copy += 1,
-        Some(SimdOpHint::PreambleScan) => s.preamble_scan += 1,
-        Some(SimdOpHint::SimdIocU16) => s.simd_ioc_u16 += 1,
-        Some(SimdOpHint::RestrictedStringPack) => s.restricted_string_pack += 1,
-        Some(SimdOpHint::None) | None => s.none += 1,
-    };
-
-    match rule {
-        EncodingRuleDto::Aper => {
-            for desc in &schema.tables.aper_types {
-                count_hint(desc.simd_hint(), &mut simd);
-            }
-        }
-        EncodingRuleDto::Uper => {
-            for desc in &schema.tables.uper_types {
-                count_hint(desc.simd_hint(), &mut simd);
-            }
-        }
-    }
-
+fn compute_schema_stats(schema: &CompiledSchema) -> SchemaStatsDto {
     SchemaStatsDto {
         module_count: schema.stats.module_count,
         type_count: schema.stats.type_count,
@@ -1192,6 +1168,5 @@ fn compute_schema_stats(schema: &CompiledSchema, rule: EncodingRuleDto) -> Schem
             sorted_i64: schema.stats.ioc_kinds.sorted_i64,
             empty: schema.stats.ioc_kinds.empty,
         },
-        simd_hint_counts: simd,
     }
 }

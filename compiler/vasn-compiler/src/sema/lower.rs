@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use vasn_ir::{
     AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, EnumValueEntry, ExtGroupEntry,
     ExtGroupFlags, IrValidator, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP,
-    NO_PAYLOAD, OwnedDebugMeta, OwnedIrTables, PREAMBLE_BITS_OVERFLOW, SimdOpHint, StorageRepr,
-    StrId, TypeFlags, TypeId, TypeKind as IrTypeKind, UperRegime, UperTypeDesc, WideRangeEntry,
+    NO_PAYLOAD, OwnedDebugMeta, OwnedIrTables, PREAMBLE_BITS_OVERFLOW, StorageRepr, StrId,
+    TypeFlags, TypeId, TypeKind as IrTypeKind, UperRegime, UperTypeDesc, WideRangeEntry,
 };
 
 use crate::ast::{
@@ -1107,7 +1107,6 @@ impl<'a> LowerCtx<'a> {
         if contained_tid.is_some() {
             uper.uper_regime = UperRegime::ContainingBitString.as_u8();
             uper.flags = base_flags;
-            uper.simd_op_hint = SimdOpHint::UnalignedBitCopy.as_u8();
         } else if is_fixed {
             let ub = eff.ub.unwrap();
             if ub == 0 && !eff.extensible {
@@ -1117,18 +1116,13 @@ impl<'a> LowerCtx<'a> {
                 uper.uper_regime = UperRegime::FixedSize.as_u8();
                 uper.fixed_bit_width = if !eff.extensible { ub as u16 } else { 0 };
                 uper.flags = base_flags;
-                if ub > 64 {
-                    uper.simd_op_hint = SimdOpHint::UnalignedBitCopy.as_u8();
-                }
             }
         } else if eff.has_size && eff.ub.is_some_and(|u| u < 65_536) {
             uper.uper_regime = UperRegime::VariableConstrained.as_u8();
             uper.flags = base_flags;
-            uper.simd_op_hint = SimdOpHint::UnalignedBitCopy.as_u8();
         } else {
             uper.uper_regime = UperRegime::VariableUnconstrained.as_u8();
             uper.flags = base_flags;
-            uper.simd_op_hint = SimdOpHint::UnalignedBitCopy.as_u8();
         }
 
         self.set_slot(slot_tid, aper, uper);
@@ -1240,18 +1234,13 @@ impl<'a> LowerCtx<'a> {
                     0
                 };
                 uper.flags = base_flags;
-                if ub > 2 {
-                    uper.simd_op_hint = SimdOpHint::UnalignedBitCopy.as_u8();
-                }
             }
         } else if eff.has_size && eff.ub.is_some_and(|u| u < 65_536) {
             uper.uper_regime = UperRegime::VariableConstrained.as_u8();
             uper.flags = base_flags;
-            uper.simd_op_hint = SimdOpHint::UnalignedBitCopy.as_u8();
         } else {
             uper.uper_regime = UperRegime::VariableUnconstrained.as_u8();
             uper.flags = base_flags;
-            uper.simd_op_hint = SimdOpHint::UnalignedBitCopy.as_u8();
         }
 
         self.set_slot(slot_tid, aper, uper);
@@ -1342,7 +1331,6 @@ impl<'a> LowerCtx<'a> {
         aper.payload_start = payload_start;
         aper.bit_width = eff_alpha.aper_bits;
         aper.storage_repr = StorageRepr::BorrowedSlice.as_u8();
-        aper.simd_op_hint = SimdOpHint::RestrictedStringPack.as_u8();
 
         let mut uper = UperTypeDesc::new_primitive(ir_kind, UperRegime::VariableUnconstrained);
         uper.lb_or_aux = lb_i64;
@@ -1350,7 +1338,6 @@ impl<'a> LowerCtx<'a> {
         uper.payload_start = payload_start;
         uper.bit_width = eff_alpha.uper_bits;
         uper.storage_repr = StorageRepr::BorrowedSlice.as_u8();
-        uper.simd_op_hint = SimdOpHint::RestrictedStringPack.as_u8();
 
         // APER known-multiplier string rules (X.691 §30.5.6–§30.5.7):
         // WATCH THE `== 16` BOUNDARY DIFFERENCE!
@@ -1828,19 +1815,12 @@ impl<'a> LowerCtx<'a> {
             IrTypeKind::Sequence
         };
 
-        let simd_hint = if root_preamble_count > 0 {
-            SimdOpHint::PreambleScan
-        } else {
-            SimdOpHint::None
-        };
-
         let mut aper = AperTypeDesc::new_primitive(ir_kind, AperRegime::None);
         aper.payload_start = payload_start;
         aper.payload_count = root_count as u16;
         aper.ext_count = ext_count as u16;
         aper.flags = flags;
         aper.preamble_bits = preamble_bits;
-        aper.simd_op_hint = simd_hint.as_u8();
         aper.storage_repr = StorageRepr::InlineScalar.as_u8();
 
         let mut uper = UperTypeDesc::new_primitive(ir_kind, UperRegime::None);
@@ -1849,7 +1829,6 @@ impl<'a> LowerCtx<'a> {
         uper.ext_count = ext_count as u16;
         uper.flags = flags;
         uper.preamble_bits = preamble_bits;
-        uper.simd_op_hint = simd_hint.as_u8();
         uper.storage_repr = StorageRepr::InlineScalar.as_u8();
 
         self.set_slot(slot_tid, aper, uper);
@@ -2254,7 +2233,6 @@ impl<'a> LowerCtx<'a> {
         // Case 2: Type field or variable-type field -> OPEN TYPE (X.681 §14.2, §14.4)!
         let refs: Vec<_> = constraints.iter().map(|(m, c, e)| (*m, c, e)).collect();
         let mut ioc_set_id_opt = None;
-        let mut simd_hint = SimdOpHint::None;
 
         if let Some((c_mod, obj_set, at_list, c_env)) = find_component_relation(&refs) {
             let mod_name = self.symtab.module(c_mod).name.clone();
@@ -2378,16 +2356,6 @@ impl<'a> LowerCtx<'a> {
                 )?
             };
 
-            if self
-                .tables
-                .ioc
-                .sets
-                .get(set_id.index())
-                .and_then(|s| s.dispatch_kind())
-                == Some(vasn_ir::IocDispatchKind::SimdSoaU16)
-            {
-                simd_hint = SimdOpHint::SimdIocU16;
-            }
             ioc_set_id_opt = Some(set_id);
         }
 
@@ -2396,12 +2364,10 @@ impl<'a> LowerCtx<'a> {
         let mut aper = AperTypeDesc::new_primitive(IrTypeKind::OpenType, AperRegime::None);
         aper.payload_start = payload_start;
         aper.flags = TypeFlags::ALIGN_BEFORE | TypeFlags::ALIGN_PAYLOAD;
-        aper.simd_op_hint = simd_hint.as_u8();
         aper.storage_repr = StorageRepr::BorrowedSlice.as_u8();
 
         let mut uper = UperTypeDesc::new_primitive(IrTypeKind::OpenType, UperRegime::None);
         uper.payload_start = payload_start;
-        uper.simd_op_hint = simd_hint.as_u8();
         uper.storage_repr = StorageRepr::BorrowedSlice.as_u8();
 
         self.set_slot(slot_tid, aper, uper);
@@ -2617,43 +2583,8 @@ impl<'a> LowerCtx<'a> {
             }
         }
 
-        // 2. Refine SequenceOf / SetOf -> BatchConstrainedInt SIMD hint.
-        for idx in 0..count {
-            let kind = self.tables.aper_types[idx].type_kind();
-            if matches!(kind, Some(IrTypeKind::SequenceOf | IrTypeKind::SetOf)) {
-                let elem_tid = self.resolve_alias_target(TypeId::new(
-                    self.tables.aper_types[idx].payload_start,
-                ));
-                let ea = self.tables.aper_types[elem_tid.index()];
-                let eu = self.tables.uper_types[elem_tid.index()];
-                if eu.type_kind() == Some(IrTypeKind::Integer)
-                    && !eu.is_extensible()
-                    && eu.regime() == Some(UperRegime::ConstrainedBitField)
-                    && (1..=16).contains(&eu.bit_width)
-                {
-                    self.tables.uper_types[idx].simd_op_hint =
-                        SimdOpHint::BatchConstrainedInt.as_u8();
-                }
-                if ea.type_kind() == Some(IrTypeKind::Integer)
-                    && !ea.is_extensible()
-                    && matches!(
-                        ea.regime(),
-                        Some(
-                            AperRegime::ConstrainedBitField
-                                | AperRegime::OneOctetAligned
-                                | AperRegime::TwoOctetAligned
-                        )
-                    )
-                    && (1..=16).contains(&ea.bit_width)
-                {
-                    self.tables.aper_types[idx].simd_op_hint =
-                        SimdOpHint::BatchConstrainedInt.as_u8();
-                }
-            }
-        }
-
-        // 3. Refine non-extensible, no-optional SEQUENCE / SET with all fixed-width unaligned
-        //    root fields -> FixedBitWindow SIMD hint & total fixed_bit_width!
+        // 2. Refine non-extensible, no-optional SEQUENCE / SET with all fixed-width unaligned
+        //    root fields -> total `fixed_bit_width` (pure semantic IR property).
         for idx in 0..count {
             let aper = self.tables.aper_types[idx];
             if !matches!(aper.type_kind(), Some(IrTypeKind::Sequence | IrTypeKind::Set)) {
@@ -2696,11 +2627,9 @@ impl<'a> LowerCtx<'a> {
 
             if aper_ok && (2..=128).contains(&aper_sum) {
                 self.tables.aper_types[idx].fixed_bit_width = aper_sum as u16;
-                self.tables.aper_types[idx].simd_op_hint = SimdOpHint::FixedBitWindow.as_u8();
             }
             if uper_ok && (2..=128).contains(&uper_sum) {
                 self.tables.uper_types[idx].fixed_bit_width = uper_sum as u16;
-                self.tables.uper_types[idx].simd_op_hint = SimdOpHint::FixedBitWindow.as_u8();
             }
         }
     }

@@ -107,15 +107,6 @@ export interface SchemaStatsDto {
     sortedI64: number;
     empty: number;
   };
-  simdHintCounts: {
-    none: number;
-    fixedBitWindow: number;
-    batchConstrainedInt: number;
-    unalignedBitCopy: number;
-    preambleScan: number;
-    simdIocU16: number;
-    restrictedStringPack: number;
-  };
 }
 
 export interface WorkspaceLoadedResponse {
@@ -325,7 +316,6 @@ export interface IrTypeEntryDto {
   ub: string;
   storage: string;
   staticCap: number;
-  simdHint: string;
   preambleBits: number;
   isExtensible: boolean;
   memberCount: number;
@@ -368,7 +358,6 @@ export interface TypeTierDto {
   tier: UnrollTierName;
   isSimd: boolean;
   isHot: boolean;
-  simdHint?: string;
   activeOps: string[];
   codeLine?: number | null;
 }

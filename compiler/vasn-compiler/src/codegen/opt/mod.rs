@@ -314,7 +314,7 @@ pub fn analyze_codec_opts(tables: &IrTables<'_>, model: &DataModel) -> CodecOptP
                 if let Some(total_bits) = fused_header_bits {
                     plan.candidates.push(OptCandidate {
                         anchor: tid,
-                        delivery: OptDelivery::CodegenOnly,
+                        delivery: OptDelivery::TableDriven,
                         required_unroll: Vec::new(),
                         passes_cold_gain_gate: false,
                         kind: OptPatternKind::SeqHeaderFusion { total_bits },

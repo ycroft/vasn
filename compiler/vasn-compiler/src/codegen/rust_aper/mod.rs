@@ -723,7 +723,7 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
         d.ext_count = 0;
         d.bit_width = 0;
         d.emit_mode = 0;
-        d.simd_op_hint = 0;
+        d._reserved = 0;
         d.storage_repr = 0;
 
         match d.type_kind() {

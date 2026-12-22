@@ -213,35 +213,38 @@ pub unsafe fn decode_struct_into<'a>(
         .get(start..end)
         .ok_or(CodecError::InvalidLayout)?;
 
-    // X.691 §19.1: Extension marker bit ALWAYS precedes the root optional/default preamble bitmap.
-    let has_extensions = if layout.is_extensible() {
-        reader.read_bit()?
-    } else {
-        false
-    };
-
-    // X.691 §19.2: Read root OPTIONAL/DEFAULT preamble bitmap.
+    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble bitmap (`1..=63` bits)
+    // into a single `read_bits(preamble_bits + 1)` call when extensible.
+    let is_ext = layout.is_extensible();
     let preamble_bits = layout.preamble_bits as usize;
     let mut small_bitmap = 0u64;
     let mut large_bitmap: &[u8] = &[];
-    if preamble_bits > 0 {
-        if preamble_bits <= 64 {
-            small_bitmap = reader.read_bits(preamble_bits as u32)?;
-        } else {
-            let byte_len = preamble_bits.div_ceil(8);
-            let buf = arena.alloc_bytes(byte_len, 1)?;
-            let full_bytes = preamble_bits >> 3;
-            let rem_bits = (preamble_bits & 7) as u32;
-            if full_bytes > 0 {
-                reader.read_unaligned_bytes(&mut buf[..full_bytes])?;
+    let has_extensions = if is_ext && (1..=63).contains(&preamble_bits) {
+        let hdr = reader.read_bits((preamble_bits + 1) as u32)?;
+        small_bitmap = hdr & ((1u64 << preamble_bits) - 1);
+        (hdr >> preamble_bits) != 0
+    } else {
+        let has_ext = if is_ext { reader.read_bit()? } else { false };
+        if preamble_bits > 0 {
+            if preamble_bits <= 64 {
+                small_bitmap = reader.read_bits(preamble_bits as u32)?;
+            } else {
+                let byte_len = preamble_bits.div_ceil(8);
+                let buf = arena.alloc_bytes(byte_len, 1)?;
+                let full_bytes = preamble_bits >> 3;
+                let rem_bits = (preamble_bits & 7) as u32;
+                if full_bytes > 0 {
+                    reader.read_unaligned_bytes(&mut buf[..full_bytes])?;
+                }
+                if rem_bits > 0 {
+                    let tail = reader.read_bits(rem_bits)? as u8;
+                    buf[full_bytes] = tail << (8 - rem_bits);
+                }
+                large_bitmap = buf;
             }
-            if rem_bits > 0 {
-                let tail = reader.read_bits(rem_bits)? as u8;
-                buf[full_bytes] = tail << (8 - rem_bits);
-            }
-            large_bitmap = buf;
         }
-    }
+        has_ext
+    };
 
     let use_custom_meta = schema.custom_decode_dispatch.is_some();
     let mut opt_idx = 0usize;
@@ -369,26 +372,57 @@ pub unsafe fn encode_struct_from(
     } else {
         false
     };
-    if layout.is_extensible() {
-        writer.write_bit(any_ext)?;
-    }
-
+    let is_ext = layout.is_extensible();
+    let preamble_bits = layout.preamble_bits as usize;
     let use_custom_meta = schema.custom_encode_dispatch.is_some();
 
-    // Pass 1: Emit root OPTIONAL/DEFAULT preamble bitmap bits in member order (X.691 §19.2).
-    let mut opt_count = 0usize;
-    for field in fields {
-        let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
-        if field.has_preamble_bit() {
-            // SAFETY: `validate_field_offsets` proved `present_off < struct_size` and `base`
-            // points to an initialized struct where `AsnOpt`'s `#[repr(C, u8)]` tag is `0u8`/`1u8`.
-            let present = unsafe { *base.add(present_off) != 0 };
-            writer.write_bit(present)?;
-            opt_count += 1;
+    // Pass 1: Validate root fields and emit extension marker + OPTIONAL/DEFAULT preamble bitmap
+    // (fusing `ext_bit + preamble` into a single `write_bits` call when `1..=63`).
+    if preamble_bits <= 64 {
+        let mut bitmap = 0u64;
+        let mut opt_count = 0usize;
+        for field in fields {
+            let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
+            if field.has_preamble_bit() {
+                // SAFETY: `validate_field_offsets` proved `present_off < struct_size` and `base`
+                // points to an initialized struct where `AsnOpt`'s `#[repr(C, u8)]` tag is `0u8`/`1u8`.
+                let present = unsafe { *base.add(present_off) != 0 };
+                bitmap = (bitmap << 1) | (present as u64);
+                opt_count += 1;
+            }
         }
-    }
-    if opt_count != layout.preamble_bits as usize {
-        return Err(CodecError::InvalidLayout);
+        if opt_count != preamble_bits {
+            return Err(CodecError::InvalidLayout);
+        }
+        if is_ext && (1..=63).contains(&preamble_bits) {
+            let hdr = (u64::from(any_ext) << preamble_bits) | bitmap;
+            writer.write_bits(hdr, (preamble_bits + 1) as u32)?;
+        } else {
+            if is_ext {
+                writer.write_bit(any_ext)?;
+            }
+            if preamble_bits > 0 {
+                writer.write_bits(bitmap, preamble_bits as u32)?;
+            }
+        }
+    } else {
+        if is_ext {
+            writer.write_bit(any_ext)?;
+        }
+        let mut opt_count = 0usize;
+        for field in fields {
+            let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
+            if field.has_preamble_bit() {
+                // SAFETY: `validate_field_offsets` proved `present_off < struct_size` and `base`
+                // points to an initialized struct where `AsnOpt`'s `#[repr(C, u8)]` tag is `0u8`/`1u8`.
+                let present = unsafe { *base.add(present_off) != 0 };
+                writer.write_bit(present)?;
+                opt_count += 1;
+            }
+        }
+        if opt_count != preamble_bits {
+            return Err(CodecError::InvalidLayout);
+        }
     }
 
     // Pass 2: Encode every mandatory root field and every present optional root field.
@@ -459,14 +493,22 @@ pub unsafe fn decode_struct_into_trusted<'a>(
     // SAFETY: Caller guarantees `fields_start..fields_start + root_field_count` is in bounds.
     let fields = unsafe { schema.fields.get_unchecked(start..end) };
 
-    // X.691 §19.1: Extension marker bit ALWAYS precedes root preamble bitmap.
-    let has_extensions = if layout.is_extensible() {
-        reader.read_bit()?
+    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) into one read.
+    let is_ext = layout.is_extensible();
+    let preamble_bits = layout.preamble_bits as usize;
+    let (has_extensions, fused_bitmap) = if is_ext && (1..=63).contains(&preamble_bits) {
+        let hdr = reader.read_bits((preamble_bits + 1) as u32)?;
+        ((hdr >> preamble_bits) != 0, hdr & ((1u64 << preamble_bits) - 1))
     } else {
-        false
+        let has_ext = if is_ext { reader.read_bit()? } else { false };
+        let bm = if preamble_bits > 0 && preamble_bits <= 64 {
+            reader.read_bits(preamble_bits as u32)?
+        } else {
+            0
+        };
+        (has_ext, bm)
     };
 
-    let preamble_bits = layout.preamble_bits as usize;
     if preamble_bits == 0 {
         // Fast path 1: All-mandatory struct — zero preamble checks!
         for field in fields {
@@ -484,7 +526,7 @@ pub unsafe fn decode_struct_into_trusted<'a>(
             }
         }
     } else if preamble_bits <= 64 {
-        let bitmap = reader.read_bits(preamble_bits as u32)?;
+        let bitmap = fused_bitmap;
         if bitmap == 0 {
             if preamble_bits == fields.len() {
                 // Fast path 2a: All fields optional & all absent — write `0u8` tags only!
@@ -681,12 +723,13 @@ pub unsafe fn encode_struct_from_trusted(
     } else {
         false
     };
-    if layout.is_extensible() {
-        writer.write_bit(any_ext)?;
-    }
+    let is_ext = layout.is_extensible();
 
     let preamble_bits = layout.preamble_bits as usize;
     if preamble_bits == 0 {
+        if is_ext {
+            writer.write_bit(any_ext)?;
+        }
         // Fast path 1: All-mandatory struct — zero preamble pass!
         for field in fields {
             // SAFETY: Caller guarantees `field.byte_offset` is aligned and initialized in `src`.
@@ -710,7 +753,15 @@ pub unsafe fn encode_struct_from_trusted(
                 let present = unsafe { *src.add(field.byte_offset as usize) != 0 };
                 bitmap = (bitmap << 1) | (present as u64);
             }
-            writer.write_bits(bitmap, preamble_bits as u32)?;
+            if is_ext && preamble_bits <= 63 {
+                let hdr = (u64::from(any_ext) << preamble_bits) | bitmap;
+                writer.write_bits(hdr, (preamble_bits + 1) as u32)?;
+            } else {
+                if is_ext {
+                    writer.write_bit(any_ext)?;
+                }
+                writer.write_bits(bitmap, preamble_bits as u32)?;
+            }
             if bitmap != 0 {
                 // Pass 2 (all-optional sparse jump via `leading_zeros`).
                 let mut rem = bitmap << (64 - preamble_bits);
@@ -742,7 +793,15 @@ pub unsafe fn encode_struct_from_trusted(
                     bitmap = (bitmap << 1) | (present as u64);
                 }
             }
-            writer.write_bits(bitmap, preamble_bits as u32)?;
+            if is_ext && preamble_bits <= 63 {
+                let hdr = (u64::from(any_ext) << preamble_bits) | bitmap;
+                writer.write_bits(hdr, (preamble_bits + 1) as u32)?;
+            } else {
+                if is_ext {
+                    writer.write_bit(any_ext)?;
+                }
+                writer.write_bits(bitmap, preamble_bits as u32)?;
+            }
             if bitmap == 0 {
                 for field in fields {
                     if !field.has_preamble_bit() {
@@ -799,6 +858,9 @@ pub unsafe fn encode_struct_from_trusted(
         }
     } else {
         // Large preamble (> 64 optional fields).
+        if is_ext {
+            writer.write_bit(any_ext)?;
+        }
         for field in fields {
             if field.has_preamble_bit() {
                 // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.

@@ -704,7 +704,6 @@ mod tests {
         assert_eq!(hex_uper.bit_width, 4);
         assert!(vasn_ir::TypeFlags::has(hex_aper.flags, vasn_ir::TypeFlags::COMPACT_ALPHA));
         assert!(vasn_ir::TypeFlags::has(hex_uper.flags, vasn_ir::TypeFlags::COMPACT_ALPHA));
-        assert_eq!(hex_aper.simd_hint(), Some(vasn_ir::SimdOpHint::RestrictedStringPack));
 
         // 5. UTF8String ignores SIZE constraint (X.691 §10.3.7)
         let utf8_tid = find_type_by_name(&schema, "DisplayUtf8");
@@ -713,13 +712,12 @@ mod tests {
             Some(vasn_ir::AperRegime::VariableUnconstrained)
         );
 
-        // 6. TelemetryRecord: COMPONENTS OF CommonHeader expanded + 2 [[ ... ]] ExtGroupEntrys + PreambleScan
+        // 6. TelemetryRecord: COMPONENTS OF CommonHeader expanded + 2 [[ ... ]] ExtGroupEntrys + 6 preamble bits
         let tel_tid = find_type_by_name(&schema, "TelemetryRecord");
         let tel_desc = schema.tables.aper_types[tel_tid.index()];
         assert_eq!(tel_desc.payload_count, 8); // 2 from CommonHeader + 6 own root components
         assert_eq!(tel_desc.ext_count, 4); // 2 + 2 inside [[ 2: ... ]] and [[ 3: ... ]]
         assert_eq!(tel_desc.preamble_bits, 6);
-        assert_eq!(tel_desc.simd_hint(), Some(vasn_ir::SimdOpHint::PreambleScan));
         assert_eq!(schema.tables.ext_groups.len(), 2);
         assert_eq!(schema.tables.ext_groups[0].version, 2);
         assert_eq!(schema.tables.ext_groups[1].version, 3);
@@ -741,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn sema_compiles_s1ap_mini_and_rrc_mini_with_ioc_monomorph_and_simd_hints() {
+    fn sema_compiles_s1ap_mini_and_rrc_mini_with_ioc_monomorph_and_opt_plan() {
         // Multi-module S1AP-mini (X.681 WITH SYNTAX + X.682 @.. + X.683 monomorph)
         let dir = workspace_root().join("tests/fixtures/x681_x682_x683_s1ap_mini");
         let mut cfg = CompilerConfig::default();
@@ -768,14 +766,24 @@ mod tests {
         assert_eq!(cont_desc.storage(), Some(vasn_ir::StorageRepr::StaticCapVec));
         assert_eq!(cont_desc.static_cap, 16);
 
-        // Verify RRC-mini compiles with BatchConstrainedInt + ExtGroups + ContainingBitString
+        // Verify RRC-mini compiles with ExtGroups + ContainingBitString and Phase 2 recognizes BatchConstrainedInt
         let rrc_path = workspace_root().join("tests/fixtures/rrc_mini.asn");
         let rrc = compile_files(&[&rrc_path], &CompilerConfig::default()).expect("compile rrc_mini");
         assert_eq!(vasn_ir::IrValidator::validate(&rrc.tables.as_view()), Ok(()));
         let batch_tid = find_type_by_name(&rrc, "MiniMeasurementBatch");
-        assert_eq!(
-            rrc.tables.uper_types[batch_tid.index()].simd_hint(),
-            Some(vasn_ir::SimdOpHint::BatchConstrainedInt)
+        let rrc_view = rrc.tables.as_view();
+        let uper_plan = crate::codegen::plan_codegen(
+            &rrc_view,
+            &crate::codegen::CodegenConfig {
+                rule: crate::codegen::CodegenRule::Uper,
+                roots: vec!["MiniMeasurementBatch".to_owned()],
+                ..crate::codegen::CodegenConfig::default()
+            },
+        )
+        .expect("plan rrc_mini UPER");
+        assert!(
+            uper_plan.opt.batch_int_of(&rrc_view, batch_tid).is_some(),
+            "Phase 2 CodecOptPlan must recognize MiniMeasurementBatch as BatchConstrainedInt"
         );
         assert_eq!(rrc.tables.ext_groups.len(), 5);
     }

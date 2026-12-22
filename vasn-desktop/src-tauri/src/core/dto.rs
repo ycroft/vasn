@@ -481,20 +481,6 @@ pub struct IocKindCountsDto {
     pub empty: usize,
 }
 
-/// Breakdown of pre-baked SIMD operator hints across compiled types.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SimdHintCountsDto {
-    pub none: usize,
-    pub fixed_bit_window: usize,
-    pub batch_constrained_int: usize,
-    pub unaligned_bit_copy: usize,
-    pub preamble_scan: usize,
-    #[serde(rename = "simdIocU16")]
-    pub simd_ioc_u16: usize,
-    pub restricted_string_pack: usize,
-}
-
 /// Summary compilation statistics for a loaded workspace.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -505,7 +491,6 @@ pub struct SchemaStatsDto {
     pub member_count: usize,
     pub ioc_set_count: usize,
     pub ioc_kind_counts: IocKindCountsDto,
-    pub simd_hint_counts: SimdHintCountsDto,
 }
 
 /// Response returned after loading a built-in/custom protocol, compiling sources, or loading local `.asn` files.
@@ -645,7 +630,6 @@ pub struct IrTypeEntryDto {
     pub ub: String,
     pub storage: String,
     pub static_cap: u16,
-    pub simd_hint: String,
     pub preamble_bits: u8,
     pub is_extensible: bool,
     pub member_count: u32,
@@ -697,7 +681,6 @@ pub struct TypeTierDto {
     pub tier: UnrollTierDto,
     pub is_simd: bool,
     pub is_hot: bool,
-    pub simd_hint: String,
     pub active_ops: Vec<String>,
     pub code_line: Option<usize>,
 }

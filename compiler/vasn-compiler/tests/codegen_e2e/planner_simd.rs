@@ -733,6 +733,14 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
         let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
         let gen_unr = generate_rust(&view, &unr_cfg).expect("generate unrolled");
         assert!(!gen_tbl.source.contains("vasn_simd::ops::bit_window"));
+        assert!(
+            gen_tbl.source.contains("core::mem::offset_of!(Parent3, mid.inner.flag)")
+                && gen_tbl.source.contains("core::mem::offset_of!(Parent3, mid.inner.code)")
+                && gen_tbl.source.contains("core::mem::offset_of!(Parent3, mid.tag)")
+                && gen_tbl.source.contains("BitWindowSlotFlags::CHECK_RANGE | BitWindowSlotFlags::IS_ENUM"),
+            "Pure Table ({rule:?}) must flatten 3-layer Parent3 into pure-.rodata BitWindowSlot nested offset_of! with IS_ENUM:\n{}",
+            gen_tbl.source
+        );
 
         let c_tbl = format!("xlayer_tbl_{prefix}");
         let c_simd = format!("xlayer_simd_{prefix}");
@@ -896,17 +904,14 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
                     assert_eq!(bad_unr.encode_pdu(&mut b_unr, &mut pred), Err(CodecError::InvalidConstraint));
                 }}
 
-                // 4. Nested invalid ENUMERATED index rejection on decode!
+                // 4. Nested invalid ENUMERATED index rejection on decode — exact InvalidEnumIndex parity!
                 //   hdr[0..3]=0, flag[3]=0, code_off[4..7]=0b000, tag[7..9]=0b11 (3 >= 3 variants -> INVALID!)
                 let bad_enum_wire: [u8; 2] = [0b0000_0001, 0b1000_0000];
                 {{
                     let mut a0 = BumpArena::new(&mut a0_mem);
                     let mut a1 = BumpArena::new(&mut a1_mem);
                     let mut a2 = BumpArena::new(&mut a2_mem);
-                    assert!(matches!(
-                        {c_tbl}::Parent3::decode_pdu(&bad_enum_wire, &mut a0),
-                        Err(CodecError::InvalidEnumIndex | CodecError::InvalidConstraint)
-                    ));
+                    assert_eq!({c_tbl}::Parent3::decode_pdu(&bad_enum_wire, &mut a0), Err(CodecError::InvalidEnumIndex));
                     assert_eq!({c_simd}::Parent3::decode_pdu(&bad_enum_wire, &mut a1), Err(CodecError::InvalidEnumIndex));
                     assert_eq!({c_unr}::Parent3::decode_pdu(&bad_enum_wire, &mut a2), Err(CodecError::InvalidEnumIndex));
                 }}
@@ -1028,3 +1033,406 @@ fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
     }
 }
 
+#[test]
+fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
+    use vasn_compiler::codegen::opt::OptDelivery;
+
+    // Generate 64 optional fields programmatically for the opt_count == 64 non-fusion boundary.
+    let mut opt64_fields = String::new();
+    for i in 0..64 {
+        opt64_fields.push_str(&format!("            f{i} BOOLEAN OPTIONAL,\n"));
+    }
+
+    let asn = format!(
+        r#"
+        StageBParity DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            DEMO-IE ::= CLASS {{
+                &id   INTEGER (0..65535) UNIQUE,
+                &Val
+            }} WITH SYNTAX {{
+                ID &id TYPE &Val
+            }}
+
+            PayloadStruct ::= SEQUENCE {{
+                flag BOOLEAN,
+                code INTEGER (-15..15),
+                tag  INTEGER (0..255)
+            }}
+
+            PayloadScalar ::= INTEGER (-50..50)
+
+            DemoIEs DEMO-IE ::= {{
+                {{ ID 1 TYPE PayloadStruct }} |
+                {{ ID 7 TYPE PayloadScalar }},
+                ...
+            }}
+
+            IocIe ::= SEQUENCE {{
+                id    DEMO-IE.&id ({{DemoIEs}}),
+                value DEMO-IE.&Val ({{DemoIEs}}{{@id}})
+            }}
+
+            -- Extensible SEQUENCE with 5 optionals (fused 6-bit header in BOTH APER & UPER,
+            -- Table & Unrolled) and zero CodegenOnly patterns -> must stay EmitMode::Table
+            -- under unroll=auto (validates TableDriven never triggers auto-unrolling!).
+            Ext5OptSeq ::= SEQUENCE {{
+                a OCTET STRING (SIZE(1..4)) OPTIONAL,
+                b OCTET STRING (SIZE(1..4)) OPTIONAL,
+                c OCTET STRING (SIZE(1..4)) OPTIONAL,
+                d OCTET STRING (SIZE(1..4)) OPTIONAL,
+                e OCTET STRING (SIZE(1..4)) OPTIONAL,
+                ...,
+                extA INTEGER (0..255) OPTIONAL,
+                extB BOOLEAN OPTIONAL
+            }}
+
+            -- Boundary check: extensible SEQUENCE with exactly 64 optionals must NOT fuse ext+preamble.
+            Ext64OptSeq ::= SEQUENCE {{
+{opt64_fields}            ...,
+                extTail INTEGER (0..15) OPTIONAL
+            }}
+
+            -- Extensible CHOICE with 5 root arms (1 ext bit + 3 idx bits = 4 bits fused write).
+            ExtChoiceParity ::= CHOICE {{
+                c0 INTEGER (0..15),
+                c1 BOOLEAN,
+                c2 OCTET STRING (SIZE(2)),
+                c3 NULL,
+                c4 INTEGER (-10..10),
+                ...,
+                extArm OCTET STRING (SIZE(3))
+            }}
+
+            -- Signed i8/i16 SEQUENCE OF constrained integers (6-ISA batch_int in UPER Table & Unrolled)
+            -- plus SEQUENCE OF BOOLEAN (6-ISA batch_bool). Zero CodegenOnly patterns -> stays Table!
+            SignedBatchPdu ::= SEQUENCE {{
+                i8List  SEQUENCE (SIZE(0..20)) OF INTEGER (-50..49),
+                i16List SEQUENCE (SIZE(0..20)) OF INTEGER (-2000..1000),
+                bList   SEQUENCE (SIZE(0..20)) OF BOOLEAN
+            }}
+
+            -- Exercises Table KeyedOpenType NestedStruct bypass + decode_open_type_reader
+            -- at BOTH unaligned (3-bit) and aligned (8-bit) offsets.
+            UnalignedIocPdu ::= SEQUENCE {{
+                leadBits BIT STRING (SIZE(3)),
+                ies      SEQUENCE (SIZE(0..4)) OF IocIe
+            }}
+
+            AlignedIocPdu ::= SEQUENCE {{
+                leadByte BIT STRING (SIZE(8)),
+                ies      SEQUENCE (SIZE(0..4)) OF IocIe
+            }}
+        END
+        "#
+    );
+
+    let schema = compile_sources(&[("stage_b_parity.asn", &asn)], &CompilerConfig::default())
+        .expect("compile StageBParity");
+    let view = schema.tables.as_view();
+
+    let ext5_tid = find_tid_by_name(&view, "Ext5OptSeq");
+    let ext64_tid = find_tid_by_name(&view, "Ext64OptSeq");
+    let ch_tid = find_tid_by_name(&view, "ExtChoiceParity");
+    let batch_tid = find_tid_by_name(&view, "SignedBatchPdu");
+
+    let roots = vec![
+        "Ext5OptSeq".to_owned(),
+        "Ext64OptSeq".to_owned(),
+        "ExtChoiceParity".to_owned(),
+        "SignedBatchPdu".to_owned(),
+        "UnalignedIocPdu".to_owned(),
+        "AlignedIocPdu".to_owned(),
+    ];
+
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("stage_b_parity");
+
+    for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
+        // 1. Verify Phase 2 OptDelivery & Phase 3 Schedule invariants under `unroll = auto`.
+        let auto_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile::default(),
+            no_std_header: true,
+        };
+        let auto_plan = plan_codegen(&view, &auto_cfg).expect("plan auto");
+        assert_eq!(auto_plan.rule, rule);
+
+        // Fundamental invariant: NO OptDelivery::TableDriven candidate ever passes the cold gain gate!
+        for cand in &auto_plan.opt.candidates {
+            if cand.delivery == OptDelivery::TableDriven {
+                assert!(
+                    !cand.passes_cold_gain_gate,
+                    "{suffix}: TableDriven candidate {:?} on tid {:?} must NEVER pass cold gain gate!",
+                    cand.kind, cand.anchor
+                );
+            }
+        }
+        // Types with ONLY TableDriven optimizations (SeqHeaderFusion, BatchConstrainedInt, BatchBool)
+        // must remain EmitMode::Table under unroll = auto!
+        assert_eq!(
+            auto_plan.schedule.emit_mode_of(ext5_tid),
+            EmitMode::Table,
+            "{suffix}: Ext5OptSeq must stay Table under unroll=auto"
+        );
+        assert_eq!(
+            auto_plan.schedule.emit_mode_of(batch_tid),
+            EmitMode::Table,
+            "{suffix}: SignedBatchPdu must stay Table under unroll=auto"
+        );
+
+        // Verify Phase 2 APER/UPER symmetric header fusion plans + 64-optional boundary.
+        assert_eq!(
+            auto_plan.opt.seq_opt(ext5_tid).and_then(|s| s.fused_header_bits),
+            Some(6),
+            "{suffix}: Ext5OptSeq must plan 6-bit fused ext+preamble"
+        );
+        assert_eq!(
+            auto_plan.opt.seq_opt(ext64_tid).and_then(|s| s.fused_header_bits),
+            None,
+            "{suffix}: Ext64OptSeq (64 optionals) must NOT fuse ext+preamble"
+        );
+        assert_eq!(
+            auto_plan.opt.choice_header_fusion.get(&ch_tid).copied(),
+            Some(4),
+            "{suffix}: ExtChoiceParity (5 root arms) must plan 4-bit fused ext(0)+idx"
+        );
+
+        // 2. Generate Pure Table and Full Unroll and verify emitted idioms.
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile::pure_table(),
+            no_std_header: true,
+        };
+        let unr_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile::full_unroll(),
+            no_std_header: true,
+        };
+        let tbl_gen = generate_rust(&view, &tbl_cfg).expect("gen table");
+        let unr_gen = generate_rust(&view, &unr_cfg).expect("gen unrolled");
+
+        // Both APER and UPER Unrolled MUST fuse ext+preamble on Ext5OptSeq (6 bits) and NOT on Ext64OptSeq.
+        let ext5_impl = extract_impl_block(&unr_gen.source, "Ext5OptSeq");
+        assert!(
+            ext5_impl.contains("reader.read_bits(6)?")
+                && ext5_impl.contains(", 6)?;"),
+            "{suffix}: Unrolled Ext5OptSeq must fuse ext_bit + 5-bit preamble into 6-bit read/write:\n{ext5_impl}"
+        );
+        let ext64_impl = extract_impl_block(&unr_gen.source, "Ext64OptSeq");
+        assert!(
+            !ext64_impl.contains("reader.read_bits(65)")
+                && ext64_impl.contains("let has_extensions = decode_bool(reader)?;")
+                && ext64_impl.contains("let preamble: u64 = reader.read_bits(64)?;"),
+            "{suffix}: Unrolled Ext64OptSeq must keep ext_bit separate from 64-bit preamble:\n{ext64_impl}"
+        );
+
+        // Both APER and UPER Unrolled MUST fuse ext_bit(0) + root_idx on ExtChoiceParity (4 bits).
+        let ch_impl = extract_impl_block(&unr_gen.source, "ExtChoiceParity");
+        assert!(
+            ch_impl.contains("writer.write_bits(0, 4)?")
+                && ch_impl.contains("writer.write_bits(4, 4)?"),
+            "{suffix}: Unrolled ExtChoiceParity must fuse ext_bit(0)+root_idx into 4-bit write_bits:\n{ch_impl}"
+        );
+
+        // UPER Unrolled MUST emit signed 6-ISA batch_int calls for i8 and i16!
+        if rule == CodegenRule::Uper {
+            let batch_impl = extract_impl_block(&unr_gen.source, "SignedBatchPdu");
+            assert!(
+                batch_impl.contains("decode_batch_constrained_i8")
+                    && batch_impl.contains("encode_batch_constrained_i8")
+                    && batch_impl.contains("decode_batch_constrained_i16")
+                    && batch_impl.contains("encode_batch_constrained_i16"),
+                "uper: Unrolled SignedBatchPdu must call signed i8/i16 6-ISA batch primitives:\n{batch_impl}"
+            );
+            assert!(
+                tbl_gen.source.contains("FieldStorageKind::KeyedOpenType")
+                    && !tbl_gen.source.contains("UPER_CUSTOM_META"),
+                "uper: Pure Table UnalignedIocPdu/AlignedIocPdu must use KeyedOpenType with zero CustomMeta"
+            );
+        }
+
+        // 3. Compile both crates with `-D warnings` and run bit-for-bit Table == Unrolled parity driver!
+        let tbl_crate = format!("sb_{suffix}_tbl");
+        let unr_crate = format!("sb_{suffix}_unr");
+        let lib_tbl = compile_generated_lib(&tmp.path, &tbl_crate, &tbl_gen.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &unr_crate, &unr_gen.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let mut ext64_init_tbl = String::new();
+        let mut ext64_init_unr = String::new();
+        for i in 0..64 {
+            let val = if i % 7 == 0 || i == 63 {
+                format!("AsnOpt::some({})", i % 2 == 0)
+            } else {
+                "AsnOpt::none()".to_owned()
+            };
+            ext64_init_tbl.push_str(&format!("f{i}: {val}, "));
+            ext64_init_unr.push_str(&format!("f{i}: {val}, "));
+        }
+
+        let driver = format!(
+            r#"
+            use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor}};
+
+            fn main() {{
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut b0 = [0u8; 512];
+                let mut b1 = [0u8; 512];
+                let mut a0_mem = [0u8; 4096];
+                let mut a1_mem = [0u8; 4096];
+
+                // 1. Ext5OptSeq (fused 6-bit header) — no ext, with ext, all-none
+                for &(has_ext, has_a, has_e) in &[(false, false, false), (false, true, true), (true, true, false)] {{
+                    let v0 = {tbl_crate}::Ext5OptSeq {{
+                        a: if has_a {{ AsnOpt::some(&[0x11, 0x22][..]) }} else {{ AsnOpt::none() }},
+                        b: AsnOpt::none(),
+                        c: AsnOpt::some(&[0x33][..]),
+                        d: AsnOpt::none(),
+                        e: if has_e {{ AsnOpt::some(&[0x44, 0x55, 0x66][..]) }} else {{ AsnOpt::none() }},
+                        ext_a: if has_ext {{ AsnOpt::some(200) }} else {{ AsnOpt::none() }},
+                        ext_b: if has_ext {{ AsnOpt::some(true) }} else {{ AsnOpt::none() }},
+                    }};
+                    let v1 = {unr_crate}::Ext5OptSeq {{
+                        a: if has_a {{ AsnOpt::some(&[0x11, 0x22][..]) }} else {{ AsnOpt::none() }},
+                        b: AsnOpt::none(),
+                        c: AsnOpt::some(&[0x33][..]),
+                        d: AsnOpt::none(),
+                        e: if has_e {{ AsnOpt::some(&[0x44, 0x55, 0x66][..]) }} else {{ AsnOpt::none() }},
+                        ext_a: if has_ext {{ AsnOpt::some(200) }} else {{ AsnOpt::none() }},
+                        ext_b: if has_ext {{ AsnOpt::some(true) }} else {{ AsnOpt::none() }},
+                    }};
+                    let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: Ext5OptSeq Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!(*{tbl_crate}::Ext5OptSeq::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!(*{unr_crate}::Ext5OptSeq::decode_pdu(w1, &mut a1).unwrap(), v1);
+                }}
+
+                // 2. Ext64OptSeq (64 optionals boundary — no shift overflow!)
+                for ext_tail in [AsnOpt::none(), AsnOpt::some(9u8)] {{
+                    let v0 = {tbl_crate}::Ext64OptSeq {{ {ext64_init_tbl} ext_tail }};
+                    let v1 = {unr_crate}::Ext64OptSeq {{ {ext64_init_unr} ext_tail }};
+                    let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: Ext64OptSeq Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!(*{tbl_crate}::Ext64OptSeq::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!(*{unr_crate}::Ext64OptSeq::decode_pdu(w1, &mut a1).unwrap(), v1);
+                }}
+
+                // 3. ExtChoiceParity (all 5 root arms + extension arm)
+                let choice_pairs = [
+                    ({tbl_crate}::ExtChoiceParity::C0(11), {unr_crate}::ExtChoiceParity::C0(11)),
+                    ({tbl_crate}::ExtChoiceParity::C1(true), {unr_crate}::ExtChoiceParity::C1(true)),
+                    ({tbl_crate}::ExtChoiceParity::C2([0xAA, 0x55]), {unr_crate}::ExtChoiceParity::C2([0xAA, 0x55])),
+                    ({tbl_crate}::ExtChoiceParity::C3, {unr_crate}::ExtChoiceParity::C3),
+                    ({tbl_crate}::ExtChoiceParity::C4(-10), {unr_crate}::ExtChoiceParity::C4(-10)),
+                    ({tbl_crate}::ExtChoiceParity::ExtArm([1, 2, 3]), {unr_crate}::ExtChoiceParity::ExtArm([1, 2, 3])),
+                ];
+                for (c0, c1) in &choice_pairs {{
+                    let w0 = c0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = c1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: ExtChoiceParity Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!(*{tbl_crate}::ExtChoiceParity::decode_pdu(w0, &mut a0).unwrap(), *c0);
+                    assert_eq!(*{unr_crate}::ExtChoiceParity::decode_pdu(w1, &mut a1).unwrap(), *c1);
+                }}
+
+                // 4. SignedBatchPdu (signed i8 & i16 + bool lists, empty and populated, plus range error)
+                let i8_vals: &[i8] = &[-50, -49, -1, 0, 1, 25, 49, -30, 42, -50, 49, 0, 17, -17, 3, -3, 48];
+                let i16_vals: &[i16] = &[-2000, -1999, -512, -1, 0, 1, 512, 999, 1000, -1234, 777, 0, -42];
+                let b_vals: &[bool] = &[true, false, true, true, false, false, true, false, true, true, false];
+                for &(s8, s16, sb) in &[(&[][..], &[][..], &[][..]), (i8_vals, i16_vals, b_vals)] {{
+                    let v0 = {tbl_crate}::SignedBatchPdu {{ i8_list: s8, i16_list: s16, b_list: sb }};
+                    let v1 = {unr_crate}::SignedBatchPdu {{ i8_list: s8, i16_list: s16, b_list: sb }};
+                    let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = v1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: SignedBatchPdu Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!(*{tbl_crate}::SignedBatchPdu::decode_pdu(w0, &mut a0).unwrap(), v0);
+                    assert_eq!(*{unr_crate}::SignedBatchPdu::decode_pdu(w1, &mut a1).unwrap(), v1);
+                }}
+                let bad_s0 = {tbl_crate}::SignedBatchPdu {{ i8_list: &[-51], i16_list: &[], b_list: &[] }};
+                let bad_s1 = {unr_crate}::SignedBatchPdu {{ i8_list: &[-51], i16_list: &[], b_list: &[] }};
+                assert_eq!(bad_s0.encode_pdu(&mut b0, &mut pred), Err(CodecError::InvalidConstraint));
+                assert_eq!(bad_s1.encode_pdu(&mut b1, &mut pred), Err(CodecError::InvalidConstraint));
+
+                // 5. UnalignedIocPdu (3-bit offset) & AlignedIocPdu (8-bit offset) with NestedStruct + Scalar + Unknown IOC
+                let ies_tbl = [
+                    {tbl_crate}::IocIe {{
+                        id: 1,
+                        value: {tbl_crate}::IocIeValue::PayloadStruct({tbl_crate}::PayloadStruct {{ flag: true, code: -15, tag: 200 }}),
+                    }},
+                    {tbl_crate}::IocIe {{
+                        id: 7,
+                        value: {tbl_crate}::IocIeValue::PayloadScalar(-42),
+                    }},
+                    {tbl_crate}::IocIe {{
+                        id: 99,
+                        value: {tbl_crate}::IocIeValue::Unknown {{ key: 99, raw: &[0xDE, 0xAD] }},
+                    }},
+                ];
+                let ies_unr = [
+                    {unr_crate}::IocIe {{
+                        id: 1,
+                        value: {unr_crate}::IocIeValue::PayloadStruct({unr_crate}::PayloadStruct {{ flag: true, code: -15, tag: 200 }}),
+                    }},
+                    {unr_crate}::IocIe {{
+                        id: 7,
+                        value: {unr_crate}::IocIeValue::PayloadScalar(-42),
+                    }},
+                    {unr_crate}::IocIe {{
+                        id: 99,
+                        value: {unr_crate}::IocIeValue::Unknown {{ key: 99, raw: &[0xDE, 0xAD] }},
+                    }},
+                ];
+                {{
+                    let u0 = {tbl_crate}::UnalignedIocPdu {{ lead_bits: 0b101, ies: &ies_tbl }};
+                    let u1 = {unr_crate}::UnalignedIocPdu {{ lead_bits: 0b101, ies: &ies_unr }};
+                    let w0 = u0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = u1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: UnalignedIocPdu Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!(*{tbl_crate}::UnalignedIocPdu::decode_pdu(w0, &mut a0).unwrap(), u0);
+                    assert_eq!(*{unr_crate}::UnalignedIocPdu::decode_pdu(w1, &mut a1).unwrap(), u1);
+                }}
+                {{
+                    let al0 = {tbl_crate}::AlignedIocPdu {{ lead_byte: 0xA5, ies: &ies_tbl }};
+                    let al1 = {unr_crate}::AlignedIocPdu {{ lead_byte: 0xA5, ies: &ies_unr }};
+                    let w0 = al0.encode_pdu(&mut b0, &mut pred).unwrap();
+                    let w1 = al1.encode_pdu(&mut b1, &mut pred).unwrap();
+                    assert_eq!(w0, w1, "{suffix}: AlignedIocPdu Table vs Unrolled wire mismatch");
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    assert_eq!(*{tbl_crate}::AlignedIocPdu::decode_pdu(w0, &mut a0).unwrap(), al0);
+                    assert_eq!(*{unr_crate}::AlignedIocPdu::decode_pdu(w1, &mut a1).unwrap(), al1);
+                }}
+            }}
+            "#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_stage_b_{suffix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (&tbl_crate, lib_tbl.as_path()),
+                (&unr_crate, lib_unr.as_path()),
+            ],
+        );
+    }
+}

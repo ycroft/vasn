@@ -25,10 +25,10 @@ pub const IR_SCHEMA_VERSION: u32 = 2;
 
 pub use cold::{DebugMeta, StrSpan};
 pub use hot::{
-    AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, EnumValueEntry, ExtGroupEntry,
-    ExtGroupFlags, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD,
-    PREAMBLE_BITS_OVERFLOW, SimdOpHint, StorageRepr, TagClass, TypeFlags, TypeKind, EmitMode,
-    UperRegime, UperTypeDesc, WideRangeEntry, pack_canonical_tag,
+    AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, EmitMode, EnumValueEntry,
+    ExtGroupEntry, ExtGroupFlags, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP,
+    NO_PAYLOAD, PREAMBLE_BITS_OVERFLOW, StorageRepr, TagClass, TypeFlags, TypeKind, UperRegime,
+    UperTypeDesc, WideRangeEntry, pack_canonical_tag,
 };
 pub use ids::{AlphabetId, ExtGroupId, IocSetId, MemberId, ModuleId, StrId, TypeId, WideRangeId};
 pub use ioc::{
@@ -143,11 +143,6 @@ mod tests {
             assert_eq!(EmitMode::try_from_u8(raw).unwrap().as_u8(), raw);
         }
         assert!(EmitMode::try_from_u8(2).is_none());
-
-        for raw in 0..=6u8 {
-            assert_eq!(SimdOpHint::try_from_u8(raw).unwrap().as_u8(), raw);
-        }
-        assert!(SimdOpHint::try_from_u8(7).is_none());
 
         for raw in 0..=3u8 {
             assert_eq!(IocDispatchKind::try_from_u8(raw).unwrap().as_u8(), raw);
@@ -857,6 +852,35 @@ mod tests {
         let t = IrTables {
             aper_types: &bad_emit_aper,
             uper_types: &bad_emit_uper,
+            ..IrTables::empty()
+        };
+        assert_eq!(
+            IrValidator::validate(&t),
+            Err(IrValidationError::InvalidMetadataDiscriminant {
+                type_id: TypeId::new(0),
+            })
+        );
+
+        // 13. Non-zero _reserved byte must be rejected
+        let mut bad_res_aper = b_aper;
+        let mut bad_res_uper = b_uper;
+        bad_res_aper[0]._reserved = 1;
+        let t = IrTables {
+            aper_types: &bad_res_aper,
+            uper_types: &bad_res_uper,
+            ..IrTables::empty()
+        };
+        assert_eq!(
+            IrValidator::validate(&t),
+            Err(IrValidationError::InvalidMetadataDiscriminant {
+                type_id: TypeId::new(0),
+            })
+        );
+        bad_res_aper[0]._reserved = 0;
+        bad_res_uper[0]._reserved = 1;
+        let t = IrTables {
+            aper_types: &bad_res_aper,
+            uper_types: &bad_res_uper,
             ..IrTables::empty()
         };
         assert_eq!(

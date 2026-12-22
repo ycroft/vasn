@@ -109,7 +109,10 @@ pub(crate) fn analyze_fixed_width_seq(
         return None;
     }
     let seq_tid = resolve_alias(tables, raw_seq_tid);
-    if model.is_recursive(seq_tid) {
+    if model.is_recursive(seq_tid)
+        || model.is_flat_suppressed(seq_tid)
+        || model.is_flat_nominal(seq_tid)
+    {
         return None;
     }
     let desc = tables.aper_type(seq_tid)?;
@@ -255,11 +258,104 @@ pub fn find_fused_bit_runs(
     runs
 }
 
-/// Finds consecutive mandatory scalar runs (`>= 2` root members, `2..=64` total bits) eligible
-/// for pure `.rodata` Table VM `FieldStorageKind::BitWindowRun` (zero generated code).
-///
-/// Stage A emits 1-layer scalar runs (strict byte-identical refactor parity); Stage B expands
-/// this single function to include cross-layer nested `offset_of!` runs.
+/// Shared immutable context for recursive Table `BitWindowRun` slot flattening.
+#[derive(Copy, Clone)]
+struct TableBwCtx<'a> {
+    tables: &'a IrTables<'a>,
+    model: &'a DataModel,
+    spec: PerRuleSpec,
+}
+
+impl TableBwCtx<'_> {
+    /// Recursively collects leaf scalar `(path, TableBitWindowSlotSpec)` entries from a mandatory,
+    /// non-extensible, zero-preamble, non-recursive nested `SEQUENCE`/`SET` (up to
+    /// [`MAX_CROSS_LAYER_FUSE_DEPTH`]) for pure `.rodata` Table `BitWindowRun` flattening via nested
+    /// `core::mem::offset_of!(Outer, child.leaf)`.
+    fn collect_fixed_seq_slots(
+        self,
+        raw_seq_tid: TypeId,
+        path_prefix: &mut Vec<(TypeId, usize)>,
+        out_slots: &mut Vec<(Vec<(TypeId, usize)>, TableBitWindowSlotSpec)>,
+        max_remaining_bits: u32,
+        depth: usize,
+    ) -> Option<u32> {
+        if depth >= MAX_CROSS_LAYER_FUSE_DEPTH {
+            return None;
+        }
+        let seq_tid = resolve_alias(self.tables, raw_seq_tid);
+        if self.model.is_recursive(seq_tid)
+            || self.model.is_flat_suppressed(seq_tid)
+            || self.model.is_flat_nominal(seq_tid)
+        {
+            return None;
+        }
+        let desc = self.tables.aper_type(seq_tid)?;
+        if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
+            return None;
+        }
+        if desc.is_extensible()
+            || desc.ext_count != 0
+            || desc.preamble_bits != 0
+            || desc.payload_count == 0
+        {
+            return None;
+        }
+        if self.spec.rule == CodegenRule::Aper
+            && (TypeFlags::has(desc.flags, TypeFlags::ALIGN_BEFORE)
+                || TypeFlags::has(desc.flags, TypeFlags::ALIGN_PAYLOAD))
+        {
+            return None;
+        }
+
+        let start = desc.payload_start as usize;
+        let root_cnt = usize::from(desc.payload_count);
+        let members = self.tables.members.get(start..start + root_cnt)?;
+        let mut added_bits = 0u32;
+
+        for (mo, m) in members.iter().enumerate() {
+            if m.has_preamble_bit()
+                || m.is_extension()
+                || self.model.is_indirect(seq_tid, BoxEdge::Member(mo))
+            {
+                return None;
+            }
+            path_prefix.push((seq_tid, mo));
+            if let Some(slot_spec) = self.spec.table_bit_window_slot(self.tables, m.type_id) {
+                let w = u32::from(slot_spec.bit_width);
+                if w == 0 || added_bits + w > max_remaining_bits {
+                    path_prefix.pop();
+                    return None;
+                }
+                added_bits += w;
+                out_slots.push((path_prefix.clone(), slot_spec));
+            } else {
+                let rem = max_remaining_bits.saturating_sub(added_bits);
+                let Some(cb) =
+                    self.collect_fixed_seq_slots(m.type_id, path_prefix, out_slots, rem, depth + 1)
+                else {
+                    path_prefix.pop();
+                    return None;
+                };
+                if cb == 0 || added_bits + cb > max_remaining_bits {
+                    path_prefix.pop();
+                    return None;
+                }
+                added_bits += cb;
+            }
+            path_prefix.pop();
+        }
+
+        if added_bits == 0 || added_bits > max_remaining_bits {
+            return None;
+        }
+        Some(added_bits)
+    }
+}
+
+/// Finds consecutive mandatory runs (`>= 2` leaf scalar slots, `2..=64` total bits, flattening
+/// mandatory non-extensible fixed-width `SEQUENCE`/`SET` children up to 4 layers deep via nested
+/// `core::mem::offset_of!`) eligible for pure `.rodata` Table VM `FieldStorageKind::BitWindowRun`
+/// with zero per-type generated code.
 pub fn find_table_bit_window_runs(
     tables: &IrTables<'_>,
     model: &DataModel,
@@ -269,37 +365,57 @@ pub fn find_table_bit_window_runs(
     let Some(desc) = tables.aper_type(seq_tid) else {
         return Vec::new();
     };
+    let ctx = TableBwCtx { tables, model, spec };
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
     let mut runs = Vec::new();
     let mut offset = 0usize;
 
     while offset < root_cnt {
-        let mut raw_slots = Vec::new();
+        let mut raw_slots: Vec<(Vec<(TypeId, usize)>, TableBitWindowSlotSpec)> = Vec::new();
         let mut total_bits = 0u32;
         let mut j = offset;
         while j < root_cnt {
             let m = tables.members[start + j];
-            if m.has_preamble_bit() || model.is_indirect(seq_tid, BoxEdge::Member(j)) {
+            if m.has_preamble_bit()
+                || m.is_extension()
+                || model.is_indirect(seq_tid, BoxEdge::Member(j))
+            {
                 break;
             }
-            let Some(slot_spec) = spec.table_bit_window_slot(tables, m.type_id) else {
-                break;
-            };
-            if total_bits + u32::from(slot_spec.bit_width) > 64 {
-                break;
+            if let Some(slot_spec) = spec.table_bit_window_slot(tables, m.type_id) {
+                let w = u32::from(slot_spec.bit_width);
+                if w == 0 || total_bits + w > 64 {
+                    break;
+                }
+                total_bits += w;
+                raw_slots.push((vec![(seq_tid, j)], slot_spec));
+                j += 1;
+            } else {
+                let rem = 64 - total_bits;
+                if rem == 0 {
+                    break;
+                }
+                let saved_len = raw_slots.len();
+                let mut prefix = vec![(seq_tid, j)];
+                if let Some(cb) =
+                    ctx.collect_fixed_seq_slots(m.type_id, &mut prefix, &mut raw_slots, rem, 0)
+                {
+                    total_bits += cb;
+                    j += 1;
+                } else {
+                    raw_slots.truncate(saved_len);
+                    break;
+                }
             }
-            total_bits += u32::from(slot_spec.bit_width);
-            raw_slots.push((j, slot_spec));
-            j += 1;
         }
         if raw_slots.len() >= 2 && total_bits >= 2 {
             let mut bit_cursor = total_bits;
             let mut slots = Vec::with_capacity(raw_slots.len());
-            for (m_off, slot_spec) in raw_slots {
+            for (path, slot_spec) in raw_slots {
                 bit_cursor -= u32::from(slot_spec.bit_width);
                 slots.push(TableBitWindowSlotPlan {
-                    path: vec![(seq_tid, m_off)],
+                    path,
                     bit_shift: bit_cursor,
                     spec: slot_spec,
                 });

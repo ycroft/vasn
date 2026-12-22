@@ -67,16 +67,20 @@ pub struct TableBitWindowSlotSpec {
     pub slot_kind: TableBitWindowSlotKind,
     /// `true` when non-power-of-two range validation (`raw <= max_raw`) is required.
     pub check_range: bool,
+    /// `true` when the slot represents a non-extensible `ENUMERATED` discriminant (range failure
+    /// reports `CodecError::InvalidEnumIndex` instead of `CodecError::InvalidConstraint`).
+    pub is_enum: bool,
 }
 
 impl TableBitWindowSlotSpec {
-    /// Returns the Rust runtime flags path (`BitWindowSlotFlags::*`).
+    /// Returns the Rust runtime flags expression (`BitWindowSlotFlags::*`).
     #[inline]
     pub const fn flags_rust_expr(self) -> &'static str {
-        if self.check_range {
-            "BitWindowSlotFlags::CHECK_RANGE"
-        } else {
-            "BitWindowSlotFlags::NONE"
+        match (self.check_range, self.is_enum) {
+            (true, true) => "BitWindowSlotFlags::CHECK_RANGE | BitWindowSlotFlags::IS_ENUM",
+            (true, false) => "BitWindowSlotFlags::CHECK_RANGE",
+            (false, true) => "BitWindowSlotFlags::IS_ENUM",
+            (false, false) => "BitWindowSlotFlags::NONE",
         }
     }
 }
@@ -95,40 +99,44 @@ impl PerRuleSpec {
         Self { rule }
     }
 
-    /// Returns `true` if `SEQUENCE` `ext_bit + preamble` (`1..=63` optional bits) may be fused into
-    /// a single `read_bits`/`write_bits` call.
-    ///
-    /// Stage A: APER-only for strict byte-identical refactor proof (expanded to UPER in Stage B).
+    /// Returns `Some(opt_count + 1)` if `SEQUENCE` `ext_bit + preamble` (`1..=63` optional bits)
+    /// can be fused into a single `read_bits`/`write_bits` call (symmetric across APER and UPER).
     #[inline]
     pub const fn seq_header_fusion_bits(self, extensible: bool, opt_count: usize) -> Option<u32> {
         if !extensible || opt_count == 0 || opt_count > 63 {
             return None;
         }
-        match self.rule {
-            CodegenRule::Aper => Some((opt_count + 1) as u32),
-            CodegenRule::Uper => None,
-        }
+        Some((opt_count + 1) as u32)
     }
 
-    /// Returns `Some(total_bits)` if an extensible `CHOICE` root encode may fuse `ext_bit(0) + root_idx`
-    /// into a single `writer.write_bits(offset, total_bits)`.
+    /// Returns `Some(idx_bits + 1)` if an extensible `CHOICE` root encode can fuse
+    /// `ext_bit(0) + root_idx` into a single `writer.write_bits(offset, total_bits)`.
     ///
-    /// Stage A: APER `2..=255` only for strict byte-identical refactor proof (expanded to UPER in Stage B).
+    /// - APER (`X.691 §11.5.7.1`): unaligned bit-field holds for `root_cnt in 2..=255` (`>= 256`
+    ///   requires octet alignment before the choice index).
+    /// - UPER (`X.691 §11.5.6`): unaligned bit-field holds for any `root_cnt >= 2` whose fused
+    ///   width `idx_bits + 1 <= 64`.
     #[inline]
     pub const fn choice_header_fusion_bits(self, extensible: bool, root_cnt: usize) -> Option<u32> {
         if !extensible || root_cnt < 2 {
             return None;
         }
+        let idx_bits = 64 - ((root_cnt as u64) - 1).leading_zeros();
         match self.rule {
             CodegenRule::Aper => {
                 if root_cnt <= 255 {
-                    let idx_bits = 64 - ((root_cnt as u64) - 1).leading_zeros();
                     Some(idx_bits + 1)
                 } else {
                     None
                 }
             }
-            CodegenRule::Uper => None,
+            CodegenRule::Uper => {
+                if idx_bits < 64 {
+                    Some(idx_bits + 1)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -139,11 +147,15 @@ impl PerRuleSpec {
         matches!(self.rule, CodegenRule::Uper)
     }
 
-    /// Returns `true` if `BatchConstrainedInt` with `scalar` is emitted via batch runtime calls on
-    /// Unrolled paths (`u8`/`u16` in Stage A; expanded to `i8`/`i16` in Stage B).
+    /// Returns `true` if `BatchConstrainedInt` with `scalar` is emitted via 6-ISA batch runtime
+    /// calls on Unrolled paths (`u8`, `u16`, `i8`, and `i16` in UPER).
     #[inline]
     pub const fn supports_unrolled_batch_int_scalar(self, scalar: IntScalar) -> bool {
-        matches!(self.rule, CodegenRule::Uper) && matches!(scalar, IntScalar::U8 | IntScalar::U16)
+        matches!(self.rule, CodegenRule::Uper)
+            && matches!(
+                scalar,
+                IntScalar::U8 | IntScalar::U16 | IntScalar::I8 | IntScalar::I16
+            )
     }
 
     /// Checks whether a mandatory non-extension root member is an unaligned fixed-width scalar
@@ -264,6 +276,7 @@ impl PerRuleSpec {
                         bit_width: 1,
                         slot_kind: TableBitWindowSlotKind::Bool,
                         check_range: false,
+                        is_enum: false,
                     }),
                     TypeKind::Integer => {
                         if d.regime() != Some(AperRegime::ConstrainedBitField)
@@ -289,6 +302,7 @@ impl PerRuleSpec {
                             bit_width: w,
                             slot_kind,
                             check_range,
+                            is_enum: false,
                         })
                     }
                     TypeKind::Enumerated => {
@@ -310,6 +324,7 @@ impl PerRuleSpec {
                             bit_width: w,
                             slot_kind,
                             check_range,
+                            is_enum: true,
                         })
                     }
                     TypeKind::BitString => {
@@ -328,6 +343,7 @@ impl PerRuleSpec {
                             bit_width: bits as u8,
                             slot_kind,
                             check_range: false,
+                            is_enum: false,
                         })
                     }
                     _ => None,
@@ -345,6 +361,7 @@ impl PerRuleSpec {
                         bit_width: 1,
                         slot_kind: TableBitWindowSlotKind::Bool,
                         check_range: false,
+                        is_enum: false,
                     }),
                     TypeKind::Integer => {
                         if d.regime() != Some(UperRegime::ConstrainedBitField)
@@ -380,6 +397,7 @@ impl PerRuleSpec {
                             bit_width: w,
                             slot_kind,
                             check_range,
+                            is_enum: false,
                         })
                     }
                     TypeKind::Enumerated => {
@@ -402,6 +420,7 @@ impl PerRuleSpec {
                             bit_width: w,
                             slot_kind,
                             check_range,
+                            is_enum: true,
                         })
                     }
                     TypeKind::BitString => {
@@ -429,6 +448,7 @@ impl PerRuleSpec {
                             bit_width: bits as u8,
                             slot_kind,
                             check_range: false,
+                            is_enum: false,
                         })
                     }
                     _ => None,

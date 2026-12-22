@@ -199,7 +199,6 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
                 || entry.module.to_ascii_lowercase().contains(q)
                 || entry.kind.to_ascii_lowercase().contains(q)
                 || entry.regime.to_ascii_lowercase().contains(q)
-                || entry.simd_hint.to_ascii_lowercase().contains(q)
                 || entry.storage.to_ascii_lowercase().contains(q)
                 || entry
                     .active_ops
@@ -306,10 +305,6 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         let rust_name = names.type_name(tid);
         let code_line = code_lines.get(rust_name).copied();
         let active_ops = collect_active_ops(&tables, &plan, tid);
-        let simd_hint = active_ops
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "None".to_owned());
 
         type_tiers.push(TypeTierDto {
             type_id: tid.as_u32(),
@@ -318,7 +313,6 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
             tier: UnrollTierDto::from(plan.schedule.emit_mode_of(tid)),
             is_simd: plan.schedule.is_auto_unrolled(tid),
             is_hot: plan.schedule.is_hot(tid),
-            simd_hint,
             active_ops,
             code_line,
         });
@@ -1064,10 +1058,6 @@ fn build_ir_type_entry(
     } else {
         Vec::new()
     };
-    let simd_hint = active_ops
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "None".to_owned());
     let blocked_reason = if reachable {
         build_blocked_reason(plan, tid, simd_auto_unroll)
     } else {
@@ -1121,7 +1111,6 @@ fn build_ir_type_entry(
                 ub,
                 storage: d.storage().map(storage_repr_name).unwrap_or("Unknown").to_owned(),
                 static_cap: d.static_cap,
-                simd_hint,
                 preamble_bits: d.preamble_bits,
                 is_extensible: d.is_extensible(),
                 member_count,
@@ -1171,7 +1160,6 @@ fn build_ir_type_entry(
                 ub,
                 storage: d.storage().map(storage_repr_name).unwrap_or("Unknown").to_owned(),
                 static_cap: d.static_cap,
-                simd_hint,
                 preamble_bits: d.preamble_bits,
                 is_extensible: d.is_extensible(),
                 member_count,

@@ -105,7 +105,7 @@ pub(super) unsafe fn decode_field_raw<'a>(
             // SAFETY: `dst` was validated for `schema.ioc_tables[field.aux_idx]`, and `struct_base`
             // spans `struct_size` bytes with already-decoded sibling key.
             return unsafe {
-                decode_keyed_open_type(
+                decode_keyed_open_type::<false>(
                     reader,
                     arena,
                     schema,
@@ -114,7 +114,6 @@ pub(super) unsafe fn decode_field_raw<'a>(
                     struct_size,
                     dst,
                     depth,
-                    false,
                 )
             };
         }
@@ -411,7 +410,7 @@ pub(super) unsafe fn encode_field_raw(
         FieldStorageKind::KeyedOpenType => {
             // SAFETY: `src` points to an initialized `#[repr(C, u16)]` `OpenTypeEnum`.
             return unsafe {
-                encode_keyed_open_type(writer, predictor, schema, field.aux_idx, src, depth, false)
+                encode_keyed_open_type::<false>(writer, predictor, schema, field.aux_idx, src, depth)
             };
         }
         FieldStorageKind::NestedStruct => {

@@ -354,49 +354,6 @@ impl EmitMode {
     }
 }
 
-/// Pre-baked SIMD operator eligibility hint for `vasn-simd` (`AGENTS.md §4.3`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SimdOpHint {
-    /// No specialized SIMD operator applies.
-    None = 0,
-    /// Consecutive fixed-width fields eligible for fused 64-bit/128-bit bit-window load/extract.
-    FixedBitWindow = 1,
-    /// Homogeneous fixed-width `SEQUENCE OF` constrained integers eligible for batch `k`-bit pack/unpack.
-    BatchConstrainedInt = 2,
-    /// Unaligned bulk bit-shift & splice copy for UPER `OCTET STRING` / `BIT STRING`.
-    UnalignedBitCopy = 3,
-    /// Single-word `OPTIONAL`/`DEFAULT` or extension preamble bitmap scan (`ctz`/`popcnt`).
-    PreambleScan = 4,
-    /// Vectorized 16-bit IE-ID matching against [`crate::IocDispatchKind::SimdSoaU16`].
-    SimdIocU16 = 5,
-    /// Vectorized nibble-LUT restricted character string validation & 4-bit/7-bit packing.
-    RestrictedStringPack = 6,
-}
-
-impl SimdOpHint {
-    /// Converts a raw `u8` discriminant into a [`SimdOpHint`].
-    #[inline]
-    pub const fn try_from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::None),
-            1 => Some(Self::FixedBitWindow),
-            2 => Some(Self::BatchConstrainedInt),
-            3 => Some(Self::UnalignedBitCopy),
-            4 => Some(Self::PreambleScan),
-            5 => Some(Self::SimdIocU16),
-            6 => Some(Self::RestrictedStringPack),
-            _ => None,
-        }
-    }
-
-    /// Returns the raw `u8` discriminant.
-    #[inline]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
-
 /// Bitflag constants for [`MemberEntry::flags`] (`u16`).
 pub struct MemberFlags;
 
@@ -576,8 +533,8 @@ pub struct AperTypeDesc {
     pub bit_width: u8,
     /// Discriminant of [`EmitMode`].
     pub emit_mode: u8,
-    /// Discriminant of [`SimdOpHint`].
-    pub simd_op_hint: u8,
+    /// Reserved alignment padding byte (must be `0` per [`crate::IrValidator`]).
+    pub _reserved: u8,
     /// Discriminant of [`StorageRepr`].
     pub storage_repr: u8,
     /// Number of root `OPTIONAL`/`DEFAULT` preamble bits (`0..=254`; [`PREAMBLE_BITS_OVERFLOW`] if `>= 255`).
@@ -601,7 +558,7 @@ impl AperTypeDesc {
             aper_regime: aper_regime.as_u8(),
             bit_width: 0,
             emit_mode: EmitMode::Table.as_u8(),
-            simd_op_hint: SimdOpHint::None.as_u8(),
+            _reserved: 0,
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,
         }
@@ -623,12 +580,6 @@ impl AperTypeDesc {
     #[inline]
     pub const fn emit_mode(&self) -> Option<EmitMode> {
         EmitMode::try_from_u8(self.emit_mode)
-    }
-
-    /// Decodes [`Self::simd_op_hint`] into [`SimdOpHint`].
-    #[inline]
-    pub const fn simd_hint(&self) -> Option<SimdOpHint> {
-        SimdOpHint::try_from_u8(self.simd_op_hint)
     }
 
     /// Decodes [`Self::storage_repr`] into [`StorageRepr`].
@@ -675,8 +626,8 @@ pub struct UperTypeDesc {
     pub bit_width: u8,
     /// Discriminant of [`EmitMode`].
     pub emit_mode: u8,
-    /// Discriminant of [`SimdOpHint`].
-    pub simd_op_hint: u8,
+    /// Reserved alignment padding byte (must be `0` per [`crate::IrValidator`]).
+    pub _reserved: u8,
     /// Discriminant of [`StorageRepr`].
     pub storage_repr: u8,
     /// Number of root `OPTIONAL`/`DEFAULT` preamble bits (`0..=254`; [`PREAMBLE_BITS_OVERFLOW`] if `>= 255`).
@@ -700,7 +651,7 @@ impl UperTypeDesc {
             uper_regime: uper_regime.as_u8(),
             bit_width: 0,
             emit_mode: EmitMode::Table.as_u8(),
-            simd_op_hint: SimdOpHint::None.as_u8(),
+            _reserved: 0,
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,
         }
@@ -722,12 +673,6 @@ impl UperTypeDesc {
     #[inline]
     pub const fn emit_mode(&self) -> Option<EmitMode> {
         EmitMode::try_from_u8(self.emit_mode)
-    }
-
-    /// Decodes [`Self::simd_op_hint`] into [`SimdOpHint`].
-    #[inline]
-    pub const fn simd_hint(&self) -> Option<SimdOpHint> {
-        SimdOpHint::try_from_u8(self.simd_op_hint)
     }
 
     /// Decodes [`Self::storage_repr`] into [`StorageRepr`].

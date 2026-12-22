@@ -1,7 +1,7 @@
 //! Unified `SEQUENCE OF` / `SET OF` optimization decision tree (`BatchBool` -> `BatchConstrainedInt` -> `BatchStruct`).
 //!
 //! Single authoritative recognizer shared by Table schema emission, Unrolled code emission,
-//! Phase 3 scheduling, and `vasn-desktop` optimization diagnostics (zero `SimdOpHint` reads).
+//! Phase 3 scheduling, and `vasn-desktop` optimization diagnostics.
 
 use vasn_ir::{IrTables, NO_PAYLOAD, StorageRepr, TypeId, TypeKind, UperRegime};
 

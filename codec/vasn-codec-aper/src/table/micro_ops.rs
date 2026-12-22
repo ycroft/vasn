@@ -63,7 +63,11 @@ pub(super) unsafe fn write_bit_window_slot(
         (win >> slot.bit_shift) & slot_bit_mask(slot.bit_width)
     };
     if (slot.flags & BitWindowSlotFlags::CHECK_RANGE) != 0 && raw > slot.max_raw as u64 {
-        return Err(CodecError::InvalidConstraint);
+        return Err(if (slot.flags & BitWindowSlotFlags::IS_ENUM) != 0 {
+            CodecError::InvalidEnumIndex
+        } else {
+            CodecError::InvalidConstraint
+        });
     }
     match kind {
         BitWindowSlotKind::Bool => {
@@ -194,12 +198,19 @@ pub(super) unsafe fn read_bit_window_slot(
         }
     };
     let mask = slot_bit_mask(slot.bit_width);
+    let range_err = || {
+        if (slot.flags & BitWindowSlotFlags::IS_ENUM) != 0 {
+            CodecError::InvalidEnumIndex
+        } else {
+            CodecError::InvalidConstraint
+        }
+    };
     if (slot.flags & BitWindowSlotFlags::CHECK_RANGE) != 0 {
         if raw > slot.max_raw as u64 {
-            return Err(CodecError::InvalidConstraint);
+            return Err(range_err());
         }
     } else if raw > mask {
-        return Err(CodecError::InvalidConstraint);
+        return Err(range_err());
     }
     Ok(if slot.bit_width == 0 {
         0

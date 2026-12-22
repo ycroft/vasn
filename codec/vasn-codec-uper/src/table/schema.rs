@@ -443,8 +443,10 @@ pub struct BitWindowSlotFlags;
 impl BitWindowSlotFlags {
     /// No range check needed (exact power-of-two domain, `bool`, or fixed `BIT STRING`).
     pub const NONE: u8 = 0;
-    /// Reject raw offsets `> max_raw` with [`CodecError::InvalidConstraint`].
+    /// Reject raw offsets `> max_raw` with [`CodecError::InvalidConstraint`] (or [`CodecError::InvalidEnumIndex`] when [`Self::IS_ENUM`] is also set).
     pub const CHECK_RANGE: u8 = 1 << 0;
+    /// Slot encodes a non-extensible `ENUMERATED` discriminant; range failures report [`CodecError::InvalidEnumIndex`].
+    pub const IS_ENUM: u8 = 1 << 1;
 }
 
 /// Scalar storage tag for [`BitWindowSlot::storage_kind`].

@@ -9,8 +9,8 @@ use core::fmt;
 
 use crate::IR_SCHEMA_VERSION;
 use crate::hot::{
-    AperRegime, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD, SimdOpHint, StorageRepr,
-    TypeKind, EmitMode, UperRegime,
+    AperRegime, EmitMode, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD, StorageRepr,
+    TypeKind, UperRegime,
 };
 use crate::ids::{AlphabetId, ExtGroupId, IocSetId, MemberId, StrId, TypeId, WideRangeId};
 use crate::ioc::{IocDispatchKind, NO_CRITICALITIES};
@@ -59,9 +59,9 @@ pub enum IrValidationError {
         /// Raw invalid `u8` value.
         raw: u8,
     },
-    /// Invalid `EmitMode`, `SimdOpHint`, or `StorageRepr` discriminant at `type_id`.
+    /// Invalid `EmitMode` / `StorageRepr` discriminant or non-zero `_reserved` byte at `type_id`.
     InvalidMetadataDiscriminant {
-        /// Type index with an invalid metadata enum byte.
+        /// Type index with an invalid metadata enum byte or non-zero `_reserved` byte.
         type_id: TypeId,
     },
     /// Referenced [`TypeId`] is `INVALID` or out of bounds.
@@ -241,7 +241,7 @@ impl fmt::Display for IrValidationError {
             Self::InvalidMetadataDiscriminant { type_id } => {
                 write!(
                     f,
-                    "invalid EmitMode/SimdOpHint/StorageRepr discriminant at {type_id}"
+                    "invalid EmitMode/StorageRepr discriminant or non-zero _reserved at {type_id}"
                 )
             }
             Self::TypeIdOutOfBounds { target, type_count } => {
@@ -414,8 +414,8 @@ impl IrValidator {
 
             if EmitMode::try_from_u8(aper.emit_mode).is_none()
                 || EmitMode::try_from_u8(uper.emit_mode).is_none()
-                || SimdOpHint::try_from_u8(aper.simd_op_hint).is_none()
-                || SimdOpHint::try_from_u8(uper.simd_op_hint).is_none()
+                || aper._reserved != 0
+                || uper._reserved != 0
                 || StorageRepr::try_from_u8(aper.storage_repr).is_none()
                 || StorageRepr::try_from_u8(uper.storage_repr).is_none()
             {

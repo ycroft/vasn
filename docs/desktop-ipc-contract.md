@@ -64,15 +64,6 @@ export interface SchemaStatsDto {
   memberCount: number;
   iocSetCount: number;
   iocKindCounts: { denseLut: number; simdSoaU16: number; sortedI64: number; empty: number };
-  simdHintCounts: {
-    none: number;
-    fixedBitWindow: number;
-    batchConstrainedInt: number;
-    unalignedBitCopy: number;
-    preambleScan: number;
-    simdIocU16: number;
-    restrictedStringPack: number;
-  };
 }
 
 export interface WorkspaceLoadedResponse {
@@ -147,7 +138,6 @@ export interface IrTypeEntryDto {
   ub: string;
   storage: string;
   staticCap: number;
-  simdHint: string;
   preambleBits: number;
   isExtensible: boolean;
   memberCount: number;
@@ -174,7 +164,6 @@ export interface TypeTierDto {
   name: string;
   kind: string;
   tier: UnrollTierName;
-  simdHint: string;
 }
 
 export interface GenerateRustResponse {

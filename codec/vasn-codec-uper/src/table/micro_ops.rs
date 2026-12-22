@@ -14,21 +14,22 @@ use vasn_simd::{
 
 use crate::primitives::{
     EnumIndex, KnownMultiplierKind, LengthDeterminant, decode_batch_bool_bytes,
-    decode_batch_constrained_u8, decode_batch_constrained_u16,
-    decode_bit_string_fixed_u64, decode_bit_string_fixed_u128, decode_bit_string_slice,
-    decode_bool, decode_constrained_int, decode_custom_alphabet_string, decode_enumerated,
-    decode_known_multiplier_string, decode_length_constrained, decode_length_unconstrained,
-    decode_normally_small_length, decode_normally_small_nonneg_int, decode_octet_string_slice,
-    decode_open_type_slice, decode_semi_constrained_int_i128, decode_unconstrained_int_i128,
-    decode_utf8_string, decode_wide_constrained_int, encode_batch_bool_bytes,
-    encode_batch_constrained_u8, encode_batch_constrained_u16, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
-    encode_bit_string_slice, encode_bool, encode_constrained_int, encode_custom_alphabet_string,
-    encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
-    encode_length_constrained, encode_length_unconstrained, encode_normally_small_length,
-    encode_normally_small_nonneg_int, encode_octet_string_slice, encode_open_type_empty,
-    encode_open_type_predicted_dyn, encode_open_type_raw, encode_semi_constrained_int_i128,
-    encode_unconstrained_int_i128, encode_utf8_string, encode_wide_constrained_int,
-    skip_open_type, skip_unknown_extensions,
+    decode_batch_constrained_i8, decode_batch_constrained_i16, decode_batch_constrained_u8,
+    decode_batch_constrained_u16, decode_bit_string_fixed_u64, decode_bit_string_fixed_u128,
+    decode_bit_string_slice, decode_bool, decode_constrained_int, decode_custom_alphabet_string,
+    decode_enumerated, decode_known_multiplier_string, decode_length_constrained,
+    decode_length_unconstrained, decode_normally_small_length, decode_normally_small_nonneg_int,
+    decode_octet_string_slice, decode_open_type_slice, decode_semi_constrained_int_i128,
+    decode_unconstrained_int_i128, decode_utf8_string, decode_wide_constrained_int,
+    encode_batch_bool_bytes, encode_batch_constrained_i8, encode_batch_constrained_i16,
+    encode_batch_constrained_u8, encode_batch_constrained_u16, encode_bit_string_fixed_u64,
+    encode_bit_string_fixed_u128, encode_bit_string_slice, encode_bool, encode_constrained_int,
+    encode_custom_alphabet_string, encode_enumerated, encode_extensible_int,
+    encode_known_multiplier_string, encode_length_constrained, encode_length_unconstrained,
+    encode_normally_small_length, encode_normally_small_nonneg_int, encode_octet_string_slice,
+    encode_open_type_empty, encode_open_type_predicted_dyn, encode_open_type_raw,
+    encode_semi_constrained_int_i128, encode_unconstrained_int_i128, encode_utf8_string,
+    encode_wide_constrained_int, skip_open_type, skip_unknown_extensions,
 };
 use super::choice::*;
 use super::schema::*;
@@ -63,7 +64,11 @@ pub(super) unsafe fn write_bit_window_slot(
         (win >> slot.bit_shift) & slot_bit_mask(slot.bit_width)
     };
     if (slot.flags & BitWindowSlotFlags::CHECK_RANGE) != 0 && raw > slot.max_raw as u64 {
-        return Err(CodecError::InvalidConstraint);
+        return Err(if (slot.flags & BitWindowSlotFlags::IS_ENUM) != 0 {
+            CodecError::InvalidEnumIndex
+        } else {
+            CodecError::InvalidConstraint
+        });
     }
     match kind {
         BitWindowSlotKind::Bool => {
@@ -194,12 +199,19 @@ pub(super) unsafe fn read_bit_window_slot(
         }
     };
     let mask = slot_bit_mask(slot.bit_width);
+    let range_err = || {
+        if (slot.flags & BitWindowSlotFlags::IS_ENUM) != 0 {
+            CodecError::InvalidEnumIndex
+        } else {
+            CodecError::InvalidConstraint
+        }
+    };
     if (slot.flags & BitWindowSlotFlags::CHECK_RANGE) != 0 {
         if raw > slot.max_raw as u64 {
-            return Err(CodecError::InvalidConstraint);
+            return Err(range_err());
         }
     } else if raw > mask {
-        return Err(CodecError::InvalidConstraint);
+        return Err(range_err());
     }
     Ok(if slot.bit_width == 0 {
         0
@@ -655,47 +667,18 @@ pub(super) unsafe fn decode_batch_constrained_int<'a>(
         }
         BatchIntElemKind::I8 => {
             let lb = i8::try_from(desc.lb).map_err(|_| CodecError::InvalidConstraint)?;
-            let _ = i8::try_from(desc.ub).map_err(|_| CodecError::InvalidConstraint)?;
             let range = u16::try_from(range_i64).map_err(|_| CodecError::InvalidConstraint)?;
-            let raw = decode_batch_constrained_u8(reader, arena, count, 0, range)?;
-            let out: &'a [i8] = if lb == 0 {
-                // SAFETY: `u8` and `i8` have identical size/alignment and all bit patterns are valid.
-                unsafe { slice::from_raw_parts(raw.as_ptr().cast::<i8>(), count) }
-            } else {
-                let buf = arena.alloc_bytes(count, 1)?;
-                let lb_u8 = lb as u8;
-                for (d, &s) in buf.iter_mut().zip(raw.iter()) {
-                    *d = s.wrapping_add(lb_u8);
-                }
-                // SAFETY: `buf` is initialized for `count` bytes in `'a`; `u8` -> `i8` layout matches.
-                unsafe { slice::from_raw_parts(buf.as_ptr().cast::<i8>(), count) }
-            };
+            let slice = decode_batch_constrained_i8(reader, arena, count, lb, range)?;
             // SAFETY: Caller guarantees `dst` is aligned and writable for `&'a [i8]`.
-            unsafe { dst.cast::<&'a [i8]>().write(out) };
+            unsafe { dst.cast::<&'a [i8]>().write(slice) };
             Ok(())
         }
         BatchIntElemKind::I16 => {
             let lb = i16::try_from(desc.lb).map_err(|_| CodecError::InvalidConstraint)?;
-            let _ = i16::try_from(desc.ub).map_err(|_| CodecError::InvalidConstraint)?;
             let range = u32::try_from(range_i64).map_err(|_| CodecError::InvalidConstraint)?;
-            let raw = decode_batch_constrained_u16(reader, arena, count, 0, range)?;
-            let out: &'a [i16] = if lb == 0 {
-                // SAFETY: `u16` and `i16` have identical size/alignment and all bit patterns are valid.
-                unsafe { slice::from_raw_parts(raw.as_ptr().cast::<i16>(), count) }
-            } else {
-                let byte_len = count.checked_mul(2).ok_or(CodecError::ArenaOom)?;
-                let ptr = arena.alloc_raw(byte_len, mem::align_of::<i16>())?.cast::<i16>();
-                for (i, &s) in raw.iter().enumerate() {
-                    // SAFETY: `i < count`, so `ptr.add(i)` is in bounds and 2-byte aligned.
-                    unsafe {
-                        ptr.add(i).write((s as i16).wrapping_add(lb));
-                    }
-                }
-                // SAFETY: All `count` `i16` elements at `ptr` are initialized for lifetime `'a`.
-                unsafe { slice::from_raw_parts(ptr, count) }
-            };
+            let slice = decode_batch_constrained_i16(reader, arena, count, lb, range)?;
             // SAFETY: Caller guarantees `dst` is aligned and writable for `&'a [i16]`.
-            unsafe { dst.cast::<&'a [i16]>().write(out) };
+            unsafe { dst.cast::<&'a [i16]>().write(slice) };
             Ok(())
         }
         BatchIntElemKind::Bool => {
@@ -707,50 +690,6 @@ pub(super) unsafe fn decode_batch_constrained_int<'a>(
             Ok(())
         }
     }
-}
-
-/// Encodes a slice of signed `i8` values as packed UPER offsets via `encode_batch_constrained_u8`.
-fn encode_batch_i8_chunk(
-    writer: &mut BitWriter<'_>,
-    values: &[i8],
-    lb: i8,
-    ub: i8,
-    range: u16,
-) -> Result<(), CodecError> {
-    let mut tile = [0u8; 256];
-    let lb_u = lb as u8;
-    for chunk in values.chunks(256) {
-        for (i, &v) in chunk.iter().enumerate() {
-            if v < lb || v > ub {
-                return Err(CodecError::InvalidConstraint);
-            }
-            tile[i] = (v as u8).wrapping_sub(lb_u);
-        }
-        encode_batch_constrained_u8(writer, &tile[..chunk.len()], 0, range)?;
-    }
-    Ok(())
-}
-
-/// Encodes a slice of signed `i16` values as packed UPER offsets via `encode_batch_constrained_u16`.
-fn encode_batch_i16_chunk(
-    writer: &mut BitWriter<'_>,
-    values: &[i16],
-    lb: i16,
-    ub: i16,
-    range: u32,
-) -> Result<(), CodecError> {
-    let mut tile = [0u16; 256];
-    let lb_u = lb as u16;
-    for chunk in values.chunks(256) {
-        for (i, &v) in chunk.iter().enumerate() {
-            if v < lb || v > ub {
-                return Err(CodecError::InvalidConstraint);
-            }
-            tile[i] = (v as u16).wrapping_sub(lb_u);
-        }
-        encode_batch_constrained_u16(writer, &tile[..chunk.len()], 0, range)?;
-    }
-    Ok(())
 }
 
 /// Encodes UPER `SEQUENCE OF INTEGER (lb..ub)` via 6-ISA `vasn_simd` batch pack kernels.
@@ -839,23 +778,21 @@ pub(super) unsafe fn encode_batch_constrained_int(
         }
         BatchIntElemKind::I8 => {
             let lb = i8::try_from(desc.lb).map_err(|_| CodecError::InvalidConstraint)?;
-            let ub = i8::try_from(desc.ub).map_err(|_| CodecError::InvalidConstraint)?;
             let range = u16::try_from(range_i64).map_err(|_| CodecError::InvalidConstraint)?;
             // SAFETY: Caller guarantees `src` points to an initialized `&[i8]`.
             let slice = unsafe { src.cast::<&[i8]>().read() };
             let mut emit = |w: &mut BitWriter<'_>, s: usize, e: usize| {
-                encode_batch_i8_chunk(w, &slice[s..e], lb, ub, range)
+                encode_batch_constrained_i8(w, &slice[s..e], lb, range)
             };
             encode_len_and_body(writer, slice.len(), &mut emit)
         }
         BatchIntElemKind::I16 => {
             let lb = i16::try_from(desc.lb).map_err(|_| CodecError::InvalidConstraint)?;
-            let ub = i16::try_from(desc.ub).map_err(|_| CodecError::InvalidConstraint)?;
             let range = u32::try_from(range_i64).map_err(|_| CodecError::InvalidConstraint)?;
             // SAFETY: Caller guarantees `src` points to an initialized `&[i16]`.
             let slice = unsafe { src.cast::<&[i16]>().read() };
             let mut emit = |w: &mut BitWriter<'_>, s: usize, e: usize| {
-                encode_batch_i16_chunk(w, &slice[s..e], lb, ub, range)
+                encode_batch_constrained_i16(w, &slice[s..e], lb, range)
             };
             encode_len_and_body(writer, slice.len(), &mut emit)
         }

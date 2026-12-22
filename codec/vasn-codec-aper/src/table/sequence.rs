@@ -235,36 +235,39 @@ pub unsafe fn decode_struct_into<'a>(
         return Err(CodecError::InvalidLayout);
     }
 
-    // X.691 §19.1: Extension marker bit (1 unaligned bit).
-    let has_extensions = if type_desc.is_extensible() {
-        decode_bool(reader)?
-    } else {
-        false
-    };
-
-    // X.691 §19.2: Root OPTIONAL / DEFAULT presence bitmap (unaligned).
+    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble bitmap (`1..=63` bits)
+    // into a single `read_bits(opt_count + 1)` call when extensible.
+    let is_ext = type_desc.is_extensible();
     let mut preamble_u64 = 0u64;
     let mut preamble_bytes: &[u8] = &[];
     let mut preamble_stack = [0u8; 64];
-    if opt_count > 0 && opt_count <= 64 {
-        preamble_u64 = reader.read_bits(opt_count as u32)?;
-    } else if opt_count > 64 {
-        let byte_len = opt_count.div_ceil(8);
-        let target: &mut [u8] = if byte_len <= preamble_stack.len() {
-            &mut preamble_stack[..byte_len]
-        } else {
-            arena.alloc_bytes(byte_len, 1)?
-        };
-        let full = opt_count >> 3;
-        let rem = (opt_count & 7) as u32;
-        if full > 0 {
-            reader.read_unaligned_bytes(&mut target[..full])?;
+    let has_extensions = if is_ext && (1..=63).contains(&opt_count) {
+        let hdr = reader.read_bits((opt_count + 1) as u32)?;
+        preamble_u64 = hdr & ((1u64 << opt_count) - 1);
+        (hdr >> opt_count) != 0
+    } else {
+        let has_ext = if is_ext { decode_bool(reader)? } else { false };
+        if opt_count > 0 && opt_count <= 64 {
+            preamble_u64 = reader.read_bits(opt_count as u32)?;
+        } else if opt_count > 64 {
+            let byte_len = opt_count.div_ceil(8);
+            let target: &mut [u8] = if byte_len <= preamble_stack.len() {
+                &mut preamble_stack[..byte_len]
+            } else {
+                arena.alloc_bytes(byte_len, 1)?
+            };
+            let full = opt_count >> 3;
+            let rem = (opt_count & 7) as u32;
+            if full > 0 {
+                reader.read_unaligned_bytes(&mut target[..full])?;
+            }
+            if rem > 0 {
+                target[full] = (reader.read_bits(rem)? as u8) << (8 - rem);
+            }
+            preamble_bytes = &target[..byte_len];
         }
-        if rem > 0 {
-            target[full] = (reader.read_bits(rem)? as u8) << (8 - rem);
-        }
-        preamble_bytes = &target[..byte_len];
-    }
+        has_ext
+    };
 
     let mut opt_idx = 0usize;
     for field in fields {
@@ -455,9 +458,7 @@ pub unsafe fn encode_struct_from(
     } else {
         false
     };
-    if type_desc.is_extensible() {
-        encode_bool(writer, any_ext)?;
-    }
+    let is_ext = type_desc.is_extensible();
 
     let read_opt_checked = |field: &FieldLayoutEntry| -> Result<bool, CodecError> {
         let off = field.offset as usize;
@@ -482,7 +483,7 @@ pub unsafe fn encode_struct_from(
         }
     };
 
-    // X.691 §19.2: Root OPTIONAL / DEFAULT presence bitmap (unaligned).
+    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) into one write.
     if opt_count > 0 && opt_count <= 64 {
         let mut bitmap = 0u64;
         for field in fields {
@@ -491,12 +492,25 @@ pub unsafe fn encode_struct_from(
                 bitmap = (bitmap << 1) | (present as u64);
             }
         }
-        writer.write_bits(bitmap, opt_count as u32)?;
-    } else if opt_count > 64 {
-        for field in fields {
-            if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                let present = read_opt_checked(field)?;
-                writer.write_bit(present)?;
+        if is_ext && opt_count <= 63 {
+            let hdr = (u64::from(any_ext) << opt_count) | bitmap;
+            writer.write_bits(hdr, (opt_count + 1) as u32)?;
+        } else {
+            if is_ext {
+                encode_bool(writer, any_ext)?;
+            }
+            writer.write_bits(bitmap, opt_count as u32)?;
+        }
+    } else {
+        if is_ext {
+            encode_bool(writer, any_ext)?;
+        }
+        if opt_count > 64 {
+            for field in fields {
+                if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                    let present = read_opt_checked(field)?;
+                    writer.write_bit(present)?;
+                }
             }
         }
     }
@@ -641,11 +655,19 @@ pub unsafe fn decode_struct_into_trusted<'a>(
             .count()
     };
 
-    // X.691 §19.1: Extension marker bit (1 unaligned bit).
-    let has_extensions = if type_desc.is_extensible() {
-        decode_bool(reader)?
+    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) into one read.
+    let is_ext = type_desc.is_extensible();
+    let (has_extensions, fused_bitmap) = if is_ext && (1..=63).contains(&opt_count) {
+        let hdr = reader.read_bits((opt_count + 1) as u32)?;
+        ((hdr >> opt_count) != 0, hdr & ((1u64 << opt_count) - 1))
     } else {
-        false
+        let has_ext = if is_ext { decode_bool(reader)? } else { false };
+        let bm = if opt_count > 0 && opt_count <= 64 {
+            reader.read_bits(opt_count as u32)?
+        } else {
+            0
+        };
+        (has_ext, bm)
     };
 
     if opt_count == 0 {
@@ -681,7 +703,7 @@ pub unsafe fn decode_struct_into_trusted<'a>(
             }
         }
     } else if opt_count <= 64 {
-        let bitmap = reader.read_bits(opt_count as u32)?;
+        let bitmap = fused_bitmap;
         if bitmap == 0 {
             if opt_count == fields.len() {
                 // Fast path 2a: All fields optional & all absent — write `None` tags/null pointers only!
@@ -960,11 +982,12 @@ pub unsafe fn encode_struct_from_trusted(
     } else {
         false
     };
-    if type_desc.is_extensible() {
-        encode_bool(writer, any_ext)?;
-    }
+    let is_ext = type_desc.is_extensible();
 
     if opt_count == 0 {
+        if is_ext {
+            encode_bool(writer, any_ext)?;
+        }
         // Fast path 1: All-mandatory struct — zero preamble pass!
         for field in fields {
             let field_off = field.offset as usize;
@@ -1004,7 +1027,15 @@ pub unsafe fn encode_struct_from_trusted(
                 let present = unsafe { read_optional_present_unchecked(src, field) };
                 bitmap = (bitmap << 1) | (present as u64);
             }
-            writer.write_bits(bitmap, opt_count as u32)?;
+            if is_ext && opt_count <= 63 {
+                let hdr = (u64::from(any_ext) << opt_count) | bitmap;
+                writer.write_bits(hdr, (opt_count + 1) as u32)?;
+            } else {
+                if is_ext {
+                    encode_bool(writer, any_ext)?;
+                }
+                writer.write_bits(bitmap, opt_count as u32)?;
+            }
             if bitmap != 0 {
                 // Sparse jump via `leading_zeros` for all-optional structs.
                 let mut rem = bitmap << (64 - opt_count);
@@ -1052,7 +1083,15 @@ pub unsafe fn encode_struct_from_trusted(
                     bitmap = (bitmap << 1) | (present as u64);
                 }
             }
-            writer.write_bits(bitmap, opt_count as u32)?;
+            if is_ext && opt_count <= 63 {
+                let hdr = (u64::from(any_ext) << opt_count) | bitmap;
+                writer.write_bits(hdr, (opt_count + 1) as u32)?;
+            } else {
+                if is_ext {
+                    encode_bool(writer, any_ext)?;
+                }
+                writer.write_bits(bitmap, opt_count as u32)?;
+            }
             if bitmap == 0 {
                 for field in fields {
                     if !FieldOptionalKind::has_preamble_bit(field.is_optional) {
@@ -1155,6 +1194,9 @@ pub unsafe fn encode_struct_from_trusted(
             }
         }
     } else {
+        if is_ext {
+            encode_bool(writer, any_ext)?;
+        }
         for field in fields {
             if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                 // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.

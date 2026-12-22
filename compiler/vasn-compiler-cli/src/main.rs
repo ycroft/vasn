@@ -19,7 +19,7 @@ use vasn_compiler::{
 use vasn_ir::{
     AlphabetEntry, AperTypeDesc, EnumValueEntry, ExtGroupEntry, IocDispatchKind, IocSetEntry,
     IocSetId, IrTables, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD,
-    SimdOpHint, StorageRepr, StrSpan, TypeFlags, TypeId, TypeKind, UperTypeDesc, WideRangeEntry,
+    StorageRepr, StrSpan, TypeFlags, TypeId, TypeKind, UperTypeDesc, WideRangeEntry,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,20 +398,10 @@ fn format_stats(schema: &CompiledSchema) -> String {
     });
 
     let mut storage_counts = [0usize; 5];
-    let mut aper_simd_counts = [0usize; 7];
-    let mut uper_simd_counts = [0usize; 7];
 
     for desc in &t.aper_types {
         if let Some(sr) = desc.storage() {
             storage_counts[sr.as_u8() as usize] += 1;
-        }
-        if let Some(h) = desc.simd_hint() {
-            aper_simd_counts[h.as_u8() as usize] += 1;
-        }
-    }
-    for desc in &t.uper_types {
-        if let Some(h) = desc.simd_hint() {
-            uper_simd_counts[h.as_u8() as usize] += 1;
         }
     }
 
@@ -458,28 +448,6 @@ fn format_stats(schema: &CompiledSchema) -> String {
         storage_counts[StorageRepr::BorrowedSlice.as_u8() as usize],
         storage_counts[StorageRepr::PooledSlice.as_u8() as usize],
         storage_counts[StorageRepr::StaticCapVec.as_u8() as usize],
-    );
-    let _ = writeln!(
-        out,
-        "SimdOpHint (APER): None={}, FixedBitWindow={}, BatchConstrainedInt={}, UnalignedBitCopy={}, PreambleScan={}, SimdIocU16={}, RestrictedStringPack={}",
-        aper_simd_counts[SimdOpHint::None.as_u8() as usize],
-        aper_simd_counts[SimdOpHint::FixedBitWindow.as_u8() as usize],
-        aper_simd_counts[SimdOpHint::BatchConstrainedInt.as_u8() as usize],
-        aper_simd_counts[SimdOpHint::UnalignedBitCopy.as_u8() as usize],
-        aper_simd_counts[SimdOpHint::PreambleScan.as_u8() as usize],
-        aper_simd_counts[SimdOpHint::SimdIocU16.as_u8() as usize],
-        aper_simd_counts[SimdOpHint::RestrictedStringPack.as_u8() as usize],
-    );
-    let _ = writeln!(
-        out,
-        "SimdOpHint (UPER): None={}, FixedBitWindow={}, BatchConstrainedInt={}, UnalignedBitCopy={}, PreambleScan={}, SimdIocU16={}, RestrictedStringPack={}",
-        uper_simd_counts[SimdOpHint::None.as_u8() as usize],
-        uper_simd_counts[SimdOpHint::FixedBitWindow.as_u8() as usize],
-        uper_simd_counts[SimdOpHint::BatchConstrainedInt.as_u8() as usize],
-        uper_simd_counts[SimdOpHint::UnalignedBitCopy.as_u8() as usize],
-        uper_simd_counts[SimdOpHint::PreambleScan.as_u8() as usize],
-        uper_simd_counts[SimdOpHint::SimdIocU16.as_u8() as usize],
-        uper_simd_counts[SimdOpHint::RestrictedStringPack.as_u8() as usize],
     );
     if !s.warnings.is_empty() {
         let _ = writeln!(out, "Warnings ({}):", s.warnings.len());
@@ -601,7 +569,7 @@ fn dump_single_type(
         RuleKind::Aper => {
             let _ = writeln!(
                 out,
-                "[{tid}] {module}.{name}: kind={kind:?} regime={:?} bits={} fixed_bits={} lb={} range_or_ub={} storage={:?} cap={} simd={:?} flags=[{}] preamble={}",
+                "[{tid}] {module}.{name}: kind={kind:?} regime={:?} bits={} fixed_bits={} lb={} range_or_ub={} storage={:?} cap={} flags=[{}] preamble={}",
                 aper.regime().unwrap(),
                 aper.bit_width,
                 aper.fixed_bit_width,
@@ -609,7 +577,6 @@ fn dump_single_type(
                 aper.range_or_ub,
                 aper.storage().unwrap(),
                 aper.static_cap,
-                aper.simd_hint().unwrap(),
                 format_type_flags(aper.flags),
                 aper.preamble_bits,
             );
@@ -617,7 +584,7 @@ fn dump_single_type(
         RuleKind::Uper => {
             let _ = writeln!(
                 out,
-                "[{tid}] {module}.{name}: kind={kind:?} regime={:?} bits={} fixed_bits={} lb={} range_or_ub={} storage={:?} cap={} simd={:?} flags=[{}] preamble={}",
+                "[{tid}] {module}.{name}: kind={kind:?} regime={:?} bits={} fixed_bits={} lb={} range_or_ub={} storage={:?} cap={} flags=[{}] preamble={}",
                 uper.regime().unwrap(),
                 uper.bit_width,
                 uper.fixed_bit_width,
@@ -625,7 +592,6 @@ fn dump_single_type(
                 uper.range_or_ub,
                 uper.storage().unwrap(),
                 uper.static_cap,
-                uper.simd_hint().unwrap(),
                 format_type_flags(uper.flags),
                 uper.preamble_bits,
             );

@@ -122,7 +122,7 @@ pub(super) unsafe fn decode_field_trusted<'a>(
             // SAFETY: Caller guarantees `dst` matches `schema.ioc_tables[field.aux_idx]` and
             // `struct_base + key_offset` holds the initialized sibling key.
             unsafe {
-                decode_keyed_open_type(
+                decode_keyed_open_type::<true>(
                     reader,
                     arena,
                     schema,
@@ -131,7 +131,6 @@ pub(super) unsafe fn decode_field_trusted<'a>(
                     usize::MAX,
                     dst,
                     depth,
-                    true,
                 )
             }
         }
@@ -253,7 +252,7 @@ pub(super) unsafe fn encode_field_trusted(
         FieldStorageKind::KeyedOpenType => {
             // SAFETY: Caller guarantees `src` matches `schema.ioc_tables[field.aux_idx]`.
             unsafe {
-                encode_keyed_open_type(writer, predictor, schema, field.aux_idx, src, depth, true)
+                encode_keyed_open_type::<true>(writer, predictor, schema, field.aux_idx, src, depth)
             }
         }
         FieldStorageKind::NestedStruct => {

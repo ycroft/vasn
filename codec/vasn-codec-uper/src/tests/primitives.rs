@@ -771,6 +771,254 @@ fn enumerated_open_type_and_ioc_lookup() {
     );
 }
 
+#[test]
+fn batch_constrained_i8_and_i16_signed_ranges_all_offsets_and_errors() {
+    // 1. Signed `i8`: full 8-bit (-128..=127), non-pow2 negative-to-positive (-50..=49),
+    //    exact pow2 (-10..=5), non-negative (0..=99), and 0-bit constant (-100..=-100).
+    let i8_cases: &[(i8, u16, &[usize])] = &[
+        (-128, 256, &[0, 1, 15, 16, 17, 256, 300]),
+        (-50, 100, &[0, 1, 7, 16, 33, 257]),
+        (-10, 16, &[0, 1, 16, 65]),
+        (0, 100, &[0, 1, 17, 64]),
+        (-100, 1, &[0, 1, 32]),
+    ];
+    let mut enc_buf = [0u8; 2048];
+    let mut scalar_buf = [0u8; 2048];
+    let mut arena_buf = [0u8; 4096];
+
+    for &(lb, range, counts) in i8_cases {
+        for &count in counts {
+            let vals: Vec<i8> = (0..count)
+                .map(|i| {
+                    let off = (i * 37 + 13) % (range as usize);
+                    (lb as i32 + off as i32) as i8
+                })
+                .collect();
+
+            for lead_bits in 0u32..8 {
+                let lead_val = if lead_bits == 0 {
+                    0u64
+                } else {
+                    (0xAAu64) & ((1u64 << lead_bits) - 1)
+                };
+
+                // Batch encode vs scalar encode bit-for-bit identity.
+                let mut w = BitWriter::new(&mut enc_buf);
+                w.write_bits(lead_val, lead_bits).unwrap();
+                encode_batch_constrained_i8(&mut w, &vals, lb, range).unwrap();
+                w.write_bits(0b101, 3).unwrap();
+                let (encoded, batch_bits) = w.finish_bit_len().unwrap();
+
+                let mut ws = BitWriter::new(&mut scalar_buf);
+                ws.write_bits(lead_val, lead_bits).unwrap();
+                for &v in &vals {
+                    encode_constrained_int(&mut ws, lb as i64, range as u64, v as i64).unwrap();
+                }
+                ws.write_bits(0b101, 3).unwrap();
+                let (scalar_enc, scalar_bits) = ws.finish_bit_len().unwrap();
+                assert_eq!(batch_bits, scalar_bits, "i8 lb={lb} range={range} count={count}");
+                assert_eq!(encoded, scalar_enc, "i8 lb={lb} range={range} count={count} lead={lead_bits}");
+
+                // Batch decode back into BumpArena.
+                let mut arena = BumpArena::new(&mut arena_buf);
+                let mut r = BitReader::new(encoded);
+                assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                let decoded = decode_batch_constrained_i8(&mut r, &mut arena, count, lb, range).unwrap();
+                assert_eq!(decoded, vals.as_slice());
+                assert_eq!(r.read_bits(3).unwrap(), 0b101);
+            }
+        }
+    }
+
+    // Signed i8 out-of-range encode and decode rejections.
+    {
+        let mut w = BitWriter::new(&mut enc_buf);
+        assert_eq!(
+            encode_batch_constrained_i8(&mut w, &[-51], -50, 100),
+            Err(CodecError::InvalidConstraint)
+        );
+        let mut w2 = BitWriter::new(&mut enc_buf);
+        assert_eq!(
+            encode_batch_constrained_i8(&mut w2, &[50], -50, 100),
+            Err(CodecError::InvalidConstraint)
+        );
+        // Invalid spec (lb + range - 1 > 127)
+        let mut w3 = BitWriter::new(&mut enc_buf);
+        assert_eq!(
+            encode_batch_constrained_i8(&mut w3, &[100], 100, 30),
+            Err(CodecError::InvalidConstraint)
+        );
+        // Wire raw offset 100 >= range 100 (7 bits = 0b110_0100)
+        let bad_wire = [0b1100_1000u8; 4];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(&bad_wire);
+        assert_eq!(
+            decode_batch_constrained_i8(&mut r, &mut arena, 1, -50, 100),
+            Err(CodecError::InvalidConstraint)
+        );
+    }
+
+    // 2. Signed `i16`: full 16-bit (-32768..=32767), 12-bit non-pow2 (-2000..=1000),
+    //    10-bit pow2 (-512..=511), 4-bit (-12..=3), and 0-bit constant (-1234..=-1234).
+    let i16_cases: &[(i16, u32, &[usize])] = &[
+        (-32768, 65536, &[0, 1, 7, 8, 9, 130]),
+        (-2000, 3001, &[0, 1, 7, 8, 9, 128, 150]),
+        (-512, 1024, &[0, 1, 16, 133]),
+        (-12, 16, &[0, 1, 17, 64]),
+        (-1234, 1, &[0, 1, 16]),
+    ];
+
+    for &(lb, range, counts) in i16_cases {
+        for &count in counts {
+            let vals: Vec<i16> = (0..count)
+                .map(|i| {
+                    let off = (i * 251 + 7) % (range as usize);
+                    (lb as i32 + off as i32) as i16
+                })
+                .collect();
+
+            for lead_bits in 0u32..8 {
+                let lead_val = if lead_bits == 0 {
+                    0u64
+                } else {
+                    (0x55u64) & ((1u64 << lead_bits) - 1)
+                };
+
+                let mut w = BitWriter::new(&mut enc_buf);
+                w.write_bits(lead_val, lead_bits).unwrap();
+                encode_batch_constrained_i16(&mut w, &vals, lb, range).unwrap();
+                w.write_bits(0b110, 3).unwrap();
+                let (encoded, batch_bits) = w.finish_bit_len().unwrap();
+
+                let mut ws = BitWriter::new(&mut scalar_buf);
+                ws.write_bits(lead_val, lead_bits).unwrap();
+                for &v in &vals {
+                    encode_constrained_int(&mut ws, lb as i64, range as u64, v as i64).unwrap();
+                }
+                ws.write_bits(0b110, 3).unwrap();
+                let (scalar_enc, scalar_bits) = ws.finish_bit_len().unwrap();
+                assert_eq!(batch_bits, scalar_bits, "i16 lb={lb} range={range} count={count}");
+                assert_eq!(encoded, scalar_enc, "i16 lb={lb} range={range} count={count} lead={lead_bits}");
+
+                let mut arena = BumpArena::new(&mut arena_buf);
+                let mut r = BitReader::new(encoded);
+                assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                let decoded = decode_batch_constrained_i16(&mut r, &mut arena, count, lb, range).unwrap();
+                assert_eq!(decoded, vals.as_slice());
+                assert_eq!(r.read_bits(3).unwrap(), 0b110);
+            }
+        }
+    }
+
+    // Signed i16 out-of-range encode and decode rejections.
+    {
+        let mut w = BitWriter::new(&mut enc_buf);
+        assert_eq!(
+            encode_batch_constrained_i16(&mut w, &[-2001], -2000, 3001),
+            Err(CodecError::InvalidConstraint)
+        );
+        let mut w2 = BitWriter::new(&mut enc_buf);
+        assert_eq!(
+            encode_batch_constrained_i16(&mut w2, &[1001], -2000, 3001),
+            Err(CodecError::InvalidConstraint)
+        );
+        // Wire raw offset 3001 >= range 3001 (12 bits = 0xBB9)
+        let bad_wire = [0xBBu8, 0x90, 0x00, 0x00];
+        let mut arena = BumpArena::new(&mut arena_buf);
+        let mut r = BitReader::new(&bad_wire);
+        assert_eq!(
+            decode_batch_constrained_i16(&mut r, &mut arena, 1, -2000, 3001),
+            Err(CodecError::InvalidConstraint)
+        );
+    }
+}
+
+#[test]
+fn decode_open_type_reader_aligned_padded_unaligned_and_fragmented() {
+    let mut arena_mem = vec![0u8; 40_000];
+
+    // 1. Short (<128B), medium (128..16383B), and fragmented (>=16384B) across aligned & unaligned offsets.
+    let payloads: [Vec<u8>; 3] = [
+        vec![0xDE, 0xAD, 0xBE, 0xEF, 0x5A],
+        (0u32..200).map(|i| (i * 7 + 3) as u8).collect(),
+        (0u32..16_387).map(|i| (i * 13 + 5) as u8).collect(),
+    ];
+
+    for payload in &payloads {
+        for lead_bits in [0u32, 1, 3, 7, 8, 16] {
+            let lead_val = if lead_bits == 0 {
+                0
+            } else {
+                0xA5A5u64 & ((1u64 << lead_bits) - 1)
+            };
+            let mut wire = vec![0u8; payload.len() + 64];
+            let mut w = BitWriter::new(&mut wire);
+            w.write_bits(lead_val, lead_bits).unwrap();
+            encode_open_type_raw(&mut w, payload).unwrap();
+            w.write_bits(0b10101, 5).unwrap();
+            let enc = finish_uper_pdu(&mut w).unwrap().to_vec();
+
+            // Regular BitReader
+            {
+                let mut arena = BumpArena::new(&mut arena_mem);
+                let mut r = BitReader::new(&enc);
+                assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                let (mut sub_r, raw) = decode_open_type_reader(&mut r, &mut arena).unwrap();
+                assert_eq!(raw, payload.as_slice());
+                assert_eq!(sub_r.read_bits(8).unwrap(), payload[0] as u64);
+                assert_eq!(r.read_bits(5).unwrap(), 0b10101);
+            }
+
+            // PaddedSlice fast path (aligned offsets inherit PaddedSlice!)
+            {
+                let mut padded_vec = enc.clone();
+                padded_vec.resize(enc.len() + 8, 0);
+                let padded = PaddedSlice::from_padded(&padded_vec, enc.len()).unwrap();
+                let mut arena = BumpArena::new(&mut arena_mem);
+                let mut r = BitReader::from_padded(padded);
+                assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                let (mut sub_r, raw) = decode_open_type_reader(&mut r, &mut arena).unwrap();
+                assert_eq!(raw, payload.as_slice());
+                assert_eq!(sub_r.read_bits(8).unwrap(), payload[0] as u64);
+                assert_eq!(r.read_bits(5).unwrap(), 0b10101);
+            }
+        }
+    }
+
+    // 2. Depth inheritance on both aligned and unaligned sub-readers.
+    for lead_bits in [0u32, 3] {
+        let mut wire = [0u8; 16];
+        let mut w = BitWriter::new(&mut wire);
+        w.write_bits(0, lead_bits).unwrap();
+        encode_open_type_raw(&mut w, &[0x42]).unwrap();
+        let enc = finish_uper_pdu(&mut w).unwrap();
+
+        let mut arena = BumpArena::new(&mut arena_mem);
+        let mut r = BitReader::new_with_depth(enc, MAX_NESTING_DEPTH);
+        let _ = r.read_bits(lead_bits).unwrap();
+        let (mut sub_r, raw) = decode_open_type_reader(&mut r, &mut arena).unwrap();
+        assert_eq!(raw, &[0x42]);
+        assert_eq!(sub_r.depth(), MAX_NESTING_DEPTH);
+        assert_eq!(sub_r.enter_depth(), Err(CodecError::DepthExceeded));
+    }
+
+    // 3. Zero-byte open type rejected with InvalidConstraint (X.691 §11.2.2) at aligned & unaligned offsets.
+    {
+        let mut arena = BumpArena::new(&mut arena_mem);
+        let mut r0 = BitReader::new(&[0x00, 0x00]);
+        assert_eq!(
+            decode_open_type_reader(&mut r0, &mut arena).err(),
+            Some(CodecError::InvalidConstraint)
+        );
+        let mut r1 = BitReader::new(&[0x00, 0x00]);
+        assert_eq!(r1.read_bits(3).unwrap(), 0);
+        assert_eq!(
+            decode_open_type_reader(&mut r1, &mut arena).err(),
+            Some(CodecError::InvalidConstraint)
+        );
+    }
+}
+
 // -----------------------------------------------------------------------
 // 7. REAL `tshark 4.2.2` LTE RRC `RRCConnectionRequest` (`412deadbeef6`)
 //    AND NR RRC `RRCSetupRequest` (`154aaccef108`) — BOTH Direct UPER
