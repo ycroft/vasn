@@ -164,8 +164,8 @@ pub fn build_data_model(
         ));
     }
 
-    // 1. Resolve root TypeIds.
-    let roots = resolve_roots(tables, &config.roots)?;
+    // 1. Resolve root TypeIds (at least one explicit root is required).
+    let roots = resolve_roots(tables, &config.roots, &config.profile.roots)?;
 
     // 2. Compute deterministic reachable closure.
     let reachable = compute_reachable(tables, &roots);
@@ -218,14 +218,17 @@ pub fn build_data_model(
 fn resolve_roots(
     tables: &IrTables<'_>,
     requested: &[String],
+    profile_roots: &[String],
 ) -> Result<Vec<TypeId>, CodegenError> {
-    if requested.is_empty() {
-        if !tables.root_types.is_empty() {
-            return Ok(tables.root_types.to_vec());
+    let mut names: Vec<&str> = Vec::with_capacity(profile_roots.len() + requested.len());
+    for raw in profile_roots.iter().chain(requested.iter()) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !names.contains(&trimmed) {
+            names.push(trimmed);
         }
-        return Ok((0..tables.aper_types.len())
-            .map(|i| TypeId::new(i as u32))
-            .collect());
+    }
+    if names.is_empty() {
+        return Err(CodegenError::EmptyRoots);
     }
 
     let Some(debug) = tables.debug else {
@@ -234,18 +237,18 @@ fn resolve_roots(
         ));
     };
 
-    let mut roots = Vec::with_capacity(requested.len());
-    for name in requested {
+    let mut roots = Vec::with_capacity(names.len());
+    for name in names {
         let mut found = None;
         for idx in 0..tables.aper_types.len() {
             let tid = TypeId::new(idx as u32);
-            if debug.type_name(tid) == Some(name.as_str()) {
+            if debug.type_name(tid) == Some(name) {
                 found = Some(tid);
                 break;
             }
         }
         let Some(tid) = found else {
-            return Err(CodegenError::UnknownRootType(name.clone()));
+            return Err(CodegenError::UnknownRootType(name.to_owned()));
         };
         if !roots.contains(&tid) {
             roots.push(tid);

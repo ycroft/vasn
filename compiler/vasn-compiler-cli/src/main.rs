@@ -4,7 +4,7 @@
 //! - `check <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]`
 //! - `stats <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]`
 //! - `dump-ir <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]`
-//! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--api-roots-only] [--api <Type>]... [--storage ...] [--cap ...]`
+//! - `gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--api roots|all] [--flatten-protocol-ie] [--storage ...] [--cap ...]`
 
 use std::env;
 use std::fmt::Write as _;
@@ -55,8 +55,7 @@ enum Command {
         profile_path: Option<String>,
         hot_types: Vec<String>,
         unroll_override: Option<UnrollPolicy>,
-        api_roots_only: bool,
-        api_types: Vec<String>,
+        api_override: Option<ApiExportPolicy>,
         flatten_protocol_ie: bool,
     },
 }
@@ -77,15 +76,15 @@ fn usage() -> String {
            vasn-compiler-cli check    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli stats    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli dump-ir  <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n  \
-           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--api-roots-only] [--api <Type>]... [--flatten-protocol-ie] [--storage ...] [--cap ...]\n\n\
+           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--api roots|all] [--flatten-protocol-ie] [--storage ...] [--cap ...]\n\n\
          UNROLL OPTIONS (orthogonal to --hot / --profile):\n  \
            --unroll none               Pure Table: 100% table-driven (smallest BIN; table engine still uses runtime SIMD)\n  \
            --unroll auto               Auto-Unroll: table-driven base + automatic high-ROI unrolling (default)\n  \
            --unroll all                Full-Unroll: blanket unrolling across all reachable types\n  \
            --hot <Type>                Hot-Guided overlay: specialize <Type> along mandatory paths (composes with none|auto)\n\n\
          API & 3GPP OPTIONS:\n  \
-           --api-roots-only            Emit public encode/decode/encode_pdu/decode_pdu ONLY on --root types (faster rustc)\n  \
-           --api <Type>                Add ASN.1 type name(s) (repeatable, comma-separated) to the public API allowlist\n  \
+           --root <Type>               Entry root ASN.1 type (repeatable; at least one required via --root or --profile `roots = ...`)\n  \
+           --api roots|all             Public encode/decode API export scope: `roots` (default, entry roots only) or `all` (every reachable type)\n  \
            --flatten-protocol-ie       Opt-in 3GPP ProtocolIE/SingleContainer/ExtensionContainer flattening (APER)\n\n\
          STORAGE OPTIONS:\n  \
            --storage pool              All SEQUENCE OF / SET OF use BumpArena slices (default)\n  \
@@ -117,8 +116,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut profile_path: Option<String> = None;
     let mut hot_types: Vec<String> = Vec::new();
     let mut unroll_override: Option<UnrollPolicy> = None;
-    let mut api_roots_only = false;
-    let mut api_types: Vec<String> = Vec::new();
+    let mut api_override: Option<ApiExportPolicy> = None;
     let mut flatten_protocol_ie = false;
 
     let mut i = 1usize;
@@ -220,28 +218,16 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 let val = &s["--unroll=".len()..];
                 unroll_override = Some(UnrollPolicy::parse(val).map_err(|e| e.to_string())?);
             }
-            "--api-roots-only" => {
-                api_roots_only = true;
-            }
             "--api" => {
                 i += 1;
                 let val = args
                     .get(i)
-                    .ok_or_else(|| "missing type name after `--api`".to_owned())?;
-                for item in val.split(',') {
-                    let name = item.trim();
-                    if !name.is_empty() && !api_types.iter().any(|s| s == name) {
-                        api_types.push(name.to_owned());
-                    }
-                }
+                    .ok_or_else(|| "missing `roots|all` after `--api`".to_owned())?;
+                api_override = Some(ApiExportPolicy::parse(val).map_err(|e| e.to_string())?);
             }
             s if s.starts_with("--api=") => {
-                for item in s["--api=".len()..].split(',') {
-                    let name = item.trim();
-                    if !name.is_empty() && !api_types.iter().any(|s| s == name) {
-                        api_types.push(name.to_owned());
-                    }
-                }
+                let val = &s["--api=".len()..];
+                api_override = Some(ApiExportPolicy::parse(val).map_err(|e| e.to_string())?);
             }
             "--flatten-protocol-ie" => {
                 flatten_protocol_ie = true;
@@ -290,8 +276,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 profile_path,
                 hot_types,
                 unroll_override,
-                api_roots_only,
-                api_types,
+                api_override,
                 flatten_protocol_ie,
             })
         }
@@ -913,8 +898,7 @@ fn run(args: &[String]) -> Result<String, String> {
             profile_path,
             hot_types,
             unroll_override,
-            api_roots_only,
-            api_types,
+            api_override,
             flatten_protocol_ie,
         } => {
             let mut profile = if let Some(path) = profile_path {
@@ -932,37 +916,17 @@ fn run(args: &[String]) -> Result<String, String> {
             if let Some(unroll) = unroll_override {
                 profile.unroll = unroll;
             }
+            if let Some(api) = api_override {
+                profile.api_export = api;
+            }
             if flatten_protocol_ie {
                 profile.flatten_protocol_ie = true;
             }
-            if api_roots_only || !api_types.is_empty() {
-                let (include_roots, existing_types) = match &mut profile.api_export {
-                    ApiExportPolicy::Allowlist {
-                        include_roots,
-                        types,
-                    } => (include_roots, types),
-                    ApiExportPolicy::All => {
-                        profile.api_export = ApiExportPolicy::Allowlist {
-                            include_roots: false,
-                            types: Vec::new(),
-                        };
-                        match &mut profile.api_export {
-                            ApiExportPolicy::Allowlist {
-                                include_roots,
-                                types,
-                            } => (include_roots, types),
-                            ApiExportPolicy::All => unreachable!(),
-                        }
-                    }
-                };
-                if api_roots_only {
-                    *include_roots = true;
-                }
-                for t in api_types {
-                    if !existing_types.iter().any(|s| s == &t) {
-                        existing_types.push(t);
-                    }
-                }
+            if roots.is_empty() && profile.roots.is_empty() {
+                return Err(
+                    "error: at least one root ASN.1 type must be specified (`--root <Type>` or profile `roots = ...`)"
+                        .to_owned(),
+                );
             }
 
             let schema = compile_files(&files, &config).map_err(|e| format!("error: {e}"))?;
@@ -1132,9 +1096,8 @@ mod tests {
             "S1SetupRequest",
             "--unroll",
             "none",
-            "--api-roots-only",
             "--api",
-            "S1SetupRequest,Global-ENB-ID",
+            "all",
             "--cap",
             "S1SetupRequest.protocolIEs=16",
         ]
@@ -1151,8 +1114,7 @@ mod tests {
                 roots,
                 hot_types,
                 unroll_override,
-                api_roots_only,
-                api_types,
+                api_override,
                 ..
             } => {
                 assert_eq!(files, vec!["s1ap.asn"]);
@@ -1161,14 +1123,13 @@ mod tests {
                 assert_eq!(roots, vec!["S1AP-PDU"]);
                 assert_eq!(hot_types, vec!["S1SetupRequest"]);
                 assert_eq!(unroll_override, Some(UnrollPolicy::None));
-                assert!(api_roots_only);
-                assert_eq!(api_types, vec!["S1SetupRequest", "Global-ENB-ID"]);
+                assert_eq!(api_override, Some(ApiExportPolicy::All));
                 assert_eq!(config.path_caps.get("S1SetupRequest.protocolIEs"), Some(&16));
             }
             other => panic!("expected GenRust, got {other:?}"),
         }
 
-        // `--unroll=all` syntax also works cleanly.
+        // `--unroll=all` and `--api=roots` syntax also work cleanly.
         let all_args: Vec<String> = [
             "gen-rust",
             "s1ap.asn",
@@ -1177,19 +1138,31 @@ mod tests {
             "--out",
             "/tmp/out.rs",
             "--unroll=all",
+            "--api=roots",
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-        match parse_args(&all_args).expect("parse --unroll=all") {
+        match parse_args(&all_args).expect("parse --unroll=all --api=roots") {
             Command::GenRust {
-                unroll_override, ..
-            } => assert_eq!(unroll_override, Some(UnrollPolicy::All)),
+                unroll_override,
+                api_override,
+                ..
+            } => {
+                assert_eq!(unroll_override, Some(UnrollPolicy::All));
+                assert_eq!(api_override, Some(ApiExportPolicy::Roots));
+            }
             other => panic!("expected GenRust, got {other:?}"),
         }
 
-        // Legacy flags (`--force-tier`, `--no-simd-auto-unroll`, `--unroll-all`) must be rejected.
-        for legacy in ["--force-tier", "--no-simd-auto-unroll", "--unroll-all"] {
+        // Legacy/removed flags and custom type allowlists must be rejected.
+        for legacy in [
+            "--force-tier",
+            "--no-simd-auto-unroll",
+            "--unroll-all",
+            "--api-roots-only",
+            "--api=S1SetupRequest",
+        ] {
             let legacy_args: Vec<String> = [
                 "gen-rust",
                 "s1ap.asn",
@@ -1204,7 +1177,7 @@ mod tests {
             .collect();
             assert!(
                 parse_args(&legacy_args).is_err(),
-                "expected legacy flag `{legacy}` to be rejected"
+                "expected removed/invalid flag `{legacy}` to be rejected"
             );
         }
     }

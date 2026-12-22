@@ -263,7 +263,7 @@ pub fn schedule_codegen(
         unrolled_open_types.retain(|t| !fp.is_suppressed(*t));
     }
 
-    let api_allowlist = resolve_api_allowlist(tables, &model.roots, &config.profile.api_export)?;
+    let api_allowlist = resolve_api_allowlist(tables, &model.roots, config.profile.api_export);
 
     Ok(SchedulePlan {
         emit_modes,
@@ -729,46 +729,19 @@ fn compute_table_open_types(
 fn resolve_api_allowlist(
     tables: &IrTables<'_>,
     roots: &[TypeId],
-    policy: &ApiExportPolicy,
-) -> Result<Option<BTreeSet<TypeId>>, CodegenError> {
-    let ApiExportPolicy::Allowlist {
-        include_roots,
-        types,
-    } = policy
-    else {
-        return Ok(None);
-    };
-
-    let mut allowed = BTreeSet::new();
-    if *include_roots {
-        for &r in roots {
-            allowed.insert(r);
-            allowed.insert(resolve_alias(tables, r));
+    policy: ApiExportPolicy,
+) -> Option<BTreeSet<TypeId>> {
+    match policy {
+        ApiExportPolicy::All => None,
+        ApiExportPolicy::Roots => {
+            let mut allowed = BTreeSet::new();
+            for &r in roots {
+                allowed.insert(r);
+                allowed.insert(resolve_alias(tables, r));
+            }
+            Some(allowed)
         }
     }
-
-    if !types.is_empty() {
-        let Some(debug) = tables.debug else {
-            return Err(CodegenError::InvalidConfig(
-                "cannot resolve named `--api` allowlist types when IrTables has no DebugMeta"
-                    .to_owned(),
-            ));
-        };
-        for name in types {
-            let tid = (0..tables.aper_types.len())
-                .map(|i| TypeId::new(i as u32))
-                .find(|&id| debug.type_name(id) == Some(name.as_str()))
-                .ok_or_else(|| {
-                    CodegenError::InvalidConfig(format!(
-                        "unknown `--api` allowlist ASN.1 type `{name}`"
-                    ))
-                })?;
-            allowed.insert(tid);
-            allowed.insert(resolve_alias(tables, tid));
-        }
-    }
-
-    Ok(Some(allowed))
 }
 
 /// Records any nominal codec [`TypeId`] (`SEQUENCE`/`SET`/`CHOICE`/`ENUMERATED`, respecting
@@ -824,7 +797,10 @@ pub(crate) fn collect_internal_codec_deps(
             continue;
         }
         if schedule.is_api_exported(tid)
-            && tables.aper_type(tid).and_then(|d| d.type_kind()) == Some(TypeKind::Alias)
+            && matches!(
+                tables.aper_type(tid).and_then(|d| d.type_kind()),
+                Some(TypeKind::Alias | TypeKind::SequenceOf | TypeKind::SetOf)
+            )
         {
             mark_internal_codec_dep(tables, model, &mut needed, tid);
         }

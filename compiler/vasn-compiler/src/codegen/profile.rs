@@ -84,44 +84,37 @@ impl UnrollPolicy {
 /// Controls which reachable nominal types emit public `decode` / `encode` / `decode_pdu` /
 /// `encode_pdu` APIs.
 ///
-/// Defaults to [`Self::All`] (preserving the existing behavior where every reachable nominal
-/// type emits public codec APIs). When set to [`Self::Allowlist`], only allowlisted types emit
-/// public codec APIs; internal table-driven sub-types not called by unrolled or custom codecs
-/// omit their `impl` blocks completely to speed up `rustc` compilation and shrink `.rlib` size.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Defaults to [`Self::Roots`]: only configured `--root` entry types emit public codec APIs,
+/// while internal table-driven sub-types omit redundant `impl` blocks to speed up `rustc`
+/// compilation and shrink `.rlib` size. Use [`Self::All`] to emit public codec APIs on every
+/// reachable nominal type.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ApiExportPolicy {
-    /// Emit public `decode` / `encode` / `decode_pdu` / `encode_pdu` on all reachable nominal types (default).
+    /// Emit public codec APIs ONLY on configured `--root` entry types (default).
     #[default]
+    Roots,
+    /// Emit public `decode` / `encode` / `decode_pdu` / `encode_pdu` on all reachable nominal types.
     All,
-    /// Emit public codec APIs ONLY on allowlisted types (optionally including all `--root` types).
-    Allowlist {
-        /// Automatically include all resolved `--root` types in the allowlist.
-        include_roots: bool,
-        /// Explicit ASN.1 type names permitted to emit public codec APIs.
-        types: Vec<String>,
-    },
 }
 
 impl ApiExportPolicy {
-    /// Convenience constructor allowing only resolved `--root` types to emit public codec APIs.
-    #[inline]
-    pub fn roots_only() -> Self {
-        Self::Allowlist {
-            include_roots: true,
-            types: Vec::new(),
+    /// Parses `"roots"` or `"all"` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, CodegenError> {
+        match raw.to_ascii_lowercase().as_str() {
+            "roots" => Ok(Self::Roots),
+            "all" => Ok(Self::All),
+            _ => Err(CodegenError::InvalidConfig(format!(
+                "invalid `api` policy `{raw}` (expected `roots` or `all`)"
+            ))),
         }
     }
 
-    /// Convenience constructor allowing only the given explicit ASN.1 type names.
+    /// Returns the canonical lowercase name (`"roots"` or `"all"`).
     #[inline]
-    pub fn only<I, S>(types: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        Self::Allowlist {
-            include_roots: false,
-            types: types.into_iter().map(Into::into).collect(),
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Roots => "roots",
+            Self::All => "all",
         }
     }
 }
@@ -129,22 +122,26 @@ impl ApiExportPolicy {
 /// Declarative `.vasn-profile` configuration controlling `Table` vs `Unrolled` code generation.
 ///
 /// Orthogonal axes:
+/// - `roots`: optional list of root ASN.1 entry type names (`roots = TypeA, TypeB`);
 /// - `unroll`: global policy (`none` = Pure Table, `auto` = Auto-Unroll, `all` = Full-Unroll);
 /// - `hot_types` + `hot_depth`: optional **Hot-Guided** overlay (`UnrollReason::HOT`) that
 ///   composes cleanly on top of either `unroll = none` or `unroll = auto`;
-/// - `api_export`: optional public `encode`/`decode` API allowlist (`all`, `roots`, or type names).
+/// - `api_export`: public `encode`/`decode` API export policy (`roots` default, or `all`);
+/// - `flatten_protocol_ie`: opt-in 3GPP ProtocolIE structural flattening (APER).
 ///
 /// Format example:
 /// ```text
 /// # Hot-Guided 3GPP S1AP paths on top of Auto-Unroll (or `unroll = none` for pure-table + hot)
+/// roots = S1AP-PDU
 /// unroll = auto
 /// hot = S1AP-PDU, InitiatingMessage, S1SetupRequest
 /// hot_depth = 4
-/// # Optional public API allowlist to speed up rustc builds:
-/// # api = roots
+/// api = roots
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodegenProfile {
+    /// Optional root ASN.1 type names (`roots = TypeA, TypeB`; merged with `CodegenConfig::roots`).
+    pub roots: Vec<String>,
     /// Global unrolling policy (`none`, `auto`, or `all`; default: [`UnrollPolicy::Auto`]).
     pub unroll: UnrollPolicy,
     /// Explicit hot root / inner ASN.1 type names (`hot = TypeA, TypeB`).
@@ -152,8 +149,8 @@ pub struct CodegenProfile {
     /// Maximum propagation depth for hot-path specialization along mandatory/hot paths
     /// (default: `4`). Rare `OPTIONAL` and extension (`...`) branches remain `#[cold]` / `Table`.
     pub hot_depth: u8,
-    /// Public `encode` / `decode` / `encode_pdu` / `decode_pdu` API export allowlist
-    /// (default: [`ApiExportPolicy::All`]).
+    /// Public `encode` / `decode` / `encode_pdu` / `decode_pdu` API export policy
+    /// (default: [`ApiExportPolicy::Roots`]).
     pub api_export: ApiExportPolicy,
     /// Opt-in 3GPP ProtocolIE / SingleContainer / ProtocolExtensionContainer structural
     /// flattening for APER codegen (default: `false`, preserving pure ASN.1 transfer-syntax types).
@@ -163,10 +160,11 @@ pub struct CodegenProfile {
 impl Default for CodegenProfile {
     fn default() -> Self {
         Self {
+            roots: Vec::new(),
             unroll: UnrollPolicy::Auto,
             hot_types: Vec::new(),
             hot_depth: 4,
-            api_export: ApiExportPolicy::All,
+            api_export: ApiExportPolicy::Roots,
             flatten_protocol_ie: false,
         }
     }
@@ -207,10 +205,11 @@ impl CodegenProfile {
     /// Parses a `.vasn-profile` text document into a [`CodegenProfile`].
     ///
     /// Supports `#`, `//`, and `--` line comments and `key = value` directives:
+    /// - `roots = TypeA, TypeB` (repeatable; appends to [`Self::roots`])
     /// - `unroll = none | auto | all`
     /// - `hot = TypeA, TypeB` (repeatable; appends to [`Self::hot_types`])
     /// - `hot_depth = <u8>`
-    /// - `api = all | roots | TypeA, TypeB` (repeatable; configures [`Self::api_export`])
+    /// - `api = roots | all` (default: `roots`)
     /// - `flatten_protocol_ie = true | false`
     pub fn parse(src: &str) -> Result<Self, CodegenError> {
         let mut profile = Self::default();
@@ -232,6 +231,14 @@ impl CodegenProfile {
             let val = raw_val.trim();
 
             match key {
+                "roots" => {
+                    for item in val.split(',') {
+                        let name = item.trim();
+                        if !name.is_empty() && !profile.roots.iter().any(|s| s == name) {
+                            profile.roots.push(name.to_owned());
+                        }
+                    }
+                }
                 "unroll" => {
                     profile.unroll =
                         UnrollPolicy::parse(val).map_err(|_| CodegenError::ProfileParse {
@@ -257,48 +264,13 @@ impl CodegenProfile {
                         })?;
                 }
                 "api" => {
-                    if val.eq_ignore_ascii_case("all") {
-                        profile.api_export = ApiExportPolicy::All;
-                    } else {
-                        let (include_roots, types) = match &mut profile.api_export {
-                            ApiExportPolicy::Allowlist {
-                                include_roots,
-                                types,
-                            } => (include_roots, types),
-                            ApiExportPolicy::All => {
-                                profile.api_export = ApiExportPolicy::Allowlist {
-                                    include_roots: false,
-                                    types: Vec::new(),
-                                };
-                                match &mut profile.api_export {
-                                    ApiExportPolicy::Allowlist {
-                                        include_roots,
-                                        types,
-                                    } => (include_roots, types),
-                                    ApiExportPolicy::All => unreachable!(),
-                                }
-                            }
-                        };
-                        let mut saw_item = false;
-                        for item in val.split(',') {
-                            let name = item.trim();
-                            if name.is_empty() {
-                                continue;
-                            }
-                            saw_item = true;
-                            if name.eq_ignore_ascii_case("roots") {
-                                *include_roots = true;
-                            } else if !types.iter().any(|s| s == name) {
-                                types.push(name.to_owned());
-                            }
-                        }
-                        if !saw_item {
-                            return Err(CodegenError::ProfileParse {
-                                line: line_no,
-                                message: "empty `api` allowlist (expected `all`, `roots`, or ASN.1 type names)".to_owned(),
-                            });
-                        }
-                    }
+                    profile.api_export =
+                        ApiExportPolicy::parse(val).map_err(|_| CodegenError::ProfileParse {
+                            line: line_no,
+                            message: format!(
+                                "invalid `api` policy `{val}` (expected roots or all)"
+                            ),
+                        })?;
                 }
                 "flatten_protocol_ie" => {
                     profile.flatten_protocol_ie = match val.to_ascii_lowercase().as_str() {
@@ -318,7 +290,7 @@ impl CodegenProfile {
                     return Err(CodegenError::ProfileParse {
                         line: line_no,
                         message: format!(
-                            "unknown profile directive `{other}` (expected unroll, hot, hot_depth, api, or flatten_protocol_ie)"
+                            "unknown profile directive `{other}` (expected roots, unroll, hot, hot_depth, api, or flatten_protocol_ie)"
                         ),
                     });
                 }
@@ -347,7 +319,7 @@ fn strip_line_comment(line: &str) -> &str {
 pub struct CodegenConfig {
     /// Target encoding rule (`Aper` or `Uper`).
     pub rule: CodegenRule,
-    /// Root ASN.1 type names to generate (all exported/named root types if empty).
+    /// Root ASN.1 type names to generate (merged with `profile.roots`; at least one root is required).
     pub roots: Vec<String>,
     /// Orthogonal `Table` / `Unrolled` codegen profile (`unroll` policy + optional `--hot` overlay).
     pub profile: CodegenProfile,
@@ -406,6 +378,8 @@ pub enum CodegenError {
     },
     /// Invalid configuration parameter.
     InvalidConfig(String),
+    /// Code generation was requested with zero root ASN.1 types.
+    EmptyRoots,
     /// Requested root ASN.1 type name was not found in `IrTables`.
     UnknownRootType(String),
     /// Underlying `IrTables` failed structural consistency checks.
@@ -419,6 +393,10 @@ impl fmt::Display for CodegenError {
                 write!(f, "profile parse error at line {line}: {message}")
             }
             Self::InvalidConfig(msg) => write!(f, "invalid codegen config: {msg}"),
+            Self::EmptyRoots => write!(
+                f,
+                "at least one root ASN.1 type must be specified (`--root <Type>` or profile `roots = ...`)"
+            ),
             Self::UnknownRootType(name) => write!(f, "unknown root ASN.1 type `{name}`"),
             Self::InvalidIr(msg) => write!(f, "invalid vasn-ir input: {msg}"),
         }

@@ -104,17 +104,32 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
             tbl_gen.source
         );
 
-        // 5. Non-root Table-mode struct (`ChildWithOpen`) uses `#[inline]` forwarding wrappers,
-        //    while root Table-mode struct (`RootMsg`) retains `#[inline(never)]`.
-        let child_impl = extract_impl_block(&tbl_gen.source, "ChildWithOpen");
+        // 5. Under default `ApiExportPolicy::Roots`, non-root Table-mode `ChildWithOpen` omits its
+        //    standalone `impl` block completely, while root `RootMsg` retains `#[inline(never)]`.
+        //    Under `ApiExportPolicy::All`, non-root `ChildWithOpen` uses `#[inline]` forwarding wrappers.
         assert!(
-            child_impl.contains("#[inline]\n    unsafe fn __decode_into"),
-            "{suffix}: non-root Table struct must use #[inline] on __decode_into:\n{child_impl}"
+            !tbl_gen.source.contains("impl<'a> ChildWithOpen<'a>"),
+            "{suffix}: default ApiExportPolicy::Roots must omit standalone impl for non-root Table struct ChildWithOpen"
         );
         let root_impl = extract_impl_block(&tbl_gen.source, "RootMsg");
         assert!(
             root_impl.contains("#[inline(never)]\n    unsafe fn __decode_into"),
             "{suffix}: root Table struct must keep #[inline(never)] on __decode_into:\n{root_impl}"
+        );
+        let tbl_all_cfg = CodegenConfig {
+            rule,
+            roots: vec!["RootMsg".to_owned()],
+            profile: CodegenProfile {
+                api_export: vasn_compiler::ApiExportPolicy::All,
+                ..CodegenProfile::pure_table()
+            },
+            no_std_header: true,
+        };
+        let tbl_all_gen = generate_rust(&schema.tables.as_view(), &tbl_all_cfg).expect("gen table all");
+        let child_impl = extract_impl_block(&tbl_all_gen.source, "ChildWithOpen");
+        assert!(
+            child_impl.contains("#[inline]\n    unsafe fn __decode_into"),
+            "{suffix}: non-root Table struct under ApiExportPolicy::All must use #[inline] on __decode_into:\n{child_impl}"
         );
 
         let tbl_crate = format!("s1b_{suffix}_tbl");
@@ -544,13 +559,13 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
     for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
         let tbl_cfg = CodegenConfig {
             rule,
-            roots: vec!["PureTablePdu".to_owned()],
+            roots: vec!["PureTablePdu".to_owned(), "InnerChoice".to_owned()],
             profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
         let unr_cfg = CodegenConfig {
             rule,
-            roots: vec!["PureTablePdu".to_owned()],
+            roots: vec!["PureTablePdu".to_owned(), "InnerChoice".to_owned()],
             profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };

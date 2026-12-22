@@ -64,7 +64,8 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
             "MidBitBlock ({rule:?}) must emit FixedBitWindow automatically without hot:\n{mid_impl}"
         );
         assert!(
-            mid_impl.contains("#[inline]\n    pub fn decode")
+            mid_impl.contains("#[inline]\n    unsafe fn __decode_into")
+                && mid_impl.contains("#[inline]\n    fn encode")
                 && !mid_impl.contains("#[inline(always)]"),
             "Pure SIMD-triggered MidBitBlock ({rule:?}) must use gentle #[inline], NOT #[inline(always)]:\n{mid_impl}"
         );

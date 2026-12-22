@@ -8,38 +8,39 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::{OptPatternKind, UnrollReason};
 use vasn_compiler::{
-    ApiExportPolicy, CodegenConfig, CodegenProfile, CodegenRule, CompilerConfig, UnrollPolicy,
-    compile_files, compile_sources, generate_rust, plan_codegen,
+    ApiExportPolicy, CodegenConfig, CodegenError, CodegenProfile, CodegenRule, CompilerConfig,
+    UnrollPolicy, compile_files, compile_sources, generate_rust, plan_codegen,
 };
 use vasn_ir::EmitMode;
 
 
 #[test]
 fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
-    // 1. Verify `.vasn-profile` parsing for orthogonal `unroll`, `hot`, and `api` directives.
+    // 1. Verify `.vasn-profile` parsing for `roots`, `unroll`, `hot`, `api`, and `flatten_protocol_ie`.
     let profile = CodegenProfile::parse(
         r#"
-        # Hot paths
+        # Entry roots & hot paths
+        roots = S1AP-PDU, InitiatingMessage
         hot = S1AP-PDU, InitiatingMessage
         hot = S1SetupRequest -- inline comment
         hot_depth = 5
         unroll = all // Pareto override
-        api = roots, S1SetupRequest
+        api = all
         "#,
     )
     .expect("parse valid .vasn-profile");
+    assert_eq!(profile.roots, vec!["S1AP-PDU", "InitiatingMessage"]);
     assert_eq!(
         profile.hot_types,
         vec!["S1AP-PDU", "InitiatingMessage", "S1SetupRequest"]
     );
     assert_eq!(profile.hot_depth, 5);
     assert_eq!(profile.unroll, UnrollPolicy::All);
+    assert_eq!(profile.api_export, ApiExportPolicy::All);
     assert_eq!(
-        profile.api_export,
-        ApiExportPolicy::Allowlist {
-            include_roots: true,
-            types: vec!["S1SetupRequest".to_owned()],
-        }
+        CodegenProfile::default().api_export,
+        ApiExportPolicy::Roots,
+        "default api_export policy must be Roots"
     );
     assert_eq!(
         CodegenProfile::parse("api = all").unwrap().api_export,
@@ -47,9 +48,11 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
     );
     assert_eq!(
         CodegenProfile::parse("api = roots").unwrap().api_export,
-        ApiExportPolicy::roots_only()
+        ApiExportPolicy::Roots
     );
     assert!(CodegenProfile::parse("api = ").is_err());
+    assert!(CodegenProfile::parse("api = S1SetupRequest").is_err());
+    assert!(CodegenProfile::parse("api = roots, S1SetupRequest").is_err());
 
     for (raw, expected) in [
         ("none", UnrollPolicy::None),
@@ -74,7 +77,8 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
     let legacy_msg = legacy_err.to_string();
     assert!(
         legacy_msg.contains("unknown profile directive `force_tier`")
-            && legacy_msg.contains("expected unroll, hot, hot_depth, api, or flatten_protocol_ie"),
+            && legacy_msg
+                .contains("expected roots, unroll, hot, hot_depth, api, or flatten_protocol_ie"),
         "unexpected legacy force_tier error message: {legacy_msg}"
     );
     assert!(CodegenProfile::parse("force_tier = table").is_err());
@@ -920,7 +924,7 @@ fn e2e_semi_ext_int_and_wide_i128_uper_all_tiers() {
 }
 
 #[test]
-fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
+fn e2e_api_export_roots_and_all_s1ap_and_nr_rrc() {
     let Some(s1ap_files) = collect_asn_files("s1ap") else {
         return;
     };
@@ -929,45 +933,62 @@ fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
     };
 
     let rlib_dir = ensure_runtime_rlibs();
-    let tmp = TempDir::new("api_allowlist");
+    let tmp = TempDir::new("api_export_policy");
 
-    // 1. S1AP Pure Table with `--api-roots-only`: ONLY S1AP-PDU emits `pub fn decode_pdu` / `encode_pdu`.
+    // 1. S1AP Pure Table: empty roots must error with `CodegenError::EmptyRoots`,
+    //    default `ApiExportPolicy::Roots` exposes ONLY root `decode_pdu`/`encode_pdu`,
+    //    and `ApiExportPolicy::All` exports all reachable nominal types.
     let s1ap_schema = compile_files(&s1ap_files, &CompilerConfig::default()).expect("compile s1ap");
     let s1ap_view = s1ap_schema.tables.as_view();
 
-    // Unknown `--api` type name must error cleanly.
-    let bad_cfg = CodegenConfig {
+    let empty_cfg = CodegenConfig {
         rule: CodegenRule::Aper,
-        roots: vec!["S1AP-PDU".to_owned()],
-        profile: CodegenProfile {
-            unroll: UnrollPolicy::None,
-            api_export: ApiExportPolicy::only(["NonExistentType"]),
-            ..CodegenProfile::default()
-        },
+        roots: vec![],
+        profile: CodegenProfile::default(),
         no_std_header: true,
     };
-    assert!(generate_rust(&s1ap_view, &bad_cfg).is_err());
+    assert!(
+        matches!(generate_rust(&s1ap_view, &empty_cfg), Err(CodegenError::EmptyRoots)),
+        "codegen with zero roots must return CodegenError::EmptyRoots"
+    );
 
+    // Roots declared in `.vasn-profile` work seamlessly alongside default `ApiExportPolicy::Roots`.
     let s1ap_cfg = CodegenConfig {
         rule: CodegenRule::Aper,
-        roots: vec!["S1AP-PDU".to_owned()],
+        roots: vec![],
         profile: CodegenProfile {
+            roots: vec!["S1AP-PDU".to_owned()],
             unroll: UnrollPolicy::None,
-            api_export: ApiExportPolicy::roots_only(),
             ..CodegenProfile::default()
         },
         no_std_header: true,
     };
-    let s1ap_gen = generate_rust(&s1ap_view, &s1ap_cfg).expect("generate s1ap allowlist");
+    let s1ap_gen = generate_rust(&s1ap_view, &s1ap_cfg).expect("generate s1ap roots api");
     assert_eq!(
         s1ap_gen.source.matches("pub fn decode_pdu").count(),
         1,
-        "only S1AP-PDU should expose pub fn decode_pdu under --api-roots-only"
+        "only S1AP-PDU should expose pub fn decode_pdu under default --api=roots"
     );
     assert_eq!(
         s1ap_gen.source.matches("pub fn encode_pdu").count(),
         1,
-        "only S1AP-PDU should expose pub fn encode_pdu under --api-roots-only"
+        "only S1AP-PDU should expose pub fn encode_pdu under default --api=roots"
+    );
+
+    let s1ap_all_cfg = CodegenConfig {
+        rule: CodegenRule::Aper,
+        roots: vec!["S1AP-PDU".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::None,
+            api_export: ApiExportPolicy::All,
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let s1ap_all_gen = generate_rust(&s1ap_view, &s1ap_all_cfg).expect("generate s1ap all api");
+    assert!(
+        s1ap_all_gen.source.matches("pub fn decode_pdu").count() > 100,
+        "--api=all should expose decode_pdu on all reachable nominal S1AP types"
     );
     let s1ap_rlib = compile_generated_lib(
         &tmp.path,
@@ -992,7 +1013,7 @@ fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
             let mut arena = BumpArena::new(&mut arena_mem);
             let pdu: &mut s1ap_api_roots::S1apPdu<'_> =
                 s1ap_api_roots::S1apPdu::decode_pdu(&wire, &mut arena)
-                    .expect("decode S1AP-PDU with --api-roots-only");
+                    .expect("decode S1AP-PDU with default --api=roots");
             let mut out = [0u8; 256];
             let mut pred = OpenTypeLenPredictor::new();
             let enc = pdu.encode_pdu(&mut out, &mut pred).expect("encode S1AP-PDU");
@@ -1008,7 +1029,7 @@ fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
         &[("s1ap_api_roots", s1ap_rlib.as_path())],
     );
 
-    // 2. NR-RRC UL-CCCH under BOTH Pure Table and Auto-Unroll with `--api-roots-only`
+    // 2. NR-RRC UL-CCCH under BOTH Pure Table and Auto-Unroll with default `--api=roots`
     //    (verifying UPER SROA split_encode_pdu delegation still works when child CHOICE is private).
     let nr_schema = compile_files(&nr_files, &CompilerConfig::default()).expect("compile nr");
     let nr_view = nr_schema.tables.as_view();
@@ -1023,12 +1044,12 @@ fn e2e_api_export_allowlist_s1ap_and_nr_rrc() {
             roots: vec!["UL-CCCH-Message".to_owned()],
             profile: CodegenProfile {
                 unroll,
-                api_export: ApiExportPolicy::roots_only(),
+                api_export: ApiExportPolicy::Roots,
                 ..CodegenProfile::default()
             },
             no_std_header: true,
         };
-        let generated = generate_rust(&nr_view, &cfg).expect("generate nr allowlist");
+        let generated = generate_rust(&nr_view, &cfg).expect("generate nr roots api");
         assert_eq!(
             generated.source.matches("pub fn decode_pdu").count(),
             1,
@@ -1113,7 +1134,7 @@ fn e2e_aper_flatten_protocol_ie_s1ap_x2ap_ngap() {
             roots: vec!["S1AP-PDU".to_owned()],
             profile: CodegenProfile {
                 unroll,
-                api_export: ApiExportPolicy::roots_only(),
+                api_export: ApiExportPolicy::Roots,
                 flatten_protocol_ie: true,
                 ..CodegenProfile::default()
             },
@@ -1384,7 +1405,7 @@ fn e2e_aper_flatten_protocol_ie_s1ap_x2ap_ngap() {
             roots: vec![root.to_owned()],
             profile: CodegenProfile {
                 unroll: UnrollPolicy::None,
-                api_export: ApiExportPolicy::roots_only(),
+                api_export: ApiExportPolicy::Roots,
                 flatten_protocol_ie: true,
                 ..CodegenProfile::default()
             },
