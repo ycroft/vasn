@@ -672,38 +672,18 @@ pub(super) fn analyze_flat_ie(
         }
     }
 
-    // Pass 5: Compute `use_arena_ref` for:
-    // - L2/L3 container optional IEs whose estimated Rust type size exceeds 64 bytes (or cycle-boxed);
-    // - PDU envelope variants whose target is non-unit (`estimated_size > 24` or composite struct/enum)
-    //   so `size_of::<InitiatingMessage>() == 32 B` and `size_of::<S1apPdu>() == 40 B`.
-    let container_tids: Vec<TypeId> = plan.containers.keys().copied().collect();
-    for tid in container_tids {
-        let ot_tid = plan.containers[&tid].ot_tid;
-        let entry_count = plan.containers[&tid].entries.len();
-        let mut flags = Vec::with_capacity(entry_count);
-        for idx in 0..entry_count {
-            let entry = &plan.containers[&tid].entries[idx];
-            let cycle_boxed = boxed_edges.contains(&(ot_tid, BoxEdge::IocKey(entry.id as i64)));
-            let target_concrete = ir.resolve_alias(entry.target_tid);
-            let is_l3 = plan.is_l3_ext_type(target_concrete);
-            let use_ref = if cycle_boxed || is_l3 {
-                true
-            } else if !entry.is_mandatory {
-                let mut visiting = BTreeSet::new();
-                estimate_type_size(tables, &ir, &plan, boxed_edges, entry.target_tid, &mut visiting)
-                    > FLAT_IE_OPT_BOX_THRESHOLD_BYTES
-            } else {
-                false
-            };
-            flags.push(use_ref);
-        }
-        if let Some(c) = plan.containers.get_mut(&tid) {
-            for (e, use_ref) in c.entries.iter_mut().zip(flags) {
-                e.use_arena_ref = use_ref;
-            }
-        }
-    }
-
+    // Pass 5: Compute `use_arena_ref` in strict dependency order:
+    // - 5.1: PDU envelopes (`is_composite_or_large`) and choice extensions (`cycle_boxed || is_l3`)
+    //        do not invoke `estimate_type_size`, whereas `estimate_type_size` reads
+    //        `choice_exts[*].ext_entries[*].use_arena_ref`. Finalize both first so container size
+    //        estimation always observes finalized choice-extension boxing.
+    // - 5.2: Pre-mark unconditional `cycle_boxed || is_l3_ext_type` entries on all L2/L3 containers
+    //        so 8-byte arena-ref edges are already cut before constructing the value-size graph.
+    // - 5.3: Build the exact value-size dependency graph mirroring `estimate_type_size` and compute
+    //        container SCCs via iterative Tarjan SCC (emitted in reverse topological order: child
+    //        SCCs strictly before parent SCCs).
+    // - 5.4: Evaluate optional-IE `> 64 B` boxing bottom-up so parent containers always observe
+    //        finalized child container `use_arena_ref` flags regardless of `TypeId` order.
     let env_tids: Vec<TypeId> = plan.pdu_envelopes.keys().copied().collect();
     for tid in env_tids {
         let ot_tid = plan.pdu_envelopes[&tid].ot_tid;
@@ -746,6 +726,59 @@ pub(super) fn analyze_flat_ie(
         }
     }
 
+    let container_tids: Vec<TypeId> = plan.containers.keys().copied().collect();
+    for &tid in &container_tids {
+        let ot_tid = plan.containers[&tid].ot_tid;
+        let flags: Vec<bool> = plan.containers[&tid]
+            .entries
+            .iter()
+            .map(|entry| {
+                let cycle_boxed =
+                    boxed_edges.contains(&(ot_tid, BoxEdge::IocKey(entry.id as i64)));
+                let target_concrete = ir.resolve_alias(entry.target_tid);
+                cycle_boxed || plan.is_l3_ext_type(target_concrete)
+            })
+            .collect();
+        if let Some(c) = plan.containers.get_mut(&tid) {
+            for (e, use_ref) in c.entries.iter_mut().zip(flags) {
+                e.use_arena_ref = use_ref;
+            }
+        }
+    }
+
+    let container_sccs_bottom_up =
+        compute_container_sccs_bottom_up(tables, &ir, &plan, boxed_edges, &container_tids);
+    for scc in container_sccs_bottom_up {
+        for tid in scc {
+            let flags: Vec<bool> = plan.containers[&tid]
+                .entries
+                .iter()
+                .map(|entry| {
+                    if entry.use_arena_ref {
+                        true
+                    } else if !entry.is_mandatory {
+                        let mut visiting = BTreeSet::new();
+                        estimate_type_size(
+                            tables,
+                            &ir,
+                            &plan,
+                            boxed_edges,
+                            entry.target_tid,
+                            &mut visiting,
+                        ) > FLAT_IE_OPT_BOX_THRESHOLD_BYTES
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            if let Some(c) = plan.containers.get_mut(&tid) {
+                for (e, use_ref) in c.entries.iter_mut().zip(flags) {
+                    e.use_arena_ref = use_ref;
+                }
+            }
+        }
+    }
+
     // Pass 6: Prune eliminated wrapper types via flattened reachability from `roots`.
     let active = collect_flattened_active_types(tables, &ir, roots, &plan);
     for &tid in reachable {
@@ -768,6 +801,223 @@ fn is_composite_or_large(tables: &IrTables<'_>, plan: &FlatIePlan, tid: TypeId) 
         desc.type_kind(),
         Some(TypeKind::Sequence | TypeKind::Set | TypeKind::Choice)
     )
+}
+
+/// Computes strongly connected components of `plan.containers` over the exact value-size
+/// dependency graph mirrored from [`estimate_type_size`], returning container SCCs in Tarjan's
+/// natural reverse-topological (bottom-up) order so every child container is evaluated before any
+/// parent container that embeds it by value.
+fn compute_container_sccs_bottom_up(
+    tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
+    plan: &FlatIePlan,
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    container_tids: &[TypeId],
+) -> Vec<Vec<TypeId>> {
+    if container_tids.is_empty() {
+        return Vec::new();
+    }
+
+    // BFS from all containers along exact value-size edges to collect the reachable subgraph.
+    let mut adj_map: BTreeMap<TypeId, Vec<TypeId>> = BTreeMap::new();
+    let mut queue: VecDeque<TypeId> = VecDeque::new();
+    for &tid in container_tids {
+        let concrete = ir.resolve_alias(tid);
+        if let std::collections::btree_map::Entry::Vacant(e) = adj_map.entry(concrete) {
+            e.insert(Vec::new());
+            queue.push_back(concrete);
+        }
+    }
+
+    while let Some(tid) = queue.pop_front() {
+        let mut deps = collect_value_size_deps(tables, ir, plan, boxed_edges, tid);
+        deps.sort_unstable();
+        deps.dedup();
+        for &dep in &deps {
+            if let std::collections::btree_map::Entry::Vacant(e) = adj_map.entry(dep) {
+                e.insert(Vec::new());
+                queue.push_back(dep);
+            }
+        }
+        adj_map.insert(tid, deps);
+    }
+
+    let nodes: Vec<TypeId> = adj_map.keys().copied().collect();
+    let n = nodes.len();
+    let node_to_idx: BTreeMap<TypeId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, &tid)| (tid, i))
+        .collect();
+    let mut indexed_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, &tid) in nodes.iter().enumerate() {
+        if let Some(deps) = adj_map.get(&tid) {
+            for &dep in deps {
+                if let Some(&j) = node_to_idx.get(&dep) {
+                    indexed_adj[i].push(j);
+                }
+            }
+        }
+    }
+
+    // Iterative Tarjan SCC: guarantees zero host-stack overflow and emits each SCC strictly after
+    // all SCCs reachable from it (reverse topological / bottom-up order).
+    let mut next_index = 0u32;
+    let mut disc: Vec<u32> = vec![u32::MAX; n];
+    let mut low: Vec<u32> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut container_sccs: Vec<Vec<TypeId>> = Vec::new();
+
+    for start in 0..n {
+        if disc[start] != u32::MAX {
+            continue;
+        }
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        disc[start] = next_index;
+        low[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+
+        while let Some((v, edge_pos)) = call_stack.last_mut() {
+            let v = *v;
+            if *edge_pos < indexed_adj[v].len() {
+                let w = indexed_adj[v][*edge_pos];
+                *edge_pos += 1;
+                if disc[w] == u32::MAX {
+                    disc[w] = next_index;
+                    low[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(disc[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == disc[v] {
+                    let mut scc_containers = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        let w_tid = nodes[w];
+                        if plan.containers.contains_key(&w_tid) {
+                            scc_containers.push(w_tid);
+                        }
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if !scc_containers.is_empty() {
+                        scc_containers.sort_unstable();
+                        container_sccs.push(scc_containers);
+                    }
+                }
+            }
+        }
+    }
+
+    container_sccs
+}
+
+/// Returns the direct unboxed concrete child `TypeId`s traversed by [`estimate_type_size`] from
+/// `tid` (already alias-resolved).
+fn collect_value_size_deps(
+    tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
+    plan: &FlatIePlan,
+    boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
+    tid: TypeId,
+) -> Vec<TypeId> {
+    let mut deps = Vec::new();
+    if plan.is_empty_ext(tid)
+        || plan.single_ie_lists.contains_key(&tid)
+        || plan.pdu_envelopes.contains_key(&tid)
+    {
+        return deps;
+    }
+
+    if let Some(c) = plan.containers.get(&tid) {
+        for e in &c.entries {
+            if !e.use_arena_ref {
+                deps.push(ir.resolve_alias(e.target_tid));
+            }
+        }
+        return deps;
+    }
+
+    if let Some(ch) = plan.choice_exts.get(&tid) {
+        if let Some(desc) = tables.aper_type(tid) {
+            let start = desc.payload_start as usize;
+            for &off in &ch.regular_member_offsets {
+                if !boxed_edges.contains(&(tid, BoxEdge::Member(off))) {
+                    if let Some(m) = tables.members.get(start + off) {
+                        deps.push(ir.resolve_alias(m.type_id));
+                    }
+                }
+            }
+        }
+        for e in &ch.ext_entries {
+            if !e.use_arena_ref {
+                deps.push(ir.resolve_alias(e.target_tid));
+            }
+        }
+        return deps;
+    }
+
+    let Some(desc) = tables.aper_type(tid) else {
+        return deps;
+    };
+    match desc.type_kind() {
+        Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+            if desc.storage() == Some(StorageRepr::StaticCapVec)
+                && desc.static_cap > 0
+                && !boxed_edges.contains(&(tid, BoxEdge::SeqOfElem))
+            {
+                deps.push(ir.resolve_alias(TypeId::new(desc.payload_start)));
+            }
+        }
+        Some(TypeKind::Sequence | TypeKind::Set) => {
+            let start = desc.payload_start as usize;
+            let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+            if let Some(members) = tables.members.get(start..start + total) {
+                for (off, m) in members.iter().enumerate() {
+                    if !plan.arena_ref_members.contains(&(tid, off))
+                        && !boxed_edges.contains(&(tid, BoxEdge::Member(off)))
+                    {
+                        deps.push(ir.resolve_alias(m.type_id));
+                    }
+                }
+            }
+        }
+        Some(TypeKind::Choice) => {
+            let start = desc.payload_start as usize;
+            let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+            if let Some(members) = tables.members.get(start..start + total) {
+                for (off, m) in members.iter().enumerate() {
+                    if !boxed_edges.contains(&(tid, BoxEdge::Member(off))) {
+                        deps.push(ir.resolve_alias(m.type_id));
+                    }
+                }
+            }
+        }
+        Some(TypeKind::OpenType) => {
+            if let Some(sid) = ir.open_type_ioc_set(tid) {
+                for (key, target) in ir.ioc_entries(sid) {
+                    if !boxed_edges.contains(&(tid, BoxEdge::IocKey(key))) {
+                        deps.push(ir.resolve_alias(target));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    deps
 }
 
 /// Conservative static byte-size estimator for deciding when an optional IE inside a flattened
@@ -1019,3 +1269,292 @@ fn collect_flattened_active_types(
 
     active
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::codegen::model::{LogicalType, ModelConfig, build_data_model};
+    use crate::codegen::profile::CodegenRule;
+    use crate::{CompilerConfig, compile_sources};
+    use vasn_ir::TypeId;
+
+    const COMMON_DEFS: &str = r#"
+    ProtocolIE-ID ::= INTEGER (0..65535)
+    Criticality ::= ENUMERATED { reject, ignore, notify }
+    Presence ::= ENUMERATED { optional, conditional, mandatory }
+
+    TEST-PROTOCOL-IES ::= CLASS {
+        &id             ProtocolIE-ID UNIQUE,
+        &criticality    Criticality,
+        &Value,
+        &presence       Presence
+    } WITH SYNTAX {
+        ID              &id
+        CRITICALITY     &criticality
+        TYPE            &Value
+        PRESENCE        &presence
+    }
+
+    TEST-PROTOCOL-EXTENSION ::= CLASS {
+        &id             ProtocolIE-ID UNIQUE,
+        &criticality    Criticality,
+        &Extension,
+        &presence       Presence
+    } WITH SYNTAX {
+        ID              &id
+        CRITICALITY     &criticality
+        EXTENSION       &Extension
+        PRESENCE        &presence
+    }
+
+    ProtocolIE-Container { TEST-PROTOCOL-IES : IEsSetParam } ::=
+        SEQUENCE (SIZE (0..65535)) OF ProtocolIE-Field {{ IEsSetParam }}
+
+    ProtocolIE-SingleContainer { TEST-PROTOCOL-IES : IEsSetParam } ::=
+        ProtocolIE-Field {{ IEsSetParam }}
+
+    ProtocolIE-Field { TEST-PROTOCOL-IES : IEsSetParam } ::= SEQUENCE {
+        id          TEST-PROTOCOL-IES.&id           ({IEsSetParam}),
+        criticality TEST-PROTOCOL-IES.&criticality  ({IEsSetParam}{@id}),
+        value       TEST-PROTOCOL-IES.&Value        ({IEsSetParam}{@id})
+    }
+
+    ProtocolExtensionContainer { TEST-PROTOCOL-EXTENSION : ExtSetParam } ::=
+        SEQUENCE (SIZE (1..65535)) OF ProtocolExtensionField {{ ExtSetParam }}
+
+    ProtocolExtensionField { TEST-PROTOCOL-EXTENSION : ExtSetParam } ::= SEQUENCE {
+        id              TEST-PROTOCOL-EXTENSION.&id             ({ExtSetParam}),
+        criticality     TEST-PROTOCOL-EXTENSION.&criticality    ({ExtSetParam}{@id}),
+        extensionValue  TEST-PROTOCOL-EXTENSION.&Extension      ({ExtSetParam}{@id})
+    }
+
+    -- 80 B inline struct (> FLAT_IE_OPT_BOX_THRESHOLD_BYTES = 64 B)
+    BigBlob ::= SEQUENCE {
+        a0 OCTET STRING (SIZE(16)),
+        a1 OCTET STRING (SIZE(16)),
+        a2 OCTET STRING (SIZE(16)),
+        a3 OCTET STRING (SIZE(16)),
+        a4 OCTET STRING (SIZE(16))
+    }
+"#;
+
+    fn build_flat_model(src: &str, root: &str) -> (crate::CompiledSchema, crate::codegen::model::DataModel) {
+        let compiled = compile_sources(&[("flat_test.asn", src)], &CompilerConfig::default())
+            .expect("compile ASN.1");
+        let tables = compiled.tables.as_view();
+        let cfg = ModelConfig {
+            rule: CodegenRule::Aper,
+            roots: vec![root.to_owned()],
+            flatten_protocol_ie: true,
+        };
+        let model = build_data_model(&tables, &cfg).expect("build flat model");
+        (compiled, model)
+    }
+
+    fn find_tid(compiled: &crate::CompiledSchema, name: &str) -> TypeId {
+        let tables = compiled.tables.as_view();
+        let debug = tables.debug.expect("debug meta");
+        (0..tables.aper_types.len())
+            .map(|i| TypeId::new(i as u32))
+            .find(|&tid| debug.type_name(tid) == Some(name))
+            .unwrap_or_else(|| panic!("type `{name}` not found"))
+    }
+
+    /// Regression test for Pass 5 Bug #2:
+    /// Parent container `TypeId <` child container `TypeId` MUST yield the exact same optional-IE
+    /// `use_arena_ref` decisions as child `TypeId <` parent `TypeId`.
+    #[test]
+    fn pass5_parent_child_container_boxing_is_independent_of_type_id_order() {
+        // ChildMsg has mandatory u8 (1 B) + optional BigBlob (80 B -> boxed to 8 B) + ext (16 B)
+        // => finalized ChildMsg estimated size = 1 + 8 + 16 = 25 B (<= 64 B).
+        // Under the legacy ascending-TypeId bug, when ParentMsg was declared before ChildMsg,
+        // ParentMsg saw unboxed ChildMsg size = 1 + (80 + 8) + 16 = 105 B (> 64 B) and wrongly
+        // boxed `optChild`!
+        let parent_first = format!(
+            r#"
+FlatOrderParentFirst DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    {COMMON_DEFS}
+
+    ParentMsg ::= SEQUENCE {{
+        protocolIEs ProtocolIE-Container {{ {{ ParentIEs }} }},
+        ...
+    }}
+
+    ParentIEs TEST-PROTOCOL-IES ::= {{
+        {{ ID 1 CRITICALITY reject TYPE ChildMsg PRESENCE optional }},
+        ...
+    }}
+
+    ChildMsg ::= SEQUENCE {{
+        protocolIEs ProtocolIE-Container {{ {{ ChildIEs }} }},
+        ...
+    }}
+
+    ChildIEs TEST-PROTOCOL-IES ::= {{
+        {{ ID 10 CRITICALITY reject TYPE INTEGER (0..255) PRESENCE mandatory }} |
+        {{ ID 11 CRITICALITY ignore TYPE BigBlob PRESENCE optional }},
+        ...
+    }}
+END
+"#
+        );
+
+        let child_first = format!(
+            r#"
+FlatOrderChildFirst DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    {COMMON_DEFS}
+
+    ChildMsg ::= SEQUENCE {{
+        protocolIEs ProtocolIE-Container {{ {{ ChildIEs }} }},
+        ...
+    }}
+
+    ChildIEs TEST-PROTOCOL-IES ::= {{
+        {{ ID 10 CRITICALITY reject TYPE INTEGER (0..255) PRESENCE mandatory }} |
+        {{ ID 11 CRITICALITY ignore TYPE BigBlob PRESENCE optional }},
+        ...
+    }}
+
+    ParentMsg ::= SEQUENCE {{
+        protocolIEs ProtocolIE-Container {{ {{ ParentIEs }} }},
+        ...
+    }}
+
+    ParentIEs TEST-PROTOCOL-IES ::= {{
+        {{ ID 1 CRITICALITY reject TYPE ChildMsg PRESENCE optional }},
+        ...
+    }}
+END
+"#
+        );
+
+        let (c_pf, m_pf) = build_flat_model(&parent_first, "ParentMsg");
+        let (c_cf, m_cf) = build_flat_model(&child_first, "ParentMsg");
+
+        let pf_parent = find_tid(&c_pf, "ParentMsg");
+        let pf_child = find_tid(&c_pf, "ChildMsg");
+        assert!(
+            pf_parent < pf_child,
+            "parent-first fixture must assign ParentMsg TypeId < ChildMsg TypeId ({pf_parent:?} vs {pf_child:?})"
+        );
+
+        let cf_parent = find_tid(&c_cf, "ParentMsg");
+        let cf_child = find_tid(&c_cf, "ChildMsg");
+        assert!(
+            cf_child < cf_parent,
+            "child-first fixture must assign ChildMsg TypeId < ParentMsg TypeId ({cf_child:?} vs {cf_parent:?})"
+        );
+
+        for (label, model, parent_tid, child_tid) in [
+            ("parent_first", &m_pf, pf_parent, pf_child),
+            ("child_first", &m_cf, cf_parent, cf_child),
+        ] {
+            let LogicalType::FlatIeContainer(child_c) = model
+                .logical_type(child_tid)
+                .unwrap_or_else(|| panic!("{label}: missing ChildMsg"))
+            else {
+                panic!("{label}: ChildMsg must be FlatIeContainer");
+            };
+            let big_entry = child_c
+                .entries
+                .iter()
+                .find(|e| e.id == 11)
+                .expect("BigBlob entry");
+            assert!(
+                big_entry.use_arena_ref,
+                "{label}: ChildMsg optional BigBlob (>64B) must be arena-boxed"
+            );
+
+            let LogicalType::FlatIeContainer(parent_c) = model
+                .logical_type(parent_tid)
+                .unwrap_or_else(|| panic!("{label}: missing ParentMsg"))
+            else {
+                panic!("{label}: ParentMsg must be FlatIeContainer");
+            };
+            let child_entry = parent_c
+                .entries
+                .iter()
+                .find(|e| e.id == 1)
+                .expect("ChildMsg entry");
+            assert!(
+                !child_entry.use_arena_ref,
+                "{label}: ParentMsg optional ChildMsg (25 B after child boxing <= 64 B) must stay inline"
+            );
+        }
+    }
+
+    /// Regression test for Pass 5 Bug #1:
+    /// `plan.choice_exts` MUST finalize its `use_arena_ref` flags BEFORE `plan.containers` calls
+    /// `estimate_type_size`, so an L3 extension target inside a `choice-Extensions` arm contributes
+    /// `8 B` instead of recursing into its unboxed payload.
+    #[test]
+    fn pass5_choice_ext_boxing_finalizes_before_container_size_estimation() {
+        let src = format!(
+            r#"
+FlatChoiceExtOrder DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    {COMMON_DEFS}
+
+    OuterMsg ::= SEQUENCE {{
+        protocolIEs ProtocolIE-Container {{ {{ OuterIEs }} }},
+        ...
+    }}
+
+    OuterIEs TEST-PROTOCOL-IES ::= {{
+        {{ ID 1 CRITICALITY ignore TYPE MyChoice PRESENCE optional }},
+        ...
+    }}
+
+    MyChoice ::= CHOICE {{
+        small INTEGER (0..255),
+        choice-Extensions ProtocolIE-SingleContainer {{ {{ MyChoice-ExtIEs }} }}
+    }}
+
+    MyChoice-ExtIEs TEST-PROTOCOL-IES ::= {{
+        {{ ID 20 CRITICALITY reject TYPE BigL3Ext PRESENCE mandatory }}
+    }}
+
+    BigL3Ext ::= ProtocolExtensionContainer {{ {{ BigL3Ext-ExtIEs }} }}
+
+    BigL3Ext-ExtIEs TEST-PROTOCOL-EXTENSION ::= {{
+        {{ ID 30 CRITICALITY reject EXTENSION BigBlob PRESENCE mandatory }}
+    }}
+END
+"#
+        );
+
+        let (compiled, model) = build_flat_model(&src, "OuterMsg");
+        let outer_tid = find_tid(&compiled, "OuterMsg");
+        let choice_tid = find_tid(&compiled, "MyChoice");
+
+        let LogicalType::FlatChoiceExt(ch) = model
+            .logical_type(choice_tid)
+            .expect("MyChoice must be FlatChoiceExt")
+        else {
+            panic!("MyChoice must be FlatChoiceExt");
+        };
+        assert_eq!(ch.ext_entries.len(), 1);
+        assert!(
+            ch.ext_entries[0].use_arena_ref,
+            "MyChoice ext arm pointing to L3 BigL3Ext must be arena-boxed (8 B)"
+        );
+
+        // With MyChoice.ext_entries[0].use_arena_ref finalized first,
+        // estimate_type_size(MyChoice) == max(24, 1, 8) + 8 == 32 B <= 64 B => OuterMsg keeps MyChoice inline!
+        // (Under the legacy bug where choice_exts ran after containers, OuterMsg saw 80 + 8 = 88 B > 64 B.)
+        let LogicalType::FlatIeContainer(outer_c) = model
+            .logical_type(outer_tid)
+            .expect("OuterMsg must be FlatIeContainer")
+        else {
+            panic!("OuterMsg must be FlatIeContainer");
+        };
+        let choice_entry = outer_c
+            .entries
+            .iter()
+            .find(|e| e.id == 1)
+            .expect("MyChoice entry");
+        assert!(
+            !choice_entry.use_arena_ref,
+            "OuterMsg optional MyChoice (32 B after choice_ext boxing <= 64 B) must stay inline"
+        );
+    }
+}
+
