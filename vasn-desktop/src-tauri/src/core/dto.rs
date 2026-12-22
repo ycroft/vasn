@@ -70,7 +70,7 @@ impl ApiError {
     pub fn http_status(&self) -> u16 {
         match self.code.as_str() {
             "BAD_REQUEST" | "INVALID_HEX" | "INVALID_PATH" | "INVALID_STORAGE_POLICY"
-            | "INVALID_JSON" | "INVALID_PROFILE" => 400,
+            | "INVALID_JSON" | "INVALID_PROFILE" | "INVALID_HOT_TYPE" => 400,
             "FORBIDDEN_ORIGIN" | "FORBIDDEN_HOST" | "PATH_TRAVERSAL" | "LOCAL_FS_DISABLED" => 403,
             "NOT_FOUND" | "WORKSPACE_NOT_FOUND" | "PROTOCOL_NOT_FOUND" | "PROFILE_NOT_FOUND"
             | "TYPE_NOT_FOUND" => 404,
@@ -728,6 +728,8 @@ pub struct IrInspectResponse {
     pub plan_summary: OptimizationSummaryDto,
     pub configured_roots: Vec<String>,
     pub unknown_roots: Vec<String>,
+    #[serde(default)]
+    pub unknown_hot_types: Vec<String>,
     pub flat_ie_applied: bool,
 }
 

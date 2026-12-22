@@ -1566,3 +1566,90 @@ fn native_rrc_protocols_drop_synthetic_root_modules_and_support_multi_root_codeg
 
     let _ = fs::remove_dir_all(&user_dir);
 }
+
+#[test]
+fn studio_inspect_ir_surfaces_unknown_hot_types_while_generate_rust_rejects_them() {
+    let user_dir = temp_user_dir("unknown_hot_studio");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+    let asn = r#"
+HotStudioMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    UsedLeaf ::= SEQUENCE { a INTEGER (0..15), b BOOLEAN }
+    UnreachablePdu ::= SEQUENCE { x INTEGER (0..255) }
+    RootPdu ::= SEQUENCE { leaf UsedLeaf }
+END
+"#;
+    let ws = state
+        .compile_sources(CompileSourcesRequest {
+            name: "hot-studio".to_owned(),
+            sources: vec![SourceFileDto {
+                filename: "hot_studio.asn".to_owned(),
+                content: asn.to_owned(),
+            }],
+            storage_policy: None,
+            path_caps: BTreeMap::new(),
+        })
+        .expect("compile hot-studio");
+
+    let profile_with_bad_hot = BuildProfileDataDto {
+        schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["RootPdu".to_owned()],
+            ..BuildProfileCodegenDto::default()
+        },
+        memory: BuildProfileMemoryDto::default(),
+        optimization: BuildProfileOptimizationDto {
+            simd_auto_unroll: true,
+            hot_enabled: true,
+            hot_types: vec![
+                "UsedLeaf".to_owned(),
+                "TypoType".to_owned(),
+                "UnreachablePdu".to_owned(),
+            ],
+            hot_depth: 4,
+        },
+    };
+
+    // Live preview (`inspect_ir`) succeeds and surfaces both unknown and unreachable hot types.
+    let ir = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(100),
+            roots: vec![],
+            profile: Some(profile_with_bad_hot.clone()),
+        },
+    )
+    .expect("inspect_ir must tolerate live-typing hot typos");
+    assert_eq!(
+        ir.unknown_hot_types,
+        vec!["TypoType".to_owned(), "UnreachablePdu".to_owned()]
+    );
+    let leaf = ir
+        .types
+        .iter()
+        .find(|t| t.name == "UsedLeaf")
+        .expect("UsedLeaf present");
+    assert!(leaf.is_hot, "valid hot type must still be promoted in preview");
+
+    // Formal code generation (`generate_rust`) strictly rejects invalid hot types with HTTP 400.
+    let gen_err = crate::core::compiler::generate_rust(
+        &state,
+        GenerateRustRequest {
+            workspace_id: ws.workspace_id,
+            rule: EncodingRuleDto::Uper,
+            roots: vec![],
+            profile: Some(profile_with_bad_hot),
+            profile_text: String::new(),
+            storage_policy: None,
+            path_caps: BTreeMap::new(),
+        },
+    )
+    .expect_err("generate_rust must fail on unknown hot type");
+    assert_eq!(gen_err.code, "INVALID_HOT_TYPE");
+    assert_eq!(gen_err.http_status(), 400);
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+

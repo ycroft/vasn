@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::rust_common::NameRegistry;
 use vasn_compiler::codegen::{
-    CodegenPlan, ExecTier, FusedBitField, FusedBitKind, LogicalType, OptDelivery,
-    OptDiagnosticKind, RuleIrView, SeqOfDecision,
+    CodegenPlan, DecisionConfig, ExecTier, FusedBitField, FusedBitKind, LogicalType, ModelConfig,
+    OptDelivery, OptDiagnosticKind, RuleIrView, SeqOfDecision, build_data_model, decide_codegen,
 };
 use vasn_compiler::{
     CodegenConfig, CodegenError, CodegenProfile, CompilerConfig, StoragePolicy, UnrollPolicy,
@@ -170,22 +170,55 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
     }
 
     let flatten_enabled = hot_profile.flatten_protocol_ie;
+    let ir_view = RuleIrView::new(&tables, req.rule.into());
+    let mut unknown_hot_types = Vec::new();
     let plan = if valid_roots.is_empty() {
+        for hot in &hot_profile.hot_types {
+            if !known_names.contains(hot.as_str()) {
+                unknown_hot_types.push(hot.clone());
+            }
+        }
         None
     } else {
-        let config = CodegenConfig {
+        let model_cfg = ModelConfig {
             rule: req.rule.into(),
             roots: valid_roots,
+            flatten_protocol_ie: flatten_enabled,
+        };
+        let model = build_data_model(&tables, &model_cfg).map_err(map_codegen_err)?;
+        let reachable_names: HashSet<&str> = model
+            .reachable
+            .iter()
+            .filter_map(|&tid| meta.type_name(tid))
+            .collect();
+        let mut valid_hot_types = Vec::new();
+        for hot in &hot_profile.hot_types {
+            if reachable_names.contains(hot.as_str()) {
+                valid_hot_types.push(hot.clone());
+            } else {
+                unknown_hot_types.push(hot.clone());
+            }
+        }
+        let filtered_cfg = CodegenConfig {
+            rule: req.rule.into(),
+            roots: Vec::new(),
             profile: CodegenProfile {
                 roots: Vec::new(),
+                hot_types: valid_hot_types,
                 ..hot_profile
             },
             no_std_header: true,
         };
-        Some(plan_codegen(&tables, &config).map_err(map_codegen_err)?)
+        let decision_cfg = DecisionConfig::from_codegen_config(&filtered_cfg);
+        let decisions =
+            decide_codegen(&model, &ir_view, &decision_cfg).map_err(map_codegen_err)?;
+        Some(CodegenPlan {
+            rule: req.rule.into(),
+            model,
+            decisions,
+        })
     };
 
-    let ir_view = RuleIrView::new(&tables, req.rule.into());
     let plan_summary = plan
         .as_ref()
         .map(build_optimization_summary)
@@ -295,6 +328,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         plan_summary,
         configured_roots,
         unknown_roots,
+        unknown_hot_types,
         flat_ie_applied,
     })
 }
@@ -1554,6 +1588,12 @@ fn map_codegen_err(err: CodegenError) -> ApiError {
         CodegenError::UnknownRootType(name) => {
             ApiError::new("TYPE_NOT_FOUND", format!("unknown root ASN.1 type `{name}`"))
         }
+        CodegenError::UnknownHotType(name) => ApiError::new(
+            "INVALID_HOT_TYPE",
+            format!(
+                "unknown or unreachable hot ASN.1 type `{name}` (not found in schema or unreachable from configured roots)"
+            ),
+        ),
         CodegenError::InvalidIr(msg) => {
             ApiError::with_detail("CODEGEN_ERROR", "invalid IR table input", msg)
         }

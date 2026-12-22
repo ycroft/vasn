@@ -382,6 +382,8 @@ pub enum CodegenError {
     EmptyRoots,
     /// Requested root ASN.1 type name was not found in `IrTables`.
     UnknownRootType(String),
+    /// Requested `--hot` ASN.1 type name was not found or is unreachable from the configured roots.
+    UnknownHotType(String),
     /// Underlying `IrTables` failed structural consistency checks.
     InvalidIr(String),
 }
@@ -398,6 +400,10 @@ impl fmt::Display for CodegenError {
                 "at least one root ASN.1 type must be specified (`--root <Type>` or profile `roots = ...`)"
             ),
             Self::UnknownRootType(name) => write!(f, "unknown root ASN.1 type `{name}`"),
+            Self::UnknownHotType(name) => write!(
+                f,
+                "unknown or unreachable hot ASN.1 type `{name}` (not found in schema or unreachable from configured roots)"
+            ),
             Self::InvalidIr(msg) => write!(f, "invalid vasn-ir input: {msg}"),
         }
     }

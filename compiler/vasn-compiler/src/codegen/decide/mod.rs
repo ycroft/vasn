@@ -427,6 +427,9 @@ pub fn decide_codegen(
     ir: &RuleIrView<'_>,
     config: &DecisionConfig,
 ) -> Result<CodecDecisions, CodegenError> {
+    // ── Step 0: Strict `--hot` Type Validation (Unconditional Across All Policies) ──
+    let hot_seeds = resolve_hot_seed_types(model, ir, config)?;
+
     let mut diagnostics: Vec<OptDiagnostic> = Vec::new();
     let mut flat_table_only: BTreeSet<TypeId> = BTreeSet::new();
     let mut naturally_non_table_seqs: BTreeSet<TypeId> = BTreeSet::new();
@@ -715,7 +718,7 @@ pub fn decide_codegen(
             promote(&mut promoted_unrolled, &mut reasons, c.anchor, both);
         }
     } else {
-        hot_set = propagate_hot_paths(model, ir, config);
+        hot_set = propagate_hot_paths(model, ir, config, &hot_seeds);
         if auto_enabled {
             for c in &batch_struct_candidates {
                 if c.passes_cold_gain_gate {
@@ -1177,29 +1180,80 @@ fn can_struct_use_table_vm(ir: &RuleIrView<'_>, s: &StructModel) -> bool {
     true
 }
 
-/// Propagates `HOT` specialization from `config.hot_types` via bounded BFS over Phase 1
+/// Validates and resolves `config.hot_types` into concrete reachable seed [`TypeId`]s.
+///
+/// Enforced unconditionally across all [`UnrollPolicy`] settings (including `All`):
+/// - Empty `hot_types` succeeds immediately (even without `DebugMeta`);
+/// - Non-empty `hot_types` without `DebugMeta` returns [`CodegenError::InvalidConfig`];
+/// - Names that exist in `model.reachable` and were suppressed by `--flatten-protocol-ie` are
+///   gracefully skipped so shared profiles work identically with flattening on or off;
+/// - Names absent from the schema or unreachable from the configured roots return
+///   [`CodegenError::UnknownHotType`].
+fn resolve_hot_seed_types(
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+) -> Result<Vec<TypeId>, CodegenError> {
+    if config.hot_types.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !ir.has_debug() {
+        return Err(CodegenError::InvalidConfig(
+            "cannot resolve named `--hot` types when IrTables has no DebugMeta".to_owned(),
+        ));
+    }
+
+    let mut active_by_name: BTreeMap<&str, Vec<TypeId>> = BTreeMap::new();
+    let mut suppressed_names: BTreeSet<&str> = BTreeSet::new();
+    for &tid in &model.reachable {
+        let Some(name) = ir.type_name(tid) else {
+            continue;
+        };
+        if model.is_flat_suppressed(tid) {
+            suppressed_names.insert(name);
+        } else {
+            active_by_name.entry(name).or_default().push(tid);
+        }
+    }
+
+    let mut seeds = Vec::new();
+    let mut seen_seeds = BTreeSet::new();
+    for hot_name in &config.hot_types {
+        if let Some(tids) = active_by_name.get(hot_name.as_str()) {
+            for &tid in tids {
+                let seed = ir.resolve_alias(tid);
+                if seen_seeds.insert(seed) {
+                    seeds.push(seed);
+                }
+            }
+        } else if suppressed_names.contains(hot_name.as_str()) {
+            // Reachable type eliminated by `--flatten-protocol-ie`: skip smoothly.
+            continue;
+        } else {
+            return Err(CodegenError::UnknownHotType(hot_name.clone()));
+        }
+    }
+
+    Ok(seeds)
+}
+
+/// Propagates `HOT` specialization from validated `hot_seeds` via bounded BFS over Phase 1
 /// [`LogicalType`] edges up to `config.hot_depth`.
 fn propagate_hot_paths(
     model: &DataModel,
     ir: &RuleIrView<'_>,
     config: &DecisionConfig,
+    hot_seeds: &[TypeId],
 ) -> BTreeSet<TypeId> {
     let mut hot_set = BTreeSet::new();
-    if config.hot_types.is_empty() {
+    if hot_seeds.is_empty() {
         return hot_set;
     }
 
     let mut queue: VecDeque<(TypeId, u8)> = VecDeque::new();
-    if ir.has_debug() {
-        for (tid, _) in model.active_types() {
-            if let Some(name) = ir.type_name(tid) {
-                if config.hot_types.iter().any(|h| h == name) {
-                    let seed = ir.resolve_alias(tid);
-                    if hot_set.insert(seed) {
-                        queue.push_back((seed, 0));
-                    }
-                }
-            }
+    for &seed in hot_seeds {
+        if hot_set.insert(seed) {
+            queue.push_back((seed, 0));
         }
     }
 
@@ -1664,4 +1718,157 @@ mod tests {
         assert_eq!(dcfg.api_export, ApiExportPolicy::All);
         assert_eq!(dcfg.cost, CostModel::default());
     }
+
+    #[test]
+    fn unknown_and_unreachable_hot_types_error_across_all_policies() {
+        let asn = r#"
+            TestMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+                UsedLeaf ::= SEQUENCE { a INTEGER (0..15), b BOOLEAN }
+                UnusedPdu ::= SEQUENCE { x INTEGER (0..255) }
+                Root ::= SEQUENCE { leaf UsedLeaf }
+            END
+        "#;
+        let compiled = compile_sources(&[("hot_err.asn", asn)], &CompilerConfig::default())
+            .expect("compile TestMod");
+        let tables = compiled.tables.as_view();
+        let model = build_data_model(
+            &tables,
+            &ModelConfig {
+                rule: CodegenRule::Uper,
+                roots: vec!["Root".to_owned()],
+                flatten_protocol_ie: false,
+            },
+        )
+        .expect("build model");
+        let ir = RuleIrView::new(&tables, CodegenRule::Uper);
+
+        // Nonexistent typo must fail under Auto, None, and All!
+        for policy in [UnrollPolicy::Auto, UnrollPolicy::None, UnrollPolicy::All] {
+            let dcfg = DecisionConfig {
+                unroll: policy,
+                hot_types: vec!["NonExistentTypo".to_owned()],
+                hot_depth: 4,
+                api_export: ApiExportPolicy::Roots,
+                cost: CostModel::default(),
+            };
+            let err = decide_codegen(&model, &ir, &dcfg)
+                .expect_err("nonexistent hot type must fail");
+            assert_eq!(
+                err,
+                CodegenError::UnknownHotType("NonExistentTypo".to_owned()),
+                "policy={policy:?}"
+            );
+        }
+
+        // Exists in schema (`UnusedPdu`) but unreachable from `Root` must fail too!
+        let unreachable_cfg = DecisionConfig {
+            unroll: UnrollPolicy::Auto,
+            hot_types: vec!["UnusedPdu".to_owned()],
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: CostModel::default(),
+        };
+        assert_eq!(
+            decide_codegen(&model, &ir, &unreachable_cfg).unwrap_err(),
+            CodegenError::UnknownHotType("UnusedPdu".to_owned())
+        );
+
+        // Missing DebugMeta with non-empty hot_types must return InvalidConfig!
+        let mut stripped_tables = tables;
+        stripped_tables.debug = None;
+        let stripped_ir = RuleIrView::new(&stripped_tables, CodegenRule::Uper);
+        let err = decide_codegen(
+            &model,
+            &stripped_ir,
+            &DecisionConfig {
+                unroll: UnrollPolicy::Auto,
+                hot_types: vec!["Root".to_owned()],
+                hot_depth: 4,
+                api_export: ApiExportPolicy::Roots,
+                cost: CostModel::default(),
+            },
+        )
+        .expect_err("hot_types without DebugMeta must fail");
+        assert!(
+            matches!(err, CodegenError::InvalidConfig(ref m) if m.contains("DebugMeta")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn flat_suppressed_hot_type_is_gracefully_skipped() {
+        let asn = r#"
+            FlatHotMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+                ProtocolIE-ID ::= INTEGER (0..65535)
+                Criticality ::= ENUMERATED { reject, ignore, notify }
+                Presence ::= ENUMERATED { optional, conditional, mandatory }
+
+                MINI-IES ::= CLASS {
+                    &id             ProtocolIE-ID UNIQUE,
+                    &criticality    Criticality,
+                    &Value,
+                    &presence       Presence
+                } WITH SYNTAX {
+                    ID              &id
+                    CRITICALITY     &criticality
+                    TYPE            &Value
+                    PRESENCE        &presence
+                }
+
+                ProtocolIE-Container { MINI-IES : SetParam } ::=
+                    SEQUENCE (SIZE (0..65535)) OF ProtocolIE-Field {{ SetParam }}
+
+                ProtocolIE-Field { MINI-IES : SetParam } ::= SEQUENCE {
+                    id          MINI-IES.&id           ({SetParam}),
+                    criticality MINI-IES.&criticality  ({SetParam}{@id}),
+                    value       MINI-IES.&Value        ({SetParam}{@id})
+                }
+
+                ItemVal ::= SEQUENCE { a INTEGER (0..15), b BOOLEAN }
+                MyMsg ::= SEQUENCE {
+                    protocolIEs ProtocolIE-Container {{ MyMsgIEs }},
+                    ...
+                }
+                MyMsgIEs MINI-IES ::= {
+                    { ID 1 CRITICALITY reject TYPE ItemVal PRESENCE mandatory },
+                    ...
+                }
+            END
+        "#;
+        let compiled = compile_sources(&[("flat_hot.asn", asn)], &CompilerConfig::default())
+            .expect("compile FlatHotMod");
+        let tables = compiled.tables.as_view();
+        let model = build_data_model(
+            &tables,
+            &ModelConfig {
+                rule: CodegenRule::Aper,
+                roots: vec!["MyMsg".to_owned()],
+                flatten_protocol_ie: true,
+            },
+        )
+        .expect("build flat model");
+        let ir = RuleIrView::new(&tables, CodegenRule::Aper);
+
+        // Find a flat-suppressed reachable type name (e.g. the inner ProtocolIE-Container/Field).
+        let suppressed_name = model
+            .reachable
+            .iter()
+            .copied()
+            .filter(|&tid| model.is_flat_suppressed(tid))
+            .find_map(|tid| ir.type_name(tid).map(str::to_owned))
+            .expect("expected at least one flat-suppressed reachable type");
+
+        let dcfg = DecisionConfig {
+            unroll: UnrollPolicy::Auto,
+            hot_types: vec![suppressed_name, "ItemVal".to_owned()],
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: CostModel::default(),
+        };
+        let decs = decide_codegen(&model, &ir, &dcfg)
+            .expect("flat-suppressed hot type must be skipped without error");
+        let item_tid = find_tid(&ir, &model, "ItemVal");
+        assert!(decs.decision(item_tid).unwrap().reasons.is_hot());
+    }
 }
+
