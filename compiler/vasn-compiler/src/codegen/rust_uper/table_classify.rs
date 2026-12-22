@@ -3,165 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use vasn_ir::{
-    AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
-    TypeKind, EmitMode, UperRegime, UperTypeDesc,
-};
+use vasn_ir::{NO_PAYLOAD, StorageRepr, TypeId, TypeKind};
 
-use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, is_inline_bit_string, is_inline_octet_string, open_type_ioc_set,
-    resolve_alias, seq_member_open_type_key, table_ioc_key_kind,
+use crate::codegen::ir_query::{
+    IntScalar, int_constrained_bounds, int_scalar_for, is_inline_bit_string,
+    is_inline_octet_string, non_ext_enum_repr_bits, open_type_ioc_set, resolve_alias,
+    seq_member_open_type_key, size_bounds_of,
 };
-use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
-use crate::codegen::rust_common::{
-    FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
-    SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
-    emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
-    int_constrained_bounds, int_scalar_for, non_ext_enum_repr_bits, partition_seq_extensions,
-    rust_type_expr, should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr,
-    to_snake_case,
-};
+use crate::codegen::model::BoxEdge;
+use crate::codegen::opt::SeqOfOptPlan;
 
 
 use super::*;
-use super::choice::*;
-use super::expr::*;
-use super::seq::*;
-use super::table_builder::*;
-
-/// Descriptor metadata for one mandatory UPER scalar slot inside a `BitWindowRun`.
-pub(super) struct UperBitWindowSlotInfo {
-    pub(super) lb: i32,
-    pub(super) max_raw: u32,
-    pub(super) bit_width: u8,
-    pub(super) slot_kind: &'static str,
-    pub(super) flags: &'static str,
-}
-
-/// Checks whether a mandatory, non-boxed root field qualifies for a Table-mode UPER `BitWindowRun`
-/// (`1..=64`-bit unaligned scalar).
-pub(super) fn classify_uper_bit_window_slot(
-    ctx: &UperEmitCtx<'_, '_, '_>,
-    field_tid: TypeId,
-) -> Option<UperBitWindowSlotInfo> {
-    let concrete = resolve_alias(ctx.tables, field_tid);
-    let d = ctx.tables.uper_type(concrete)?;
-    if d.is_extensible() {
-        return None;
-    }
-    match d.type_kind()? {
-        TypeKind::Boolean => Some(UperBitWindowSlotInfo {
-            lb: 0,
-            max_raw: 1,
-            bit_width: 1,
-            slot_kind: "BitWindowSlotKind::Bool",
-            flags: "BitWindowSlotFlags::NONE",
-        }),
-        TypeKind::Integer => {
-            if d.regime() != Some(UperRegime::ConstrainedBitField)
-                || !(1..=64).contains(&d.bit_width)
-                || d.payload_start != NO_PAYLOAD
-            {
-                return None;
-            }
-            let (lb128, ub128) = int_constrained_bounds(ctx.tables, concrete)?;
-            let lb = i32::try_from(lb128).ok()?;
-            let range = ub128.checked_sub(lb128)?.checked_add(1)?;
-            if range < 2 {
-                return None;
-            }
-            let w = d.bit_width;
-            let domain = 1u128 << w;
-            let max_raw_u128 = (range - 1) as u128;
-            let (flags, max_raw) = if (range as u128) < domain {
-                let mr = u32::try_from(max_raw_u128).ok()?;
-                ("BitWindowSlotFlags::CHECK_RANGE", mr)
-            } else {
-                let mr = if max_raw_u128 > u32::MAX as u128 {
-                    u32::MAX
-                } else {
-                    max_raw_u128 as u32
-                };
-                ("BitWindowSlotFlags::NONE", mr)
-            };
-            let slot_kind = match int_scalar_for(ctx.tables, concrete) {
-                IntScalar::U8 => "BitWindowSlotKind::U8",
-                IntScalar::U16 => "BitWindowSlotKind::U16",
-                IntScalar::U32 => "BitWindowSlotKind::U32",
-                IntScalar::U64 => "BitWindowSlotKind::U64",
-                IntScalar::I8 => "BitWindowSlotKind::I8",
-                IntScalar::I16 => "BitWindowSlotKind::I16",
-                IntScalar::I32 => "BitWindowSlotKind::I32",
-                IntScalar::I64 => "BitWindowSlotKind::I64",
-                IntScalar::I128 => return None,
-            };
-            Some(UperBitWindowSlotInfo {
-                lb,
-                max_raw,
-                bit_width: w,
-                slot_kind,
-                flags,
-            })
-        }
-        TypeKind::Enumerated => {
-            if d.regime() != Some(UperRegime::ConstrainedBitField)
-                || !(1..=32).contains(&d.bit_width)
-                || d.payload_count < 2
-            {
-                return None;
-            }
-            let w = d.bit_width;
-            let domain = 1u64 << w;
-            let root_cnt = u64::from(d.payload_count);
-            let max_raw = (root_cnt - 1) as u32;
-            let flags = if root_cnt < domain {
-                "BitWindowSlotFlags::CHECK_RANGE"
-            } else {
-                "BitWindowSlotFlags::NONE"
-            };
-            let slot_kind = match non_ext_enum_repr_bits(root_cnt as usize) {
-                8 => "BitWindowSlotKind::U8",
-                16 => "BitWindowSlotKind::U16",
-                _ => "BitWindowSlotKind::U32",
-            };
-            Some(UperBitWindowSlotInfo {
-                lb: 0,
-                max_raw,
-                bit_width: w,
-                slot_kind,
-                flags,
-            })
-        }
-        TypeKind::BitString => {
-            let bits = is_inline_bit_string(ctx.tables, concrete)?;
-            if !(1..=64).contains(&bits) {
-                return None;
-            }
-            let slot_kind = if bits <= 8 {
-                "BitWindowSlotKind::U8"
-            } else if bits <= 16 {
-                "BitWindowSlotKind::U16"
-            } else if bits <= 32 {
-                "BitWindowSlotKind::U32"
-            } else {
-                "BitWindowSlotKind::U64"
-            };
-            let max_raw = if bits >= 32 {
-                u32::MAX
-            } else {
-                ((1u64 << bits) - 1) as u32
-            };
-            Some(UperBitWindowSlotInfo {
-                lb: 0,
-                max_raw,
-                bit_width: bits as u8,
-                slot_kind,
-                flags: "BitWindowSlotFlags::NONE",
-            })
-        }
-        _ => None,
-    }
-}
 
 pub(super) enum UperFieldMapping {
     /// Inline zero-IR primitive (`Bool`, `InlineBytes`, `FastRootEnumU32`, `FastExtEnum`,
@@ -381,100 +234,77 @@ pub(super) fn classify_uper_table_field(
             UperFieldMapping::Custom
         }
         TypeKind::SequenceOf | TypeKind::SetOf => {
+            // 1. Direct 6-ISA SIMD `BatchBool` (`elem_kind = 4`) & `BatchConstrainedInt` (`u8|u16|i8|i16`)
+            //    from Phase 2 `CodecOptPlan` (zero duplicated heuristics!).
+            match ctx.plan.opt.seq_of_opt(ctx.tables, concrete) {
+                Some(SeqOfOptPlan::BatchBool(bb)) => {
+                    let flags = if bb.size_extensible { 1u8 } else { 0u8 };
+                    return UperFieldMapping::BatchConstrainedInt {
+                        lb: 0,
+                        ub: 1,
+                        size_lb: bb.size_lb,
+                        size_ub: bb.size_ub,
+                        elem_bits: 1,
+                        elem_kind: 4,
+                        flags,
+                    };
+                }
+                Some(SeqOfOptPlan::BatchConstrainedInt(bi)) => {
+                    let flags = if bi.size_extensible { 1u8 } else { 0u8 };
+                    return UperFieldMapping::BatchConstrainedInt {
+                        lb: bi.lb,
+                        ub: bi.ub,
+                        size_lb: bi.size_lb,
+                        size_ub: bi.size_ub,
+                        elem_bits: bi.elem_bits,
+                        elem_kind: bi.table_elem_kind(),
+                        flags,
+                    };
+                }
+                _ => {}
+            }
+
+            // 2. Direct `SeqOfTableStruct` for `&'a [TableStruct | TableChoice]` (zero custom thunk)!
             let is_static_cap =
                 desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
             let elem_tid = TypeId::new(desc.payload_start);
-            let elem_boxed = ctx.plan.is_boxed(concrete, BoxEdge::SeqOfElem);
-            if !is_static_cap && !elem_boxed {
+            let elem_boxed = ctx.plan.model.is_boxed(concrete, BoxEdge::SeqOfElem);
+            if !is_static_cap
+                && !elem_boxed
+                && ctx.plan.schedule.active_batch_struct_of(concrete).is_none()
+            {
                 let elem_concrete = resolve_alias(ctx.tables, elem_tid);
                 let (size_lb, size_ub_opt, size_ext) = size_bounds_of(ctx.tables, concrete);
                 if size_ub_opt != Some(u32::MAX) {
                     let size_ub = size_ub_opt.unwrap_or(u32::MAX);
-                    // 1a. Direct 6-ISA SIMD `BatchBool` (`elem_kind = 4`) for `&'a [bool]` and
-                    //     transparent 1-field `#[repr(C)]` `bool` wrapper structs (e.g., LTE
-                    //     `InterFreqBandInfo` / `InterRatBandInfo` 32x32 gap matrices)!
-                    if crate::codegen::planner::is_batch_bool_elem(ctx.tables, elem_concrete)
-                        .is_some()
-                    {
-                        let flags = if size_ext { 1u8 } else { 0u8 };
-                        return UperFieldMapping::BatchConstrainedInt {
-                            lb: 0,
-                            ub: 1,
-                            size_lb,
-                            size_ub,
-                            elem_bits: 1,
-                            elem_kind: 4,
-                            flags,
-                        };
-                    }
-
-                    // 1b. Direct 6-ISA SIMD `BatchConstrainedInt` for `&'a [u8|u16|i8|i16]`!
-                    if let Some(edesc) = ctx.tables.uper_type(elem_concrete) {
-                        if edesc.type_kind() == Some(TypeKind::Integer)
-                            && !edesc.is_extensible()
-                            && edesc.payload_start == NO_PAYLOAD
-                            && edesc.regime() == Some(UperRegime::ConstrainedBitField)
-                            && (1..=16).contains(&edesc.bit_width)
-                        {
-                            let elem_kind = match int_scalar_for(ctx.tables, elem_concrete) {
-                                IntScalar::U8 => Some(0u8),
-                                IntScalar::U16 => Some(1u8),
-                                IntScalar::I8 => Some(2u8),
-                                IntScalar::I16 => Some(3u8),
-                                _ => None,
+                    if let Some(&elem_sidx) = ctx.struct_indices.get(&elem_concrete) {
+                        if let Ok(elem_u16) = u16::try_from(elem_sidx) {
+                            let mut flags = 0u8;
+                            if size_ext {
+                                flags |= 1 << 0;
+                            }
+                            if ctx.plan.model.is_recursive(elem_concrete) {
+                                flags |= 1 << 1;
+                            }
+                            return UperFieldMapping::SeqOfTableStruct {
+                                elem_struct_idx: elem_u16,
+                                flags,
+                                lb: size_lb,
+                                ub: size_ub,
                             };
-                            if let (Some(ek), Some((elb128, eub128))) =
-                                (elem_kind, int_constrained_bounds(ctx.tables, elem_concrete))
-                            {
-                                if let (Ok(elb), Ok(eub)) =
-                                    (i32::try_from(elb128), i32::try_from(eub128))
-                                {
-                                    let flags = if size_ext { 1u8 } else { 0u8 };
-                                    return UperFieldMapping::BatchConstrainedInt {
-                                        lb: elb,
-                                        ub: eub,
-                                        size_lb,
-                                        size_ub,
-                                        elem_bits: edesc.bit_width,
-                                        elem_kind: ek,
-                                        flags,
-                                    };
-                                }
-                            }
                         }
-                    }
-
-                    // 2. Direct `SeqOfTableStruct` for `&'a [TableStruct | TableChoice]` (zero custom thunk)!
-                    if ctx.plan.batch_struct_of(concrete).is_none() {
-                        if let Some(&elem_sidx) = ctx.struct_indices.get(&elem_concrete) {
-                            if let Ok(elem_u16) = u16::try_from(elem_sidx) {
-                                let mut flags = 0u8;
-                                if size_ext {
-                                    flags |= 1 << 0;
-                                }
-                                if ctx.plan.is_recursive(elem_concrete) {
-                                    flags |= 1 << 1;
-                                }
-                                return UperFieldMapping::SeqOfTableStruct {
-                                    elem_struct_idx: elem_u16,
-                                    flags,
-                                    lb: size_lb,
-                                    ub: size_ub,
-                                };
+                    } else if let Some(&elem_cidx) = ctx.choice_indices.get(&elem_concrete) {
+                        if let Ok(elem_u16) = u16::try_from(elem_cidx) {
+                            let mut flags = 1 << 2; // SeqOfTableFlags::IS_CHOICE
+                            if size_ext {
+                                flags |= 1 << 0;
                             }
-                        } else if let Some(&elem_cidx) = ctx.choice_indices.get(&elem_concrete) {
-                            if let Ok(elem_u16) = u16::try_from(elem_cidx) {
-                                let mut flags = 1 << 2; // SeqOfTableFlags::IS_CHOICE
-                                if size_ext {
-                                    flags |= 1 << 0;
-                                }
-                                return UperFieldMapping::SeqOfTableStruct {
-                                    elem_struct_idx: elem_u16,
-                                    flags,
-                                    lb: size_lb,
-                                    ub: size_ub,
-                                };
-                            }
+                            return UperFieldMapping::SeqOfTableStruct {
+                                elem_struct_idx: elem_u16,
+                                flags,
+                                lb: size_lb,
+                                ub: size_ub,
+                            };
                         }
                     }
                 }

@@ -2,7 +2,7 @@
 //!
 //! Structurally detects 3GPP container idioms directly from `vasn-ir` (zero hardcoded protocol names,
 //! working uniformly across S1AP, X2AP, NGAP, XnAP, F1AP, E1AP, etc.) and builds a [`FlatIePlan`]
-//! attached to [`crate::codegen::planner::CodegenPlan`]:
+//! attached to [`crate::codegen::model::DataModel`]:
 //!
 //! - **L1-List**: `SEQUENCE OF ProtocolIE-SingleContainer` unwrapped directly to `&'a [Item<'a>]`;
 //! - **L1-ChoiceExt**: `CHOICE` with `choice-Extensions: ProtocolIE-SingleContainer {{ ExtIEs }}`
@@ -23,11 +23,11 @@ use vasn_ir::{
     TypeKind,
 };
 
-use crate::codegen::planner::{
-    BoxEdge, ioc_entries, is_inline_bit_string, is_inline_octet_string, open_type_ioc_set,
-    resolve_alias,
+use crate::codegen::ir_query::{
+    IntScalar, int_constrained_bounds, int_scalar_for, ioc_entries, is_inline_bit_string,
+    is_inline_octet_string, open_type_ioc_set, resolve_alias, size_bounds_of,
 };
-use crate::codegen::rust_common::{int_constrained_bounds, int_scalar_for, size_bounds_of, IntScalar};
+use crate::codegen::model::BoxEdge;
 
 /// Optional IE byte-size threshold above which optional IEs inside a flattened L2/L3 container
 /// are automatically boxed behind an 8-byte `Option<&'a T>` (`FieldOptionalKind::OPT_ARENA_REF`).

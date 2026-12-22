@@ -22,9 +22,10 @@ pub use ast::{
     ValueOrObjectAssignment, ValueOrRawObject,
 };
 pub use codegen::{
-    ApiExportPolicy, BoxEdge, CodegenConfig, CodegenError, CodegenPlan, CodegenProfile,
-    CodegenRule, CodegenStats, CompactedIr, GeneratedCode, UnrollPolicy, generate_rust,
-    plan_codegen,
+    ApiExportPolicy, BoxEdge, CodecOptPlan, CodegenConfig, CodegenError, CodegenPlan,
+    CodegenProfile, CodegenRule, CodegenStats, CompactedIr, DataModel, EdgeStorage, GeneratedCode,
+    OptCandidate, OptDelivery, OptPatternKind, SchedulePlan, UnrollPolicy, UnrollReason,
+    analyze_codec_opts, build_data_model, generate_rust, plan_codegen, schedule_codegen,
 };
 pub use lexer::{Keyword, LexError, LexErrorKind, Token, TokenKind, lex, line_col};
 pub use parser::{ParseError, ParseErrorKind, parse_module, parse_module_named, parse_modules};

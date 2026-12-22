@@ -17,15 +17,15 @@ use std::fmt::Write as _;
 
 use vasn_ir::{IrTables, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind};
 
-use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, collect_internal_codec_deps, mark_internal_codec_dep, open_type_ioc_set,
-    resolve_alias,
-};
+use crate::codegen::CodegenPlan;
+use crate::codegen::ir_query::{IntScalar, open_type_ioc_set, resolve_alias};
+use crate::codegen::model::BoxEdge;
 use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
 use crate::codegen::rust_common::{
     NameRegistry, RuntimeIrTables, compute_stats, emit_arena_slice_helper, emit_runtime_ir_tables,
     emit_type_definitions, rust_type_expr,
 };
+use crate::codegen::schedule::{collect_internal_codec_deps, mark_internal_codec_dep};
 
 
 use choice::*;
@@ -39,8 +39,8 @@ pub fn generate_uper_rust(
     plan: &CodegenPlan,
     config: &CodegenConfig,
 ) -> Result<GeneratedCode, CodegenError> {
-    let names = NameRegistry::build(tables, plan);
-    let stats = compute_stats(tables, plan, &names);
+    let names = NameRegistry::build(tables, &plan.model);
+    let stats = compute_stats(tables, &plan.model, &plan.schedule, &names);
     let mut out = String::with_capacity(16 * 1024);
 
     // File header & imports (UPER-only!).
@@ -87,8 +87,8 @@ pub fn generate_uper_rust(
         batch_ints: Vec::new(),
         batch_int_dedup: BTreeMap::new(),
         runtime_ir: RuntimeIrTables {
-            alphabets: plan.compact.alphabets.clone(),
-            alphabet_chars: plan.compact.alphabet_chars.clone(),
+            alphabets: plan.model.compact.alphabets.clone(),
+            alphabet_chars: plan.model.compact.alphabet_chars.clone(),
             ..RuntimeIrTables::default()
         },
         uper_type_dedup: BTreeMap::new(),
@@ -96,12 +96,12 @@ pub fn generate_uper_rust(
         custom_codec_deps: BTreeSet::new(),
     };
 
-    for &tid in &plan.reachable {
-        if plan.uses_table_engine(tid) {
+    for &tid in &plan.model.reachable {
+        if plan.schedule.uses_table_engine(tid) {
             let idx = ctx.table_structs.len();
             ctx.struct_indices.insert(tid, idx);
             ctx.table_structs.push(tid);
-        } else if plan.uses_table_choice(tid) {
+        } else if plan.schedule.uses_table_choice(tid) {
             let idx = ctx.table_choices.len();
             ctx.choice_indices.insert(tid, idx);
             ctx.table_choices.push(tid);
@@ -119,7 +119,7 @@ pub fn generate_uper_rust(
     emit_arena_slice_helper(&mut out);
 
     // 3. Emit all Rust `struct`, `enum`, and `type` definitions.
-    emit_type_definitions(&mut out, tables, plan, &names);
+    emit_type_definitions(&mut out, tables, &plan.model, &names);
 
     // 4. Emit static Table-engine `UperTableSchema` tables & index-dispatched custom codecs if needed.
     if !table_tables_src.is_empty() {
@@ -129,16 +129,16 @@ pub fn generate_uper_rust(
     // 5. Emit codec `impl` blocks for nominal types.
     //    When `api_allowlist` is active, omit `impl` blocks for table-mode internal sub-types that are
     //    neither allowlisted nor internally called by unrolled/custom codecs.
-    let needed_internal = if plan.api_allowlist.is_some() {
-        collect_internal_codec_deps(tables, plan, &ctx.custom_codec_deps)
+    let needed_internal = if plan.schedule.api_allowlist.is_some() {
+        collect_internal_codec_deps(tables, &plan.model, &plan.schedule, &ctx.custom_codec_deps)
     } else {
         BTreeSet::new()
     };
-    for &tid in &plan.reachable {
+    for &tid in &plan.model.reachable {
         let Some(desc) = tables.uper_type(tid) else {
             continue;
         };
-        let export_pub = plan.is_api_exported(tid);
+        let export_pub = plan.schedule.is_api_exported(tid);
         let emit_codec = export_pub || needed_internal.contains(&tid);
         match desc.type_kind() {
             Some(TypeKind::Enumerated) if emit_codec => {
@@ -152,7 +152,7 @@ pub fn generate_uper_rust(
             }
             Some(TypeKind::OpenType)
                 if open_type_ioc_set(tables, tid).is_some()
-                    && plan.needs_unrolled_open_type_codec(tid) =>
+                    && plan.schedule.needs_unrolled_open_type_codec(tid) =>
             {
                 emit_open_type_codec(&mut out, &ctx, tid);
             }
@@ -319,16 +319,17 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// Builds the body of one `__uper_tbl_custom_decode` match arm that writes directly into `dst`
     /// without materializing large by-value temporaries on the dispatcher's stack frame.
     pub(super) fn build_custom_decode_arm(&mut self, field_tid: TypeId, boxed: bool) -> String {
-        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let field_ty_a =
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
 
         // 1. Boxed field (`&'a Inner`, 8 bytes): allocate in arena and decode directly in place.
         if boxed {
             let inner_concrete = resolve_alias(self.tables, field_tid);
             let inner_ty_a =
-                rust_type_expr(self.tables, self.plan, self.names, field_tid, false, "'a");
+                rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, false, "'a");
             if let Some(&sidx) = self.struct_indices.get(&inner_concrete) {
                 self.uses_boxed_table_helper = true;
-                let rec = self.plan.is_recursive(inner_concrete);
+                let rec = self.plan.model.is_recursive(inner_concrete);
                 return format!(
                     "// SAFETY: `{inner_ty_a}` matches `UPER_TABLE_SCHEMA.structs[{sidx}]`.\n            let __ptr = unsafe {{ __uper_tbl_decode_boxed_table_raw(reader, arena, {sidx}, {rec})? }};\n            // SAFETY: Helper initialized `{inner_ty_a}` in `arena` for `'a`; `dst` is validated for `{field_ty_a}`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(&*__ptr.cast::<{inner_ty_a}>()); }}\n            Ok(())"
                 );
@@ -353,7 +354,7 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                 //    `decode_{struct,choice}_into_trusted` or `__decode_into` (ZERO stack temp!).
                 Some(TypeKind::Sequence | TypeKind::Set) => {
                     if let Some(&sidx) = self.struct_indices.get(&concrete) {
-                        if self.plan.is_recursive(concrete) {
+                        if self.plan.model.is_recursive(concrete) {
                             return format!(
                                 "reader.enter_depth()?;\n            // SAFETY: Table-engine `UperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into_trusted(reader, arena, &UPER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
                             );
@@ -383,17 +384,17 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                 //    - SIMD `BatchStruct` / `FixedVec`: outline into tiny `#[inline(never)]` helper
                 //    - General `Pool`: non-generic slice helper (0 stack elems in dispatcher!)
                 Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
-                    if let Some(direct_bool) = uper_batch_bool_elem(self, concrete) {
+                    if let Some(bb) = self.plan.opt.batch_bool_of(self.tables, concrete) {
                         let len_decode = uper_seq_of_len_decode_expr(self, concrete, "reader");
                         let elem_ty_a = rust_type_expr(
                             self.tables,
-                            self.plan,
+                            &self.plan.model,
                             self.names,
                             TypeId::new(desc.payload_start),
                             false,
                             "'a",
                         );
-                        let batch_call = if direct_bool {
+                        let batch_call = if bb.direct_bool {
                             "decode_batch_bool(reader, arena, __cnt)?".to_owned()
                         } else {
                             format!(
@@ -404,15 +405,32 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                             "let __cnt = {len_decode};\n            let val: {field_ty_a} = {batch_call};\n            // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
                         );
                     }
-                    if let Some(params) = uper_batch_int_params(self, concrete) {
+                    if let Some(bi) = self
+                        .plan
+                        .opt
+                        .batch_int_of(self.tables, concrete)
+                        .filter(|bi| bi.unrolled_supported)
+                    {
                         let len_decode = uper_seq_of_len_decode_expr(self, concrete, "reader");
-                        let batch_call = match params {
-                            UperBatchIntParams::U8 { lb, range } => format!(
-                                "decode_batch_constrained_u8(reader, arena, __cnt, {lb}u8, {range}u16)?"
+                        let range = bi.range_u32();
+                        let batch_call = match bi.scalar {
+                            IntScalar::U8 => format!(
+                                "decode_batch_constrained_u8(reader, arena, __cnt, {}u8, {}u16)?",
+                                bi.lb as u8, range as u16
                             ),
-                            UperBatchIntParams::U16 { lb, range } => format!(
-                                "decode_batch_constrained_u16(reader, arena, __cnt, {lb}u16, {range}u32)?"
+                            IntScalar::U16 => format!(
+                                "decode_batch_constrained_u16(reader, arena, __cnt, {}u16, {range}u32)?",
+                                bi.lb as u16
                             ),
+                            IntScalar::I8 => format!(
+                                "decode_batch_constrained_i8(reader, arena, __cnt, {}i8, {}u16)?",
+                                bi.lb as i8, range as u16
+                            ),
+                            IntScalar::I16 => format!(
+                                "decode_batch_constrained_i16(reader, arena, __cnt, {}i16, {range}u32)?",
+                                bi.lb as i16
+                            ),
+                            _ => unreachable!(),
                         };
                         return format!(
                             "let __cnt = {len_decode};\n            let val: {field_ty_a} = {batch_call};\n            // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
@@ -421,7 +439,8 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
 
                     let is_static_cap =
                         desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
-                    if is_static_cap || self.plan.batch_struct_of(concrete).is_some() {
+                    if is_static_cap || self.plan.schedule.active_batch_struct_of(concrete).is_some()
+                    {
                         let helper_id = self.outlined_decode_helpers.len();
                         let helper_name = format!("__uper_tbl_dec_out_{helper_id}");
                         let into_stmt = emit_decode_unboxed_into_stmt(
@@ -447,12 +466,12 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                     }
 
                     let elem_tid = TypeId::new(desc.payload_start);
-                    let elem_boxed = self.plan.is_boxed(concrete, BoxEdge::SeqOfElem);
+                    let elem_boxed = self.plan.model.is_boxed(concrete, BoxEdge::SeqOfElem);
                     let len_decode = uper_seq_of_len_decode_expr(self, concrete, "reader");
                     let elem_concrete = resolve_alias(self.tables, elem_tid);
                     let elem_ty_a = rust_type_expr(
                         self.tables,
-                        self.plan,
+                        &self.plan.model,
                         self.names,
                         elem_tid,
                         elem_boxed,
@@ -461,7 +480,7 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
                     if !elem_boxed {
                         if let Some(&sidx) = self.struct_indices.get(&elem_concrete) {
                             self.uses_table_slice_helper = true;
-                            let rec = self.plan.is_recursive(elem_concrete);
+                            let rec = self.plan.model.is_recursive(elem_concrete);
                             return format!(
                                 "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `UPER_TABLE_SCHEMA.structs[{sidx}]`.\n                let __ptr = unsafe {{ __uper_tbl_decode_table_slice_raw(reader, arena, __cnt, {sidx}, {rec})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
                             );
@@ -494,7 +513,8 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// field), reusing any existing entry with the same `(field_ty_a, dec_arm)`.
     pub(super) fn register_decode_only_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
         mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
-        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let field_ty_a =
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let dkey = (field_ty_a, dec_arm.clone());
         if let Some(&existing) = self.custom_decode_dedup.get(&dkey) {
@@ -503,9 +523,9 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
         let idx = u16::try_from(self.custom_entries.len())
             .expect("UPER table custom codec index overflowed u16");
         let field_ty_elided =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'_");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'_");
         let field_ty_static =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'static");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'static");
         self.custom_entries.push(UperCustomEntry {
             field_ty_elided,
             field_ty_static,
@@ -521,7 +541,8 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// preserving deterministic insertion order.
     pub(super) fn register_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
         mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
-        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let field_ty_a =
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let enc_stmt = emit_encode_value_stmt(
             self,
@@ -547,9 +568,9 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
         let idx = u16::try_from(self.custom_entries.len())
             .expect("UPER table custom codec index overflowed u16");
         let field_ty_elided =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'_");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'_");
         let field_ty_static =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'static");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'static");
         self.custom_entries.push(UperCustomEntry {
             field_ty_elided,
             field_ty_static,
@@ -567,7 +588,13 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
         if compact_wide_idx == NO_PAYLOAD {
             return NO_PAYLOAD;
         }
-        let Some(&wr) = self.plan.compact.wide_ranges.get(compact_wide_idx as usize) else {
+        let Some(&wr) = self
+            .plan
+            .model
+            .compact
+            .wide_ranges
+            .get(compact_wide_idx as usize)
+        else {
             return NO_PAYLOAD;
         };
         if let Some(&existing) = self.wide_range_dedup.get(&(wr.lb, wr.ub)) {
@@ -583,8 +610,8 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// `WideRangeEntry`, and registers a deduplicated `UperTypeDesc` in `runtime_ir.uper_types`.
     pub(super) fn register_runtime_uper_type(&mut self, raw_tid: TypeId) -> TypeId {
         let concrete = resolve_alias(self.tables, raw_tid);
-        let compact_tid = self.plan.compact.old_to_new_tid[&concrete];
-        let mut d = self.plan.compact.uper_types[compact_tid.index()];
+        let compact_tid = self.plan.model.compact.old_to_new_tid[&concrete];
+        let mut d = self.plan.model.compact.uper_types[compact_tid.index()];
 
         // Clear compile-time/planner-only fields never read by `vasn_codec_uper::table`.
         d.fixed_bit_width = 0;

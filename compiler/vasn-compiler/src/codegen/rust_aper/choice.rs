@@ -8,18 +8,10 @@ use vasn_ir::{
     TypeFlags, TypeId, TypeKind, EmitMode,
 };
 
-use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, is_inline_bit_string, is_inline_octet_string, open_type_ioc_set,
-    resolve_alias, seq_member_open_type_key, table_ioc_key_kind,
-};
-use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
-use crate::codegen::rust_common::{
-    FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
-    SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
-    emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
-    int_constrained_bounds, int_scalar_for, partition_seq_extensions, rust_type_expr,
-    should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
-};
+use crate::codegen::CodegenPlan;
+use crate::codegen::ir_query::{open_type_ioc_set, resolve_alias};
+use crate::codegen::model::BoxEdge;
+use crate::codegen::rust_common::rust_type_expr;
 
 
 use super::*;
@@ -36,7 +28,7 @@ pub(super) fn emit_choice_codec(
 ) {
     let desc = ctx.tables.aper_types[tid.index()];
     let name = ctx.names.type_name(tid);
-    let has_lt = ctx.plan.has_lifetime(tid);
+    let has_lt = ctx.plan.model.has_lifetime(tid);
     let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -53,10 +45,11 @@ pub(super) fn emit_choice_codec(
     if let Some(&choice_idx) = ctx.choice_indices.get(&tid) {
         let is_root = ctx
             .plan
+            .model
             .roots
             .iter()
             .any(|&r| r == tid || resolve_alias(ctx.tables, r) == tid);
-        let wrapper_inline_attr = if is_root || ctx.plan.is_recursive(tid) {
+        let wrapper_inline_attr = if is_root || ctx.plan.model.is_recursive(tid) {
             "#[inline(never)]"
         } else {
             "#[inline]"
@@ -107,14 +100,14 @@ pub(super) fn emit_choice_codec(
         return;
     }
 
-    let tier = ctx.plan.emit_mode_of(tid);
-    let is_hot = ctx.plan.is_hot(tid);
-    let outline_ext = should_outline_extensions(ctx.tables, ctx.plan, tid);
+    let tier = ctx.plan.schedule.emit_mode_of(tid);
+    let is_hot = ctx.plan.schedule.is_hot(tid);
+    let outline_ext = ctx.plan.schedule.should_outline_extensions(ctx.tables, tid);
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
     let ext_cnt = usize::from(desc.ext_count);
     let repr_c_u16 = (root_cnt + ext_cnt) < usize::from(u16::MAX);
-    let is_recursive = ctx.plan.is_recursive(tid);
+    let is_recursive = ctx.plan.model.is_recursive(tid);
     let inline_attr = match tier {
         EmitMode::Table => "#[inline(never)]",
         EmitMode::Unrolled => {
@@ -167,8 +160,9 @@ pub(super) fn emit_choice_codec(
     } else if root_cnt == 1 {
         let m = ctx.tables.members[start];
         let vname = &variants[0];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(0));
-        let payload_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
+        let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(0));
+        let payload_ty =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, m.type_id, boxed, "'a");
         if repr_c_u16 {
             if payload_ty == "()" {
                 let _ = writeln!(out, "        unsafe {{ dst.cast::<u16>().write(0u16); }}");
@@ -201,9 +195,9 @@ pub(super) fn emit_choice_codec(
         for offset in 0..root_cnt {
             let m = ctx.tables.members[start + offset];
             let vname = &variants[offset];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(offset));
             let payload_ty =
-                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
+                rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, m.type_id, boxed, "'a");
             if repr_c_u16 {
                 if payload_ty == "()" {
                     let _ = writeln!(
@@ -251,6 +245,7 @@ pub(super) fn emit_choice_codec(
     }
 
     // --- ENCODE ---
+    let choice_hdr_fusion = ctx.plan.opt.choice_header_fusion_of(tid);
     let _ = writeln!(out, "    {inline_attr}");
     let _ = writeln!(
         out,
@@ -264,21 +259,19 @@ pub(super) fn emit_choice_codec(
         for offset in 0..root_cnt {
             let m = ctx.tables.members[start + offset];
             let vname = &variants[offset];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(offset));
             let payload_ty =
-                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'_");
+                rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, m.type_id, boxed, "'_");
             let pat = if payload_ty == "()" {
                 format!("Self::{vname}")
             } else {
                 format!("Self::{vname}(v)")
             };
             let _ = writeln!(out, "            {pat} => {{");
-            if extensible && (2..=255).contains(&root_cnt) {
-                let idx_bits = 64 - ((root_cnt as u64) - 1).leading_zeros();
+            if let Some(total_hdr_bits) = choice_hdr_fusion {
                 let _ = writeln!(
                     out,
-                    "                writer.write_bits({offset}, {})?;",
-                    idx_bits + 1
+                    "                writer.write_bits({offset}, {total_hdr_bits})?;"
                 );
             } else {
                 if extensible {
@@ -390,9 +383,9 @@ pub(super) fn emit_choice_ext_decode_body(
             let offset = root_cnt + e;
             let m = ctx.tables.members[start + offset];
             let vname = &variants[offset];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(offset));
             let payload_ty =
-                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'a");
+                rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, m.type_id, boxed, "'a");
             if repr_c_u16 {
                 if payload_ty == "()" {
                     let _ = writeln!(
@@ -468,8 +461,9 @@ pub(super) fn emit_choice_ext_encode_arms(
         let offset = root_cnt + e;
         let m = ctx.tables.members[start + offset];
         let vname = &variants[offset];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
-        let payload_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'_");
+        let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(offset));
+        let payload_ty =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, m.type_id, boxed, "'_");
         let pat = if payload_ty == "()" {
             format!("Self::{vname}")
         } else {
@@ -513,9 +507,9 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '
         return;
     };
     let name = ctx.names.type_name(tid);
-    let has_lt = ctx.plan.has_lifetime(tid);
-    let tier = ctx.plan.emit_mode_of(tid);
-    let is_hot = ctx.plan.is_hot(tid);
+    let has_lt = ctx.plan.model.has_lifetime(tid);
+    let tier = ctx.plan.schedule.emit_mode_of(tid);
+    let is_hot = ctx.plan.schedule.is_hot(tid);
     let inline_attr = match tier {
         EmitMode::Table => "#[inline(never)]",
         EmitMode::Unrolled => {
@@ -560,9 +554,9 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '
     let _ = writeln!(out, "        let _ = (&mut __sub, __raw, &arena, dst);");
     let _ = writeln!(out, "        match key {{");
     for (idx, &(key, target_tid, ref vname)) in variants.iter().enumerate() {
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::IocKey(key));
+        let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::IocKey(key));
         let payload_ty =
-            rust_type_expr(ctx.tables, ctx.plan, ctx.names, target_tid, boxed, "'a");
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, target_tid, boxed, "'a");
         if repr_c_u16 {
             if payload_ty == "()" {
                 let _ = writeln!(
@@ -622,9 +616,9 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '
     let _ = writeln!(out, "        let _ = __pred_id;");
     let _ = writeln!(out, "        match self {{");
     for &(key, target_tid, ref vname) in variants {
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::IocKey(key));
+        let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::IocKey(key));
         let payload_ty =
-            rust_type_expr(ctx.tables, ctx.plan, ctx.names, target_tid, boxed, "'_");
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, target_tid, boxed, "'_");
         let pat = if payload_ty == "()" {
             format!("Self::{vname}")
         } else {
@@ -644,7 +638,7 @@ pub(super) fn emit_open_type_codec(out: &mut String, ctx: &AperEmitCtx<'_, '_, '
                 false,
             );
             let target_concrete = resolve_alias(ctx.tables, target_tid);
-            let arm_is_hot = is_hot && ctx.plan.is_hot(target_concrete);
+            let arm_is_hot = is_hot && ctx.plan.schedule.is_hot(target_concrete);
             if arm_is_hot {
                 let _ = writeln!(
                     out,

@@ -4,21 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use vasn_ir::{
-    AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
-    TypeKind, EmitMode, UperRegime, UperTypeDesc,
+    AlphabetId, EmitMode, IrTables, MemberEntry, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId,
+    TypeKind, UperRegime, UperTypeDesc,
 };
 
-use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, is_inline_bit_string, is_inline_octet_string, open_type_ioc_set,
-    resolve_alias, seq_member_open_type_key, table_ioc_key_kind,
+use crate::codegen::CodegenPlan;
+use crate::codegen::ir_query::{
+    SeqExtItem, partition_seq_extensions, resolve_alias, seq_member_open_type_key,
 };
-use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
+use crate::codegen::model::BoxEdge;
+use crate::codegen::opt::SparsePreambleRun;
 use crate::codegen::rust_common::{
-    FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
-    SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
-    emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
-    int_constrained_bounds, int_scalar_for, partition_seq_extensions, rust_type_expr,
-    should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
+    emit_wide_preamble_encode_and_scan, rust_type_expr, sparse_preamble_u64_rem_expr,
 };
 
 
@@ -41,7 +38,7 @@ pub(super) fn emit_enum_codec(
     let ext_cnt = desc.ext_count as u32;
     let extensible = desc.is_extensible();
     let vis = if export_pub { "pub " } else { "" };
-    let inline_attr = if ctx.plan.is_hot(tid) {
+    let inline_attr = if ctx.plan.schedule.is_hot(tid) {
         "#[inline(always)]"
     } else {
         "#[inline]"
@@ -51,7 +48,7 @@ pub(super) fn emit_enum_codec(
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "impl {name} {{");
-    if !extensible && root_cnt == 1 {
+    if ctx.plan.opt.is_unit_enum(tid) {
         let vname = &variants[0];
         let _ = writeln!(out, "    #[inline(always)]");
         let _ = writeln!(
@@ -152,7 +149,7 @@ pub(super) fn emit_seq_codec(
     export_pub: bool,
 ) {
     let name = ctx.names.type_name(tid);
-    let has_lt = ctx.plan.has_lifetime(tid);
+    let has_lt = ctx.plan.model.has_lifetime(tid);
     let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -165,12 +162,13 @@ pub(super) fn emit_seq_codec(
         "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
 
-    let is_recursive = ctx.plan.is_recursive(tid);
+    let is_recursive = ctx.plan.model.is_recursive(tid);
 
     // Table-eligible: 1-line delegation to trusted `decode_struct_into_trusted` / `encode_struct_trusted`!
     if let Some(&struct_idx) = ctx.struct_indices.get(&tid) {
         let is_root = ctx
             .plan
+            .model
             .roots
             .iter()
             .any(|&r| r == tid || resolve_alias(ctx.tables, r) == tid);
@@ -249,9 +247,10 @@ pub(super) fn emit_seq_codec(
     }
 
     let desc = ctx.tables.uper_types[tid.index()];
-    let tier = ctx.plan.emit_mode_of(tid);
-    let is_hot = ctx.plan.is_hot(tid);
-    let outline_ext = should_outline_extensions(ctx.tables, ctx.plan, tid);
+    let tier = ctx.plan.schedule.emit_mode_of(tid);
+    let is_hot = ctx.plan.schedule.is_hot(tid);
+    let outline_ext = ctx.plan.schedule.should_outline_extensions(ctx.tables, tid);
+    let fused_header_bits = ctx.plan.opt.seq_header_fusion_of(tid);
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
     let ext_cnt = usize::from(desc.ext_count);
@@ -285,12 +284,12 @@ pub(super) fn emit_seq_codec(
         .collect();
     let opt_count = opt_root_indices.len();
 
-    let fused_runs = ctx.plan.fused_runs_of(tid);
+    let fused_runs = ctx.plan.schedule.active_fused_runs_of(tid);
     let fused_by_start: BTreeMap<usize, (&Vec<_>, u32)> = fused_runs
         .iter()
         .map(|(s, run, bits)| (*s, (run, *bits)))
         .collect();
-    let sparse_runs = ctx.plan.sparse_preamble_runs_of(tid);
+    let sparse_runs = ctx.plan.schedule.active_sparse_preamble_runs_of(tid);
     let sparse_by_start: BTreeMap<usize, &SparsePreambleRun> = sparse_runs
         .iter()
         .map(|r| (r.member_start, r))
@@ -311,39 +310,51 @@ pub(super) fn emit_seq_codec(
     }
     let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
 
-    if extensible {
-        let _ = writeln!(out, "        let has_extensions = decode_bool(reader)?;");
-    }
-
-    if opt_count > 0 && opt_count <= 64 {
+    if let Some(total_hdr_bits) = fused_header_bits {
         let _ = writeln!(
             out,
-            "        let preamble: u64 = reader.read_bits({opt_count})?;"
+            "        let __hdr: u64 = reader.read_bits({total_hdr_bits})?;"
         );
-    } else if opt_count > 64 {
-        let byte_len = opt_count.div_ceil(8);
-        let full = opt_count >> 3;
-        let rem = opt_count & 7;
-        let _ = writeln!(out, "        let mut preamble = [0u8; {byte_len}];");
-        if full > 0 {
-            let _ = writeln!(
-                out,
-                "        reader.read_unaligned_bytes(&mut preamble[..{full}])?;"
-            );
+        let _ = writeln!(
+            out,
+            "        let has_extensions = (__hdr >> {opt_count}) != 0;"
+        );
+        let _ = writeln!(out, "        let preamble: u64 = __hdr;");
+    } else {
+        if extensible {
+            let _ = writeln!(out, "        let has_extensions = decode_bool(reader)?;");
         }
-        if rem > 0 {
+
+        if opt_count > 0 && opt_count <= 64 {
             let _ = writeln!(
                 out,
-                "        preamble[{full}] = (reader.read_bits({rem})? as u8) << {};",
-                8 - rem
+                "        let preamble: u64 = reader.read_bits({opt_count})?;"
             );
-        }
-        if !sparse_runs.is_empty() {
-            let _ = writeln!(out, "        let mut __present_idx = [0u16; {opt_count}];");
-            let _ = writeln!(
-                out,
-                "        let __present_len = vasn_simd::ops::preamble::extract_set_indices(&preamble, {opt_count}, &mut __present_idx);"
-            );
+        } else if opt_count > 64 {
+            let byte_len = opt_count.div_ceil(8);
+            let full = opt_count >> 3;
+            let rem = opt_count & 7;
+            let _ = writeln!(out, "        let mut preamble = [0u8; {byte_len}];");
+            if full > 0 {
+                let _ = writeln!(
+                    out,
+                    "        reader.read_unaligned_bytes(&mut preamble[..{full}])?;"
+                );
+            }
+            if rem > 0 {
+                let _ = writeln!(
+                    out,
+                    "        preamble[{full}] = (reader.read_bits({rem})? as u8) << {};",
+                    8 - rem
+                );
+            }
+            if !sparse_runs.is_empty() {
+                let _ = writeln!(out, "        let mut __present_idx = [0u16; {opt_count}];");
+                let _ = writeln!(
+                    out,
+                    "        let __present_len = vasn_simd::ops::preamble::extract_set_indices(&preamble, {opt_count}, &mut __present_idx);"
+                );
+            }
         }
     }
 
@@ -400,7 +411,7 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(m_idx));
                     let into_stmt =
                         emit_decode_into_stmt(ctx, m.type_id, boxed, "__val_ptr", "reader", "arena");
                     let _ = writeln!(
@@ -448,7 +459,7 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(m_idx));
                     let into_stmt =
                         emit_decode_into_stmt(ctx, m.type_id, boxed, "__val_ptr", "reader", "arena");
                     let _ = writeln!(
@@ -469,7 +480,7 @@ pub(super) fn emit_seq_codec(
 
         let m = ctx.tables.members[start + i];
         let fname = &field_names[i];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i));
+        let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(i));
         let emit_field_into = |target_ptr: &str| -> String {
             if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i) {
                 let key_fname = &field_names[key_idx];
@@ -478,7 +489,14 @@ pub(super) fn emit_seq_codec(
                 let ot_tid = resolve_alias(ctx.tables, m.type_id);
                 let ot_name = ctx.names.type_name(ot_tid);
                 if boxed {
-                    let ot_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, false, "'a");
+                    let ot_ty = rust_type_expr(
+                        ctx.tables,
+                        &ctx.plan.model,
+                        ctx.names,
+                        m.type_id,
+                        false,
+                        "'a",
+                    );
                     format!(
                         "{{ let __key = {key_expr}; let __p = arena.alloc_uninit_ptr::<{ot_ty}>()?; /* SAFETY: `__p` is aligned in `arena` for `'a`. */ unsafe {{ {ot_name}::__decode_with_key_into(reader, arena, __key, __p)?; ({target_ptr}).write(&*__p); }} }}"
                     )
@@ -584,9 +602,9 @@ pub(super) fn emit_seq_codec(
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
 
-    if extensible {
+    if let Some(total_hdr_bits) = fused_header_bits {
         if ext_items.is_empty() {
-            let _ = writeln!(out, "        encode_bool(writer, false)?;");
+            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
         } else {
             let mut any_parts = Vec::new();
             for fname in &field_names[root_cnt..total] {
@@ -597,12 +615,8 @@ pub(super) fn emit_seq_codec(
                 "        let has_extensions = {};",
                 any_parts.join(" || ")
             );
-            let _ = writeln!(out, "        encode_bool(writer, has_extensions)?;");
+            let _ = writeln!(out, "        let mut preamble: u64 = has_extensions as u64;");
         }
-    }
-
-    if opt_count > 0 && opt_count <= 64 {
-        let _ = writeln!(out, "        let mut preamble: u64 = 0;");
         for &m_idx in &opt_root_indices {
             let fname = &field_names[m_idx];
             let _ = writeln!(
@@ -610,14 +624,46 @@ pub(super) fn emit_seq_codec(
                 "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
             );
         }
-        let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
-    } else if opt_count > 64 {
-        if !sparse_runs.is_empty() {
-            emit_wide_preamble_encode_and_scan(out, &opt_root_indices, field_names);
-        } else {
+        let _ = writeln!(
+            out,
+            "        writer.write_bits(preamble, {total_hdr_bits})?;"
+        );
+    } else {
+        if extensible {
+            if ext_items.is_empty() {
+                let _ = writeln!(out, "        encode_bool(writer, false)?;");
+            } else {
+                let mut any_parts = Vec::new();
+                for fname in &field_names[root_cnt..total] {
+                    any_parts.push(format!("self.{fname}.is_some()"));
+                }
+                let _ = writeln!(
+                    out,
+                    "        let has_extensions = {};",
+                    any_parts.join(" || ")
+                );
+                let _ = writeln!(out, "        encode_bool(writer, has_extensions)?;");
+            }
+        }
+
+        if opt_count > 0 && opt_count <= 64 {
+            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
             for &m_idx in &opt_root_indices {
                 let fname = &field_names[m_idx];
-                let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
+                let _ = writeln!(
+                    out,
+                    "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
+                );
+            }
+            let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
+        } else if opt_count > 64 {
+            if !sparse_runs.is_empty() {
+                emit_wide_preamble_encode_and_scan(out, &opt_root_indices, field_names);
+            } else {
+                for &m_idx in &opt_root_indices {
+                    let fname = &field_names[m_idx];
+                    let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
+                }
             }
         }
     }
@@ -651,7 +697,7 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(m_idx));
                     let stmt =
                         emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "writer", "predictor");
                     if stmt.is_empty() {
@@ -703,7 +749,7 @@ pub(super) fn emit_seq_codec(
                     let m_idx = srun.member_start + k;
                     let m = ctx.tables.members[start + m_idx];
                     let fname = &field_names[m_idx];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(m_idx));
+                    let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(m_idx));
                     let stmt =
                         emit_encode_value_stmt(ctx, m.type_id, boxed, "v", "writer", "predictor");
                     if stmt.is_empty() {
@@ -728,7 +774,7 @@ pub(super) fn emit_seq_codec(
 
         let m = ctx.tables.members[start + i];
         let fname = &field_names[i];
-        let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(i));
+        let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(i));
 
         if let Some((key_idx, _sid)) = seq_member_open_type_key(ctx.tables, tid, i) {
             let key_fname = &field_names[key_idx];
@@ -817,7 +863,7 @@ pub(super) fn emit_seq_codec(
 }
 
 pub(super) fn emit_batch_struct_window_methods(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) {
-    let Some((stride_bits, fields)) = ctx.plan.batch_struct_elem_of(tid) else {
+    let Some((stride_bits, fields)) = ctx.plan.schedule.active_batch_struct_elem_of(tid) else {
         return;
     };
     let field_names = &ctx.names.field_names[&tid];
@@ -909,7 +955,7 @@ pub(super) fn emit_seq_extensions_decode_inner(
             SeqExtItem::Standalone { member_offset } => {
                 let m = ctx.tables.members[start + *member_offset];
                 let fname = &field_names[*member_offset];
-                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(*member_offset));
+                let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(*member_offset));
                 let into_stmt =
                     emit_decode_into_stmt(ctx, m.type_id, boxed, "__val_ptr", "&mut __sub", "arena");
                 let _ = writeln!(
@@ -936,7 +982,7 @@ pub(super) fn emit_seq_extensions_decode_inner(
                 for &mo in member_offsets {
                     let m = ctx.tables.members[start + mo];
                     let fname = &field_names[mo];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
+                    let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(mo));
                     let into_stmt = emit_decode_into_stmt(
                         ctx,
                         m.type_id,
@@ -1021,7 +1067,7 @@ pub(super) fn emit_seq_extensions_encode_body(
             SeqExtItem::Standalone { member_offset } => {
                 let m = ctx.tables.members[start + *member_offset];
                 let fname = &field_names[*member_offset];
-                let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(*member_offset));
+                let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(*member_offset));
                 let _ = writeln!(
                     out,
                     "{indent}        if let Some(v) = self.{fname}.as_ref() {{"
@@ -1060,7 +1106,7 @@ pub(super) fn emit_seq_extensions_encode_body(
                 for &mo in member_offsets {
                     let m = ctx.tables.members[start + mo];
                     let fname = &field_names[mo];
-                    let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
+                    let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(mo));
                     let stmt = emit_encode_value_stmt(
                         ctx,
                         m.type_id,

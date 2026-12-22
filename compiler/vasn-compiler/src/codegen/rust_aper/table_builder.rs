@@ -8,18 +8,13 @@ use vasn_ir::{
     TypeFlags, TypeId, TypeKind, EmitMode,
 };
 
-use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, is_inline_bit_string, is_inline_octet_string, open_type_ioc_set,
-    resolve_alias, seq_member_open_type_key, table_ioc_key_kind,
+use crate::codegen::CodegenPlan;
+use crate::codegen::ir_query::{
+    SeqExtItem, partition_seq_extensions, table_ioc_key_kind,
 };
-use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
-use crate::codegen::rust_common::{
-    FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
-    SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
-    emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
-    int_constrained_bounds, int_scalar_for, partition_seq_extensions, rust_type_expr,
-    should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
-};
+use crate::codegen::model::BoxEdge;
+use crate::codegen::opt::TableBitWindowRun;
+use crate::codegen::rust_common::rust_type_expr;
 
 
 use super::*;
@@ -57,67 +52,61 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     for tid in table_structs {
         let desc = ctx.tables.aper_types[tid.index()];
         let runtime_struct_tid = ctx.register_runtime_aper_type(tid);
-        let sname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        let sname_static =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, tid, false, "'static");
         struct_static_types.push(sname_static.clone());
         let fields_start = field_entries.len() as u32;
         let root_cnt = usize::from(desc.payload_count);
         let orig_member_start = desc.payload_start as usize;
         let field_names = ctx.names.field_names[&tid].clone();
+        let bw_by_start: BTreeMap<usize, &TableBitWindowRun> = ctx
+            .plan
+            .opt
+            .table_bit_windows_of(tid)
+            .iter()
+            .map(|r| (r.member_start, r))
+            .collect();
 
         let mut offset = 0usize;
         while offset < root_cnt {
-            // Try fusing >= 2 consecutive mandatory unaligned scalars (<= 64b) into ONE BitWindowRun!
-            let mut run_slots = Vec::new();
-            let mut total_bits = 0u32;
-            let mut j = offset;
-            while j < root_cnt {
-                let m = ctx.tables.members[orig_member_start + j];
-                if m.has_preamble_bit()
-                    || ctx.plan.is_boxed(tid, BoxEdge::Member(j))
-                    || ctx.plan.is_arena_ref_member(tid, j)
-                {
-                    break;
-                }
-                let Some(slot_info) = classify_aper_bit_window_slot(ctx, m.type_id) else {
-                    break;
-                };
-                if total_bits + u32::from(slot_info.bit_width) > 64 {
-                    break;
-                }
-                total_bits += u32::from(slot_info.bit_width);
-                run_slots.push((j, slot_info));
-                j += 1;
-            }
-            if run_slots.len() >= 2
-                && total_bits >= 2
-                && ctx.bit_window_runs.len() < u16::MAX as usize
-            {
-                let slots_start = ctx.bit_window_slots.len() as u32;
-                let mut bit_cursor = total_bits;
-                for (m_off, info) in &run_slots {
-                    bit_cursor -= u32::from(info.bit_width);
-                    let fname = &field_names[*m_off];
-                    ctx.bit_window_slots.push(format!(
-                        "    BitWindowSlot {{ byte_offset: core::mem::offset_of!({sname_static}, {fname}) as u32, lb: {}, max_raw: {}, bit_shift: {bit_cursor}, bit_width: {}, storage_kind: {}.as_u8(), flags: {} }},",
-                        info.lb, info.max_raw, info.bit_width, info.slot_kind, info.flags
+            if let Some(&run) = bw_by_start.get(&offset) {
+                if ctx.bit_window_runs.len() < u16::MAX as usize {
+                    let slots_start = ctx.bit_window_slots.len() as u32;
+                    for slot in &run.slots {
+                        let field_path: String = slot
+                            .path
+                            .iter()
+                            .map(|&(st_tid, m_off)| ctx.names.field_names[&st_tid][m_off].as_str())
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        ctx.bit_window_slots.push(format!(
+                            "    BitWindowSlot {{ byte_offset: core::mem::offset_of!({sname_static}, {field_path}) as u32, lb: {}, max_raw: {}, bit_shift: {}, bit_width: {}, storage_kind: {}.as_u8(), flags: {} }},",
+                            slot.spec.lb,
+                            slot.spec.max_raw,
+                            slot.bit_shift,
+                            slot.spec.bit_width,
+                            slot.spec.slot_kind.as_rust_expr(),
+                            slot.spec.flags_rust_expr(),
+                        ));
+                    }
+                    let run_idx = ctx.bit_window_runs.len() as u32;
+                    ctx.bit_window_runs.push(format!(
+                        "    BitWindowRunDesc {{ slots_start: {slots_start}, slot_count: {}, total_bits: {}, _pad: 0 }},",
+                        run.slots.len(),
+                        run.total_bits,
                     ));
+                    field_entries.push(format!(
+                        "    FieldLayoutEntry {{ offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::BitWindowRun.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: {run_idx} }},",
+                    ));
+                    offset += run.member_count;
+                    continue;
                 }
-                let run_idx = ctx.bit_window_runs.len() as u32;
-                ctx.bit_window_runs.push(format!(
-                    "    BitWindowRunDesc {{ slots_start: {slots_start}, slot_count: {}, total_bits: {total_bits}, _pad: 0 }},",
-                    run_slots.len()
-                ));
-                field_entries.push(format!(
-                    "    FieldLayoutEntry {{ offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::BitWindowRun.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: {run_idx} }},",
-                ));
-                offset = j;
-                continue;
             }
 
             let fname = &field_names[offset];
             let m = ctx.tables.members[orig_member_start + offset];
-            let arena_ref = ctx.plan.is_arena_ref_member(tid, offset);
-            let boxed = !arena_ref && ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let arena_ref = ctx.plan.model.is_arena_ref_member(tid, offset);
+            let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(offset));
             let is_opt = m.has_preamble_bit();
 
             let (sk_str, aux, type_id_expr) =
@@ -130,8 +119,14 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                     ("FieldOptionalKind::MANDATORY_ARENA_REF", "0".to_owned())
                 }
             } else if is_opt {
-                let field_ty_static =
-                    rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'static");
+                let field_ty_static = rust_type_expr(
+                    ctx.tables,
+                    &ctx.plan.model,
+                    ctx.names,
+                    m.type_id,
+                    boxed,
+                    "'static",
+                );
                 (
                     "FieldOptionalKind::OPTIONAL",
                     format!("AsnOpt::<{field_ty_static}>::VALUE_OFFSET as u16"),
@@ -172,8 +167,8 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                         let mo = *member_offset;
                         let m = ctx.tables.members[orig_member_start + mo];
                         let fname = &field_names[mo];
-                        let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
-                        let boxed = !arena_ref && ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
+                        let arena_ref = ctx.plan.model.is_arena_ref_member(tid, mo);
+                        let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(mo));
                         let (sk_str, aux, type_id_expr) =
                             resolve_aper_seq_member_tuple(ctx, tid, mo, m.type_id, boxed);
                         let (opt_flag, opt_val_off) = if arena_ref {
@@ -181,7 +176,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                         } else {
                             let field_ty_static = rust_type_expr(
                                 ctx.tables,
-                                ctx.plan,
+                                &ctx.plan.model,
                                 ctx.names,
                                 m.type_id,
                                 boxed,
@@ -207,8 +202,8 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                         for &mo in member_offsets {
                             let m = ctx.tables.members[orig_member_start + mo];
                             let fname = &field_names[mo];
-                            let arena_ref = ctx.plan.is_arena_ref_member(tid, mo);
-                            let boxed = !arena_ref && ctx.plan.is_boxed(tid, BoxEdge::Member(mo));
+                            let arena_ref = ctx.plan.model.is_arena_ref_member(tid, mo);
+                            let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(mo));
                             let (sk_str, aux, type_id_expr) =
                                 resolve_aper_seq_member_tuple(ctx, tid, mo, m.type_id, boxed);
                             let (opt_kind, opt_val_off) = if arena_ref {
@@ -216,7 +211,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                             } else {
                                 let field_ty_static = rust_type_expr(
                                     ctx.tables,
-                                    ctx.plan,
+                                    &ctx.plan.model,
                                     ctx.names,
                                     m.type_id,
                                     boxed,
@@ -264,7 +259,8 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     let table_choices = ctx.table_choices.clone();
     for tid in table_choices {
         let desc = ctx.tables.aper_types[tid.index()];
-        let cname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        let cname_static =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, tid, false, "'static");
         choice_static_types.push(cname_static.clone());
         let variants_start = field_entries.len() as u32;
         let root_cnt = usize::from(desc.payload_count);
@@ -274,9 +270,9 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
 
         for offset in 0..total {
             let m = ctx.tables.members[start + offset];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(offset));
+            let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(offset));
             let payload_ty =
-                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, boxed, "'static");
+                rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, m.type_id, boxed, "'static");
             if payload_ty == "()" {
                 field_entries.push(
                     "    FieldLayoutEntry { offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::Null.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: 0 },".to_owned(),
@@ -294,7 +290,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         if desc.is_extensible() {
             cflags.push("ChoiceLayoutFlags::EXTENSIBLE");
         }
-        if ctx.plan.is_recursive(tid) {
+        if ctx.plan.model.is_recursive(tid) {
             cflags.push("ChoiceLayoutFlags::IS_RECURSIVE");
         }
         let cflags_expr = if cflags.is_empty() {
@@ -314,7 +310,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let parent_start = parent_desc.payload_start as usize;
         let parent_static = rust_type_expr(
             ctx.tables,
-            ctx.plan,
+            &ctx.plan.model,
             ctx.names,
             pending.parent_tid,
             false,
@@ -326,7 +322,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
             .expect("Table-mode KeyedOpenType sibling key must be scalar IocKeyKind");
         let ot_static = rust_type_expr(
             ctx.tables,
-            ctx.plan,
+            &ctx.plan.model,
             ctx.names,
             pending.ot_tid,
             false,
@@ -352,9 +348,15 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
 
         let variants_start = field_entries.len() as u32;
         for &(key, target_tid, _) in &variants {
-            let boxed = ctx.plan.is_boxed(pending.ot_tid, BoxEdge::IocKey(key));
-            let payload_ty =
-                rust_type_expr(ctx.tables, ctx.plan, ctx.names, target_tid, boxed, "'static");
+            let boxed = ctx.plan.model.is_boxed(pending.ot_tid, BoxEdge::IocKey(key));
+            let payload_ty = rust_type_expr(
+                ctx.tables,
+                &ctx.plan.model,
+                ctx.names,
+                target_tid,
+                boxed,
+                "'static",
+            );
             if payload_ty == "()" {
                 field_entries.push(
                     "    FieldLayoutEntry { offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::Null.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: 0 },".to_owned(),
@@ -383,6 +385,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     for tid in flat_single_ies {
         let Some(single) = ctx
             .plan
+            .model
             .flat_ie
             .as_ref()
             .and_then(|fp| fp.single_ie_lists.get(&tid))
@@ -390,8 +393,14 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         else {
             continue;
         };
-        let inner_static =
-            rust_type_expr(ctx.tables, ctx.plan, ctx.names, single.inner_tid, false, "'static");
+        let inner_static = rust_type_expr(
+            ctx.tables,
+            &ctx.plan.model,
+            ctx.names,
+            single.inner_tid,
+            false,
+            "'static",
+        );
         flat_single_assert_types.push(inner_static.clone());
         let field_idx = field_entries.len() as u32;
         let (sk_str, aux, type_id_expr) = resolve_aper_field_tuple(ctx, single.inner_tid, false);
@@ -415,6 +424,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     for tid in flat_containers {
         let Some(c) = ctx
             .plan
+            .model
             .flat_ie
             .as_ref()
             .and_then(|fp| fp.containers.get(&tid))
@@ -422,7 +432,8 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         else {
             continue;
         };
-        let sname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        let sname_static =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, tid, false, "'static");
         flat_container_asserts.push((sname_static.clone(), c.extensible));
         let field_names = ctx.names.flat_container_fields[&tid].clone();
         let fields_start = field_entries.len() as u32;
@@ -442,7 +453,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
                 (false, false) => {
                     let base_ty_static = rust_type_expr(
                         ctx.tables,
-                        ctx.plan,
+                        &ctx.plan.model,
                         ctx.names,
                         entry.target_tid,
                         false,
@@ -519,6 +530,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     for tid in flat_choice_exts {
         let Some(ch) = ctx
             .plan
+            .model
             .flat_ie
             .as_ref()
             .and_then(|fp| fp.choice_exts.get(&tid))
@@ -528,16 +540,17 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         };
         let desc = ctx.tables.aper_types[tid.index()];
         let start = desc.payload_start as usize;
-        let cname_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        let cname_static =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, tid, false, "'static");
         flat_enum_assert_types.push(cname_static.clone());
         let variants_start = field_entries.len() as u32;
         let ext_items_start = flat_ie_items.len() as u32;
 
         for &off in &ch.regular_member_offsets {
             let m = ctx.tables.members[start + off];
-            let boxed = ctx.plan.is_boxed(tid, BoxEdge::Member(off));
+            let boxed = ctx.plan.model.is_boxed(tid, BoxEdge::Member(off));
             let base_ty =
-                rust_type_expr(ctx.tables, ctx.plan, ctx.names, m.type_id, false, "'static");
+                rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, m.type_id, false, "'static");
             if base_ty == "()" && !boxed {
                 field_entries.push(
                     "    FieldLayoutEntry { offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::Null.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: 0 },".to_owned(),
@@ -558,7 +571,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         for entry in &ch.ext_entries {
             let base_ty = rust_type_expr(
                 ctx.tables,
-                ctx.plan,
+                &ctx.plan.model,
                 ctx.names,
                 entry.target_tid,
                 false,
@@ -586,7 +599,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
             ));
         }
 
-        let cflags_expr = if ctx.plan.is_recursive(tid) {
+        let cflags_expr = if ctx.plan.model.is_recursive(tid) {
             "ChoiceLayoutFlags::IS_RECURSIVE"
         } else {
             "ChoiceLayoutFlags::NONE"
@@ -604,6 +617,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
     for tid in flat_pdu_envs {
         let Some(env) = ctx
             .plan
+            .model
             .flat_ie
             .as_ref()
             .and_then(|fp| fp.pdu_envelopes.get(&tid))
@@ -611,7 +625,8 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         else {
             continue;
         };
-        let ename_static = rust_type_expr(ctx.tables, ctx.plan, ctx.names, tid, false, "'static");
+        let ename_static =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, tid, false, "'static");
         flat_enum_assert_types.push(ename_static.clone());
         let variants_start = field_entries.len() as u32;
         let items_start = flat_ie_items.len() as u32;
@@ -628,7 +643,7 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
             }
             let base_ty = rust_type_expr(
                 ctx.tables,
-                ctx.plan,
+                &ctx.plan.model,
                 ctx.names,
                 entry.target_tid,
                 false,

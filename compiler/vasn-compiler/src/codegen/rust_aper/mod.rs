@@ -17,15 +17,15 @@ use std::fmt::Write as _;
 
 use vasn_ir::{IrTables, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind};
 
-use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, collect_internal_codec_deps, mark_internal_codec_dep_with_plan,
-    open_type_ioc_set, resolve_alias,
-};
+use crate::codegen::CodegenPlan;
+use crate::codegen::ir_query::{open_type_ioc_set, resolve_alias};
+use crate::codegen::model::BoxEdge;
 use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
 use crate::codegen::rust_common::{
     NameRegistry, RuntimeIrTables, compute_stats, emit_arena_slice_helper, emit_runtime_ir_tables,
     emit_type_definitions, rust_type_expr,
 };
+use crate::codegen::schedule::{collect_internal_codec_deps, mark_internal_codec_dep_with_model};
 
 
 use choice::*;
@@ -39,8 +39,8 @@ pub fn generate_aper_rust(
     plan: &CodegenPlan,
     config: &CodegenConfig,
 ) -> Result<GeneratedCode, CodegenError> {
-    let names = NameRegistry::build(tables, plan);
-    let stats = compute_stats(tables, plan, &names);
+    let names = NameRegistry::build(tables, &plan.model);
+    let stats = compute_stats(tables, &plan.model, &plan.schedule, &names);
     let mut out = String::with_capacity(16 * 1024);
 
     // File header & imports (APER-only!).
@@ -85,8 +85,8 @@ pub fn generate_aper_rust(
         seq_of_tables: Vec::new(),
         seq_of_table_dedup: BTreeMap::new(),
         runtime_ir: RuntimeIrTables {
-            alphabets: plan.compact.alphabets.clone(),
-            alphabet_chars: plan.compact.alphabet_chars.clone(),
+            alphabets: plan.model.compact.alphabets.clone(),
+            alphabet_chars: plan.model.compact.alphabet_chars.clone(),
             ..RuntimeIrTables::default()
         },
         aper_type_dedup: BTreeMap::new(),
@@ -102,11 +102,11 @@ pub fn generate_aper_rust(
         flat_pdu_envs: Vec::new(),
     };
 
-    for &tid in &plan.reachable {
-        if plan.is_flat_suppressed(tid) {
+    for &tid in &plan.model.reachable {
+        if plan.model.is_flat_suppressed(tid) {
             continue;
         }
-        if let Some(ref fp) = plan.flat_ie {
+        if let Some(ref fp) = plan.model.flat_ie {
             if fp.containers.contains_key(&tid) {
                 let idx = ctx.flat_containers.len() as u32;
                 ctx.flat_container_indices.insert(tid, idx);
@@ -133,11 +133,11 @@ pub fn generate_aper_rust(
                 continue;
             }
         }
-        if plan.uses_table_engine(tid) {
+        if plan.schedule.uses_table_engine(tid) {
             let idx = ctx.table_structs.len() as u32;
             ctx.struct_indices.insert(tid, idx);
             ctx.table_structs.push(tid);
-        } else if plan.uses_table_choice(tid) {
+        } else if plan.schedule.uses_table_choice(tid) {
             let idx = ctx.table_choices.len() as u32;
             ctx.choice_indices.insert(tid, idx);
             ctx.table_choices.push(tid);
@@ -161,7 +161,7 @@ pub fn generate_aper_rust(
     emit_arena_slice_helper(&mut out);
 
     // 3. Emit all Rust `struct`, `enum`, and `type` definitions.
-    emit_type_definitions(&mut out, tables, plan, &names);
+    emit_type_definitions(&mut out, tables, &plan.model, &names);
 
     // 4. Emit static Table-engine `AperTableSchema` tables & index-dispatched custom codecs if needed.
     if !table_tables_src.is_empty() {
@@ -172,16 +172,16 @@ pub fn generate_aper_rust(
     //    and flattened ProtocolIE containers / choice-ext enums / PDU envelopes).
     //    When `api_allowlist` is active, omit `impl` blocks for table-mode internal sub-types that are
     //    neither allowlisted nor internally called by unrolled/custom codecs.
-    let needed_internal = if plan.api_allowlist.is_some() {
-        collect_internal_codec_deps(tables, plan, &ctx.custom_codec_deps)
+    let needed_internal = if plan.schedule.api_allowlist.is_some() {
+        collect_internal_codec_deps(tables, &plan.model, &plan.schedule, &ctx.custom_codec_deps)
     } else {
         BTreeSet::new()
     };
-    for &tid in &plan.reachable {
-        if plan.is_flat_suppressed(tid) {
+    for &tid in &plan.model.reachable {
+        if plan.model.is_flat_suppressed(tid) {
             continue;
         }
-        let export_pub = plan.is_api_exported(tid);
+        let export_pub = plan.schedule.is_api_exported(tid);
         let emit_codec = export_pub || needed_internal.contains(&tid);
         if let Some(&cidx) = ctx.flat_container_indices.get(&tid) {
             if emit_codec {
@@ -243,7 +243,7 @@ pub fn generate_aper_rust(
             }
             Some(TypeKind::OpenType)
                 if open_type_ioc_set(tables, tid).is_some()
-                    && plan.needs_unrolled_open_type_codec(tid) =>
+                    && plan.schedule.needs_unrolled_open_type_codec(tid) =>
             {
                 emit_open_type_codec(&mut out, &ctx, tid);
             }
@@ -269,7 +269,7 @@ fn emit_flat_table_codec(
     idx: u32,
 ) {
     let name = ctx.names.type_name(tid);
-    let has_lt = ctx.plan.has_lifetime(tid);
+    let has_lt = ctx.plan.model.has_lifetime(tid);
     let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -283,10 +283,11 @@ fn emit_flat_table_codec(
     };
     let is_root = ctx
         .plan
+        .model
         .roots
         .iter()
         .any(|&r| r == tid || resolve_alias(ctx.tables, r) == tid);
-    let inline_attr = if is_root || ctx.plan.is_recursive(tid) {
+    let inline_attr = if is_root || ctx.plan.model.is_recursive(tid) {
         "#[inline(never)]"
     } else {
         "#[inline]"
@@ -452,16 +453,17 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
     /// Builds the body of one `__aper_tbl_custom_decode` match arm that writes directly into `dst`
     /// without materializing large by-value temporaries on the dispatcher's stack frame.
     pub(super) fn build_custom_decode_arm(&mut self, field_tid: TypeId, boxed: bool) -> String {
-        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let field_ty_a =
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
 
         // 1. Boxed field (`&'a Inner`, 8 bytes): allocate in arena and decode directly in place.
         if boxed {
             let inner_concrete = resolve_alias(self.tables, field_tid);
             let inner_ty_a =
-                rust_type_expr(self.tables, self.plan, self.names, field_tid, false, "'a");
+                rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, false, "'a");
             if let Some(&sidx) = self.struct_indices.get(&inner_concrete) {
                 self.uses_boxed_table_helper = true;
-                let rec = self.plan.is_recursive(inner_concrete);
+                let rec = self.plan.model.is_recursive(inner_concrete);
                 return format!(
                     "// SAFETY: `{inner_ty_a}` matches `APER_TABLE_SCHEMA.structs[{sidx}]`.\n            let __ptr = unsafe {{ __aper_tbl_decode_boxed_table_raw(reader, arena, {sidx}, {rec})? }};\n            // SAFETY: Helper initialized `{inner_ty_a}` in `arena` for `'a`; `dst` is validated for `{field_ty_a}`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(&*__ptr.cast::<{inner_ty_a}>()); }}\n            Ok(())"
                 );
@@ -501,7 +503,7 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                 //    `decode_{struct,choice}_into_trusted` or `__decode_into` (ZERO stack temp!).
                 Some(TypeKind::Sequence | TypeKind::Set) => {
                     if let Some(&sidx) = self.struct_indices.get(&concrete) {
-                        if self.plan.is_recursive(concrete) {
+                        if self.plan.model.is_recursive(concrete) {
                             return format!(
                                 "reader.enter_depth()?;\n            // SAFETY: Table-engine `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
                             );
@@ -530,7 +532,7 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                 //    or outline `FixedVec` in-place into a dedicated `#[inline(never)]` helper.
                 Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
                     let elem_tid = TypeId::new(desc.payload_start);
-                    let elem_boxed = self.plan.is_boxed(concrete, BoxEdge::SeqOfElem);
+                    let elem_boxed = self.plan.model.is_boxed(concrete, BoxEdge::SeqOfElem);
                     let is_static_cap =
                         desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
                     if is_static_cap {
@@ -562,7 +564,7 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                     let elem_concrete = resolve_alias(self.tables, elem_tid);
                     let elem_ty_a = rust_type_expr(
                         self.tables,
-                        self.plan,
+                        &self.plan.model,
                         self.names,
                         elem_tid,
                         elem_boxed,
@@ -571,7 +573,7 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
                     if !elem_boxed {
                         if let Some(&sidx) = self.struct_indices.get(&elem_concrete) {
                             self.uses_table_slice_helper = true;
-                            let rec = self.plan.is_recursive(elem_concrete);
+                            let rec = self.plan.model.is_recursive(elem_concrete);
                             return format!(
                                 "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `APER_TABLE_SCHEMA.structs[{sidx}]`.\n                let __ptr = unsafe {{ __aper_tbl_decode_table_slice_raw(reader, arena, __cnt, {sidx}, {rec})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
                             );
@@ -603,13 +605,14 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
     /// Registers a decode-only custom entry (used as an element of a `SEQUENCE OF` or `boxed`
     /// field), reusing any existing entry with the same `(field_ty_a, dec_arm)`.
     pub(super) fn register_decode_only_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep_with_plan(
+        mark_internal_codec_dep_with_model(
             self.tables,
-            self.plan,
+            &self.plan.model,
             &mut self.custom_codec_deps,
             field_tid,
         );
-        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let field_ty_a =
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let dkey = (field_ty_a, dec_arm.clone());
         if let Some(&existing) = self.custom_decode_dedup.get(&dkey) {
@@ -618,9 +621,9 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
         let idx = u16::try_from(self.custom_entries.len())
             .expect("APER table custom codec index overflowed u16");
         let field_ty_elided =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'_");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'_");
         let field_ty_static =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'static");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'static");
         self.custom_entries.push(AperCustomEntry {
             field_ty_elided,
             field_ty_static,
@@ -635,13 +638,14 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
     /// Registers a deduplicated index-dispatched `Custom` field codec arm (decode + encode),
     /// preserving deterministic insertion order.
     pub(super) fn register_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep_with_plan(
+        mark_internal_codec_dep_with_model(
             self.tables,
-            self.plan,
+            &self.plan.model,
             &mut self.custom_codec_deps,
             field_tid,
         );
-        let field_ty_a = rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'a");
+        let field_ty_a =
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
         let enc_stmt = emit_encode_value_stmt(
             self,
@@ -668,9 +672,9 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
         let idx = u16::try_from(self.custom_entries.len())
             .expect("APER table custom codec index overflowed u16");
         let field_ty_elided =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'_");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'_");
         let field_ty_static =
-            rust_type_expr(self.tables, self.plan, self.names, field_tid, boxed, "'static");
+            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'static");
         self.custom_entries.push(AperCustomEntry {
             field_ty_elided,
             field_ty_static,
@@ -688,7 +692,13 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
         if compact_wide_idx == NO_PAYLOAD {
             return NO_PAYLOAD;
         }
-        let Some(&wr) = self.plan.compact.wide_ranges.get(compact_wide_idx as usize) else {
+        let Some(&wr) = self
+            .plan
+            .model
+            .compact
+            .wide_ranges
+            .get(compact_wide_idx as usize)
+        else {
             return NO_PAYLOAD;
         };
         if let Some(&existing) = self.wide_range_dedup.get(&(wr.lb, wr.ub)) {
@@ -704,8 +714,8 @@ impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
     /// `WideRangeEntry`, and registers a deduplicated `AperTypeDesc` in `runtime_ir.aper_types`.
     pub(super) fn register_runtime_aper_type(&mut self, raw_tid: TypeId) -> TypeId {
         let concrete = resolve_alias(self.tables, raw_tid);
-        let compact_tid = self.plan.compact.old_to_new_tid[&concrete];
-        let mut d = self.plan.compact.aper_types[compact_tid.index()];
+        let compact_tid = self.plan.model.compact.old_to_new_tid[&concrete];
+        let mut d = self.plan.model.compact.aper_types[compact_tid.index()];
 
         // Clear compile-time/planner-only fields never read by `vasn_codec_aper::table`.
         d.fixed_bit_width = 0;

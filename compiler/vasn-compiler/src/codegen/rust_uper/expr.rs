@@ -4,22 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use vasn_ir::{
-    AlphabetId, IrTables, MemberEntry, NO_PAYLOAD, SimdOpHint, StorageRepr, TypeFlags, TypeId,
-    TypeKind, EmitMode, UperRegime, UperTypeDesc,
+    AlphabetId, EmitMode, IrTables, MemberEntry, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId,
+    TypeKind, UperRegime, UperTypeDesc,
 };
 
-use crate::codegen::planner::{
-    BoxEdge, CodegenPlan, is_inline_bit_string, is_inline_octet_string, open_type_ioc_set,
-    resolve_alias, seq_member_open_type_key, table_ioc_key_kind,
+use crate::codegen::ir_query::{
+    IntScalar, bit_string_scalar, int_constrained_bounds, int_scalar_for, is_inline_bit_string,
+    is_inline_octet_string, resolve_alias, size_bounds_of,
 };
-use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
-use crate::codegen::rust_common::{
-    FusedBitField, FusedBitKind, IntScalar, NameRegistry, RuntimeIrTables, SeqExtItem,
-    SparsePreambleRun, bit_string_scalar, compute_stats, emit_arena_slice_helper,
-    emit_runtime_ir_tables, emit_type_definitions, emit_wide_preamble_encode_and_scan,
-    int_constrained_bounds, int_scalar_for, partition_seq_extensions, rust_type_expr,
-    should_outline_extensions, size_bounds_of, sparse_preamble_u64_rem_expr, to_snake_case,
-};
+use crate::codegen::model::BoxEdge;
+use crate::codegen::opt::{FusedBitField, FusedBitKind};
+use crate::codegen::rust_common::{rust_type_expr, to_snake_case};
 
 
 use super::*;
@@ -198,7 +193,8 @@ pub(super) fn emit_decode_into_stmt(
 ) -> String {
     let tid = resolve_alias(ctx.tables, raw_tid);
     if boxed {
-        let inner_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, raw_tid, false, "'a");
+        let inner_ty =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, raw_tid, false, "'a");
         let inner_stmt = emit_decode_unboxed_into_stmt(ctx, tid, "__p", reader, arena);
         return format!(
             "{{ let __p = {arena}.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} /* SAFETY: `__p` was initialized in `arena` for `'a`; `{dst_ptr}` is aligned and writable. */ unsafe {{ ({dst_ptr}).write(&*__p); }} }}"
@@ -232,11 +228,16 @@ pub(super) fn emit_decode_unboxed_into_stmt(
             let is_static_cap =
                 desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
             if is_static_cap
-                && uper_batch_int_params(ctx, tid).is_none()
-                && ctx.plan.batch_struct_of(tid).is_none()
+                && ctx
+                    .plan
+                    .opt
+                    .batch_int_of(ctx.tables, tid)
+                    .filter(|bi| bi.unrolled_supported)
+                    .is_none()
+                && ctx.plan.schedule.active_batch_struct_of(tid).is_none()
             {
                 let elem_tid = TypeId::new(desc.payload_start);
-                let elem_boxed = ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem);
+                let elem_boxed = ctx.plan.model.is_boxed(tid, BoxEdge::SeqOfElem);
                 let cap = desc.static_cap;
                 let len_decode = uper_seq_of_len_decode_expr(ctx, tid, reader);
                 let elem_stmt =
@@ -269,7 +270,8 @@ pub(super) fn emit_decode_value_expr(
 ) -> String {
     let tid = resolve_alias(ctx.tables, raw_tid);
     if boxed {
-        let inner_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, raw_tid, false, "'a");
+        let inner_ty =
+            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, raw_tid, false, "'a");
         let inner_stmt = emit_decode_unboxed_into_stmt(ctx, tid, "__p", reader, arena);
         format!(
             "{{ let __p = {arena}.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} /* SAFETY: `__p` was initialized in `arena` for `'a`. */ unsafe {{ &*__p }} }}"
@@ -340,8 +342,8 @@ pub(super) fn emit_decode_unboxed_expr(
         | TypeKind::VisibleString
         | TypeKind::IA5String => {
             let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-            let new_tid = ctx.plan.compact.old_to_new_tid[&tid];
-            let compact_desc = ctx.plan.compact.uper_types[new_tid.index()];
+            let new_tid = ctx.plan.model.compact.old_to_new_tid[&tid];
+            let compact_desc = ctx.plan.model.compact.uper_types[new_tid.index()];
             if compact_desc.payload_start != NO_PAYLOAD {
                 let aid = AlphabetId::new(compact_desc.payload_start).as_u32();
                 format!(
@@ -475,50 +477,6 @@ pub(super) fn emit_decode_uper_int(
     }
 }
 
-pub(super) enum UperBatchIntParams {
-    U8 { lb: u8, range: u16 },
-    U16 { lb: u16, range: u32 },
-}
-
-/// Checks if a UPER `SEQUENCE OF`/`SET OF` qualifies for `decode_batch_constrained_{u8,u16}` /
-/// `encode_batch_constrained_{u8,u16}` (`vasn_simd::ops::batch_int`!).
-pub(super) fn uper_batch_int_params(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> Option<UperBatchIntParams> {
-    let desc = ctx.tables.uper_type(tid)?;
-    if desc.simd_hint() != Some(SimdOpHint::BatchConstrainedInt) {
-        return None;
-    }
-    if desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0 {
-        return None;
-    }
-    if ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem) {
-        return None;
-    }
-    let elem_tid = resolve_alias(ctx.tables, TypeId::new(desc.payload_start));
-    let elem_desc = ctx.tables.uper_type(elem_tid)?;
-    if elem_desc.is_extensible() || elem_desc.payload_start != NO_PAYLOAD {
-        return None;
-    }
-    match int_scalar_for(ctx.tables, elem_tid) {
-        IntScalar::U8 => {
-            let lb = u8::try_from(elem_desc.lb_or_aux).ok()?;
-            let range = u16::try_from(elem_desc.range_or_ub).ok()?;
-            if range == 0 || range > 256 || (lb as u16) + (range - 1) > u8::MAX as u16 {
-                return None;
-            }
-            Some(UperBatchIntParams::U8 { lb, range })
-        }
-        IntScalar::U16 => {
-            let lb = u16::try_from(elem_desc.lb_or_aux).ok()?;
-            let range = elem_desc.range_or_ub;
-            if range == 0 || range > 65536 || (lb as u32) + (range - 1) > u16::MAX as u32 {
-                return None;
-            }
-            Some(UperBatchIntParams::U16 { lb, range })
-        }
-        _ => None,
-    }
-}
-
 pub(super) fn uper_seq_of_len_decode_expr(
     ctx: &UperEmitCtx<'_, '_, '_>,
     tid: TypeId,
@@ -553,21 +511,6 @@ pub(super) fn uper_seq_of_len_decode_expr(
     }
 }
 
-/// Checks if a UPER `SEQUENCE OF`/`SET OF` qualifies for 6-ISA `decode_batch_bool` /
-/// `decode_batch_bool_transparent` (`vasn_simd::ops::bit_bool`).
-/// Returns `Some(true)` for `&'a [bool]` and `Some(false)` for transparent 1-field `bool` wrapper structs.
-pub(super) fn uper_batch_bool_elem(ctx: &UperEmitCtx<'_, '_, '_>, tid: TypeId) -> Option<bool> {
-    let desc = ctx.tables.uper_type(tid)?;
-    if desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0 {
-        return None;
-    }
-    if ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem) {
-        return None;
-    }
-    let elem_tid = resolve_alias(ctx.tables, TypeId::new(desc.payload_start));
-    crate::codegen::planner::is_batch_bool_elem(ctx.tables, elem_tid)
-}
-
 pub(super) fn emit_decode_uper_seq_of(
     ctx: &UperEmitCtx<'_, '_, '_>,
     tid: TypeId,
@@ -576,16 +519,17 @@ pub(super) fn emit_decode_uper_seq_of(
 ) -> String {
     let desc = ctx.tables.uper_types[tid.index()];
     let elem_tid = TypeId::new(desc.payload_start);
-    let elem_boxed = ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem);
+    let elem_boxed = ctx.plan.model.is_boxed(tid, BoxEdge::SeqOfElem);
     let is_static_cap =
         desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
     let cap = desc.static_cap;
-    let elem_ty = rust_type_expr(ctx.tables, ctx.plan, ctx.names, elem_tid, elem_boxed, "'a");
+    let elem_ty =
+        rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, elem_tid, elem_boxed, "'a");
     let len_decode = uper_seq_of_len_decode_expr(ctx, tid, reader);
 
     // 6-ISA SIMD `BatchBool` specialization for `&'a [bool]` & 1-field `bool` wrapper structs!
-    if let Some(direct_bool) = uper_batch_bool_elem(ctx, tid) {
-        return if direct_bool {
+    if let Some(bb) = ctx.plan.opt.batch_bool_of(ctx.tables, tid) {
+        return if bb.direct_bool {
             format!("{{ let __cnt = {len_decode}; decode_batch_bool({reader}, {arena}, __cnt)? }}")
         } else {
             format!(
@@ -594,20 +538,37 @@ pub(super) fn emit_decode_uper_seq_of(
         };
     }
 
-    // SIMD `batch_int` specialization for homogeneous constrained-{u8,u16} `SEQUENCE OF`!
-    if let Some(params) = uper_batch_int_params(ctx, tid) {
-        return match params {
-            UperBatchIntParams::U8 { lb: e_lb, range: e_range } => format!(
-                "{{ let __cnt = {len_decode}; decode_batch_constrained_u8({reader}, {arena}, __cnt, {e_lb}u8, {e_range}u16)? }}"
+    // SIMD `batch_int` specialization for homogeneous constrained-{u8,u16,i8,i16} `SEQUENCE OF`!
+    if let Some(bi) = ctx
+        .plan
+        .opt
+        .batch_int_of(ctx.tables, tid)
+        .filter(|bi| bi.unrolled_supported)
+    {
+        let e_range = bi.range_u32();
+        return match bi.scalar {
+            IntScalar::U8 => format!(
+                "{{ let __cnt = {len_decode}; decode_batch_constrained_u8({reader}, {arena}, __cnt, {}u8, {}u16)? }}",
+                bi.lb as u8, e_range as u16
             ),
-            UperBatchIntParams::U16 { lb: e_lb, range: e_range } => format!(
-                "{{ let __cnt = {len_decode}; decode_batch_constrained_u16({reader}, {arena}, __cnt, {e_lb}u16, {e_range}u32)? }}"
+            IntScalar::U16 => format!(
+                "{{ let __cnt = {len_decode}; decode_batch_constrained_u16({reader}, {arena}, __cnt, {}u16, {e_range}u32)? }}",
+                bi.lb as u16
             ),
+            IntScalar::I8 => format!(
+                "{{ let __cnt = {len_decode}; decode_batch_constrained_i8({reader}, {arena}, __cnt, {}i8, {}u16)? }}",
+                bi.lb as i8, e_range as u16
+            ),
+            IntScalar::I16 => format!(
+                "{{ let __cnt = {len_decode}; decode_batch_constrained_i16({reader}, {arena}, __cnt, {}i16, {e_range}u32)? }}",
+                bi.lb as i16
+            ),
+            _ => unreachable!(),
         };
     }
 
     // 2-layer SIMD `BatchStruct` specialization for fixed-width `1..=64`-bit struct `SEQUENCE OF`!
-    if let Some(bs) = ctx.plan.batch_struct_of(tid) {
+    if let Some(bs) = ctx.plan.schedule.active_batch_struct_of(tid) {
         let elem_name = ctx.names.type_name(bs.elem_tid);
         let stride = bs.stride_bits;
         return format!(
@@ -693,8 +654,8 @@ pub(super) fn emit_encode_value_stmt(
         | TypeKind::VisibleString
         | TypeKind::IA5String => {
             let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-            let new_tid = ctx.plan.compact.old_to_new_tid[&tid];
-            let compact_desc = ctx.plan.compact.uper_types[new_tid.index()];
+            let new_tid = ctx.plan.model.compact.old_to_new_tid[&tid];
+            let compact_desc = ctx.plan.model.compact.uper_types[new_tid.index()];
             if compact_desc.payload_start != NO_PAYLOAD {
                 let aid = AlphabetId::new(compact_desc.payload_start).as_u32();
                 format!(
@@ -842,7 +803,7 @@ pub(super) fn emit_encode_uper_seq_of(
 ) -> String {
     let desc = ctx.tables.uper_types[tid.index()];
     let elem_tid = TypeId::new(desc.payload_start);
-    let elem_boxed = ctx.plan.is_boxed(tid, BoxEdge::SeqOfElem);
+    let elem_boxed = ctx.plan.model.is_boxed(tid, BoxEdge::SeqOfElem);
     let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
     let is_static_cap =
         desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
@@ -853,26 +814,49 @@ pub(super) fn emit_encode_uper_seq_of(
     };
 
     let encode_chunk = |sub_slice: &str| -> String {
-        if let Some(direct_bool) = uper_batch_bool_elem(ctx, tid) {
-            if direct_bool {
+        if let Some(bb) = ctx.plan.opt.batch_bool_of(ctx.tables, tid) {
+            if bb.direct_bool {
                 format!("encode_batch_bool({writer}, {sub_slice})?;")
             } else {
-                let elem_ty =
-                    rust_type_expr(ctx.tables, ctx.plan, ctx.names, elem_tid, elem_boxed, "'_");
+                let elem_ty = rust_type_expr(
+                    ctx.tables,
+                    &ctx.plan.model,
+                    ctx.names,
+                    elem_tid,
+                    elem_boxed,
+                    "'_",
+                );
                 format!(
                     "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); unsafe {{ encode_batch_bool_transparent({writer}, {sub_slice})?; }} }}"
                 )
             }
-        } else if let Some(params) = uper_batch_int_params(ctx, tid) {
-            match params {
-                UperBatchIntParams::U8 { lb: e_lb, range: e_range } => {
-                    format!("encode_batch_constrained_u8({writer}, {sub_slice}, {e_lb}u8, {e_range}u16)?;")
-                }
-                UperBatchIntParams::U16 { lb: e_lb, range: e_range } => {
-                    format!("encode_batch_constrained_u16({writer}, {sub_slice}, {e_lb}u16, {e_range}u32)?;")
-                }
+        } else if let Some(bi) = ctx
+            .plan
+            .opt
+            .batch_int_of(ctx.tables, tid)
+            .filter(|bi| bi.unrolled_supported)
+        {
+            let e_range = bi.range_u32();
+            match bi.scalar {
+                IntScalar::U8 => format!(
+                    "encode_batch_constrained_u8({writer}, {sub_slice}, {}u8, {}u16)?;",
+                    bi.lb as u8, e_range as u16
+                ),
+                IntScalar::U16 => format!(
+                    "encode_batch_constrained_u16({writer}, {sub_slice}, {}u16, {e_range}u32)?;",
+                    bi.lb as u16
+                ),
+                IntScalar::I8 => format!(
+                    "encode_batch_constrained_i8({writer}, {sub_slice}, {}i8, {}u16)?;",
+                    bi.lb as i8, e_range as u16
+                ),
+                IntScalar::I16 => format!(
+                    "encode_batch_constrained_i16({writer}, {sub_slice}, {}i16, {e_range}u32)?;",
+                    bi.lb as i16
+                ),
+                _ => unreachable!(),
             }
-        } else if let Some(bs) = ctx.plan.batch_struct_of(tid) {
+        } else if let Some(bs) = ctx.plan.schedule.active_batch_struct_of(tid) {
             let elem_name = ctx.names.type_name(bs.elem_tid);
             let stride = bs.stride_bits;
             format!(
@@ -1022,7 +1006,7 @@ pub(super) fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool, has_d
 
 pub(super) fn emit_alias_root_helpers(out: &mut String, ctx: &UperEmitCtx<'_, '_, '_>) {
     for &tid in &ctx.names.type_aliases {
-        if !ctx.plan.is_api_exported(tid) {
+        if !ctx.plan.schedule.is_api_exported(tid) {
             continue;
         }
         let concrete = resolve_alias(ctx.tables, tid);
@@ -1034,12 +1018,12 @@ pub(super) fn emit_alias_root_helpers(out: &mut String, ctx: &UperEmitCtx<'_, '_
         }
         let alias_name = ctx.names.type_name(tid);
         let fn_stem = to_snake_case(alias_name);
-        let ty_a = if ctx.plan.has_lifetime(tid) {
+        let ty_a = if ctx.plan.model.has_lifetime(tid) {
             format!("{alias_name}<'a>")
         } else {
             alias_name.to_owned()
         };
-        let ty_elided = if ctx.plan.has_lifetime(tid) {
+        let ty_elided = if ctx.plan.model.has_lifetime(tid) {
             format!("{alias_name}<'_>")
         } else {
             alias_name.to_owned()

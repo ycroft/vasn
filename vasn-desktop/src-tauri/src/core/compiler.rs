@@ -6,19 +6,19 @@ use std::io::{self, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vasn_compiler::codegen::planner::{
-    CodegenPlan, SimdPatternKind, ioc_entries, resolve_alias,
+use vasn_compiler::codegen::CodegenPlan;
+use vasn_compiler::codegen::ir_query::{ioc_entries, is_nominal_type, resolve_alias};
+use vasn_compiler::codegen::opt::{
+    FusedBitField, FusedBitKind, OptDelivery, OptPatternKind, SeqOfOptPlan,
 };
-use vasn_compiler::codegen::rust_common::{
-    FusedBitField, FusedBitKind, NameRegistry, is_nominal_type,
-};
+use vasn_compiler::codegen::rust_common::NameRegistry;
 use vasn_compiler::{
     CodegenConfig, CodegenError, CodegenProfile, CompilerConfig, StoragePolicy, UnrollPolicy,
     generate_rust as compiler_generate_rust, plan_codegen,
 };
 use vasn_ir::{
     AperRegime, DebugMeta, EmitMode, IocDispatchKind, IocSetId, IrTables, MemberId, NO_PAYLOAD,
-    SimdOpHint, StorageRepr, TypeFlags, TypeId, TypeKind, UperRegime, WideRangeId,
+    StorageRepr, TypeFlags, TypeId, TypeKind, UperRegime, WideRangeId,
 };
 
 use crate::core::dto::{
@@ -161,9 +161,9 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         no_std_header: true,
     };
     let plan = plan_codegen(&tables, &config).map_err(map_codegen_err)?;
-    let plan_summary = build_optimization_summary(&tables, &plan, req.rule);
+    let plan_summary = build_optimization_summary(&tables, &plan);
 
-    let reachable_set: HashSet<TypeId> = plan.reachable.iter().copied().collect();
+    let reachable_set: HashSet<TypeId> = plan.model.reachable.iter().copied().collect();
     let source_locs = build_source_location_index(&ws.sources);
     let suggested_caps = build_suggested_cap_paths(&tables, &meta);
 
@@ -286,12 +286,12 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
 
     let plan = plan_codegen(&tables, &config).map_err(map_codegen_err)?;
     let generated = compiler_generate_rust(&tables, &config).map_err(map_codegen_err)?;
-    let summary = build_optimization_summary(&tables, &plan, req.rule);
-    let names = NameRegistry::build(&tables, &plan);
+    let summary = build_optimization_summary(&tables, &plan);
+    let names = NameRegistry::build(&tables, &plan.model);
     let code_lines = build_code_line_index(&generated.source);
 
     let mut type_tiers = Vec::new();
-    for &tid in &plan.reachable {
+    for &tid in &plan.model.reachable {
         if !is_nominal_type(&tables, tid) {
             continue;
         }
@@ -299,28 +299,26 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
             .type_name(tid)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Type{}", tid.as_u32()));
-        let (kind_opt, hint_opt) = match req.rule {
-            EncodingRuleDto::Aper => tables
-                .aper_type(tid)
-                .map(|d| (d.type_kind(), d.simd_hint()))
-                .unwrap_or((None, None)),
-            EncodingRuleDto::Uper => tables
-                .uper_type(tid)
-                .map(|d| (d.type_kind(), d.simd_hint()))
-                .unwrap_or((None, None)),
+        let kind_opt = match req.rule {
+            EncodingRuleDto::Aper => tables.aper_type(tid).and_then(|d| d.type_kind()),
+            EncodingRuleDto::Uper => tables.uper_type(tid).and_then(|d| d.type_kind()),
         };
         let rust_name = names.type_name(tid);
         let code_line = code_lines.get(rust_name).copied();
-        let active_ops = collect_active_ops(&tables, &plan, req.rule, tid);
+        let active_ops = collect_active_ops(&tables, &plan, tid);
+        let simd_hint = active_ops
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "None".to_owned());
 
         type_tiers.push(TypeTierDto {
             type_id: tid.as_u32(),
             name,
             kind: kind_opt.map(type_kind_name).unwrap_or("Unknown").to_owned(),
-            tier: UnrollTierDto::from(plan.emit_mode_of(tid)),
-            is_simd: plan.is_auto_unrolled(tid),
-            is_hot: plan.is_hot(tid),
-            simd_hint: hint_opt.map(simd_hint_name).unwrap_or("None").to_owned(),
+            tier: UnrollTierDto::from(plan.schedule.emit_mode_of(tid)),
+            is_simd: plan.schedule.is_auto_unrolled(tid),
+            is_hot: plan.schedule.is_hot(tid),
+            simd_hint,
             active_ops,
             code_line,
         });
@@ -491,33 +489,20 @@ fn run_is_cross_layer(fields: &[FusedBitField]) -> bool {
         .any(|f| matches!(f.kind, FusedBitKind::NestedSeq { .. }))
 }
 
-fn is_active_batch_int(tables: &IrTables<'_>, rule: EncodingRuleDto, tid: TypeId) -> bool {
-    if rule != EncodingRuleDto::Uper {
-        return false;
-    }
-    let Some(desc) = tables.uper_type(tid) else {
-        return false;
-    };
-    matches!(desc.type_kind(), Some(TypeKind::SequenceOf | TypeKind::SetOf))
-        && desc.simd_hint() == Some(SimdOpHint::BatchConstrainedInt)
-        && desc.storage() == Some(StorageRepr::PooledSlice)
-}
-
 fn build_optimization_summary(
     tables: &IrTables<'_>,
     plan: &CodegenPlan,
-    rule: EncodingRuleDto,
 ) -> OptimizationSummaryDto {
     let mut summary = OptimizationSummaryDto::default();
 
-    for &tid in &plan.reachable {
+    for &tid in &plan.model.reachable {
         if is_nominal_type(tables, tid) {
             summary.total_nominal_types += 1;
-            match plan.emit_mode_of(tid) {
+            match plan.schedule.emit_mode_of(tid) {
                 EmitMode::Table => summary.table_count += 1,
                 EmitMode::Unrolled => {
                     summary.unrolled_count += 1;
-                    match (plan.is_auto_unrolled(tid), plan.is_hot(tid)) {
+                    match (plan.schedule.is_auto_unrolled(tid), plan.schedule.is_hot(tid)) {
                         (true, true) => summary.hot_and_simd_count += 1,
                         (true, false) => summary.simd_only_count += 1,
                         (false, true) => summary.hot_only_count += 1,
@@ -526,12 +511,16 @@ fn build_optimization_summary(
                 }
             }
         }
-        if is_active_batch_int(tables, rule, tid) {
-            summary.batch_int_count += 1;
-        }
     }
 
-    for runs in plan.fused_runs.values() {
+    summary.batch_int_count = plan
+        .opt
+        .seq_of_opts
+        .values()
+        .filter(|o| matches!(o, SeqOfOptPlan::BatchConstrainedInt(_)))
+        .count();
+
+    for runs in plan.schedule.fused_runs.values() {
         summary.fixed_bit_window_count += runs.len();
         for (_, fields, _) in runs {
             if run_is_cross_layer(fields) {
@@ -539,12 +528,16 @@ fn build_optimization_summary(
             }
         }
     }
-    summary.batch_struct_count = plan.batch_structs.len();
-    summary.sparse_preamble_count = plan.sparse_preambles.values().map(Vec::len).sum();
+    summary.batch_struct_count = plan.schedule.batch_structs.len();
+    summary.sparse_preamble_count = plan.schedule.sparse_preambles.values().map(Vec::len).sum();
 
     let mut blocked_anchors = BTreeSet::new();
-    for m in plan.simd_matches() {
-        if !m.passes_cold_gain_gate && plan.emit_mode_of(m.anchor) == EmitMode::Table {
+    for m in plan.opt.candidates() {
+        if m.delivery == OptDelivery::CodegenOnly
+            && !m.required_unroll.is_empty()
+            && !m.passes_cold_gain_gate
+            && plan.schedule.emit_mode_of(m.anchor) == EmitMode::Table
+        {
             blocked_anchors.insert(m.anchor);
         }
     }
@@ -556,34 +549,35 @@ fn build_optimization_summary(
 fn collect_active_ops(
     tables: &IrTables<'_>,
     plan: &CodegenPlan,
-    rule: EncodingRuleDto,
     tid: TypeId,
 ) -> Vec<String> {
     let mut ops = Vec::new();
-    let fused = plan.fused_runs_of(tid);
+    let fused = plan.schedule.active_fused_runs_of(tid);
     if !fused.is_empty() {
         ops.push("FixedBitWindow".to_owned());
         if fused.iter().any(|(_, fields, _)| run_is_cross_layer(fields)) {
             ops.push("CrossLayerWindow".to_owned());
         }
+    } else if plan.schedule.uses_table_engine(tid)
+        && !plan.opt.table_bit_windows_of(tid).is_empty()
+    {
+        ops.push("TableBitWindow".to_owned());
     }
-    if plan.batch_struct_of(tid).is_some() || plan.batch_struct_elem_of(tid).is_some() {
+    if plan.schedule.active_batch_struct_of(tid).is_some()
+        || plan.schedule.active_batch_struct_elem_of(tid).is_some()
+    {
         ops.push("BatchStruct".to_owned());
     }
-    if !plan.sparse_preamble_runs_of(tid).is_empty() {
+    if !plan.schedule.active_sparse_preamble_runs_of(tid).is_empty() {
         ops.push("SparsePreamble".to_owned());
     }
-    if is_active_batch_int(tables, rule, tid) {
-        ops.push("BatchInt".to_owned());
-    }
-    let hint = match rule {
-        EncodingRuleDto::Aper => tables.aper_type(tid).and_then(|d| d.simd_hint()),
-        EncodingRuleDto::Uper => tables.uper_type(tid).and_then(|d| d.simd_hint()),
-    };
-    match hint {
-        Some(SimdOpHint::SimdIocU16) => ops.push("SimdIocU16".to_owned()),
-        Some(SimdOpHint::RestrictedStringPack) => ops.push("RestrictedStringPack".to_owned()),
+    match plan.opt.seq_of_opt(tables, tid) {
+        Some(SeqOfOptPlan::BatchBool(_)) => ops.push("BatchBool".to_owned()),
+        Some(SeqOfOptPlan::BatchConstrainedInt(_)) => ops.push("BatchInt".to_owned()),
         _ => {}
+    }
+    if plan.model.is_flat_nominal(tid) {
+        ops.push("FlatProtocolIe".to_owned());
     }
     ops
 }
@@ -593,12 +587,13 @@ fn build_blocked_reason(
     tid: TypeId,
     simd_auto_unroll: bool,
 ) -> Option<String> {
-    if plan.emit_mode_of(tid) != EmitMode::Table {
+    if plan.schedule.emit_mode_of(tid) != EmitMode::Table {
         return None;
     }
     let mut parts = Vec::new();
-    for m in plan.simd_matches() {
-        if m.anchor != tid {
+    for m in plan.opt.candidates() {
+        if m.anchor != tid || m.delivery != OptDelivery::CodegenOnly || m.required_unroll.is_empty()
+        {
             continue;
         }
         let suffix = if !m.passes_cold_gain_gate {
@@ -609,7 +604,7 @@ fn build_blocked_reason(
             continue;
         };
         let desc = match &m.kind {
-            SimdPatternKind::FixedBitWindow {
+            OptPatternKind::FixedBitWindow {
                 runs,
                 fused_fields,
                 fused_leaf_fields,
@@ -627,10 +622,10 @@ fn build_blocked_reason(
                     )
                 }
             }
-            SimdPatternKind::BatchStruct(bs) => {
+            OptPatternKind::BatchStruct(bs) => {
                 format!("BatchStruct ({}-bit stride): {suffix}", bs.stride_bits)
             }
-            SimdPatternKind::SparsePreamble {
+            OptPatternKind::SparsePreamble {
                 runs,
                 opt_count,
                 root_cnt,
@@ -640,6 +635,7 @@ fn build_blocked_reason(
                     "SparsePreamble: {covered}/{root_cnt} fields ({opt_count} opt bits), {suffix}"
                 )
             }
+            _ => continue,
         };
         parts.push(desc);
     }
@@ -951,12 +947,12 @@ fn build_member_previews(
     let total = usize::from(aper_desc.payload_count) + usize::from(aper_desc.ext_count);
     let end = start.saturating_add(total).min(tables.members.len());
     let fused_runs = if reachable {
-        plan.fused_runs_of(tid)
+        plan.schedule.active_fused_runs_of(tid)
     } else {
         &[]
     };
     let sparse_runs = if reachable {
-        plan.sparse_preamble_runs_of(tid)
+        plan.schedule.active_sparse_preamble_runs_of(tid)
     } else {
         &[]
     };
@@ -1057,17 +1053,21 @@ fn build_ir_type_entry(
         .unwrap_or_else(|| format!("<anon:{}>", tid.as_u32()));
     let reachable = reachable_set.contains(&tid);
     let tier = if reachable {
-        UnrollTierDto::from(plan.emit_mode_of(tid))
+        UnrollTierDto::from(plan.schedule.emit_mode_of(tid))
     } else {
         UnrollTierDto::Table
     };
-    let is_simd = reachable && plan.is_auto_unrolled(tid);
-    let is_hot = reachable && plan.is_hot(tid);
+    let is_simd = reachable && plan.schedule.is_auto_unrolled(tid);
+    let is_hot = reachable && plan.schedule.is_hot(tid);
     let active_ops = if reachable {
-        collect_active_ops(tables, plan, rule, tid)
+        collect_active_ops(tables, plan, tid)
     } else {
         Vec::new()
     };
+    let simd_hint = active_ops
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "None".to_owned());
     let blocked_reason = if reachable {
         build_blocked_reason(plan, tid, simd_auto_unroll)
     } else {
@@ -1121,7 +1121,7 @@ fn build_ir_type_entry(
                 ub,
                 storage: d.storage().map(storage_repr_name).unwrap_or("Unknown").to_owned(),
                 static_cap: d.static_cap,
-                simd_hint: d.simd_hint().map(simd_hint_name).unwrap_or("None").to_owned(),
+                simd_hint,
                 preamble_bits: d.preamble_bits,
                 is_extensible: d.is_extensible(),
                 member_count,
@@ -1171,7 +1171,7 @@ fn build_ir_type_entry(
                 ub,
                 storage: d.storage().map(storage_repr_name).unwrap_or("Unknown").to_owned(),
                 static_cap: d.static_cap,
-                simd_hint: d.simd_hint().map(simd_hint_name).unwrap_or("None").to_owned(),
+                simd_hint,
                 preamble_bits: d.preamble_bits,
                 is_extensible: d.is_extensible(),
                 member_count,
@@ -1368,18 +1368,6 @@ fn storage_repr_name(s: StorageRepr) -> &'static str {
         StorageRepr::BorrowedSlice => "BorrowedSlice",
         StorageRepr::PooledSlice => "PooledSlice",
         StorageRepr::StaticCapVec => "StaticCapVec",
-    }
-}
-
-fn simd_hint_name(h: SimdOpHint) -> &'static str {
-    match h {
-        SimdOpHint::None => "None",
-        SimdOpHint::FixedBitWindow => "FixedBitWindow",
-        SimdOpHint::BatchConstrainedInt => "BatchConstrainedInt",
-        SimdOpHint::UnalignedBitCopy => "UnalignedBitCopy",
-        SimdOpHint::PreambleScan => "PreambleScan",
-        SimdOpHint::SimdIocU16 => "SimdIocU16",
-        SimdOpHint::RestrictedStringPack => "RestrictedStringPack",
     }
 }
 
