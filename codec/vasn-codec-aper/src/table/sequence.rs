@@ -452,13 +452,13 @@ pub unsafe fn encode_struct_from(
     }
 
     // X.691 §19.1: Check known extension additions (if any) before emitting extension marker.
-    let any_ext = if layout.ext_desc_idx != NO_EXT_DESC {
+    let is_ext = type_desc.is_extensible();
+    let any_ext = if is_ext && layout.ext_desc_idx != NO_EXT_DESC {
         // SAFETY: Checked extension scanner validates every ext field offset before reading.
         unsafe { scan_struct_extensions_checked(schema, layout, src)? }
     } else {
         false
     };
-    let is_ext = type_desc.is_extensible();
 
     let read_opt_checked = |field: &FieldLayoutEntry| -> Result<bool, CodecError> {
         let off = field.offset as usize;
@@ -483,29 +483,21 @@ pub unsafe fn encode_struct_from(
         }
     };
 
-    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) into one write.
-    if opt_count > 0 && opt_count <= 64 {
-        let mut bitmap = 0u64;
+    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) branchlessly.
+    if opt_count > 0 && opt_count <= 63 {
+        let mut hdr = u64::from(any_ext);
         for field in fields {
             if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                 let present = read_opt_checked(field)?;
-                bitmap = (bitmap << 1) | (present as u64);
+                hdr = (hdr << 1) | (present as u64);
             }
         }
-        if is_ext && opt_count <= 63 {
-            let hdr = (u64::from(any_ext) << opt_count) | bitmap;
-            writer.write_bits(hdr, (opt_count + 1) as u32)?;
-        } else {
-            if is_ext {
-                encode_bool(writer, any_ext)?;
-            }
-            writer.write_bits(bitmap, opt_count as u32)?;
-        }
+        writer.write_bits(hdr, (opt_count + usize::from(is_ext)) as u32)?;
     } else {
         if is_ext {
             encode_bool(writer, any_ext)?;
         }
-        if opt_count > 64 {
+        if opt_count >= 64 {
             for field in fields {
                 if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                     let present = read_opt_checked(field)?;
@@ -655,22 +647,10 @@ pub unsafe fn decode_struct_into_trusted<'a>(
             .count()
     };
 
-    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) into one read.
+    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) branchlessly.
     let is_ext = type_desc.is_extensible();
-    let (has_extensions, fused_bitmap) = if is_ext && (1..=63).contains(&opt_count) {
-        let hdr = reader.read_bits((opt_count + 1) as u32)?;
-        ((hdr >> opt_count) != 0, hdr & ((1u64 << opt_count) - 1))
-    } else {
+    let has_extensions = if opt_count == 0 {
         let has_ext = if is_ext { decode_bool(reader)? } else { false };
-        let bm = if opt_count > 0 && opt_count <= 64 {
-            reader.read_bits(opt_count as u32)?
-        } else {
-            0
-        };
-        (has_ext, bm)
-    };
-
-    if opt_count == 0 {
         // Fast path 1: All-mandatory struct — zero preamble checks!
         for field in fields {
             let field_off = field.offset as usize;
@@ -702,8 +682,15 @@ pub unsafe fn decode_struct_into_trusted<'a>(
                 }
             }
         }
-    } else if opt_count <= 64 {
-        let bitmap = fused_bitmap;
+        has_ext
+    } else if opt_count <= 63 {
+        // Fast path 2 (1..=63 optionals): single branchless `read_bits(opt_count + is_ext)`.
+        // `read_bits(n)` zeroes all bits `>= n`, so `(hdr >> opt_count) != 0` is `false` when
+        // `!is_ext` and exact `ext_bit` when `is_ext`.
+        let hdr_bits = (opt_count + usize::from(is_ext)) as u32;
+        let hdr = reader.read_bits(hdr_bits)?;
+        let has_ext = (hdr >> opt_count) != 0;
+        let bitmap = hdr & ((1u64 << opt_count) - 1);
         if bitmap == 0 {
             if opt_count == fields.len() {
                 // Fast path 2a: All fields optional & all absent — write `None` tags/null pointers only!
@@ -824,8 +811,10 @@ pub unsafe fn decode_struct_into_trusted<'a>(
                 }
             }
         }
+        has_ext
     } else {
-        // Large preamble (> 64 optional fields): stack buffer up to 512 bits, arena fallback above.
+        // Large preamble (>= 64 optional fields): ext_bit separate; stack buffer up to 512 bits, arena fallback above.
+        let has_ext = if is_ext { decode_bool(reader)? } else { false };
         let byte_len = opt_count.div_ceil(8);
         let mut stack_buf = [0u8; 64];
         let target: &mut [u8] = if byte_len <= stack_buf.len() {
@@ -913,7 +902,8 @@ pub unsafe fn decode_struct_into_trusted<'a>(
                 }
             }
         }
-    }
+        has_ext
+    };
 
     // X.691 §19.7–§19.9: Handle known extension additions or skip unknown extensions.
     if layout.ext_desc_idx != NO_EXT_DESC {
@@ -976,13 +966,13 @@ pub unsafe fn encode_struct_from_trusted(
     };
 
     // X.691 §19.1: Check known extension additions (if any) before emitting extension marker.
-    let any_ext = if layout.ext_desc_idx != NO_EXT_DESC {
+    let is_ext = type_desc.is_extensible();
+    let any_ext = if is_ext && layout.ext_desc_idx != NO_EXT_DESC {
         // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension fields match `src`.
         unsafe { scan_struct_extensions_trusted(schema, layout, src) }
     } else {
         false
     };
-    let is_ext = type_desc.is_extensible();
 
     if opt_count == 0 {
         if is_ext {
@@ -1019,23 +1009,20 @@ pub unsafe fn encode_struct_from_trusted(
                 }
             }
         }
-    } else if opt_count <= 64 {
-        let mut bitmap = 0u64;
+    } else if opt_count <= 63 {
+        // Fast path 2 (1..=63 optionals): seed `hdr = any_ext` so `opt_count` left shifts place
+        // `ext_bit` at bit `opt_count` and preamble in `0..opt_count` — single branchless
+        // `write_bits(hdr, opt_count + is_ext)` (`!is_ext` guarantees `any_ext == false`).
+        let hdr_bits = (opt_count + usize::from(is_ext)) as u32;
+        let mut hdr = u64::from(any_ext);
         if opt_count == fields.len() {
             for field in fields {
                 // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
                 let present = unsafe { read_optional_present_unchecked(src, field) };
-                bitmap = (bitmap << 1) | (present as u64);
+                hdr = (hdr << 1) | (present as u64);
             }
-            if is_ext && opt_count <= 63 {
-                let hdr = (u64::from(any_ext) << opt_count) | bitmap;
-                writer.write_bits(hdr, (opt_count + 1) as u32)?;
-            } else {
-                if is_ext {
-                    encode_bool(writer, any_ext)?;
-                }
-                writer.write_bits(bitmap, opt_count as u32)?;
-            }
+            writer.write_bits(hdr, hdr_bits)?;
+            let bitmap = hdr & ((1u64 << opt_count) - 1);
             if bitmap != 0 {
                 // Sparse jump via `leading_zeros` for all-optional structs.
                 let mut rem = bitmap << (64 - opt_count);
@@ -1080,18 +1067,11 @@ pub unsafe fn encode_struct_from_trusted(
                 if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                     // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
                     let present = unsafe { read_optional_present_unchecked(src, field) };
-                    bitmap = (bitmap << 1) | (present as u64);
+                    hdr = (hdr << 1) | (present as u64);
                 }
             }
-            if is_ext && opt_count <= 63 {
-                let hdr = (u64::from(any_ext) << opt_count) | bitmap;
-                writer.write_bits(hdr, (opt_count + 1) as u32)?;
-            } else {
-                if is_ext {
-                    encode_bool(writer, any_ext)?;
-                }
-                writer.write_bits(bitmap, opt_count as u32)?;
-            }
+            writer.write_bits(hdr, hdr_bits)?;
+            let bitmap = hdr & ((1u64 << opt_count) - 1);
             if bitmap == 0 {
                 for field in fields {
                     if !FieldOptionalKind::has_preamble_bit(field.is_optional) {
@@ -1194,6 +1174,7 @@ pub unsafe fn encode_struct_from_trusted(
             }
         }
     } else {
+        // Large preamble (>= 64 optional fields): ext_bit separate.
         if is_ext {
             encode_bool(writer, any_ext)?;
         }
