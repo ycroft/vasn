@@ -1,31 +1,13 @@
-#![allow(unused_imports)]
+//! Pure Phase 4 UPER value decode/encode expression and in-place statement formatters.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
+use vasn_ir::{NO_PAYLOAD, TypeId, TypeKind, UperRegime, UperTypeDesc, WideRangeId};
 
-use vasn_ir::{
-    AlphabetId, EmitMode, IrTables, MemberEntry, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId,
-    TypeKind, UperRegime, UperTypeDesc,
-};
+use crate::codegen::decide::SeqOfDecision;
+use crate::codegen::ir_view::{IntScalar, RuleIrView, bit_string_scalar};
+use crate::codegen::model::{EdgeStorage, LogicalType};
+use crate::codegen::rust_common::{fmt_opt_u32, rust_type_expr};
 
-use crate::codegen::ir_query::{
-    IntScalar, bit_string_scalar, int_constrained_bounds, int_scalar_for, is_inline_bit_string,
-    is_inline_octet_string, resolve_alias, size_bounds_of,
-};
-use crate::codegen::model::BoxEdge;
-use crate::codegen::opt::{FusedBitField, FusedBitKind};
-use crate::codegen::rust_common::{rust_type_expr, to_snake_case};
-
-
-use super::*;
-use super::choice::*;
-use super::seq::*;
-use super::table_builder::*;
-use super::table_classify::*;
-
-// ---------------------------------------------------------------------------
-// Generic UPER Value Decode / Encode Expression & In-Place Statement Emitters
-// ---------------------------------------------------------------------------
+use super::UperEmitter;
 
 /// Emits a zero-copy in-place decode statement writing directly into `dst_ptr: *mut TargetTy`.
 ///
@@ -34,17 +16,16 @@ use super::table_classify::*;
 /// `SEQUENCE OF` / `SET OF` Pool slices use `__vasn_decode_slice_into`, and `StaticCapVec`
 /// (`FixedVec<T, CAP>`) decodes elements directly into inline slots — zero large stack copies.
 pub(super) fn emit_decode_into_stmt(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     raw_tid: TypeId,
     boxed: bool,
     dst_ptr: &str,
     reader: &str,
     arena: &str,
 ) -> String {
-    let tid = resolve_alias(ctx.tables, raw_tid);
+    let tid = ctx.ir.resolve_alias(raw_tid);
     if boxed {
-        let inner_ty =
-            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, raw_tid, false, "'a");
+        let inner_ty = rust_type_expr(ctx.ir, ctx.model, ctx.names, raw_tid, false, "'a");
         let inner_stmt = emit_decode_unboxed_into_stmt(ctx, tid, "__p", reader, arena);
         return format!(
             "{{ let __p = {arena}.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} /* SAFETY: `__p` was initialized in `arena` for `'a`; `{dst_ptr}` is aligned and writable. */ unsafe {{ ({dst_ptr}).write(&*__p); }} }}"
@@ -54,44 +35,37 @@ pub(super) fn emit_decode_into_stmt(
 }
 
 pub(super) fn emit_decode_unboxed_into_stmt(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     tid: TypeId,
     dst_ptr: &str,
     reader: &str,
     arena: &str,
 ) -> String {
-    let Some(desc) = ctx.tables.uper_type(tid) else {
-        return format!("unsafe {{ ({dst_ptr}).write(()); }}");
-    };
-    let Some(kind) = desc.type_kind() else {
-        return format!("unsafe {{ ({dst_ptr}).write(()); }}");
-    };
-    match kind {
-        TypeKind::Null | TypeKind::Alias => format!("unsafe {{ ({dst_ptr}).write(()); }}"),
-        TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+    match ctx.model.logical_type(tid) {
+        Some(LogicalType::Struct(_) | LogicalType::Choice(_)) => {
             let name = ctx.names.type_name(tid);
             format!(
                 "/* SAFETY: `{dst_ptr}` is aligned and writable for `{name}`. */ unsafe {{ {name}::__decode_into({reader}, {arena}, {dst_ptr})?; }}"
             )
         }
-        TypeKind::SequenceOf | TypeKind::SetOf => {
-            let is_static_cap =
-                desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
-            if is_static_cap
-                && ctx
-                    .plan
-                    .opt
-                    .batch_int_of(ctx.tables, tid)
-                    .filter(|bi| bi.unrolled_supported)
-                    .is_none()
-                && ctx.plan.schedule.active_batch_struct_of(tid).is_none()
-            {
-                let elem_tid = TypeId::new(desc.payload_start);
-                let elem_boxed = ctx.plan.model.is_boxed(tid, BoxEdge::SeqOfElem);
-                let cap = desc.static_cap;
+        Some(LogicalType::SeqOf(so)) => {
+            let uses_unrolled_batch = match ctx.decisions.seq_of_decision(ctx.ir, tid) {
+                SeqOfDecision::BatchInt(bi) => bi.unrolled_supported,
+                SeqOfDecision::BatchStruct(_) => true,
+                _ => false,
+            };
+            if so.static_cap > 0 && !uses_unrolled_batch {
+                let elem_boxed = so.elem_storage == EdgeStorage::BoxedRef;
+                let cap = so.static_cap;
                 let len_decode = uper_seq_of_len_decode_expr(ctx, tid, reader);
-                let elem_stmt =
-                    emit_decode_into_stmt(ctx, elem_tid, elem_boxed, "__elem_slot", reader, arena);
+                let elem_stmt = emit_decode_into_stmt(
+                    ctx,
+                    so.elem_tid,
+                    elem_boxed,
+                    "__elem_slot",
+                    reader,
+                    arena,
+                );
                 format!(
                     "{{ let __cnt = {len_decode}; if __cnt > {cap} {{ return Err(CodecError::CapacityExceeded); }} let __fv_dst = {dst_ptr}; /* SAFETY: `__fv_dst` is aligned and writable for `FixedVec`. */ unsafe {{ FixedVec::write_empty_at(__fv_dst); }} for __i in 0..__cnt {{ /* SAFETY: `__i < __cnt <= {cap}`. */ let __elem_slot = unsafe {{ FixedVec::elem_ptr_at(__fv_dst, __i) }}; {elem_stmt} /* SAFETY: Elements `0..=__i` are initialized. */ unsafe {{ FixedVec::set_len_at(__fv_dst, (__i + 1) as u16); }} }} }}"
                 )
@@ -101,6 +75,9 @@ pub(super) fn emit_decode_unboxed_into_stmt(
                     "{{ let __v = {expr}; /* SAFETY: `{dst_ptr}` is aligned and writable. */ unsafe {{ ({dst_ptr}).write(__v); }} }}"
                 )
             }
+        }
+        Some(LogicalType::Leaf(TypeKind::Null) | LogicalType::Alias { .. }) | None => {
+            format!("unsafe {{ ({dst_ptr}).write(()); }}")
         }
         _ => {
             let expr = emit_decode_unboxed_expr(ctx, tid, reader, arena);
@@ -112,16 +89,15 @@ pub(super) fn emit_decode_unboxed_into_stmt(
 }
 
 pub(super) fn emit_decode_value_expr(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     raw_tid: TypeId,
     boxed: bool,
     reader: &str,
     arena: &str,
 ) -> String {
-    let tid = resolve_alias(ctx.tables, raw_tid);
+    let tid = ctx.ir.resolve_alias(raw_tid);
     if boxed {
-        let inner_ty =
-            rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, raw_tid, false, "'a");
+        let inner_ty = rust_type_expr(ctx.ir, ctx.model, ctx.names, raw_tid, false, "'a");
         let inner_stmt = emit_decode_unboxed_into_stmt(ctx, tid, "__p", reader, arena);
         format!(
             "{{ let __p = {arena}.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} /* SAFETY: `__p` was initialized in `arena` for `'a`. */ unsafe {{ &*__p }} }}"
@@ -132,112 +108,111 @@ pub(super) fn emit_decode_value_expr(
 }
 
 pub(super) fn emit_decode_unboxed_expr(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     tid: TypeId,
     reader: &str,
     arena: &str,
 ) -> String {
-    let Some(desc) = ctx.tables.uper_type(tid) else {
-        return "()".to_owned();
-    };
-    let Some(kind) = desc.type_kind() else {
-        return "()".to_owned();
-    };
-    match kind {
-        TypeKind::Boolean => format!("decode_bool({reader})?"),
-        TypeKind::Null => "()".to_owned(),
-        TypeKind::Integer => emit_decode_uper_int(ctx.tables, desc, tid, reader),
-        TypeKind::Enumerated => {
+    match ctx.model.logical_type(tid) {
+        Some(LogicalType::Enum(_)) => {
             let name = ctx.names.type_name(tid);
             format!("{name}::decode({reader}, {arena})?")
         }
-        TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+        Some(LogicalType::Struct(_) | LogicalType::Choice(_)) => {
             let name = ctx.names.type_name(tid);
             format!(
                 "{{ let mut __tmp = core::mem::MaybeUninit::<{name}>::uninit(); unsafe {{ {name}::__decode_into({reader}, {arena}, __tmp.as_mut_ptr())?; __tmp.assume_init() }} }}"
             )
         }
-        TypeKind::BitString => {
-            if let Some(bits) = is_inline_bit_string(ctx.tables, tid) {
-                let scalar = bit_string_scalar(bits);
-                if bits <= 64 {
-                    format!("decode_bit_string_fixed_u64({reader}, {bits})? as {scalar}")
+        Some(LogicalType::SeqOf(_)) => emit_decode_uper_seq_of(ctx, tid, reader, arena),
+        Some(LogicalType::Leaf(kind)) => match kind {
+            TypeKind::Boolean => format!("decode_bool({reader})?"),
+            TypeKind::Null => "()".to_owned(),
+            TypeKind::Integer => {
+                let Some(desc) = ctx.ir.raw_uper_desc(tid) else {
+                    return "()".to_owned();
+                };
+                emit_decode_uper_int(ctx.ir, desc, tid, reader)
+            }
+            TypeKind::BitString => {
+                if let Some(bits) = ctx.ir.inline_bit_string(tid) {
+                    let scalar = bit_string_scalar(bits);
+                    if bits <= 64 {
+                        format!("decode_bit_string_fixed_u64({reader}, {bits})? as {scalar}")
+                    } else {
+                        format!("decode_bit_string_fixed_u128({reader}, {bits})?")
+                    }
                 } else {
-                    format!("decode_bit_string_fixed_u128({reader}, {bits})?")
+                    let (lb, ub, ext) = ctx.ir.size_bounds(tid);
+                    format!(
+                        "decode_bit_string_slice({reader}, {arena}, {lb}, {}, {ext})?",
+                        fmt_opt_u32(ub)
+                    )
                 }
-            } else {
-                let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-                format!(
-                    "decode_bit_string_slice({reader}, {arena}, {lb}, {}, {ext})?",
-                    fmt_opt_usize(ub)
-                )
             }
-        }
-        TypeKind::OctetString => {
-            if let Some(n) = is_inline_octet_string(ctx.tables, tid) {
-                format!("decode_octet_string_fixed::<{n}>({reader})?")
-            } else {
-                let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-                format!(
-                    "decode_octet_string_slice({reader}, {arena}, {lb}, {}, {ext})?",
-                    fmt_opt_usize(ub)
-                )
+            TypeKind::OctetString => {
+                if let Some(n) = ctx.ir.inline_octet_string(tid) {
+                    format!("decode_octet_string_fixed::<{n}>({reader})?")
+                } else {
+                    let (lb, ub, ext) = ctx.ir.size_bounds(tid);
+                    format!(
+                        "decode_octet_string_slice({reader}, {arena}, {lb}, {}, {ext})?",
+                        fmt_opt_u32(ub)
+                    )
+                }
             }
-        }
-        TypeKind::Utf8String | TypeKind::OtherString => {
-            format!("decode_utf8_string({reader}, {arena})?")
-        }
-        TypeKind::NumericString
-        | TypeKind::PrintableString
-        | TypeKind::VisibleString
-        | TypeKind::IA5String => {
-            let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-            let new_tid = ctx.plan.model.compact.old_to_new_tid[&tid];
-            let compact_desc = ctx.plan.model.compact.uper_types[new_tid.index()];
-            if compact_desc.payload_start != NO_PAYLOAD {
-                let aid = AlphabetId::new(compact_desc.payload_start).as_u32();
-                format!(
-                    "decode_custom_alphabet_string({reader}, {arena}, SCHEMA_IR.alphabet(AlphabetId::new({aid})).ok_or(CodecError::InvalidLayout)?, SCHEMA_IR.alphabet_chars_slice(AlphabetId::new({aid})).ok_or(CodecError::InvalidLayout)?, {lb}, {}, {ext})?",
-                    fmt_opt_usize(ub)
-                )
-            } else {
-                let km = uper_known_multiplier_expr(kind);
-                format!(
-                    "decode_known_multiplier_string({reader}, {arena}, {km}, {lb}, {}, {ext})?",
-                    fmt_opt_usize(ub)
-                )
+            TypeKind::Utf8String | TypeKind::OtherString => {
+                format!("decode_utf8_string({reader}, {arena})?")
             }
-        }
-        TypeKind::BmpString | TypeKind::UniversalString => {
-            format!("decode_utf8_string({reader}, {arena})?")
-        }
-        TypeKind::ObjectIdentifier
-        | TypeKind::RelativeOid
-        | TypeKind::Real
-        | TypeKind::External => {
-            format!("decode_octet_string_slice({reader}, {arena}, 0, None, false)?")
-        }
-        TypeKind::OpenType => format!("decode_open_type_slice({reader}, {arena})?"),
-        TypeKind::SequenceOf | TypeKind::SetOf => {
-            emit_decode_uper_seq_of(ctx, tid, reader, arena)
-        }
-        TypeKind::Alias => "()".to_owned(),
+            TypeKind::NumericString
+            | TypeKind::PrintableString
+            | TypeKind::VisibleString
+            | TypeKind::IA5String => {
+                let (lb, ub, ext) = ctx.ir.size_bounds(tid);
+                if let Some(aid) = ctx.lowered.remapped_alphabet(ctx.ir, tid) {
+                    let aid_u32 = aid.as_u32();
+                    format!(
+                        "decode_custom_alphabet_string({reader}, {arena}, SCHEMA_IR.alphabet(AlphabetId::new({aid_u32})).ok_or(CodecError::InvalidLayout)?, SCHEMA_IR.alphabet_chars_slice(AlphabetId::new({aid_u32})).ok_or(CodecError::InvalidLayout)?, {lb}, {}, {ext})?",
+                        fmt_opt_u32(ub)
+                    )
+                } else {
+                    let km = uper_known_multiplier_expr(*kind);
+                    format!(
+                        "decode_known_multiplier_string({reader}, {arena}, {km}, {lb}, {}, {ext})?",
+                        fmt_opt_u32(ub)
+                    )
+                }
+            }
+            TypeKind::BmpString | TypeKind::UniversalString => {
+                format!("decode_utf8_string({reader}, {arena})?")
+            }
+            TypeKind::ObjectIdentifier
+            | TypeKind::RelativeOid
+            | TypeKind::Real
+            | TypeKind::External => {
+                format!("decode_octet_string_slice({reader}, {arena}, 0, None, false)?")
+            }
+            TypeKind::OpenType => format!("decode_open_type_slice({reader}, {arena})?"),
+            _ => "()".to_owned(),
+        },
+        _ => "()".to_owned(),
     }
 }
 
 pub(super) fn emit_decode_uper_int(
-    tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     desc: &UperTypeDesc,
     tid: TypeId,
     reader: &str,
 ) -> String {
-    let scalar_kind = int_scalar_for(tables, tid);
+    let scalar_kind = ir.int_scalar_for(tid);
     let scalar = scalar_kind.as_str();
     let ext = desc.is_extensible();
     match desc.regime() {
         Some(UperRegime::ZeroBits) => {
-            let lb =
-                int_constrained_bounds(tables, tid).map_or(desc.lb_or_aux as i128, |(l, _)| l);
+            let lb = ir
+                .int_constrained_bounds(tid)
+                .map_or(desc.lb_or_aux as i128, |(l, _)| l);
             if ext {
                 format!(
                     "{{ if decode_bool({reader})? {{ decode_unconstrained_int_i128({reader})? as {scalar} }} else {{ {lb}i128 as {scalar} }} }}"
@@ -248,7 +223,9 @@ pub(super) fn emit_decode_uper_int(
         }
         Some(UperRegime::ConstrainedBitField) => {
             if desc.payload_start != NO_PAYLOAD {
-                let wr = tables.wide_ranges[desc.payload_start as usize];
+                let wr = ir
+                    .wide_range(WideRangeId::new(desc.payload_start))
+                    .expect("valid WideRangeId");
                 if ext {
                     format!(
                         "{{ if decode_bool({reader})? {{ decode_unconstrained_int_i128({reader})? as {scalar} }} else {{ decode_wide_constrained_int({reader}, {}i128, {}i128)? as {scalar} }} }}",
@@ -272,7 +249,9 @@ pub(super) fn emit_decode_uper_int(
         }
         Some(UperRegime::SemiConstrained) => {
             if desc.payload_start != NO_PAYLOAD {
-                let wr = tables.wide_ranges[desc.payload_start as usize];
+                let wr = ir
+                    .wide_range(WideRangeId::new(desc.payload_start))
+                    .expect("valid WideRangeId");
                 if ext {
                     format!(
                         "{{ if decode_bool({reader})? {{ decode_unconstrained_int_i128({reader})? as {scalar} }} else {{ decode_semi_constrained_int_i128({reader}, {}i128)? as {scalar} }} }}",
@@ -328,11 +307,11 @@ pub(super) fn emit_decode_uper_int(
 }
 
 pub(super) fn uper_seq_of_len_decode_expr(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     tid: TypeId,
     reader: &str,
 ) -> String {
-    let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
+    let (lb, ub, ext) = ctx.ir.size_bounds(tid);
     match ub {
         Some(u) if u < 65536 => {
             let root_len = if lb == u {
@@ -362,68 +341,63 @@ pub(super) fn uper_seq_of_len_decode_expr(
 }
 
 pub(super) fn emit_decode_uper_seq_of(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     tid: TypeId,
     reader: &str,
     arena: &str,
 ) -> String {
-    let desc = ctx.tables.uper_types[tid.index()];
-    let elem_tid = TypeId::new(desc.payload_start);
-    let elem_boxed = ctx.plan.model.is_boxed(tid, BoxEdge::SeqOfElem);
-    let is_static_cap =
-        desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
-    let cap = desc.static_cap;
-    let elem_ty =
-        rust_type_expr(ctx.tables, &ctx.plan.model, ctx.names, elem_tid, elem_boxed, "'a");
+    let Some(LogicalType::SeqOf(so)) = ctx.model.logical_type(tid) else {
+        return "&[]".to_owned();
+    };
+    let elem_tid = so.elem_tid;
+    let elem_boxed = so.elem_storage == EdgeStorage::BoxedRef;
+    let is_static_cap = so.static_cap > 0;
+    let cap = so.static_cap;
+    let elem_ty = rust_type_expr(ctx.ir, ctx.model, ctx.names, elem_tid, elem_boxed, "'a");
     let len_decode = uper_seq_of_len_decode_expr(ctx, tid, reader);
 
-    // 6-ISA SIMD `BatchBool` specialization for `&'a [bool]` & 1-field `bool` wrapper structs!
-    if let Some(bb) = ctx.plan.opt.batch_bool_of(ctx.tables, tid) {
-        return if bb.direct_bool {
-            format!("{{ let __cnt = {len_decode}; decode_batch_bool({reader}, {arena}, __cnt)? }}")
-        } else {
-            format!(
-                "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); let __cnt = {len_decode}; unsafe {{ decode_batch_bool_transparent::<{elem_ty}>({reader}, {arena}, __cnt)? }} }}"
-            )
-        };
-    }
-
-    // SIMD `batch_int` specialization for homogeneous constrained-{u8,u16,i8,i16} `SEQUENCE OF`!
-    if let Some(bi) = ctx
-        .plan
-        .opt
-        .batch_int_of(ctx.tables, tid)
-        .filter(|bi| bi.unrolled_supported)
-    {
-        let e_range = bi.range_u32();
-        return match bi.scalar {
-            IntScalar::U8 => format!(
-                "{{ let __cnt = {len_decode}; decode_batch_constrained_u8({reader}, {arena}, __cnt, {}u8, {}u16)? }}",
-                bi.lb as u8, e_range as u16
-            ),
-            IntScalar::U16 => format!(
-                "{{ let __cnt = {len_decode}; decode_batch_constrained_u16({reader}, {arena}, __cnt, {}u16, {e_range}u32)? }}",
-                bi.lb as u16
-            ),
-            IntScalar::I8 => format!(
-                "{{ let __cnt = {len_decode}; decode_batch_constrained_i8({reader}, {arena}, __cnt, {}i8, {}u16)? }}",
-                bi.lb as i8, e_range as u16
-            ),
-            IntScalar::I16 => format!(
-                "{{ let __cnt = {len_decode}; decode_batch_constrained_i16({reader}, {arena}, __cnt, {}i16, {e_range}u32)? }}",
-                bi.lb as i16
-            ),
-            _ => unreachable!(),
-        };
-    }
-
-    // 2-layer SIMD `BatchStruct` specialization for fixed-width `1..=64`-bit struct `SEQUENCE OF`!
-    if let Some(bs) = ctx.plan.schedule.active_batch_struct_of(tid) {
-        let elem_name = ctx.names.type_name(bs.elem_tid);
-        let stride = bs.stride_bits;
-        return format!(
-            "{{ let __cnt = {len_decode}; decode_batch_fixed_struct::<{elem_name}, {stride}, _>({reader}, {arena}, __cnt, {elem_name}::__from_bit_window)? }}"
-        );
+    match ctx.decisions.seq_of_decision(ctx.ir, tid) {
+        SeqOfDecision::BatchBool(bb) => {
+            return if bb.direct_bool {
+                format!(
+                    "{{ let __cnt = {len_decode}; decode_batch_bool({reader}, {arena}, __cnt)? }}"
+                )
+            } else {
+                format!(
+                    "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); let __cnt = {len_decode}; unsafe {{ decode_batch_bool_transparent::<{elem_ty}>({reader}, {arena}, __cnt)? }} }}"
+                )
+            };
+        }
+        SeqOfDecision::BatchInt(bi) if bi.unrolled_supported => {
+            let e_range = bi.range_u32();
+            return match bi.scalar {
+                IntScalar::U8 => format!(
+                    "{{ let __cnt = {len_decode}; decode_batch_constrained_u8({reader}, {arena}, __cnt, {}u8, {}u16)? }}",
+                    bi.lb as u8, e_range as u16
+                ),
+                IntScalar::U16 => format!(
+                    "{{ let __cnt = {len_decode}; decode_batch_constrained_u16({reader}, {arena}, __cnt, {}u16, {e_range}u32)? }}",
+                    bi.lb as u16
+                ),
+                IntScalar::I8 => format!(
+                    "{{ let __cnt = {len_decode}; decode_batch_constrained_i8({reader}, {arena}, __cnt, {}i8, {}u16)? }}",
+                    bi.lb as i8, e_range as u16
+                ),
+                IntScalar::I16 => format!(
+                    "{{ let __cnt = {len_decode}; decode_batch_constrained_i16({reader}, {arena}, __cnt, {}i16, {e_range}u32)? }}",
+                    bi.lb as i16
+                ),
+                _ => unreachable!(),
+            };
+        }
+        SeqOfDecision::BatchStruct(bs) => {
+            let elem_name = ctx.names.type_name(bs.elem_tid);
+            let stride = bs.stride_bits;
+            return format!(
+                "{{ let __cnt = {len_decode}; decode_batch_fixed_struct::<{elem_name}, {stride}, _>({reader}, {arena}, __cnt, {elem_name}::__from_bit_window)? }}"
+            );
+        }
+        _ => {}
     }
 
     if is_static_cap {
@@ -441,112 +415,115 @@ pub(super) fn emit_decode_uper_seq_of(
 }
 
 pub(super) fn emit_encode_value_stmt(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     raw_tid: TypeId,
     boxed: bool,
     val_ref: &str,
     writer: &str,
     predictor: &str,
 ) -> String {
-    let tid = resolve_alias(ctx.tables, raw_tid);
+    let tid = ctx.ir.resolve_alias(raw_tid);
     let inner_ref = if boxed {
         format!("(*{val_ref})")
     } else {
         val_ref.to_owned()
     };
-    let Some(desc) = ctx.tables.uper_type(tid) else {
-        return String::new();
-    };
-    let Some(kind) = desc.type_kind() else {
-        return String::new();
-    };
-    match kind {
-        TypeKind::Boolean => format!("encode_bool({writer}, *{inner_ref})?;"),
-        TypeKind::Null => String::new(),
-        TypeKind::Integer => emit_encode_uper_int(ctx.tables, desc, tid, &inner_ref, writer),
-        TypeKind::Enumerated | TypeKind::Sequence | TypeKind::Set | TypeKind::Choice => {
+    match ctx.model.logical_type(tid) {
+        Some(LogicalType::Enum(_) | LogicalType::Struct(_) | LogicalType::Choice(_)) => {
             format!("({inner_ref}).encode({writer}, {predictor})?;")
         }
-        TypeKind::BitString => {
-            if let Some(bits) = is_inline_bit_string(ctx.tables, tid) {
-                if bits <= 64 {
-                    format!("encode_bit_string_fixed_u64({writer}, {bits}, (*{inner_ref}) as u64)?;")
-                } else {
-                    format!("encode_bit_string_fixed_u128({writer}, {bits}, *{inner_ref})?;")
-                }
-            } else {
-                let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-                format!(
-                    "encode_bit_string_slice({writer}, *{inner_ref}, {lb}, {}, {ext})?;",
-                    fmt_opt_usize(ub)
-                )
-            }
-        }
-        TypeKind::OctetString => {
-            if is_inline_octet_string(ctx.tables, tid).is_some() {
-                format!("encode_octet_string_fixed({writer}, {inner_ref})?;")
-            } else {
-                let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-                format!(
-                    "encode_octet_string_slice({writer}, {inner_ref}, {lb}, {}, {ext})?;",
-                    fmt_opt_usize(ub)
-                )
-            }
-        }
-        TypeKind::Utf8String
-        | TypeKind::OtherString
-        | TypeKind::BmpString
-        | TypeKind::UniversalString => {
-            format!("encode_utf8_string({writer}, {inner_ref})?;")
-        }
-        TypeKind::NumericString
-        | TypeKind::PrintableString
-        | TypeKind::VisibleString
-        | TypeKind::IA5String => {
-            let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-            let new_tid = ctx.plan.model.compact.old_to_new_tid[&tid];
-            let compact_desc = ctx.plan.model.compact.uper_types[new_tid.index()];
-            if compact_desc.payload_start != NO_PAYLOAD {
-                let aid = AlphabetId::new(compact_desc.payload_start).as_u32();
-                format!(
-                    "encode_custom_alphabet_string({writer}, SCHEMA_IR.alphabet(AlphabetId::new({aid})).ok_or(CodecError::InvalidLayout)?, SCHEMA_IR.alphabet_chars_slice(AlphabetId::new({aid})).ok_or(CodecError::InvalidLayout)?, {inner_ref}, {lb}, {}, {ext})?;",
-                    fmt_opt_usize(ub)
-                )
-            } else {
-                let km = uper_known_multiplier_expr(kind);
-                format!(
-                    "encode_known_multiplier_string({writer}, {km}, {inner_ref}, {lb}, {}, {ext})?;",
-                    fmt_opt_usize(ub)
-                )
-            }
-        }
-        TypeKind::ObjectIdentifier
-        | TypeKind::RelativeOid
-        | TypeKind::Real
-        | TypeKind::External => {
-            format!("encode_octet_string_slice({writer}, {inner_ref}, 0, None, false)?;")
-        }
-        TypeKind::OpenType => format!("encode_open_type_raw({writer}, {inner_ref})?;"),
-        TypeKind::SequenceOf | TypeKind::SetOf => {
+        Some(LogicalType::SeqOf(_)) => {
             emit_encode_uper_seq_of(ctx, tid, &inner_ref, writer, predictor)
         }
-        TypeKind::Alias => String::new(),
+        Some(LogicalType::Leaf(kind)) => match kind {
+            TypeKind::Boolean => format!("encode_bool({writer}, *{inner_ref})?;"),
+            TypeKind::Null => String::new(),
+            TypeKind::Integer => {
+                let Some(desc) = ctx.ir.raw_uper_desc(tid) else {
+                    return String::new();
+                };
+                emit_encode_uper_int(ctx.ir, desc, tid, &inner_ref, writer)
+            }
+            TypeKind::BitString => {
+                if let Some(bits) = ctx.ir.inline_bit_string(tid) {
+                    if bits <= 64 {
+                        format!(
+                            "encode_bit_string_fixed_u64({writer}, {bits}, (*{inner_ref}) as u64)?;"
+                        )
+                    } else {
+                        format!("encode_bit_string_fixed_u128({writer}, {bits}, *{inner_ref})?;")
+                    }
+                } else {
+                    let (lb, ub, ext) = ctx.ir.size_bounds(tid);
+                    format!(
+                        "encode_bit_string_slice({writer}, *{inner_ref}, {lb}, {}, {ext})?;",
+                        fmt_opt_u32(ub)
+                    )
+                }
+            }
+            TypeKind::OctetString => {
+                if ctx.ir.inline_octet_string(tid).is_some() {
+                    format!("encode_octet_string_fixed({writer}, {inner_ref})?;")
+                } else {
+                    let (lb, ub, ext) = ctx.ir.size_bounds(tid);
+                    format!(
+                        "encode_octet_string_slice({writer}, {inner_ref}, {lb}, {}, {ext})?;",
+                        fmt_opt_u32(ub)
+                    )
+                }
+            }
+            TypeKind::Utf8String
+            | TypeKind::OtherString
+            | TypeKind::BmpString
+            | TypeKind::UniversalString => {
+                format!("encode_utf8_string({writer}, {inner_ref})?;")
+            }
+            TypeKind::NumericString
+            | TypeKind::PrintableString
+            | TypeKind::VisibleString
+            | TypeKind::IA5String => {
+                let (lb, ub, ext) = ctx.ir.size_bounds(tid);
+                if let Some(aid) = ctx.lowered.remapped_alphabet(ctx.ir, tid) {
+                    let aid_u32 = aid.as_u32();
+                    format!(
+                        "encode_custom_alphabet_string({writer}, SCHEMA_IR.alphabet(AlphabetId::new({aid_u32})).ok_or(CodecError::InvalidLayout)?, SCHEMA_IR.alphabet_chars_slice(AlphabetId::new({aid_u32})).ok_or(CodecError::InvalidLayout)?, {inner_ref}, {lb}, {}, {ext})?;",
+                        fmt_opt_u32(ub)
+                    )
+                } else {
+                    let km = uper_known_multiplier_expr(*kind);
+                    format!(
+                        "encode_known_multiplier_string({writer}, {km}, {inner_ref}, {lb}, {}, {ext})?;",
+                        fmt_opt_u32(ub)
+                    )
+                }
+            }
+            TypeKind::ObjectIdentifier
+            | TypeKind::RelativeOid
+            | TypeKind::Real
+            | TypeKind::External => {
+                format!("encode_octet_string_slice({writer}, {inner_ref}, 0, None, false)?;")
+            }
+            TypeKind::OpenType => format!("encode_open_type_raw({writer}, {inner_ref})?;"),
+            _ => String::new(),
+        },
+        _ => String::new(),
     }
 }
 
 pub(super) fn emit_encode_uper_int(
-    tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     desc: &UperTypeDesc,
     tid: TypeId,
     val_ref: &str,
     writer: &str,
 ) -> String {
-    let scalar_kind = int_scalar_for(tables, tid);
+    let scalar_kind = ir.int_scalar_for(tid);
     let ext = desc.is_extensible();
     match desc.regime() {
         Some(UperRegime::ZeroBits) => {
-            let lb =
-                int_constrained_bounds(tables, tid).map_or(desc.lb_or_aux as i128, |(l, _)| l);
+            let lb = ir
+                .int_constrained_bounds(tid)
+                .map_or(desc.lb_or_aux as i128, |(l, _)| l);
             if ext {
                 format!(
                     "{{ let __v = (*{val_ref}) as i128; if __v == {lb}i128 {{ encode_bool({writer}, false)?; }} else {{ encode_bool({writer}, true)?; encode_unconstrained_int_i128({writer}, __v)?; }} }}"
@@ -559,7 +536,9 @@ pub(super) fn emit_encode_uper_int(
         }
         Some(UperRegime::ConstrainedBitField) => {
             if desc.payload_start != NO_PAYLOAD {
-                let wr = tables.wide_ranges[desc.payload_start as usize];
+                let wr = ir
+                    .wide_range(WideRangeId::new(desc.payload_start))
+                    .expect("valid WideRangeId");
                 if ext {
                     format!(
                         "{{ let __v = (*{val_ref}) as i128; if __v >= {}i128 && __v <= {}i128 {{ encode_bool({writer}, false)?; encode_wide_constrained_int({writer}, {}i128, {}i128, __v)?; }} else {{ encode_bool({writer}, true)?; encode_unconstrained_int_i128({writer}, __v)?; }} }}",
@@ -575,9 +554,7 @@ pub(super) fn emit_encode_uper_int(
                 let lb = desc.lb_or_aux;
                 let range = desc.range_or_ub as u64;
                 if ext {
-                    format!(
-                        "encode_extensible_int({writer}, {lb}, {range}, (*{val_ref}) as i64)?;"
-                    )
+                    format!("encode_extensible_int({writer}, {lb}, {range}, (*{val_ref}) as i64)?;")
                 } else {
                     format!(
                         "encode_constrained_int({writer}, {lb}, {range}, (*{val_ref}) as i64)?;"
@@ -587,7 +564,9 @@ pub(super) fn emit_encode_uper_int(
         }
         Some(UperRegime::SemiConstrained) => {
             if desc.payload_start != NO_PAYLOAD {
-                let wr = tables.wide_ranges[desc.payload_start as usize];
+                let wr = ir
+                    .wide_range(WideRangeId::new(desc.payload_start))
+                    .expect("valid WideRangeId");
                 if ext {
                     format!(
                         "{{ let __v = (*{val_ref}) as i128; if __v >= {}i128 {{ encode_bool({writer}, false)?; encode_semi_constrained_int_i128({writer}, {}i128, __v)?; }} else {{ encode_bool({writer}, true)?; encode_unconstrained_int_i128({writer}, __v)?; }} }}",
@@ -645,77 +624,73 @@ pub(super) fn emit_encode_uper_int(
 }
 
 pub(super) fn emit_encode_uper_seq_of(
-    ctx: &UperEmitCtx<'_, '_, '_>,
+    ctx: &UperEmitter<'_>,
     tid: TypeId,
     val_ref: &str,
     writer: &str,
     predictor: &str,
 ) -> String {
-    let desc = ctx.tables.uper_types[tid.index()];
-    let elem_tid = TypeId::new(desc.payload_start);
-    let elem_boxed = ctx.plan.model.is_boxed(tid, BoxEdge::SeqOfElem);
-    let (lb, ub, ext) = size_bounds_of(ctx.tables, tid);
-    let is_static_cap =
-        desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
+    let Some(LogicalType::SeqOf(so)) = ctx.model.logical_type(tid) else {
+        return String::new();
+    };
+    let elem_tid = so.elem_tid;
+    let elem_boxed = so.elem_storage == EdgeStorage::BoxedRef;
+    let (lb, ub, ext) = (so.size_lb, so.size_ub, so.size_extensible);
+    let is_static_cap = so.static_cap > 0;
     let slice_expr = if is_static_cap {
         format!("({val_ref}).as_slice()")
     } else {
         format!("*{val_ref}")
     };
 
+    let seq_of_decision = ctx.decisions.seq_of_decision(ctx.ir, tid);
     let encode_chunk = |sub_slice: &str| -> String {
-        if let Some(bb) = ctx.plan.opt.batch_bool_of(ctx.tables, tid) {
-            if bb.direct_bool {
-                format!("encode_batch_bool({writer}, {sub_slice})?;")
-            } else {
-                let elem_ty = rust_type_expr(
-                    ctx.tables,
-                    &ctx.plan.model,
-                    ctx.names,
-                    elem_tid,
-                    elem_boxed,
-                    "'_",
-                );
+        match seq_of_decision {
+            SeqOfDecision::BatchBool(bb) => {
+                if bb.direct_bool {
+                    format!("encode_batch_bool({writer}, {sub_slice})?;")
+                } else {
+                    let elem_ty =
+                        rust_type_expr(ctx.ir, ctx.model, ctx.names, elem_tid, elem_boxed, "'_");
+                    format!(
+                        "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); unsafe {{ encode_batch_bool_transparent({writer}, {sub_slice})?; }} }}"
+                    )
+                }
+            }
+            SeqOfDecision::BatchInt(bi) if bi.unrolled_supported => {
+                let e_range = bi.range_u32();
+                match bi.scalar {
+                    IntScalar::U8 => format!(
+                        "encode_batch_constrained_u8({writer}, {sub_slice}, {}u8, {}u16)?;",
+                        bi.lb as u8, e_range as u16
+                    ),
+                    IntScalar::U16 => format!(
+                        "encode_batch_constrained_u16({writer}, {sub_slice}, {}u16, {e_range}u32)?;",
+                        bi.lb as u16
+                    ),
+                    IntScalar::I8 => format!(
+                        "encode_batch_constrained_i8({writer}, {sub_slice}, {}i8, {}u16)?;",
+                        bi.lb as i8, e_range as u16
+                    ),
+                    IntScalar::I16 => format!(
+                        "encode_batch_constrained_i16({writer}, {sub_slice}, {}i16, {e_range}u32)?;",
+                        bi.lb as i16
+                    ),
+                    _ => unreachable!(),
+                }
+            }
+            SeqOfDecision::BatchStruct(bs) => {
+                let elem_name = ctx.names.type_name(bs.elem_tid);
+                let stride = bs.stride_bits;
                 format!(
-                    "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); unsafe {{ encode_batch_bool_transparent({writer}, {sub_slice})?; }} }}"
+                    "encode_batch_fixed_struct::<{elem_name}, {stride}, _>({writer}, {sub_slice}, {elem_name}::__to_bit_window)?;"
                 )
             }
-        } else if let Some(bi) = ctx
-            .plan
-            .opt
-            .batch_int_of(ctx.tables, tid)
-            .filter(|bi| bi.unrolled_supported)
-        {
-            let e_range = bi.range_u32();
-            match bi.scalar {
-                IntScalar::U8 => format!(
-                    "encode_batch_constrained_u8({writer}, {sub_slice}, {}u8, {}u16)?;",
-                    bi.lb as u8, e_range as u16
-                ),
-                IntScalar::U16 => format!(
-                    "encode_batch_constrained_u16({writer}, {sub_slice}, {}u16, {e_range}u32)?;",
-                    bi.lb as u16
-                ),
-                IntScalar::I8 => format!(
-                    "encode_batch_constrained_i8({writer}, {sub_slice}, {}i8, {}u16)?;",
-                    bi.lb as i8, e_range as u16
-                ),
-                IntScalar::I16 => format!(
-                    "encode_batch_constrained_i16({writer}, {sub_slice}, {}i16, {e_range}u32)?;",
-                    bi.lb as i16
-                ),
-                _ => unreachable!(),
+            _ => {
+                let elem_stmt =
+                    emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
+                format!("for __item in {sub_slice} {{ {elem_stmt} }}")
             }
-        } else if let Some(bs) = ctx.plan.schedule.active_batch_struct_of(tid) {
-            let elem_name = ctx.names.type_name(bs.elem_tid);
-            let stride = bs.stride_bits;
-            format!(
-                "encode_batch_fixed_struct::<{elem_name}, {stride}, _>({writer}, {sub_slice}, {elem_name}::__to_bit_window)?;"
-            )
-        } else {
-            let elem_stmt =
-                emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
-            format!("for __item in {sub_slice} {{ {elem_stmt} }}")
         }
     };
 
@@ -780,5 +755,3 @@ pub(super) fn uper_known_multiplier_expr(kind: TypeKind) -> &'static str {
         _ => "KnownMultiplierKind::Ia5",
     }
 }
-
-

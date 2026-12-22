@@ -1,57 +1,116 @@
-//! Dedicated APER (ITU-T X.691 ALIGNED) 2-Tier (`Table` / `Unrolled`) + Auto-Unroll Hybrid
-//! Rust Code Generator (`AGENTS.md §1, §3.2, §4.1`).
+//! Dedicated APER (ITU-T X.691 ALIGNED) Pure Phase 4 Rust Code Emitter (`AGENTS.md §1, §3.2, §4.1`).
 //!
-//! Strictly isolated from UPER: generated modules import ONLY `vasn_codec_aper::*` and `vasn_ir::*`
-//! (plus `vasn_simd::ops::bit_window` inline calls when `FixedBitWindow` fusion triggers)
-//! and compile cleanly in `#![no_std]` with zero warnings.
+//! Strictly isolated from UPER: consumes read-only `(&DataModel, &RuleIrView, &CodecDecisions,
+//! &LoweredCodec, &EmitOptions)` and emits `#![no_std]` Rust modules importing ONLY
+//! `vasn_codec_aper::*` and `vasn_ir::*`.
 
 mod expr;
-mod seq;
-mod table_builder;
-mod table_classify;
+mod table_emit;
 
-
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use vasn_ir::{IrTables, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind};
+use vasn_ir::TypeId;
 
-use crate::codegen::CodegenPlan;
-use crate::codegen::ir_query::{open_type_ioc_set, resolve_alias};
-use crate::codegen::model::BoxEdge;
-use crate::codegen::profile::{CodegenConfig, CodegenError, CodegenRule, GeneratedCode};
+use crate::codegen::EmitOptions;
+use crate::codegen::decide::CodecDecisions;
+use crate::codegen::ir_view::RuleIrView;
+use crate::codegen::lower::{EmittedImplKind, FlatTableCodecPlan, FlatTableKind, LoweredCodec};
+use crate::codegen::model::DataModel;
+use crate::codegen::profile::{CodegenError, CodegenRule, GeneratedCode};
 use crate::codegen::rust_common::{
-    NameRegistry, RuntimeIrTables, SharedEmitHooks, compute_stats, emit_alias_root_helpers,
-    emit_arena_slice_helper, emit_choice_codec, emit_enum_codec, emit_fused_decode_value,
-    emit_fused_field_encode, emit_open_type_codec, emit_runtime_ir_tables, emit_type_definitions,
-    fmt_opt_u32, fmt_seq_of_table_flags, open_type_key_expr, push_bit_window_run_table_entries,
-    rust_type_expr,
+    NameRegistry, SharedEmitHooks, compute_stats, emit_alias_root_helpers, emit_arena_slice_helper,
+    emit_choice_codec, emit_enum_codec, emit_open_type_codec, emit_pdu_convenience_methods,
+    emit_runtime_ir_tables, emit_seq_codec, emit_type_definitions,
 };
-use crate::codegen::schedule::{collect_internal_codec_deps, mark_internal_codec_dep};
 
+/// Read-only Phase 4 APER emission context.
+pub(super) struct AperEmitter<'a> {
+    pub(super) ir: &'a RuleIrView<'a>,
+    pub(super) model: &'a DataModel,
+    pub(super) decisions: &'a CodecDecisions,
+    pub(super) lowered: &'a LoweredCodec,
+    pub(super) names: &'a NameRegistry,
+}
 
-use expr::*;
-use seq::*;
-use table_builder::*;
+impl SharedEmitHooks for AperEmitter<'_> {
+    fn rule(&self) -> CodegenRule {
+        CodegenRule::Aper
+    }
+    fn ir(&self) -> &RuleIrView<'_> {
+        self.ir
+    }
+    fn model(&self) -> &DataModel {
+        self.model
+    }
+    fn decisions(&self) -> &CodecDecisions {
+        self.decisions
+    }
+    fn lowered(&self) -> &LoweredCodec {
+        self.lowered
+    }
+    fn names(&self) -> &NameRegistry {
+        self.names
+    }
+    fn emit_decode_into_stmt(
+        &self,
+        tid: TypeId,
+        boxed: bool,
+        dst_ptr: &str,
+        reader_expr: &str,
+        arena_expr: &str,
+    ) -> String {
+        expr::emit_decode_into_stmt(self, tid, boxed, dst_ptr, reader_expr, arena_expr)
+    }
+    fn emit_decode_unboxed_into_stmt(
+        &self,
+        concrete_tid: TypeId,
+        dst_ptr: &str,
+        reader_expr: &str,
+        arena_expr: &str,
+    ) -> String {
+        expr::emit_decode_unboxed_into_stmt(self, concrete_tid, dst_ptr, reader_expr, arena_expr)
+    }
+    fn emit_decode_value_expr(
+        &self,
+        tid: TypeId,
+        boxed: bool,
+        reader_expr: &str,
+        arena_expr: &str,
+    ) -> String {
+        expr::emit_decode_value_expr(self, tid, boxed, reader_expr, arena_expr)
+    }
+    fn emit_encode_value_stmt(
+        &self,
+        tid: TypeId,
+        boxed: bool,
+        val_expr: &str,
+        writer_expr: &str,
+        pred_expr: &str,
+    ) -> String {
+        expr::emit_encode_value_stmt(self, tid, boxed, val_expr, writer_expr, pred_expr)
+    }
+}
 
-/// Generates a complete `#![no_std]` APER Rust codec module from `tables` and `plan`.
-pub fn generate_aper_rust(
-    tables: &IrTables<'_>,
-    plan: &CodegenPlan,
-    config: &CodegenConfig,
+/// Emits a complete `#![no_std]` APER Rust codec module from verified Phases 1–3 outputs.
+pub fn emit_aper_rust(
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    decisions: &CodecDecisions,
+    lowered: &LoweredCodec,
+    opts: &EmitOptions,
 ) -> Result<GeneratedCode, CodegenError> {
-    let names = NameRegistry::build(tables, &plan.model);
-    let stats = compute_stats(tables, &plan.model, &plan.schedule, &names);
+    let names = NameRegistry::build(ir, model);
+    let stats = compute_stats(model, decisions, &names);
     let mut out = String::with_capacity(16 * 1024);
 
-    // File header & imports (APER-only!).
+    // 1. File header & imports (APER-only!).
     let _ = writeln!(
         out,
         "// @generated by vasn-compiler (rule=APER, table={}, unrolled={} [auto={}, hot={}]).",
         stats.table_count, stats.unrolled_count, stats.auto_unrolled_count, stats.hot_unrolled_count
     );
     let _ = writeln!(out, "// DO NOT EDIT BY HAND.\n");
-    if config.no_std_header {
+    if opts.no_std_header {
         let _ = writeln!(out, "#![no_std]");
         let _ = writeln!(out, "#![recursion_limit = \"256\"]\n");
     }
@@ -60,217 +119,80 @@ pub fn generate_aper_rust(
     let _ = writeln!(out, "#[allow(unused_imports)]");
     let _ = writeln!(out, "use vasn_ir::*;\n");
 
-    // 1. Plan Table-engine `AperTableSchema` struct layouts, deduplicated custom dispatch entries,
-    //    and runtime-pruned `.rodata` IR tables before emitting statics.
-    let mut ctx = AperEmitCtx {
-        tables,
-        plan,
+    let ctx = AperEmitter {
+        ir,
+        model,
+        decisions,
+        lowered,
         names: &names,
-        struct_indices: BTreeMap::new(),
-        table_structs: Vec::new(),
-        choice_indices: BTreeMap::new(),
-        table_choices: Vec::new(),
-        pending_iocs: Vec::new(),
-        custom_entries: Vec::new(),
-        custom_dedup: BTreeMap::new(),
-        custom_decode_dedup: BTreeMap::new(),
-        outlined_decode_helpers: Vec::new(),
-        uses_table_slice_helper: false,
-        uses_choice_slice_helper: false,
-        uses_custom_slice_helper: false,
-        uses_boxed_table_helper: false,
-        uses_boxed_choice_helper: false,
-        uses_boxed_custom_helper: false,
-        bit_window_runs: Vec::new(),
-        bit_window_slots: Vec::new(),
-        seq_of_tables: Vec::new(),
-        seq_of_table_dedup: BTreeMap::new(),
-        runtime_ir: RuntimeIrTables {
-            alphabets: plan.model.compact.alphabets.clone(),
-            alphabet_chars: plan.model.compact.alphabet_chars.clone(),
-            ..RuntimeIrTables::default()
-        },
-        aper_type_dedup: BTreeMap::new(),
-        wide_range_dedup: BTreeMap::new(),
-        custom_codec_deps: BTreeSet::new(),
-        flat_container_indices: BTreeMap::new(),
-        flat_containers: Vec::new(),
-        flat_single_ie_indices: BTreeMap::new(),
-        flat_single_ies: Vec::new(),
-        flat_choice_ext_indices: BTreeMap::new(),
-        flat_choice_exts: Vec::new(),
-        flat_pdu_env_indices: BTreeMap::new(),
-        flat_pdu_envs: Vec::new(),
-    };
-
-    for &tid in &plan.model.reachable {
-        if plan.model.is_flat_suppressed(tid) {
-            continue;
-        }
-        if let Some(ref fp) = plan.model.flat_ie {
-            if fp.containers.contains_key(&tid) {
-                let idx = ctx.flat_containers.len() as u32;
-                ctx.flat_container_indices.insert(tid, idx);
-                ctx.flat_containers.push(tid);
-                continue;
-            }
-            if fp.single_ie_lists.contains_key(&tid) {
-                if let Ok(idx) = u16::try_from(ctx.flat_single_ies.len()) {
-                    ctx.flat_single_ie_indices.insert(tid, idx);
-                    ctx.flat_single_ies.push(tid);
-                }
-                continue;
-            }
-            if fp.choice_exts.contains_key(&tid) {
-                let idx = ctx.flat_choice_exts.len() as u32;
-                ctx.flat_choice_ext_indices.insert(tid, idx);
-                ctx.flat_choice_exts.push(tid);
-                continue;
-            }
-            if fp.pdu_envelopes.contains_key(&tid) {
-                let idx = ctx.flat_pdu_envs.len() as u32;
-                ctx.flat_pdu_env_indices.insert(tid, idx);
-                ctx.flat_pdu_envs.push(tid);
-                continue;
-            }
-        }
-        if plan.schedule.uses_table_engine(tid) {
-            let idx = ctx.table_structs.len() as u32;
-            ctx.struct_indices.insert(tid, idx);
-            ctx.table_structs.push(tid);
-        } else if plan.schedule.uses_table_choice(tid) {
-            let idx = ctx.table_choices.len() as u32;
-            ctx.choice_indices.insert(tid, idx);
-            ctx.table_choices.push(tid);
-        }
-    }
-
-    let has_any_table = !ctx.table_structs.is_empty()
-        || !ctx.table_choices.is_empty()
-        || !ctx.flat_containers.is_empty()
-        || !ctx.flat_single_ies.is_empty()
-        || !ctx.flat_choice_exts.is_empty()
-        || !ctx.flat_pdu_envs.is_empty();
-    let table_tables_src = if has_any_table {
-        build_aper_table_schema(&mut ctx)
-    } else {
-        String::new()
     };
 
     // 2. Emit minimal runtime-pruned static `.rodata` `IrTables` and arena slice helper.
-    emit_runtime_ir_tables(&mut out, plan.rule, &ctx.runtime_ir);
+    emit_runtime_ir_tables(&mut out, CodegenRule::Aper, &lowered.runtime_ir);
     emit_arena_slice_helper(&mut out);
 
     // 3. Emit all Rust `struct`, `enum`, and `type` definitions.
-    emit_type_definitions(&mut out, tables, &plan.model, &names);
+    emit_type_definitions(&mut out, ir, model, &names);
 
-    // 4. Emit static Table-engine `AperTableSchema` tables & index-dispatched custom codecs if needed.
-    if !table_tables_src.is_empty() {
-        out.push_str(&table_tables_src);
-    }
+    // 4. Emit static Table-engine `AperTableSchema` tables & index-dispatched custom codecs.
+    table_emit::emit_aper_table_schema(&mut out, &ctx);
 
-    // 5. Emit codec `impl` blocks for nominal types (`Enumerated`, `Sequence`/`Set`, `Choice`, `OpenType`,
-    //    and flattened ProtocolIE containers / choice-ext enums / PDU envelopes).
-    //    When `api_allowlist` is active, omit `impl` blocks for table-mode internal sub-types that are
-    //    neither allowlisted nor internally called by unrolled/custom codecs.
-    let needed_internal = if plan.schedule.api_allowlist.is_some() {
-        collect_internal_codec_deps(tables, &plan.model, &plan.schedule, &ctx.custom_codec_deps)
-    } else {
-        BTreeSet::new()
-    };
-    for &tid in &plan.model.reachable {
-        if plan.model.is_flat_suppressed(tid) {
-            continue;
-        }
-        let export_pub = plan.schedule.is_api_exported(tid);
-        let emit_codec = export_pub || needed_internal.contains(&tid);
-        if let Some(&cidx) = ctx.flat_container_indices.get(&tid) {
-            if emit_codec {
-                emit_flat_table_codec(
-                    &mut out,
-                    &ctx,
-                    tid,
-                    export_pub,
-                    "decode_flat_ie_container_into_trusted",
-                    "encode_flat_ie_container_trusted",
-                    "flat_ie.containers",
-                    cidx,
-                );
+    // 5. Emit codec `impl` blocks in pre-filtered Phase 3 dependency order.
+    for imp in &lowered.emitted_impls {
+        match &imp.kind {
+            EmittedImplKind::Enum(plan) => {
+                emit_enum_codec(&mut out, &ctx, imp.tid, imp.export_pub, *plan);
             }
-            continue;
-        }
-        if let Some(&cidx) = ctx.flat_choice_ext_indices.get(&tid) {
-            if emit_codec {
-                emit_flat_table_codec(
-                    &mut out,
-                    &ctx,
-                    tid,
-                    export_pub,
-                    "decode_flat_choice_ext_into_trusted",
-                    "encode_flat_choice_ext_trusted",
-                    "flat_ie.choices",
-                    cidx,
-                );
+            EmittedImplKind::Struct(plan) => {
+                emit_seq_codec(&mut out, &ctx, imp.tid, imp.export_pub, plan);
             }
-            continue;
-        }
-        if let Some(&eidx) = ctx.flat_pdu_env_indices.get(&tid) {
-            if emit_codec {
-                emit_flat_table_codec(
-                    &mut out,
-                    &ctx,
-                    tid,
-                    export_pub,
-                    "decode_flat_pdu_envelope_into_trusted",
-                    "encode_flat_pdu_envelope_trusted",
-                    "flat_ie.pdu_envelopes",
-                    eidx,
-                );
+            EmittedImplKind::Choice(plan) => {
+                emit_choice_codec(&mut out, &ctx, imp.tid, imp.export_pub, plan);
             }
-            continue;
-        }
-        let Some(desc) = tables.aper_type(tid) else {
-            continue;
-        };
-        match desc.type_kind() {
-            Some(TypeKind::Enumerated) if emit_codec => {
-                emit_enum_codec(&mut out, &ctx, tid, export_pub);
+            EmittedImplKind::KeyedOpenType(plan) => {
+                emit_open_type_codec(&mut out, &ctx, imp.tid, plan);
             }
-            Some(TypeKind::Sequence | TypeKind::Set) if emit_codec => {
-                emit_seq_codec(&mut out, &ctx, tid, export_pub);
+            EmittedImplKind::FlatTable(plan) => {
+                emit_flat_table_codec(&mut out, &ctx, imp.tid, imp.export_pub, *plan);
             }
-            Some(TypeKind::Choice) if emit_codec => {
-                emit_choice_codec(&mut out, &ctx, tid, export_pub);
-            }
-            Some(TypeKind::OpenType)
-                if open_type_ioc_set(tables, tid).is_some()
-                    && plan.schedule.needs_unrolled_open_type_codec(tid) =>
-            {
-                emit_open_type_codec(&mut out, &ctx, tid);
-            }
-            _ => {}
         }
     }
 
-    // 6. Emit standalone helper functions for named `SEQUENCE OF` / `SET OF` or primitive root aliases.
+    // 6. Emit standalone helper functions for named `SEQUENCE OF` / `SET OF` root aliases.
     emit_alias_root_helpers(&mut out, &ctx);
 
     Ok(GeneratedCode { source: out, stats })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_flat_table_codec(
     out: &mut String,
-    ctx: &AperEmitCtx<'_, '_, '_>,
+    ctx: &AperEmitter<'_>,
     tid: TypeId,
     export_pub: bool,
-    decode_into_fn: &str,
-    encode_fn: &str,
-    schema_field: &str,
-    idx: u32,
+    plan: FlatTableCodecPlan,
 ) {
+    let (decode_into_fn, encode_fn, schema_field, idx) = match plan.kind {
+        FlatTableKind::Container(idx) => (
+            "decode_flat_ie_container_into_trusted",
+            "encode_flat_ie_container_trusted",
+            "flat_ie.containers",
+            idx,
+        ),
+        FlatTableKind::ChoiceExt(idx) => (
+            "decode_flat_choice_ext_into_trusted",
+            "encode_flat_choice_ext_trusted",
+            "flat_ie.choices",
+            idx,
+        ),
+        FlatTableKind::PduEnvelope(idx) => (
+            "decode_flat_pdu_envelope_into_trusted",
+            "encode_flat_pdu_envelope_trusted",
+            "flat_ie.pdu_envelopes",
+            idx,
+        ),
+    };
     let name = ctx.names.type_name(tid);
-    let has_lt = ctx.plan.model.has_lifetime(tid);
+    let has_lt = ctx.model.has_lifetime(tid);
     let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -282,17 +204,8 @@ fn emit_flat_table_codec(
     } else {
         "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
-    let is_root = ctx
-        .plan
-        .model
-        .roots
-        .iter()
-        .any(|&r| r == tid || resolve_alias(ctx.tables, r) == tid);
-    let inline_attr = if is_root || ctx.plan.model.is_recursive(tid) {
-        "#[inline(never)]"
-    } else {
-        "#[inline]"
-    };
+    let inline_attr = plan.wrapper_inline.as_rust_attr();
+
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
@@ -329,518 +242,7 @@ fn emit_flat_table_codec(
     );
     let _ = writeln!(out, "    }}");
     if export_pub {
-        emit_pdu_convenience_methods(out, has_lt, true);
+        emit_pdu_convenience_methods(out, has_lt, true, CodegenRule::Aper);
     }
     let _ = writeln!(out, "}}\n");
 }
-
-pub(super) struct AperCustomEntry {
-    pub(super) field_ty_elided: String,
-    pub(super) field_ty_static: String,
-    pub(super) dec_arm: String,
-    pub(super) enc_stmt: String,
-    pub(super) has_encode: bool,
-}
-
-type AperTypeDedupKey = (i64, u32, u32, u16, u8, u8, u8, u8);
-
-pub(super) struct PendingAperIocTable {
-    pub(super) parent_tid: TypeId,
-    pub(super) key_member_offset: usize,
-    pub(super) ot_tid: TypeId,
-}
-
-pub(super) struct AperEmitCtx<'t, 'p, 'n> {
-    pub(super) tables: &'t IrTables<'t>,
-    pub(super) plan: &'p CodegenPlan,
-    pub(super) names: &'n NameRegistry,
-    pub(super) struct_indices: BTreeMap<TypeId, u32>,
-    pub(super) table_structs: Vec<TypeId>,
-    pub(super) choice_indices: BTreeMap<TypeId, u32>,
-    pub(super) table_choices: Vec<TypeId>,
-    pub(super) pending_iocs: Vec<PendingAperIocTable>,
-    pub(super) custom_entries: Vec<AperCustomEntry>,
-    pub(super) custom_dedup: BTreeMap<(String, String, String), u16>,
-    pub(super) custom_decode_dedup: BTreeMap<(String, String), u16>,
-    pub(super) outlined_decode_helpers: Vec<String>,
-    pub(super) uses_table_slice_helper: bool,
-    pub(super) uses_choice_slice_helper: bool,
-    pub(super) uses_custom_slice_helper: bool,
-    pub(super) uses_boxed_table_helper: bool,
-    pub(super) uses_boxed_choice_helper: bool,
-    pub(super) uses_boxed_custom_helper: bool,
-    pub(super) bit_window_runs: Vec<String>,
-    pub(super) bit_window_slots: Vec<String>,
-    pub(super) seq_of_tables: Vec<String>,
-    pub(super) seq_of_table_dedup: BTreeMap<(u16, u8, u32, u32), u16>,
-    pub(super) runtime_ir: RuntimeIrTables,
-    pub(super) aper_type_dedup: BTreeMap<AperTypeDedupKey, TypeId>,
-    pub(super) wide_range_dedup: BTreeMap<(i128, i128), u32>,
-    pub(super) custom_codec_deps: BTreeSet<TypeId>,
-    pub(super) flat_container_indices: BTreeMap<TypeId, u32>,
-    pub(super) flat_containers: Vec<TypeId>,
-    pub(super) flat_single_ie_indices: BTreeMap<TypeId, u16>,
-    pub(super) flat_single_ies: Vec<TypeId>,
-    pub(super) flat_choice_ext_indices: BTreeMap<TypeId, u32>,
-    pub(super) flat_choice_exts: Vec<TypeId>,
-    pub(super) flat_pdu_env_indices: BTreeMap<TypeId, u32>,
-    pub(super) flat_pdu_envs: Vec<TypeId>,
-}
-
-pub(super) fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool, has_decode_into: bool) {
-    crate::codegen::rust_common::emit_pdu_convenience_methods(
-        out,
-        has_lt,
-        has_decode_into,
-        CodegenRule::Aper,
-    );
-}
-
-impl SharedEmitHooks for AperEmitCtx<'_, '_, '_> {
-    fn rule(&self) -> CodegenRule {
-        CodegenRule::Aper
-    }
-    fn tables(&self) -> &IrTables<'_> {
-        self.tables
-    }
-    fn plan(&self) -> &CodegenPlan {
-        self.plan
-    }
-    fn names(&self) -> &NameRegistry {
-        self.names
-    }
-    fn table_choice_index(&self, tid: TypeId) -> Option<u32> {
-        self.choice_indices.get(&tid).copied()
-    }
-    fn emit_decode_into_stmt(
-        &self,
-        tid: TypeId,
-        boxed: bool,
-        dst_ptr: &str,
-        reader_expr: &str,
-        arena_expr: &str,
-    ) -> String {
-        expr::emit_decode_into_stmt(self, tid, boxed, dst_ptr, reader_expr, arena_expr)
-    }
-    fn emit_decode_value_expr(
-        &self,
-        tid: TypeId,
-        boxed: bool,
-        reader_expr: &str,
-        arena_expr: &str,
-    ) -> String {
-        expr::emit_decode_value_expr(self, tid, boxed, reader_expr, arena_expr)
-    }
-    fn emit_encode_value_stmt(
-        &self,
-        tid: TypeId,
-        boxed: bool,
-        val_expr: &str,
-        writer_expr: &str,
-        pred_expr: &str,
-    ) -> String {
-        expr::emit_encode_value_stmt(self, tid, boxed, val_expr, writer_expr, pred_expr, false)
-    }
-}
-
-impl<'t, 'p, 'n> AperEmitCtx<'t, 'p, 'n> {
-    /// Registers a deduplicated [`SeqOfTableDesc`] in `APER_SEQ_OF_TABLES`.
-    pub(super) fn register_seq_of_table(
-        &mut self,
-        elem_struct_idx: u16,
-        flags: u8,
-        lb: u32,
-        ub: u32,
-    ) -> Option<u16> {
-        let key = (elem_struct_idx, flags, lb, ub);
-        if let Some(&existing) = self.seq_of_table_dedup.get(&key) {
-            return Some(existing);
-        }
-        let idx = u16::try_from(self.seq_of_tables.len()).ok()?;
-        let flags_expr = fmt_seq_of_table_flags(flags);
-        let ub_expr = if ub == u32::MAX {
-            "u32::MAX".to_owned()
-        } else {
-            format!("{ub}")
-        };
-        self.seq_of_tables.push(format!(
-            "    SeqOfTableDesc {{ elem_struct_idx: {elem_struct_idx}, flags: {flags_expr}, _pad: 0, lb: {lb}, ub: {ub_expr} }},",
-        ));
-        self.seq_of_table_dedup.insert(key, idx);
-        Some(idx)
-    }
-
-    /// Registers a pending Table-mode `IocTableLayout` for a keyed `OpenType` member.
-    pub(super) fn register_pending_ioc(
-        &mut self,
-        parent_tid: TypeId,
-        key_member_offset: usize,
-        ot_tid: TypeId,
-    ) -> Option<u16> {
-        let idx = u16::try_from(self.pending_iocs.len()).ok()?;
-        self.pending_iocs.push(PendingAperIocTable {
-            parent_tid,
-            key_member_offset,
-            ot_tid,
-        });
-        Some(idx)
-    }
-
-    /// Builds the body of one `__aper_tbl_custom_decode` match arm that writes directly into `dst`
-    /// without materializing large by-value temporaries on the dispatcher's stack frame.
-    pub(super) fn build_custom_decode_arm(&mut self, field_tid: TypeId, boxed: bool) -> String {
-        let field_ty_a =
-            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
-
-        // 1. Boxed field (`&'a Inner`, 8 bytes): allocate in arena and decode directly in place.
-        if boxed {
-            let inner_concrete = resolve_alias(self.tables, field_tid);
-            let inner_ty_a =
-                rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, false, "'a");
-            if let Some(&sidx) = self.struct_indices.get(&inner_concrete) {
-                self.uses_boxed_table_helper = true;
-                let rec = self.plan.model.is_recursive(inner_concrete);
-                return format!(
-                    "// SAFETY: `{inner_ty_a}` matches `APER_TABLE_SCHEMA.structs[{sidx}]`.\n            let __ptr = unsafe {{ __aper_tbl_decode_boxed_table_raw(reader, arena, {sidx}, {rec})? }};\n            // SAFETY: Helper initialized `{inner_ty_a}` in `arena` for `'a`; `dst` is validated for `{field_ty_a}`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(&*__ptr.cast::<{inner_ty_a}>()); }}\n            Ok(())"
-                );
-            }
-            if let Some(&cidx) = self.choice_indices.get(&inner_concrete) {
-                self.uses_boxed_choice_helper = true;
-                return format!(
-                    "// SAFETY: `{inner_ty_a}` matches `APER_TABLE_SCHEMA.choices[{cidx}]`.\n            let __ptr = unsafe {{ __aper_tbl_decode_boxed_choice_raw(reader, arena, {cidx})? }};\n            // SAFETY: Helper initialized `{inner_ty_a}` in `arena` for `'a`; `dst` is validated for `{field_ty_a}`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(&*__ptr.cast::<{inner_ty_a}>()); }}\n            Ok(())"
-                );
-            }
-            let inner_idx = self.register_decode_only_custom_entry(field_tid, false);
-            self.uses_boxed_custom_helper = true;
-            return format!(
-                "// SAFETY: `{inner_ty_a}` matches `APER_CUSTOM_META[{inner_idx}]`.\n            let __ptr = unsafe {{ __aper_tbl_decode_boxed_custom_raw(reader, arena, {inner_idx})? }};\n            // SAFETY: Helper initialized `{inner_ty_a}` in `arena` for `'a`; `dst` is validated for `{field_ty_a}`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(&*__ptr.cast::<{inner_ty_a}>()); }}\n            Ok(())"
-            );
-        }
-
-        let concrete = resolve_alias(self.tables, field_tid);
-        if let Some(&cidx) = self.flat_container_indices.get(&concrete) {
-            return format!(
-                "// SAFETY: `APER_TABLE_SCHEMA.flat_ie.containers[{cidx}]` was compile-time layout-asserted for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_flat_ie_container_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {cidx}, dst, 0) }}"
-            );
-        }
-        if let Some(&cidx) = self.flat_choice_ext_indices.get(&concrete) {
-            return format!(
-                "// SAFETY: `APER_TABLE_SCHEMA.flat_ie.choices[{cidx}]` was compile-time layout-asserted for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_flat_choice_ext_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {cidx}, dst, 0) }}"
-            );
-        }
-        if let Some(&eidx) = self.flat_pdu_env_indices.get(&concrete) {
-            return format!(
-                "// SAFETY: `APER_TABLE_SCHEMA.flat_ie.pdu_envelopes[{eidx}]` was compile-time layout-asserted for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_flat_pdu_envelope_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {eidx}, dst, 0) }}"
-            );
-        }
-        if let Some(desc) = self.tables.aper_type(concrete) {
-            match desc.type_kind() {
-                // 2. Direct nominal composite (`CHOICE`, `SEQUENCE`/`SET`): tail-call
-                //    `decode_{struct,choice}_into_trusted` or `__decode_into` (ZERO stack temp!).
-                Some(TypeKind::Sequence | TypeKind::Set) => {
-                    if let Some(&sidx) = self.struct_indices.get(&concrete) {
-                        if self.plan.model.is_recursive(concrete) {
-                            return format!(
-                                "reader.enter_depth()?;\n            // SAFETY: Table-engine `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            let __res = unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }};\n            reader.exit_depth();\n            __res"
-                            );
-                        }
-                        return format!(
-                            "// SAFETY: Table-engine `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_struct_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {sidx}, dst, 0) }}"
-                        );
-                    }
-                    let tname = self.names.type_name(concrete);
-                    return format!(
-                        "// SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
-                    );
-                }
-                Some(TypeKind::Choice) => {
-                    if let Some(&cidx) = self.choice_indices.get(&concrete) {
-                        return format!(
-                            "// SAFETY: Table-engine `AperTableSchema` was verified by compile-time layout assertions for `{field_ty_a}` at `dst`.\n            unsafe {{ decode_choice_into_trusted(reader, arena, &APER_TABLE_SCHEMA, {cidx}, dst, 0) }}"
-                        );
-                    }
-                    let tname = self.names.type_name(concrete);
-                    return format!(
-                        "// SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {tname}::__decode_into(reader, arena, dst.cast::<{field_ty_a}>()) }}"
-                    );
-                }
-                // 3. `SEQUENCE OF` / `SET OF`: use non-generic arena slice helpers (0 stack elems)
-                //    or outline `FixedVec` in-place into a dedicated `#[inline(never)]` helper.
-                Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
-                    let elem_tid = TypeId::new(desc.payload_start);
-                    let elem_boxed = self.plan.model.is_boxed(concrete, BoxEdge::SeqOfElem);
-                    let is_static_cap =
-                        desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0;
-                    if is_static_cap {
-                        let helper_id = self.outlined_decode_helpers.len();
-                        let helper_name = format!("__aper_tbl_dec_fv_{helper_id}");
-                        let into_stmt = emit_decode_unboxed_into_stmt(
-                            self,
-                            concrete,
-                            &format!("dst.cast::<{field_ty_a}>()"),
-                            "reader",
-                            "arena",
-                        );
-                        let mut helper = String::new();
-                        let _ = writeln!(helper, "#[inline(never)]");
-                        let _ = writeln!(
-                            helper,
-                            "unsafe fn {helper_name}<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut u8) -> Result<(), CodecError> {{"
-                        );
-                        let _ = writeln!(helper, "    {into_stmt}");
-                        let _ = writeln!(helper, "    Ok(())");
-                        let _ = writeln!(helper, "}}\n");
-                        self.outlined_decode_helpers.push(helper);
-                        return format!(
-                            "// SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ {helper_name}(reader, arena, dst) }}"
-                        );
-                    }
-
-                    let len_decode = aper_seq_of_len_decode_expr(self, concrete, "reader");
-                    let elem_concrete = resolve_alias(self.tables, elem_tid);
-                    let elem_ty_a = rust_type_expr(
-                        self.tables,
-                        &self.plan.model,
-                        self.names,
-                        elem_tid,
-                        elem_boxed,
-                        "'a",
-                    );
-                    if !elem_boxed {
-                        if let Some(&sidx) = self.struct_indices.get(&elem_concrete) {
-                            self.uses_table_slice_helper = true;
-                            let rec = self.plan.model.is_recursive(elem_concrete);
-                            return format!(
-                                "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `APER_TABLE_SCHEMA.structs[{sidx}]`.\n                let __ptr = unsafe {{ __aper_tbl_decode_table_slice_raw(reader, arena, __cnt, {sidx}, {rec})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
-                            );
-                        }
-                        if let Some(&cidx) = self.choice_indices.get(&elem_concrete) {
-                            self.uses_choice_slice_helper = true;
-                            return format!(
-                                "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `APER_TABLE_SCHEMA.choices[{cidx}]`.\n                let __ptr = unsafe {{ __aper_tbl_decode_choice_slice_raw(reader, arena, __cnt, {cidx})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
-                            );
-                        }
-                    }
-                    let elem_idx = self.register_decode_only_custom_entry(elem_tid, elem_boxed);
-                    self.uses_custom_slice_helper = true;
-                    return format!(
-                        "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `APER_CUSTOM_META[{elem_idx}]`.\n                let __ptr = unsafe {{ __aper_tbl_decode_custom_slice_raw(reader, arena, __cnt, {elem_idx})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
-                    );
-                }
-                _ => {}
-            }
-        }
-
-        // 4. Tiny scalar/slice leaf (`Null`, extensible `Enumerated`, `OID`, `Real`, etc. <= 24B).
-        let dec_expr = emit_decode_value_expr(self, field_tid, false, "reader", "arena");
-        format!(
-            "let val: {field_ty_a} = {dec_expr};\n            // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
-        )
-    }
-
-    /// Registers a decode-only custom entry (used as an element of a `SEQUENCE OF` or `boxed`
-    /// field), reusing any existing entry with the same `(field_ty_a, dec_arm)`.
-    pub(super) fn register_decode_only_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep(
-            self.tables,
-            &self.plan.model,
-            &mut self.custom_codec_deps,
-            field_tid,
-        );
-        let field_ty_a =
-            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
-        let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
-        let dkey = (field_ty_a, dec_arm.clone());
-        if let Some(&existing) = self.custom_decode_dedup.get(&dkey) {
-            return existing;
-        }
-        let idx = u16::try_from(self.custom_entries.len())
-            .expect("APER table custom codec index overflowed u16");
-        let field_ty_elided =
-            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'_");
-        let field_ty_static =
-            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'static");
-        self.custom_entries.push(AperCustomEntry {
-            field_ty_elided,
-            field_ty_static,
-            dec_arm,
-            enc_stmt: String::new(),
-            has_encode: false,
-        });
-        self.custom_decode_dedup.insert(dkey, idx);
-        idx
-    }
-
-    /// Registers a deduplicated index-dispatched `Custom` field codec arm (decode + encode),
-    /// preserving deterministic insertion order.
-    pub(super) fn register_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep(
-            self.tables,
-            &self.plan.model,
-            &mut self.custom_codec_deps,
-            field_tid,
-        );
-        let field_ty_a =
-            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
-        let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
-        let enc_stmt = emit_encode_value_stmt(
-            self,
-            field_tid,
-            boxed,
-            "val",
-            "writer",
-            "predictor",
-            false,
-        );
-        let key = (field_ty_a.clone(), dec_arm.clone(), enc_stmt.clone());
-        if let Some(&existing) = self.custom_dedup.get(&key) {
-            return existing;
-        }
-        let dkey = (field_ty_a, dec_arm.clone());
-        if let Some(&existing) = self.custom_decode_dedup.get(&dkey) {
-            if !self.custom_entries[existing as usize].has_encode {
-                self.custom_entries[existing as usize].enc_stmt = enc_stmt;
-                self.custom_entries[existing as usize].has_encode = true;
-                self.custom_dedup.insert(key, existing);
-                return existing;
-            }
-        }
-        let idx = u16::try_from(self.custom_entries.len())
-            .expect("APER table custom codec index overflowed u16");
-        let field_ty_elided =
-            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'_");
-        let field_ty_static =
-            rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'static");
-        self.custom_entries.push(AperCustomEntry {
-            field_ty_elided,
-            field_ty_static,
-            dec_arm,
-            enc_stmt,
-            has_encode: true,
-        });
-        self.custom_decode_dedup.entry(dkey).or_insert(idx);
-        self.custom_dedup.insert(key, idx);
-        idx
-    }
-
-    /// Registers a wide integer range in `runtime_ir.wide_ranges`, deduplicated by `(lb, ub)`.
-    pub(super) fn register_runtime_wide_range(&mut self, compact_wide_idx: u32) -> u32 {
-        if compact_wide_idx == NO_PAYLOAD {
-            return NO_PAYLOAD;
-        }
-        let Some(&wr) = self
-            .plan
-            .model
-            .compact
-            .wide_ranges
-            .get(compact_wide_idx as usize)
-        else {
-            return NO_PAYLOAD;
-        };
-        if let Some(&existing) = self.wide_range_dedup.get(&(wr.lb, wr.ub)) {
-            return existing;
-        }
-        let idx = self.runtime_ir.wide_ranges.len() as u32;
-        self.runtime_ir.wide_ranges.push(wr);
-        self.wide_range_dedup.insert((wr.lb, wr.ub), idx);
-        idx
-    }
-
-    /// Resolves aliases at codegen time, normalizes unread metadata fields, remaps any referenced
-    /// `WideRangeEntry`, and registers a deduplicated `AperTypeDesc` in `runtime_ir.aper_types`.
-    pub(super) fn register_runtime_aper_type(&mut self, raw_tid: TypeId) -> TypeId {
-        let concrete = resolve_alias(self.tables, raw_tid);
-        let compact_tid = self.plan.model.compact.old_to_new_tid[&concrete];
-        let mut d = self.plan.model.compact.aper_types[compact_tid.index()];
-
-        // Clear compile-time/planner-only fields never read by `vasn_codec_aper::table`.
-        d.fixed_bit_width = 0;
-        d.static_cap = 0;
-        d.ext_count = 0;
-        d.bit_width = 0;
-        d.emit_mode = 0;
-        d._reserved = 0;
-        d.storage_repr = 0;
-
-        match d.type_kind() {
-            Some(TypeKind::Sequence | TypeKind::Set) => {
-                // `vasn_codec_aper::table` reads only `kind`, `is_extensible()`, and `preamble_bits`.
-                d.lb_or_aux = 0;
-                d.payload_start = NO_PAYLOAD;
-                d.range_or_ub = 0;
-                d.payload_count = 0;
-                d.aper_regime = 0;
-                d.flags &= TypeFlags::EXTENSIBLE;
-            }
-            Some(TypeKind::Integer) => {
-                d.payload_start = self.register_runtime_wide_range(d.payload_start);
-                d.payload_count = 0;
-                d.preamble_bits = 0;
-            }
-            Some(TypeKind::Enumerated) => {
-                d.lb_or_aux = 0;
-                d.payload_start = NO_PAYLOAD;
-                d.range_or_ub = 0;
-                d.aper_regime = 0;
-                d.flags &= TypeFlags::EXTENSIBLE;
-                d.preamble_bits = 0;
-            }
-            Some(TypeKind::Boolean) => {
-                d.lb_or_aux = 0;
-                d.payload_start = NO_PAYLOAD;
-                d.range_or_ub = 0;
-                d.payload_count = 0;
-                d.flags = 0;
-                d.aper_regime = 0;
-                d.preamble_bits = 0;
-            }
-            Some(TypeKind::BitString | TypeKind::OctetString) => {
-                d.payload_start = NO_PAYLOAD;
-                d.payload_count = 0;
-                d.aper_regime = 0;
-                d.flags &= TypeFlags::EXTENSIBLE | TypeFlags::HAS_SIZE_CONSTRAINT;
-                d.preamble_bits = 0;
-            }
-            Some(k) if k.is_known_multiplier_string() => {
-                // `payload_start` holds the `AlphabetId` (or `NO_PAYLOAD`) into `SCHEMA_IR.alphabets`.
-                d.payload_count = 0;
-                d.aper_regime = 0;
-                d.flags &= TypeFlags::EXTENSIBLE | TypeFlags::HAS_SIZE_CONSTRAINT;
-                d.preamble_bits = 0;
-            }
-            Some(TypeKind::Utf8String | TypeKind::OtherString) => {
-                d.lb_or_aux = 0;
-                d.payload_start = NO_PAYLOAD;
-                d.range_or_ub = 0;
-                d.payload_count = 0;
-                d.flags = 0;
-                d.aper_regime = 0;
-                d.preamble_bits = 0;
-            }
-            _ => {
-                d.payload_start = NO_PAYLOAD;
-                d.payload_count = 0;
-                d.preamble_bits = 0;
-            }
-        }
-
-        let key: AperTypeDedupKey = (
-            d.lb_or_aux,
-            d.payload_start,
-            d.range_or_ub,
-            d.payload_count,
-            d.kind,
-            d.flags,
-            d.aper_regime,
-            d.preamble_bits,
-        );
-        if let Some(&existing) = self.aper_type_dedup.get(&key) {
-            return existing;
-        }
-        let new_tid = TypeId::new(self.runtime_ir.aper_types.len() as u32);
-        self.runtime_ir.aper_types.push(d);
-        self.aper_type_dedup.insert(key, new_tid);
-        new_tid
-    }
-}
-

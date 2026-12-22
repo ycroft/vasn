@@ -1,13 +1,14 @@
 //! Deterministic, collision-free Rust identifier mangling and symbol registry (`NameRegistry`).
 //!
-//! Depends strictly on `ir_query` and frozen Phase 1 [`DataModel`] (independent of Phase 2/3).
+//! Depends strictly on [`RuleIrView`] and frozen Phase 1 [`DataModel`] (independent of Phase 2/3,
+//! zero access to raw `IrTables::members` or `model.flat_ie`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use vasn_ir::{IrTables, TypeId, TypeKind};
+use vasn_ir::TypeId;
 
-use crate::codegen::ir_query::{ioc_entries, is_nominal_type, open_type_ioc_set, resolve_alias};
-use crate::codegen::model::DataModel;
+use crate::codegen::ir_view::RuleIrView;
+use crate::codegen::model::{DataModel, LogicalType};
 
 const RUST_KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
@@ -121,22 +122,16 @@ fn split_asn_words(raw: &str) -> Vec<String> {
                 continue;
             }
 
-            let is_plural_acronym_tail =
-                prev.is_ascii_uppercase()
-                    && cur.is_ascii_uppercase()
-                    && i + 2 == n
-                    && chars[i + 1] == 's';
+            let is_plural_acronym_tail = prev.is_ascii_uppercase()
+                && cur.is_ascii_uppercase()
+                && i + 2 == n
+                && chars[i + 1] == 's';
 
-            let split_here =
-                // lower -> Upper (e.g., `macroENB`, `setupRequest`)
-                (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
-                // Upper -> Upper followed by lower (e.g., `RRCSetup` -> `RRC` + `Setup`),
-                // except pluralized acronyms like `IEs`, `TAs`, `PLMNs`
+            let split_here = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
                 || (prev.is_ascii_uppercase()
                     && cur.is_ascii_uppercase()
                     && next_is_lower
                     && !is_plural_acronym_tail)
-                // digit -> Upper (e.g., `S1Setup` -> `S1` + `Setup`)
                 || (prev.is_ascii_digit() && cur.is_ascii_uppercase() && next_is_lower);
 
             if split_here {
@@ -207,8 +202,7 @@ pub fn to_snake_case(raw: &str) -> String {
 /// Collision-free Rust symbol registry for a generated module.
 #[derive(Clone, Debug, Default)]
 pub struct NameRegistry {
-    /// Rust PascalCase type name for nominal emitted types (`Sequence`, `Set`, `Choice`,
-    /// `Enumerated`, non-empty `OpenType`, flattened containers/envelopes) and named `pub type` aliases.
+    /// Rust PascalCase type name for nominal emitted types and named `pub type` aliases.
     pub type_names: BTreeMap<TypeId, String>,
     /// Snake-case Rust field names for each `Sequence`/`Set` (indexed by `member_offset`).
     pub field_names: BTreeMap<TypeId, Vec<String>>,
@@ -216,7 +210,7 @@ pub struct NameRegistry {
     pub choice_variants: BTreeMap<TypeId, Vec<String>>,
     /// PascalCase variant names for each `Enumerated` (indexed by `enum_offset`).
     pub enum_variants: BTreeMap<TypeId, Vec<String>>,
-    /// PascalCase variant names for each non-empty `OpenType` (parallel to `ioc_entries`).
+    /// PascalCase variant names for each non-empty `OpenType` (parallel to `OpenTypeModel::entries`).
     pub open_type_variants: BTreeMap<TypeId, Vec<(i64, TypeId, String)>>,
     /// Top-level `pub type` aliases to emit (`Alias`, named primitive/`SequenceOf`, or L3 empty ext).
     pub type_aliases: Vec<TypeId>,
@@ -256,8 +250,8 @@ fn strip_ie_id_prefix(raw: &str) -> &str {
 }
 
 impl NameRegistry {
-    /// Builds deterministic, collision-free Rust names for all reachable types in `model`.
-    pub fn build(tables: &IrTables<'_>, model: &DataModel) -> Self {
+    /// Builds deterministic, collision-free Rust names for all active types in `model`.
+    pub fn build(ir: &RuleIrView<'_>, model: &DataModel) -> Self {
         let mut reg = Self::default();
         let mut used_types: BTreeSet<String> = RESERVED_TYPE_NAMES
             .iter()
@@ -270,34 +264,20 @@ impl NameRegistry {
         let mut nominal_inline = Vec::new();
         let mut alias_candidates = Vec::new();
 
-        for &tid in &model.reachable {
-            if model.is_flat_suppressed(tid) {
+        for (tid, ltype) in model.active_types() {
+            let raw_name = ir.type_name(tid);
+            if matches!(ltype, LogicalType::FlatEmptyExt) {
+                alias_candidates.push(tid);
                 continue;
             }
-            let raw_name = tables.debug.and_then(|d| d.type_name(tid));
-            if let Some(ref fp) = model.flat_ie {
-                if fp.is_flat_nominal(tid) {
-                    if raw_name.is_some_and(|n| !n.contains('.')) {
-                        nominal_named.push(tid);
-                    } else {
-                        nominal_inline.push(tid);
-                    }
-                    continue;
-                }
-                if fp.is_empty_ext(tid) {
-                    alias_candidates.push(tid);
-                    continue;
-                }
-            }
-            if is_nominal_type(tables, tid) {
+            if ltype.is_nominal() {
                 if raw_name.is_some_and(|n| !n.contains('.')) {
                     nominal_named.push(tid);
                 } else {
                     nominal_inline.push(tid);
                 }
             } else if let Some(n) = raw_name {
-                // Top-level named non-nominal types (e.g., `PLMNidentity`, `MiniMeasurementBatch`,
-                // `ProtocolIE-Container<...>`) get `pub type` aliases if not anonymous field paths.
+                // Top-level named non-nominal types get `pub type` aliases if not anonymous paths.
                 if !n.contains('.') && !n.contains('<') {
                     alias_candidates.push(tid);
                 }
@@ -308,14 +288,12 @@ impl NameRegistry {
             |tid: TypeId,
              used_types: &mut BTreeSet<String>,
              type_names: &mut BTreeMap<TypeId, String>| {
-                let raw_name = tables.debug.and_then(|d| d.type_name(tid));
-                let is_flat_ext_or_seqof = model.flat_ie.as_ref().is_some_and(|fp| {
-                    fp.is_empty_ext(tid)
-                        || fp
-                            .containers
-                            .get(&tid)
-                            .is_some_and(|c| c.seq_of_tid == tid)
-                });
+                let raw_name = ir.type_name(tid);
+                let is_flat_ext_or_seqof = match model.logical_type(tid) {
+                    Some(LogicalType::FlatEmptyExt) => true,
+                    Some(LogicalType::FlatIeContainer(c)) => c.seq_of_tid == tid,
+                    _ => false,
+                };
                 let base = match raw_name {
                     Some(n) if is_flat_ext_or_seqof => clean_flat_container_type_name(n),
                     Some(n) => to_pascal_case(n),
@@ -324,9 +302,8 @@ impl NameRegistry {
                 let candidate = if !used_types.contains(&base) {
                     base
                 } else {
-                    let mod_prefix = tables
-                        .debug
-                        .and_then(|d| d.type_module(tid))
+                    let mod_prefix = ir
+                        .type_module(tid)
                         .map(to_pascal_case)
                         .unwrap_or_default();
                     let prefixed = format!("{mod_prefix}{base}");
@@ -354,11 +331,9 @@ impl NameRegistry {
         }
         for tid in alias_candidates {
             // Skip self-aliases where the target concrete type already claimed the exact name.
-            let target = resolve_alias(tables, tid);
-            if target != tid
-                && (is_nominal_type(tables, target) || model.is_flat_nominal(target))
-            {
-                let raw_name = tables.debug.and_then(|d| d.type_name(tid)).unwrap_or("");
+            let target = ir.resolve_alias(tid);
+            if target != tid && model.is_nominal(target) {
+                let raw_name = ir.type_name(tid).unwrap_or("");
                 let base = to_pascal_case(raw_name);
                 if reg.type_names.get(&target).is_some_and(|t| t == &base) {
                     continue;
@@ -369,12 +344,9 @@ impl NameRegistry {
         }
 
         // Assign member/variant names per nominal type.
-        for &tid in &model.reachable {
-            if model.is_flat_suppressed(tid) {
-                continue;
-            }
-            if let Some(ref fp) = model.flat_ie {
-                if let Some(c) = fp.containers.get(&tid) {
+        for (tid, ltype) in model.active_types() {
+            match ltype {
+                LogicalType::FlatIeContainer(c) => {
                     let mut used = BTreeSet::new();
                     if c.extensible {
                         used.insert("unknown_ies".to_owned());
@@ -385,28 +357,20 @@ impl NameRegistry {
                             .key_name
                             .as_deref()
                             .map(|k| to_snake_case(strip_ie_id_prefix(k)))
-                            .or_else(|| {
-                                tables
-                                    .debug
-                                    .and_then(|d| d.type_name(e.target_tid))
-                                    .map(to_snake_case)
-                            })
+                            .or_else(|| ir.type_name(e.target_tid).map(to_snake_case))
                             .unwrap_or_else(|| format!("ie_{}", e.id));
                         fields.push(make_unique(&base, &mut used, idx));
                     }
                     reg.flat_container_fields.insert(tid, fields);
-                    continue;
                 }
-                if let Some(ch) = fp.choice_exts.get(&tid) {
-                    let desc = tables.aper_types[tid.index()];
-                    let start = desc.payload_start as usize;
+                LogicalType::FlatChoiceExt(ch) => {
+                    let start = ch.members_start as usize;
                     let mut used = BTreeSet::new();
                     used.insert("UnknownExt".to_owned());
                     let mut variants =
-                        Vec::with_capacity(ch.regular_member_offsets.len() + ch.ext_entries.len());
-                    for (pos, &off) in ch.regular_member_offsets.iter().enumerate() {
-                        let mid = vasn_ir::MemberId::new((start + off) as u32);
-                        let raw = tables.debug.and_then(|d| d.member_name(mid));
+                        Vec::with_capacity(ch.regular_arms.len() + ch.ext_entries.len());
+                    for (pos, arm) in ch.regular_arms.iter().enumerate() {
+                        let raw = ir.member_name(start + arm.member_offset);
                         let base = match raw {
                             Some(n) => to_pascal_case(n),
                             None => format!("Alt{pos}"),
@@ -419,36 +383,28 @@ impl NameRegistry {
                             .as_deref()
                             .map(|kn| to_pascal_case(strip_ie_id_prefix(kn)))
                             .or_else(|| {
-                                let concrete = resolve_alias(tables, e.target_tid);
-                                reg.type_names.get(&concrete).cloned().or_else(|| {
-                                    tables
-                                        .debug
-                                        .and_then(|d| d.type_name(e.target_tid))
-                                        .map(to_pascal_case)
-                                })
+                                let concrete = ir.resolve_alias(e.target_tid);
+                                reg.type_names
+                                    .get(&concrete)
+                                    .cloned()
+                                    .or_else(|| ir.type_name(e.target_tid).map(to_pascal_case))
                             })
                             .unwrap_or_else(|| format!("ExtId{}", e.id));
                         variants.push(make_unique(&base, &mut used, k));
                     }
                     reg.flat_choice_variants.insert(tid, variants);
-                    continue;
                 }
-                if let Some(env) = fp.pdu_envelopes.get(&tid) {
+                LogicalType::FlatPduEnvelope(env) => {
                     let mut used = BTreeSet::new();
                     used.insert("Unknown".to_owned());
                     let mut variants = Vec::with_capacity(env.entries.len());
                     for (idx, e) in env.entries.iter().enumerate() {
-                        let concrete = resolve_alias(tables, e.target_tid);
+                        let concrete = ir.resolve_alias(e.target_tid);
                         let base = reg
                             .type_names
                             .get(&concrete)
                             .cloned()
-                            .or_else(|| {
-                                tables
-                                    .debug
-                                    .and_then(|d| d.type_name(e.target_tid))
-                                    .map(to_pascal_case)
-                            })
+                            .or_else(|| ir.type_name(e.target_tid).map(to_pascal_case))
                             .or_else(|| {
                                 e.key_name
                                     .as_deref()
@@ -458,115 +414,90 @@ impl NameRegistry {
                         variants.push(make_unique(&base, &mut used, idx));
                     }
                     reg.flat_pdu_variants.insert(tid, variants);
-                    continue;
                 }
-            }
-
-            let Some(desc) = tables.aper_type(tid) else {
-                continue;
-            };
-            match desc.type_kind() {
-                Some(TypeKind::Sequence | TypeKind::Set) => {
-                    let start = desc.payload_start as usize;
-                    let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                LogicalType::Struct(s) => {
+                    let start = s.members_start as usize;
+                    let total = s.total_field_count;
                     let mut used = BTreeSet::new();
                     let mut fields = Vec::with_capacity(total);
                     for offset in 0..total {
-                        let mid = vasn_ir::MemberId::new((start + offset) as u32);
-                        let raw = tables.debug.and_then(|d| d.member_name(mid));
+                        let raw = ir.member_name(start + offset);
                         let base = match raw {
                             Some(n) => to_snake_case(n),
                             None => format!("field_{offset}"),
                         };
-                        let name = make_unique(&base, &mut used, offset);
-                        fields.push(name);
+                        fields.push(make_unique(&base, &mut used, offset));
                     }
                     reg.field_names.insert(tid, fields);
                 }
-                Some(TypeKind::Choice) => {
-                    let start = desc.payload_start as usize;
-                    let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                LogicalType::Choice(c) => {
+                    let start = c.members_start as usize;
+                    let total = c.root_arms.len() + c.ext_arms.len();
                     let mut used = BTreeSet::new();
-                    if desc.is_extensible() {
+                    if c.extensible {
                         used.insert("UnknownExt".to_owned());
                     }
                     let mut variants = Vec::with_capacity(total);
                     for offset in 0..total {
-                        let mid = vasn_ir::MemberId::new((start + offset) as u32);
-                        let raw = tables.debug.and_then(|d| d.member_name(mid));
+                        let raw = ir.member_name(start + offset);
                         let base = match raw {
                             Some(n) => to_pascal_case(n),
                             None => format!("Alt{offset}"),
                         };
-                        let name = make_unique(&base, &mut used, offset);
-                        variants.push(name);
+                        variants.push(make_unique(&base, &mut used, offset));
                     }
                     reg.choice_variants.insert(tid, variants);
                 }
-                Some(TypeKind::Enumerated) => {
-                    let start = desc.payload_start as usize;
-                    let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
+                LogicalType::Enum(e) => {
+                    let start = e.values_start as usize;
+                    let total = usize::from(e.root_count) + usize::from(e.ext_count);
                     let mut used = BTreeSet::new();
-                    if desc.is_extensible() {
+                    if e.extensible {
                         used.insert("UnknownExt".to_owned());
                     }
                     let mut variants = Vec::with_capacity(total);
                     for offset in 0..total {
-                        let raw = tables.debug.and_then(|d| d.enum_name(start + offset));
+                        let raw = ir.enum_item_name(start + offset);
                         let base = match raw {
                             Some(n) => to_pascal_case(n),
                             None => format!("Item{offset}"),
                         };
-                        let name = make_unique(&base, &mut used, offset);
-                        variants.push(name);
+                        variants.push(make_unique(&base, &mut used, offset));
                     }
                     reg.enum_variants.insert(tid, variants);
                 }
-                Some(TypeKind::OpenType) => {
-                    if let Some(sid) = open_type_ioc_set(tables, tid) {
-                        let entries = ioc_entries(tables, sid);
-                        let mut used = BTreeSet::new();
-                        if tables
-                            .ioc
-                            .set(sid)
-                            .is_some_and(vasn_ir::IocSetEntry::is_extensible)
-                        {
-                            used.insert("Unknown".to_owned());
-                        }
-                        let mut variants = Vec::with_capacity(entries.len());
-                        for (key, target_tid) in entries {
-                            let concrete = resolve_alias(tables, target_tid);
-                            let base = reg
-                                .type_names
-                                .get(&concrete)
-                                .cloned()
-                                .or_else(|| {
-                                    tables
-                                        .debug
-                                        .and_then(|d| d.type_name(target_tid))
-                                        .map(to_pascal_case)
-                                })
-                                .unwrap_or_else(|| format!("Id{}", key.unsigned_abs()));
-                            let name = if used.insert(base.clone()) {
-                                base
-                            } else {
-                                let suffix = if key < 0 {
-                                    format!("Neg{}", key.unsigned_abs())
-                                } else {
-                                    format!("{key}")
-                                };
-                                let mut cand = format!("{base}Id{suffix}");
-                                let mut n = 1usize;
-                                while !used.insert(cand.clone()) {
-                                    cand = format!("{base}Id{suffix}_{n}");
-                                    n += 1;
-                                }
-                                cand
-                            };
-                            variants.push((key, target_tid, name));
-                        }
-                        reg.open_type_variants.insert(tid, variants);
+                LogicalType::KeyedOpenType(ot) => {
+                    let mut used = BTreeSet::new();
+                    if ot.extensible {
+                        used.insert("Unknown".to_owned());
                     }
+                    let mut variants = Vec::with_capacity(ot.entries.len());
+                    for entry in &ot.entries {
+                        let base = reg
+                            .type_names
+                            .get(&entry.concrete_tid)
+                            .cloned()
+                            .or_else(|| ir.type_name(entry.target_tid).map(to_pascal_case))
+                            .unwrap_or_else(|| format!("Id{}", entry.key.unsigned_abs()));
+                        let name = if used.insert(base.clone()) {
+                            base
+                        } else {
+                            let suffix = if entry.key < 0 {
+                                format!("Neg{}", entry.key.unsigned_abs())
+                            } else {
+                                format!("{}", entry.key)
+                            };
+                            let mut cand = format!("{base}Id{suffix}");
+                            let mut n = 1usize;
+                            while !used.insert(cand.clone()) {
+                                cand = format!("{base}Id{suffix}_{n}");
+                                n += 1;
+                            }
+                            cand
+                        };
+                        variants.push((entry.key, entry.target_tid, name));
+                    }
+                    reg.open_type_variants.insert(tid, variants);
                 }
                 _ => {}
             }

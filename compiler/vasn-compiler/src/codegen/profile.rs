@@ -171,8 +171,8 @@ impl Default for CodegenProfile {
 }
 
 impl CodegenProfile {
-    /// Returns a Pure Table profile (`unroll = none`, `hot_types = []`), assigning every
-    /// reachable type to `EmitMode::Table`.
+    /// Returns a Pure Table profile (`unroll = none`, `hot_types = []`), disabling automatic and
+    /// hot-path unrolling so every table-eligible type executes in `ExecTier::TableVm`.
     #[inline]
     pub fn pure_table() -> Self {
         Self {
@@ -341,9 +341,9 @@ impl Default for CodegenConfig {
 /// Summary statistics emitted alongside generated Rust source code.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CodegenStats {
-    /// Number of emitted nominal types assigned to `EmitMode::Table`.
+    /// Number of emitted nominal types executing in table-driven or cold-generated tiers (non-`Unrolled`).
     pub table_count: usize,
-    /// Number of emitted nominal types assigned to `EmitMode::Unrolled`.
+    /// Number of emitted nominal types assigned to `ExecTier::Unrolled`.
     pub unrolled_count: usize,
     /// Number of emitted nominal types with `UnrollReason::AUTO` (may overlap with `hot_unrolled_count`).
     pub auto_unrolled_count: usize,

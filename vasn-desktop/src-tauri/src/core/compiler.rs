@@ -6,19 +6,18 @@ use std::io::{self, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vasn_compiler::codegen::CodegenPlan;
-use vasn_compiler::codegen::ir_query::{ioc_entries, is_nominal_type, resolve_alias};
-use vasn_compiler::codegen::opt::{
-    FusedBitField, FusedBitKind, OptDelivery, OptPatternKind, SeqOfOptPlan,
-};
 use vasn_compiler::codegen::rust_common::NameRegistry;
+use vasn_compiler::codegen::{
+    CodegenPlan, ExecTier, FusedBitField, FusedBitKind, LogicalType, OptDelivery,
+    OptDiagnosticKind, RuleIrView, SeqOfDecision,
+};
 use vasn_compiler::{
     CodegenConfig, CodegenError, CodegenProfile, CompilerConfig, StoragePolicy, UnrollPolicy,
     generate_rust as compiler_generate_rust, plan_codegen,
 };
 use vasn_ir::{
-    AperRegime, DebugMeta, EmitMode, IocDispatchKind, IocSetId, IrTables, MemberId, NO_PAYLOAD,
-    StorageRepr, TypeFlags, TypeId, TypeKind, UperRegime, WideRangeId,
+    AperRegime, DebugMeta, IocDispatchKind, IocSetId, IrTables, MemberId, NO_PAYLOAD, StorageRepr,
+    TypeFlags, TypeId, TypeKind, UperRegime, WideRangeId,
 };
 
 use crate::core::dto::{
@@ -170,6 +169,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         }
     }
 
+    let flatten_enabled = hot_profile.flatten_protocol_ie;
     let plan = if valid_roots.is_empty() {
         None
     } else {
@@ -185,11 +185,13 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         Some(plan_codegen(&tables, &config).map_err(map_codegen_err)?)
     };
 
+    let ir_view = RuleIrView::new(&tables, req.rule.into());
     let plan_summary = plan
         .as_ref()
-        .map(|p| build_optimization_summary(&tables, p))
+        .map(build_optimization_summary)
         .unwrap_or_default();
-    let flat_ie_applied = plan.as_ref().is_some_and(|p| p.model.flat_ie.is_some());
+    let flat_ie_applied =
+        plan.is_some() && req.rule == EncodingRuleDto::Aper && flatten_enabled;
 
     let root_set: HashSet<TypeId> = plan
         .as_ref()
@@ -200,7 +202,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         .map(|p| p.model.reachable.iter().copied().collect())
         .unwrap_or_default();
     let source_locs = build_source_location_index(&ws.sources);
-    let suggested_caps = build_suggested_cap_paths(&tables, &meta);
+    let suggested_caps = build_suggested_cap_paths(&tables, &ir_view, &meta);
 
     let query_lower = req
         .query
@@ -220,6 +222,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         let tid = TypeId::new(idx as u32);
         let entry = build_ir_type_entry(
             &tables,
+            &ir_view,
             &meta,
             plan.as_ref(),
             &root_set,
@@ -282,7 +285,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
     let total_types = matched.len();
     matched.truncate(limit);
 
-    let ioc_sets = build_ioc_set_entries(&tables, &meta);
+    let ioc_sets = build_ioc_set_entries(&tables, &ir_view, &meta);
 
     Ok(IrInspectResponse {
         rule: req.rule,
@@ -337,22 +340,20 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         None => ws.session.tables(),
     };
     let meta = tables.debug.unwrap_or_else(DebugMeta::empty);
+    let ir_view = RuleIrView::new(&tables, config.rule);
 
     let plan = plan_codegen(&tables, &config).map_err(map_codegen_err)?;
     let generated = compiler_generate_rust(&tables, &config).map_err(map_codegen_err)?;
-    let summary = build_optimization_summary(&tables, &plan);
-    let flat_ie_applied = plan.model.flat_ie.is_some();
+    let summary = build_optimization_summary(&plan);
+    let flat_ie_applied =
+        req.rule == EncodingRuleDto::Aper && config.profile.flatten_protocol_ie;
     let root_set: HashSet<TypeId> = plan.model.roots.iter().copied().collect();
-    let names = NameRegistry::build(&tables, &plan.model);
+    let names = NameRegistry::build(&ir_view, &plan.model);
     let code_lines = build_code_line_index(&generated.source);
 
     let mut type_tiers = Vec::new();
     for &tid in &plan.model.reachable {
-        if plan.model.is_flat_suppressed(tid) {
-            continue;
-        }
-        let is_flat_nom = plan.model.is_flat_nominal(tid);
-        if !is_flat_nom && !is_nominal_type(&tables, tid) {
+        if plan.model.is_flat_suppressed(tid) || !plan.model.is_nominal(tid) {
             continue;
         }
         let name = meta
@@ -365,18 +366,18 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         };
         let rust_name = names.type_name(tid);
         let code_line = code_lines.get(rust_name).copied();
-        let active_ops = collect_active_ops(&tables, &plan, tid);
+        let active_ops = collect_active_ops(&ir_view, &plan, tid);
         let flat_role = flat_role_of(&plan, tid).map(str::to_owned);
 
         type_tiers.push(TypeTierDto {
             type_id: tid.as_u32(),
             name,
             kind: kind_opt.map(type_kind_name).unwrap_or("Unknown").to_owned(),
-            tier: UnrollTierDto::from(plan.schedule.emit_mode_of(tid)),
-            is_simd: plan.schedule.is_auto_unrolled(tid),
-            is_hot: plan.schedule.is_hot(tid),
+            tier: UnrollTierDto::from(plan.decisions.tier_of(tid)),
+            is_simd: plan.decisions.is_auto_unrolled(tid),
+            is_hot: plan.decisions.is_hot(tid),
             is_root: root_set.contains(&tid),
-            is_api_exported: plan.schedule.is_api_exported(tid),
+            is_api_exported: plan.decisions.is_api_exported(tid),
             flat_role,
             active_ops,
             code_line,
@@ -552,30 +553,21 @@ fn run_is_cross_layer(fields: &[FusedBitField]) -> bool {
 }
 
 fn flat_role_of(plan: &CodegenPlan, tid: TypeId) -> Option<&'static str> {
-    let fp = plan.model.flat_ie.as_ref()?;
-    if fp.pdu_envelopes.contains_key(&tid) {
-        Some("FlatPduEnvelope")
-    } else if fp.choice_exts.contains_key(&tid) {
-        Some("FlatChoiceExt")
-    } else if let Some(c) = fp.containers.get(&tid) {
-        if c.is_ext_container {
-            Some("FlatExtContainer")
+    match plan.model.logical_type(tid)? {
+        LogicalType::FlatPduEnvelope(_) => Some("FlatPduEnvelope"),
+        LogicalType::FlatChoiceExt(_) => Some("FlatChoiceExt"),
+        LogicalType::FlatIeContainer(c) => Some(if c.is_ext_container {
+            "FlatExtContainer"
         } else {
-            Some("FlatContainer")
-        }
-    } else if fp.empty_exts.contains_key(&tid) {
-        Some("FlatEmptyExt")
-    } else if fp.single_ie_lists.contains_key(&tid) {
-        Some("FlatSingleIeList")
-    } else {
-        None
+            "FlatContainer"
+        }),
+        LogicalType::FlatEmptyExt => Some("FlatEmptyExt"),
+        LogicalType::FlatSingleIeList(_) => Some("FlatSingleIeList"),
+        _ => None,
     }
 }
 
-fn build_optimization_summary(
-    tables: &IrTables<'_>,
-    plan: &CodegenPlan,
-) -> OptimizationSummaryDto {
+fn build_optimization_summary(plan: &CodegenPlan) -> OptimizationSummaryDto {
     let mut summary = OptimizationSummaryDto::default();
     let root_set: HashSet<TypeId> = plan.model.roots.iter().copied().collect();
 
@@ -583,15 +575,19 @@ fn build_optimization_summary(
         if plan.model.is_flat_suppressed(tid) {
             continue;
         }
-        let is_flat_nom = plan.model.is_flat_nominal(tid);
-        let is_nom = is_flat_nom || is_nominal_type(tables, tid);
+        let is_nom = plan.model.is_nominal(tid);
         if is_nom {
             summary.total_nominal_types += 1;
-            match plan.schedule.emit_mode_of(tid) {
-                EmitMode::Table => summary.table_count += 1,
-                EmitMode::Unrolled => {
+            match plan.decisions.tier_of(tid) {
+                ExecTier::TableVm | ExecTier::FlatTable | ExecTier::ColdGen => {
+                    summary.table_count += 1;
+                }
+                ExecTier::Unrolled => {
                     summary.unrolled_count += 1;
-                    match (plan.schedule.is_auto_unrolled(tid), plan.schedule.is_hot(tid)) {
+                    match (
+                        plan.decisions.is_auto_unrolled(tid),
+                        plan.decisions.is_hot(tid),
+                    ) {
                         (true, true) => summary.hot_and_simd_count += 1,
                         (true, false) => summary.simd_only_count += 1,
                         (false, true) => summary.hot_only_count += 1,
@@ -600,53 +596,49 @@ fn build_optimization_summary(
                 }
             }
         }
-        if (is_nom || root_set.contains(&tid)) && plan.schedule.is_api_exported(tid) {
+        if (is_nom || root_set.contains(&tid)) && plan.decisions.is_api_exported(tid) {
             summary.api_exported_count += 1;
         }
     }
 
-    if let Some(ref fp) = plan.model.flat_ie {
-        summary.flat_container_count = fp
-            .containers
-            .values()
-            .filter(|c| !c.is_ext_container)
-            .count();
-        summary.flat_ext_container_count = fp
-            .containers
-            .values()
-            .filter(|c| c.is_ext_container)
-            .count();
-        summary.flat_empty_ext_count = fp.empty_exts.len();
-        summary.flat_choice_ext_count = fp.choice_exts.len();
-        summary.flat_pdu_envelope_count = fp.pdu_envelopes.len();
-        summary.flat_single_ie_list_count = fp.single_ie_lists.len();
-        summary.flat_suppressed_count = fp.suppressed_types.len();
-    }
+    let fstats = plan.model.flat_stats();
+    summary.flat_container_count = fstats.container_count;
+    summary.flat_ext_container_count = fstats.ext_container_count;
+    summary.flat_empty_ext_count = fstats.empty_ext_count;
+    summary.flat_choice_ext_count = fstats.choice_ext_count;
+    summary.flat_pdu_envelope_count = fstats.pdu_envelope_count;
+    summary.flat_single_ie_list_count = fstats.single_ie_list_count;
+    summary.flat_suppressed_count = fstats.suppressed_count;
 
     summary.batch_int_count = plan
-        .opt
-        .seq_of_opts
+        .decisions
+        .seq_ofs
         .values()
-        .filter(|o| matches!(o, SeqOfOptPlan::BatchConstrainedInt(_)))
+        .filter(|d| matches!(d, SeqOfDecision::BatchInt(_)))
         .count();
 
-    for runs in plan.schedule.fused_runs.values() {
-        summary.fixed_bit_window_count += runs.len();
-        for (_, fields, _) in runs {
-            if run_is_cross_layer(fields) {
+    for td in plan.decisions.types.values() {
+        summary.fixed_bit_window_count += td.fused_bit_windows.len();
+        for run in &td.fused_bit_windows {
+            if run_is_cross_layer(&run.fields) {
                 summary.cross_layer_window_count += 1;
             }
         }
+        summary.sparse_preamble_count += td.sparse_preambles.len();
     }
-    summary.batch_struct_count = plan.schedule.batch_structs.len();
-    summary.sparse_preamble_count = plan.schedule.sparse_preambles.values().map(Vec::len).sum();
+    summary.batch_struct_count = plan
+        .decisions
+        .seq_ofs
+        .values()
+        .filter(|d| matches!(d, SeqOfDecision::BatchStruct(_)))
+        .count();
 
     let mut blocked_anchors = BTreeSet::new();
-    for m in plan.opt.candidates() {
+    for m in plan.decisions.diagnostics() {
         if m.delivery == OptDelivery::CodegenOnly
             && !m.required_unroll.is_empty()
             && !m.passes_cold_gain_gate
-            && plan.schedule.emit_mode_of(m.anchor) == EmitMode::Table
+            && plan.decisions.tier_of(m.anchor) != ExecTier::Unrolled
         {
             blocked_anchors.insert(m.anchor);
         }
@@ -657,33 +649,43 @@ fn build_optimization_summary(
 }
 
 fn collect_active_ops(
-    tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     plan: &CodegenPlan,
     tid: TypeId,
 ) -> Vec<String> {
     let mut ops = Vec::new();
-    let fused = plan.schedule.active_fused_runs_of(tid);
-    if !fused.is_empty() {
-        ops.push("FixedBitWindow".to_owned());
-        if fused.iter().any(|(_, fields, _)| run_is_cross_layer(fields)) {
-            ops.push("CrossLayerWindow".to_owned());
+    if let Some(td) = plan.decisions.decision(tid) {
+        if !td.fused_bit_windows.is_empty() {
+            ops.push("FixedBitWindow".to_owned());
+            if td
+                .fused_bit_windows
+                .iter()
+                .any(|run| run_is_cross_layer(&run.fields))
+            {
+                ops.push("CrossLayerWindow".to_owned());
+            }
+        } else if td.tier == ExecTier::TableVm && !td.table_bit_windows.is_empty() {
+            ops.push("TableBitWindow".to_owned());
         }
-    } else if plan.schedule.uses_table_engine(tid)
-        && !plan.opt.table_bit_windows_of(tid).is_empty()
-    {
-        ops.push("TableBitWindow".to_owned());
-    }
-    if plan.schedule.active_batch_struct_of(tid).is_some()
-        || plan.schedule.active_batch_struct_elem_of(tid).is_some()
-    {
+        if matches!(
+            plan.decisions.seq_of_decision(ir, tid),
+            SeqOfDecision::BatchStruct(_)
+        ) || td.emit_bit_window_methods.is_some()
+        {
+            ops.push("BatchStruct".to_owned());
+        }
+        if !td.sparse_preambles.is_empty() {
+            ops.push("SparsePreamble".to_owned());
+        }
+    } else if matches!(
+        plan.decisions.seq_of_decision(ir, tid),
+        SeqOfDecision::BatchStruct(_)
+    ) {
         ops.push("BatchStruct".to_owned());
     }
-    if !plan.schedule.active_sparse_preamble_runs_of(tid).is_empty() {
-        ops.push("SparsePreamble".to_owned());
-    }
-    match plan.opt.seq_of_opt(tables, tid) {
-        Some(SeqOfOptPlan::BatchBool(_)) => ops.push("BatchBool".to_owned()),
-        Some(SeqOfOptPlan::BatchConstrainedInt(_)) => ops.push("BatchInt".to_owned()),
+    match plan.decisions.seq_of_decision(ir, tid) {
+        SeqOfDecision::BatchBool(_) => ops.push("BatchBool".to_owned()),
+        SeqOfDecision::BatchInt(_) => ops.push("BatchInt".to_owned()),
         _ => {}
     }
     ops
@@ -694,11 +696,11 @@ fn build_blocked_reason(
     tid: TypeId,
     simd_auto_unroll: bool,
 ) -> Option<String> {
-    if plan.schedule.emit_mode_of(tid) != EmitMode::Table {
+    if plan.decisions.tier_of(tid) == ExecTier::Unrolled {
         return None;
     }
     let mut parts = Vec::new();
-    for m in plan.opt.candidates() {
+    for m in plan.decisions.diagnostics() {
         if m.anchor != tid || m.delivery != OptDelivery::CodegenOnly || m.required_unroll.is_empty()
         {
             continue;
@@ -711,15 +713,16 @@ fn build_blocked_reason(
             continue;
         };
         let desc = match &m.kind {
-            OptPatternKind::FixedBitWindow {
-                runs,
+            OptDiagnosticKind::FixedBitWindow {
                 fused_fields,
                 fused_leaf_fields,
                 saved_reads,
                 root_cnt,
+                is_cross_layer,
+                ..
             } => {
                 let read_word = if *saved_reads == 1 { "read" } else { "reads" };
-                if runs.iter().any(|(_, fields, _)| run_is_cross_layer(fields)) {
+                if *is_cross_layer {
                     format!(
                         "FixedBitWindow (cross-layer): {fused_fields}/{root_cnt} fields ({fused_leaf_fields} leaves, saved {saved_reads} {read_word}), {suffix}"
                     )
@@ -729,17 +732,17 @@ fn build_blocked_reason(
                     )
                 }
             }
-            OptPatternKind::BatchStruct(bs) => {
-                format!("BatchStruct ({}-bit stride): {suffix}", bs.stride_bits)
+            OptDiagnosticKind::BatchStruct { stride_bits, .. } => {
+                format!("BatchStruct ({stride_bits}-bit stride): {suffix}")
             }
-            OptPatternKind::SparsePreamble {
-                runs,
+            OptDiagnosticKind::SparsePreamble {
+                covered_fields,
                 opt_count,
                 root_cnt,
+                ..
             } => {
-                let covered: usize = runs.iter().map(|r| r.member_count).sum();
                 format!(
-                    "SparsePreamble: {covered}/{root_cnt} fields ({opt_count} opt bits), {suffix}"
+                    "SparsePreamble: {covered_fields}/{root_cnt} fields ({opt_count} opt bits), {suffix}"
                 )
             }
             _ => continue,
@@ -974,6 +977,7 @@ fn build_source_location_index(sources: &[SourceFileDto]) -> SourceLocationIndex
 
 fn build_suggested_cap_paths(
     tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     meta: &DebugMeta<'_>,
 ) -> HashMap<TypeId, String> {
     let root_set: HashSet<TypeId> = tables.root_types.iter().copied().collect();
@@ -1000,7 +1004,7 @@ fn build_suggested_cap_paths(
             if !m.type_id.is_valid() {
                 continue;
             }
-            let resolved = resolve_alias(tables, m.type_id);
+            let resolved = ir.resolve_alias(m.type_id);
             let is_seq_of = tables
                 .aper_type(resolved)
                 .is_some_and(|d| matches!(d.type_kind(), Some(TypeKind::SequenceOf | TypeKind::SetOf)));
@@ -1050,6 +1054,7 @@ fn build_suggested_cap_paths(
 
 fn build_member_previews(
     tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     meta: &DebugMeta<'_>,
     plan: Option<&CodegenPlan>,
     tid: TypeId,
@@ -1071,11 +1076,17 @@ fn build_member_previews(
     let total = usize::from(aper_desc.payload_count) + usize::from(aper_desc.ext_count);
     let end = start.saturating_add(total).min(tables.members.len());
     let fused_runs = match (plan, reachable) {
-        (Some(p), true) => p.schedule.active_fused_runs_of(tid),
+        (Some(p), true) => p
+            .decisions
+            .decision(tid)
+            .map_or(&[][..], |d| d.fused_bit_windows.as_slice()),
         _ => &[],
     };
     let sparse_runs = match (plan, reachable) {
-        (Some(p), true) => p.schedule.active_sparse_preamble_runs_of(tid),
+        (Some(p), true) => p
+            .decisions
+            .decision(tid)
+            .map_or(&[][..], |d| d.sparse_preambles.as_slice()),
         _ => &[],
     };
 
@@ -1090,7 +1101,7 @@ fn build_member_previews(
             .type_name(m.type_id)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("<anon:{}>", m.type_id.as_u32()));
-        let concrete = resolve_alias(tables, m.type_id);
+        let concrete = ir.resolve_alias(m.type_id);
         let (kind_opt, fixed_bits) = match rule {
             EncodingRuleDto::Aper => tables
                 .aper_type(concrete)
@@ -1103,8 +1114,8 @@ fn build_member_previews(
         };
 
         let mut op_tag = None;
-        for (run_idx, (_, fields, _)) in fused_runs.iter().enumerate() {
-            if fields.iter().any(|f| f.member_offset == offset) {
+        for (run_idx, run) in fused_runs.iter().enumerate() {
+            if run.fields.iter().any(|f| f.member_offset == offset) {
                 op_tag = Some(format!("FixedBitWindow #{}", run_idx + 1));
                 break;
             }
@@ -1159,6 +1170,7 @@ fn build_code_line_index(source: &str) -> HashMap<String, usize> {
 #[allow(clippy::too_many_arguments)]
 fn build_ir_type_entry(
     tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     meta: &DebugMeta<'_>,
     plan: Option<&CodegenPlan>,
     root_set: &HashSet<TypeId>,
@@ -1186,19 +1198,19 @@ fn build_ir_type_entry(
     };
     let is_api_exported = reachable
         && !is_flat_suppressed
-        && plan.is_some_and(|p| p.schedule.is_api_exported(tid));
+        && plan.is_some_and(|p| p.decisions.is_api_exported(tid));
     let tier = match (plan, reachable && !is_flat_suppressed) {
-        (Some(p), true) => UnrollTierDto::from(p.schedule.emit_mode_of(tid)),
+        (Some(p), true) => UnrollTierDto::from(p.decisions.tier_of(tid)),
         _ => UnrollTierDto::Table,
     };
     let is_simd = reachable
         && !is_flat_suppressed
-        && plan.is_some_and(|p| p.schedule.is_auto_unrolled(tid));
+        && plan.is_some_and(|p| p.decisions.is_auto_unrolled(tid));
     let is_hot = reachable
         && !is_flat_suppressed
-        && plan.is_some_and(|p| p.schedule.is_hot(tid));
+        && plan.is_some_and(|p| p.decisions.is_hot(tid));
     let active_ops = match (plan, reachable && !is_flat_suppressed) {
-        (Some(p), true) => collect_active_ops(tables, p, tid),
+        (Some(p), true) => collect_active_ops(ir, p, tid),
         _ => Vec::new(),
     };
     let blocked_reason = match (plan, reachable && !is_flat_suppressed) {
@@ -1221,7 +1233,7 @@ fn build_ir_type_entry(
         Some((file, line)) => (Some(file.clone()), Some(*line)),
         None => (None, None),
     };
-    let members = build_member_previews(tables, meta, plan, tid, rule, reachable);
+    let members = build_member_previews(tables, ir, meta, plan, tid, rule, reachable);
 
     match rule {
         EncodingRuleDto::Aper => {
@@ -1401,7 +1413,11 @@ fn count_members(kind: Option<TypeKind>, payload_count: u16, ext_count: u16) -> 
     }
 }
 
-fn build_ioc_set_entries(tables: &IrTables<'_>, meta: &DebugMeta<'_>) -> Vec<IrIocSetDto> {
+fn build_ioc_set_entries(
+    tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
+    meta: &DebugMeta<'_>,
+) -> Vec<IrIocSetDto> {
     tables
         .ioc
         .sets
@@ -1418,7 +1434,7 @@ fn build_ioc_set_entries(tables: &IrTables<'_>, meta: &DebugMeta<'_>) -> Vec<IrI
                 .map(ioc_kind_name)
                 .unwrap_or("Unknown")
                 .to_owned();
-            let entries = ioc_entries(tables, sid);
+            let entries = ir.ioc_entries(sid);
             let sample_keys = entries
                 .iter()
                 .take(8)

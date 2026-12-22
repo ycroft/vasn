@@ -1,0 +1,1092 @@
+//! Unified APER & UPER `SEQUENCE` / `SET` codec emitter (`rust_common/emit_seq.rs`).
+//!
+//! Replaces the previously duplicated `rust_aper/seq.rs` (1,082 LOC) and `rust_uper/seq.rs`
+//! (1,030 LOC) with a single pure Phase 4 renderer consuming Phase 3 [`StructCodecPlan`],
+//! [`UnrolledSeqPlan`], and [`SeqRootSegment`] while preserving 100% byte-for-byte identical
+//! generated APER & UPER Rust source output.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use vasn_ir::TypeId;
+
+use crate::codegen::decide::FusedBitField;
+use crate::codegen::lower::{SeqRootSegment, StructCodecPlan};
+use crate::codegen::model::{EdgeStorage, ExtItemModel, FieldModel, LogicalType, StructModel};
+use crate::codegen::profile::CodegenRule;
+use crate::codegen::rust_common::{
+    SharedEmitHooks, emit_decode_pdu_methods, emit_fused_decode_value, emit_fused_field_decode,
+    emit_fused_field_encode, emit_pdu_convenience_methods, emit_wide_preamble_encode_and_scan,
+    open_type_key_expr, rust_type_expr, sparse_preamble_u64_rem_expr,
+};
+
+/// Emits a `SEQUENCE` or `SET` `impl` block (either 1-line Table VM wrapper or specialized
+/// unrolled/cold-gen codec with `FixedBitWindow`, `SparsePreamble`, extension outlining,
+/// UPER SROA wrapper delegation, and `BatchStruct` bit-window methods).
+pub fn emit_seq_codec(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    export_pub: bool,
+    plan: &StructCodecPlan,
+) {
+    let ir = ctx.ir();
+    let model = ctx.model();
+    let names = ctx.names();
+    let rule = ctx.rule();
+    let Some(LogicalType::Struct(s)) = model.logical_type(tid) else {
+        return;
+    };
+
+    let name = names.type_name(tid);
+    let has_lt = model.has_lifetime(tid);
+    let vis = if export_pub { "pub " } else { "" };
+    let impl_hdr = if has_lt {
+        format!("impl<'a> {name}<'a>")
+    } else {
+        format!("impl {name}")
+    };
+    let dec_into_sig = if has_lt {
+        "unsafe fn __decode_into(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+    } else {
+        "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+    };
+
+    // ── Table-mode 1-line delegation ──
+    if let StructCodecPlan::TableVm {
+        struct_idx,
+        is_recursive,
+        wrapper_inline,
+        emit_bit_window_methods,
+    } = plan
+    {
+        let schema_name = match rule {
+            CodegenRule::Aper => "APER_TABLE_SCHEMA",
+            CodegenRule::Uper => "UPER_TABLE_SCHEMA",
+        };
+        let wrapper_inline_attr = wrapper_inline.as_rust_attr();
+        if !export_pub {
+            let _ = writeln!(out, "#[allow(dead_code)]");
+        }
+        let _ = writeln!(out, "{impl_hdr} {{");
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    {wrapper_inline_attr}");
+        let _ = writeln!(out, "    {dec_into_sig} {{");
+        if *is_recursive {
+            let _ = writeln!(out, "        reader.enter_depth()?;");
+            let _ = writeln!(
+                out,
+                "        // SAFETY: `Self` is `#[repr(C)]` and `{schema_name}.structs[{struct_idx}]` was"
+            );
+            let _ = writeln!(
+                out,
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`; caller validated `dst`."
+            );
+            let _ = writeln!(
+                out,
+                "        let __res = unsafe {{ decode_struct_into_trusted(reader, arena, &{schema_name}, {struct_idx}, dst.cast::<u8>(), 0) }};"
+            );
+            let _ = writeln!(out, "        reader.exit_depth();");
+            let _ = writeln!(out, "        __res");
+        } else {
+            let _ = writeln!(
+                out,
+                "        // SAFETY: `Self` is `#[repr(C)]` and `{schema_name}.structs[{struct_idx}]` was"
+            );
+            let _ = writeln!(
+                out,
+                "        // generated in lockstep and compile-time asserted by `vasn-compiler`; caller validated `dst`."
+            );
+            let _ = writeln!(
+                out,
+                "        unsafe {{ decode_struct_into_trusted(reader, arena, &{schema_name}, {struct_idx}, dst.cast::<u8>(), 0) }}"
+            );
+        }
+        let _ = writeln!(out, "    }}\n");
+
+        let _ = writeln!(out, "    {wrapper_inline_attr}");
+        let _ = writeln!(
+            out,
+            "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `Self` is `#[repr(C)]` and `{schema_name}.structs[{struct_idx}]`, its"
+        );
+        let _ = writeln!(
+            out,
+            "        // `FieldLayoutEntry` offsets, `AsnOpt` offsets, and field types were generated in"
+        );
+        let _ = writeln!(
+            out,
+            "        // lockstep and compile-time asserted by `vasn-compiler`."
+        );
+        let _ = writeln!(
+            out,
+            "        unsafe {{ encode_struct_trusted(writer, predictor, &{schema_name}, {struct_idx}, self) }}"
+        );
+        let _ = writeln!(out, "    }}");
+        if export_pub {
+            emit_pdu_convenience_methods(out, has_lt, true, rule);
+        }
+        if let Some((stride_bits, fields)) = emit_bit_window_methods {
+            emit_batch_struct_window_methods(out, ctx, tid, *stride_bits, fields);
+        }
+        let _ = writeln!(out, "}}\n");
+        return;
+    }
+
+    // ── Specialized Unrolled / ColdGen codec ──
+    let StructCodecPlan::Unrolled(uplan) = plan else {
+        unreachable!()
+    };
+    let root_cnt = s.root_fields.len();
+    let total = s.total_field_count;
+    let extensible = s.extensible;
+    let field_names = &names.field_names[&tid];
+    let opt_count = uplan.opt_root_offsets.len();
+    let has_sparse = uplan
+        .segments
+        .iter()
+        .any(|seg| matches!(seg, SeqRootSegment::SparsePreamble(_)));
+    let dec_inline_attr = uplan.decode_inline.as_rust_attr();
+    let enc_inline_attr = uplan.encode_inline.as_rust_attr();
+    let outline_ext = uplan.outline_extensions;
+    let is_recursive = uplan.is_recursive;
+
+    if !export_pub {
+        let _ = writeln!(out, "#[allow(dead_code)]");
+    }
+    let _ = writeln!(out, "{impl_hdr} {{");
+
+    // --- PRIMARY ZERO-COPY IN-PLACE `__decode_into` ---
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    {dec_inline_attr}");
+    let _ = writeln!(out, "    {dec_into_sig} {{");
+    if is_recursive {
+        let _ = writeln!(out, "        reader.enter_depth()?;");
+        let _ = writeln!(out, "        let __res: Result<(), CodecError> = (|| {{");
+    }
+    let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
+
+    if let Some(total_hdr_bits) = uplan.header_fusion_bits {
+        let _ = writeln!(
+            out,
+            "        let __hdr: u64 = reader.read_bits({total_hdr_bits})?;"
+        );
+        let _ = writeln!(
+            out,
+            "        let has_extensions = (__hdr >> {opt_count}) != 0;"
+        );
+        let _ = writeln!(out, "        let preamble: u64 = __hdr;");
+    } else {
+        if extensible {
+            let _ = writeln!(out, "        let has_extensions = decode_bool(reader)?;");
+        }
+        if opt_count > 0 && opt_count <= 64 {
+            let _ = writeln!(
+                out,
+                "        let preamble: u64 = reader.read_bits({opt_count})?;"
+            );
+        } else if opt_count > 64 {
+            let byte_len = opt_count.div_ceil(8);
+            let full = opt_count >> 3;
+            let rem = opt_count & 7;
+            let _ = writeln!(out, "        let mut preamble = [0u8; {byte_len}];");
+            if full > 0 {
+                let _ = writeln!(
+                    out,
+                    "        reader.read_unaligned_bytes(&mut preamble[..{full}])?;"
+                );
+            }
+            if rem > 0 {
+                let _ = writeln!(
+                    out,
+                    "        preamble[{full}] = (reader.read_bits({rem})? as u8) << {};",
+                    8 - rem
+                );
+            }
+            if has_sparse {
+                let _ = writeln!(out, "        let mut __present_idx = [0u16; {opt_count}];");
+                let _ = writeln!(
+                    out,
+                    "        let __present_len = vasn_simd::ops::preamble::extract_set_indices(&preamble, {opt_count}, &mut __present_idx);"
+                );
+            }
+        }
+    }
+
+    let mut opt_pos_map = BTreeMap::new();
+    for (p, &m_idx) in uplan.opt_root_offsets.iter().enumerate() {
+        opt_pos_map.insert(m_idx, p);
+    }
+
+    for seg in &uplan.segments {
+        match seg {
+            SeqRootSegment::FusedBitWindow(run) => {
+                let shift = 64 - run.total_bits;
+                let _ = writeln!(
+                    out,
+                    "        let __win: u64 = reader.read_bits({})? << {shift};",
+                    run.total_bits
+                );
+                for f in &run.fields {
+                    let fname = &field_names[f.member_offset];
+                    let _ = write!(
+                        out,
+                        "        /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write("
+                    );
+                    emit_fused_decode_value(out, ctx, f, 0, "        ");
+                    let _ = writeln!(out, "); }}");
+                }
+            }
+            SeqRootSegment::SparsePreamble(srun) => {
+                let safety_line = match rule {
+                    CodegenRule::Aper => {
+                        "        // SAFETY: `dst` is aligned and writable; initialize optional slots as absent."
+                    }
+                    CodegenRule::Uper => {
+                        "        // SAFETY: `dst` is aligned and writable; `write_none_at` writes only the 1-byte discriminant."
+                    }
+                };
+                let _ = writeln!(out, "{safety_line}");
+                let _ = writeln!(out, "        unsafe {{");
+                for k in 0..srun.member_count {
+                    let m_idx = srun.member_start + k;
+                    let fname = &field_names[m_idx];
+                    if s.root_fields[m_idx].storage == EdgeStorage::ArenaRef {
+                        let _ = writeln!(
+                            out,
+                            "            core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
+                        );
+                    }
+                }
+                let _ = writeln!(out, "        }}");
+
+                if opt_count <= 64 {
+                    let rem_expr = sparse_preamble_u64_rem_expr(opt_count, srun);
+                    let _ = writeln!(out, "        let mut __rem: u64 = {rem_expr};");
+                    let _ = writeln!(out, "        while __rem != 0 {{");
+                    let _ = writeln!(out, "            let __idx = __rem.leading_zeros();");
+                    let _ = writeln!(out, "            __rem ^= 1u64 << (63 - __idx);");
+                    let _ = writeln!(out, "            match __idx {{");
+                    for k in 0..srun.member_count {
+                        let m_idx = srun.member_start + k;
+                        let f = &s.root_fields[m_idx];
+                        let fname = &field_names[m_idx];
+                        emit_sparse_decode_arm(out, ctx, f, fname, k, "                ");
+                    }
+                    let _ = writeln!(out, "                _ => unreachable!(),");
+                    let _ = writeln!(out, "            }}");
+                    let _ = writeln!(out, "        }}");
+                } else {
+                    let opt_end = srun.opt_bit_start + srun.member_count;
+                    let _ = writeln!(out, "        for &__bit in &__present_idx[..__present_len] {{");
+                    let (indent, idx_expr, has_guard) =
+                        if srun.opt_bit_start == 0 && opt_end == opt_count {
+                            ("            ", "__bit as usize".to_owned(), false)
+                        } else if srun.opt_bit_start == 0 {
+                            let _ = writeln!(out, "            if (__bit as usize) < {opt_end} {{");
+                            ("                ", "__bit as usize".to_owned(), true)
+                        } else if opt_end == opt_count {
+                            let _ = writeln!(
+                                out,
+                                "            if (__bit as usize) >= {} {{",
+                                srun.opt_bit_start
+                            );
+                            (
+                                "                ",
+                                format!("(__bit as usize) - {}", srun.opt_bit_start),
+                                true,
+                            )
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "            if (__bit as usize) >= {} && (__bit as usize) < {opt_end} {{",
+                                srun.opt_bit_start
+                            );
+                            (
+                                "                ",
+                                format!("(__bit as usize) - {}", srun.opt_bit_start),
+                                true,
+                            )
+                        };
+                    let _ = writeln!(out, "{indent}match {idx_expr} {{");
+                    let arm_indent = format!("{indent}    ");
+                    for k in 0..srun.member_count {
+                        let m_idx = srun.member_start + k;
+                        let f = &s.root_fields[m_idx];
+                        let fname = &field_names[m_idx];
+                        emit_sparse_decode_arm(out, ctx, f, fname, k, &arm_indent);
+                    }
+                    let _ = writeln!(out, "{indent}    _ => unreachable!(),");
+                    let _ = writeln!(out, "{indent}}}");
+                    if has_guard {
+                        let _ = writeln!(out, "            }}");
+                    }
+                    let _ = writeln!(out, "        }}");
+                }
+            }
+            SeqRootSegment::SingleMember(i) => {
+                let i = *i;
+                let f = &s.root_fields[i];
+                let fname = &field_names[i];
+                let arena_ref = f.storage == EdgeStorage::ArenaRef;
+                let boxed_non_arena = f.storage == EdgeStorage::BoxedRef;
+
+                let emit_field_into = |target_ptr: &str, force_unboxed: bool| -> String {
+                    let eff_boxed = if force_unboxed {
+                        false
+                    } else {
+                        boxed_non_arena || arena_ref
+                    };
+                    if let Some(kot) = f.keyed_open_type {
+                        let key_fname = &field_names[kot.key_member_offset];
+                        let key_f = &s.root_fields[kot.key_member_offset];
+                        let key_expr = open_type_key_expr(ir, key_fname, key_f, false);
+                        let ot_name = names.type_name(f.concrete_tid);
+                        if eff_boxed {
+                            let ot_ty = rust_type_expr(ir, model, names, f.type_id, false, "'a");
+                            format!(
+                                "{{ let __key = {key_expr}; let __p = arena.alloc_uninit_ptr::<{ot_ty}>()?; /* SAFETY: `__p` is aligned in `arena` for `'a`. */ unsafe {{ {ot_name}::__decode_with_key_into(reader, arena, __key, __p)?; ({target_ptr}).write(&*__p); }} }}"
+                            )
+                        } else {
+                            format!(
+                                "{{ let __key = {key_expr}; /* SAFETY: `{target_ptr}` is aligned and writable for `{ot_name}`. */ unsafe {{ {ot_name}::__decode_with_key_into(reader, arena, __key, {target_ptr})?; }} }}"
+                            )
+                        }
+                    } else {
+                        ctx.emit_decode_into_stmt(f.type_id, eff_boxed, target_ptr, "reader", "arena")
+                    }
+                };
+
+                if f.has_preamble_bit {
+                    let opt_pos = opt_pos_map[&i];
+                    let pres_cond = if opt_count <= 64 {
+                        let shift = opt_count - 1 - opt_pos;
+                        format!("((preamble >> {shift}) & 1) != 0")
+                    } else {
+                        format!(
+                            "((preamble[{}] >> {}) & 1) != 0",
+                            opt_pos >> 3,
+                            7 - (opt_pos & 7)
+                        )
+                    };
+                    if arena_ref {
+                        let inner_ty = rust_type_expr(ir, model, names, f.type_id, false, "'a");
+                        let inner_stmt = emit_field_into("__p", true);
+                        let _ = writeln!(
+                            out,
+                            "        {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; if {pres_cond} {{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ __slot.write(Some(&*__p)); }} }} else {{ unsafe {{ __slot.write(None); }} }} }}"
+                        );
+                    } else {
+                        let into_stmt = emit_field_into("__val_ptr", false);
+                        let _ = writeln!(
+                            out,
+                            "        {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; if {pres_cond} {{ let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }} else {{ unsafe {{ AsnOpt::write_none_at(__slot); }} }} }}"
+                        );
+                    }
+                } else {
+                    let into_stmt = emit_field_into("__slot", false);
+                    let _ = writeln!(
+                        out,
+                        "        {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; {into_stmt} }}"
+                    );
+                }
+            }
+        }
+    }
+
+    if root_cnt < total {
+        let safety_line = match rule {
+            CodegenRule::Aper => {
+                "        // SAFETY: `dst` is aligned and writable; initialize each extension slot as absent."
+            }
+            CodegenRule::Uper => {
+                "        // SAFETY: `dst` is aligned and writable; `write_none_at` initializes each extension slot as `None` in 1 byte."
+            }
+        };
+        let _ = writeln!(out, "{safety_line}");
+        let _ = writeln!(out, "        unsafe {{");
+        for ext_f in s.all_fields().skip(root_cnt) {
+            let fname = &field_names[ext_f.member_offset];
+            if ext_f.storage == EdgeStorage::ArenaRef {
+                let _ = writeln!(
+                    out,
+                    "            core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
+                );
+            }
+        }
+        let _ = writeln!(out, "        }}");
+    }
+
+    if extensible {
+        if s.ext_items.is_empty() {
+            let _ = writeln!(out, "        if has_extensions {{");
+            let _ = writeln!(out, "            skip_unknown_extensions(reader)?;");
+            let _ = writeln!(out, "        }}");
+        } else if outline_ext {
+            let _ = writeln!(out, "        if has_extensions {{");
+            let safety_line = match rule {
+                CodegenRule::Aper => {
+                    "            // SAFETY: `dst` is aligned and writable for `Self` and all extension slots are absent."
+                }
+                CodegenRule::Uper => {
+                    "            // SAFETY: `dst` is aligned and writable for `Self` and all extension slots are `AsnOpt::None`."
+                }
+            };
+            let _ = writeln!(out, "{safety_line}");
+            let _ = writeln!(
+                out,
+                "            unsafe {{ Self::__decode_extensions_cold(reader, arena, dst)?; }}"
+            );
+            let _ = writeln!(out, "        }}");
+        } else {
+            let _ = writeln!(out, "        if has_extensions {{");
+            emit_seq_extensions_decode_inner(out, ctx, tid, s, "            ");
+            let _ = writeln!(out, "        }}");
+        }
+    }
+
+    if is_recursive {
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "        }})();");
+        let _ = writeln!(out, "        reader.exit_depth();");
+        let _ = writeln!(out, "        __res");
+    } else {
+        let _ = writeln!(out, "        Ok(())");
+    }
+    let _ = writeln!(out, "    }}\n");
+
+    if outline_ext && extensible && !s.ext_items.is_empty() {
+        let _ = writeln!(out, "    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let lt_gen = if has_lt { "" } else { "<'a>" };
+        let _ = writeln!(
+            out,
+            "    unsafe fn __decode_extensions_cold{lt_gen}(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError> {{"
+        );
+        emit_seq_extensions_decode_inner(out, ctx, tid, s, "        ");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
+    }
+
+    // --- ENCODE ---
+    let _ = writeln!(out, "    {enc_inline_attr}");
+    let _ = writeln!(
+        out,
+        "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+    );
+    let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+
+    if let Some(total_hdr_bits) = uplan.header_fusion_bits {
+        if s.ext_items.is_empty() {
+            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
+        } else {
+            let any_parts: Vec<String> = field_names[root_cnt..total]
+                .iter()
+                .map(|fname| format!("self.{fname}.is_some()"))
+                .collect();
+            let _ = writeln!(
+                out,
+                "        let has_extensions = {};",
+                any_parts.join(" || ")
+            );
+            let _ = writeln!(out, "        let mut preamble: u64 = has_extensions as u64;");
+        }
+        for &m_idx in &uplan.opt_root_offsets {
+            let fname = &field_names[m_idx];
+            let _ = writeln!(
+                out,
+                "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "        writer.write_bits(preamble, {total_hdr_bits})?;"
+        );
+    } else {
+        if extensible {
+            if s.ext_items.is_empty() {
+                let _ = writeln!(out, "        encode_bool(writer, false)?;");
+            } else {
+                let any_parts: Vec<String> = field_names[root_cnt..total]
+                    .iter()
+                    .map(|fname| format!("self.{fname}.is_some()"))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "        let has_extensions = {};",
+                    any_parts.join(" || ")
+                );
+                let _ = writeln!(out, "        encode_bool(writer, has_extensions)?;");
+            }
+        }
+        if opt_count > 0 && opt_count <= 64 {
+            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
+            for &m_idx in &uplan.opt_root_offsets {
+                let fname = &field_names[m_idx];
+                let _ = writeln!(
+                    out,
+                    "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
+                );
+            }
+            let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
+        } else if opt_count > 64 {
+            if has_sparse {
+                emit_wide_preamble_encode_and_scan(out, &uplan.opt_root_offsets, field_names);
+            } else {
+                for &m_idx in &uplan.opt_root_offsets {
+                    let fname = &field_names[m_idx];
+                    let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
+                }
+            }
+        }
+    }
+
+    for seg in &uplan.segments {
+        match seg {
+            SeqRootSegment::FusedBitWindow(run) => {
+                let shift = 64 - run.total_bits;
+                let _ = writeln!(out, "        let mut __win: u64 = 0;");
+                for f in &run.fields {
+                    let fname = &field_names[f.member_offset];
+                    emit_fused_field_encode(out, ctx, &format!("self.{fname}"), f, 0);
+                }
+                let _ = writeln!(
+                    out,
+                    "        writer.write_bits(__win >> {shift}, {})?;",
+                    run.total_bits
+                );
+            }
+            SeqRootSegment::SparsePreamble(srun) => {
+                if opt_count <= 64 {
+                    let rem_expr = sparse_preamble_u64_rem_expr(opt_count, srun);
+                    let _ = writeln!(out, "        let mut __rem: u64 = {rem_expr};");
+                    let _ = writeln!(out, "        while __rem != 0 {{");
+                    let _ = writeln!(out, "            let __idx = __rem.leading_zeros();");
+                    let _ = writeln!(out, "            __rem ^= 1u64 << (63 - __idx);");
+                    let _ = writeln!(out, "            match __idx {{");
+                    for k in 0..srun.member_count {
+                        let m_idx = srun.member_start + k;
+                        let f = &s.root_fields[m_idx];
+                        let fname = &field_names[m_idx];
+                        let indirect = f.storage != EdgeStorage::Inline;
+                        let stmt = ctx.emit_encode_value_stmt(
+                            f.type_id,
+                            indirect,
+                            "v",
+                            "writer",
+                            "predictor",
+                        );
+                        if stmt.is_empty() {
+                            let _ = writeln!(out, "                {k} => {{}}");
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "                {k} => {{ if let Some(v) = self.{fname}.as_ref() {{ {stmt} }} }}"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "                _ => unreachable!(),");
+                    let _ = writeln!(out, "            }}");
+                    let _ = writeln!(out, "        }}");
+                } else {
+                    let opt_end = srun.opt_bit_start + srun.member_count;
+                    let _ = writeln!(out, "        for &__bit in &__present_idx[..__present_len] {{");
+                    let (indent, idx_expr, has_guard) =
+                        if srun.opt_bit_start == 0 && opt_end == opt_count {
+                            ("            ", "__bit as usize".to_owned(), false)
+                        } else if srun.opt_bit_start == 0 {
+                            let _ = writeln!(out, "            if (__bit as usize) < {opt_end} {{");
+                            ("                ", "__bit as usize".to_owned(), true)
+                        } else if opt_end == opt_count {
+                            let _ = writeln!(
+                                out,
+                                "            if (__bit as usize) >= {} {{",
+                                srun.opt_bit_start
+                            );
+                            (
+                                "                ",
+                                format!("(__bit as usize) - {}", srun.opt_bit_start),
+                                true,
+                            )
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "            if (__bit as usize) >= {} && (__bit as usize) < {opt_end} {{",
+                                srun.opt_bit_start
+                            );
+                            (
+                                "                ",
+                                format!("(__bit as usize) - {}", srun.opt_bit_start),
+                                true,
+                            )
+                        };
+                    let _ = writeln!(out, "{indent}match {idx_expr} {{");
+                    for k in 0..srun.member_count {
+                        let m_idx = srun.member_start + k;
+                        let f = &s.root_fields[m_idx];
+                        let fname = &field_names[m_idx];
+                        let indirect = f.storage != EdgeStorage::Inline;
+                        let stmt = ctx.emit_encode_value_stmt(
+                            f.type_id,
+                            indirect,
+                            "v",
+                            "writer",
+                            "predictor",
+                        );
+                        if stmt.is_empty() {
+                            let _ = writeln!(out, "{indent}    {k} => {{}}");
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{indent}    {k} => {{ if let Some(v) = self.{fname}.as_ref() {{ {stmt} }} }}"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "{indent}    _ => unreachable!(),");
+                    let _ = writeln!(out, "{indent}}}");
+                    if has_guard {
+                        let _ = writeln!(out, "            }}");
+                    }
+                    let _ = writeln!(out, "        }}");
+                }
+            }
+            SeqRootSegment::SingleMember(i) => {
+                let i = *i;
+                let f = &s.root_fields[i];
+                let fname = &field_names[i];
+                let indirect = f.storage != EdgeStorage::Inline;
+
+                if let Some(kot) = f.keyed_open_type {
+                    let key_fname = &field_names[kot.key_member_offset];
+                    let key_f = &s.root_fields[kot.key_member_offset];
+                    let key_expr = open_type_key_expr(ir, key_fname, key_f, true);
+                    if f.has_preamble_bit {
+                        let _ = writeln!(out, "        if let Some(v) = self.{fname}.as_ref() {{");
+                        let _ = writeln!(
+                            out,
+                            "            v.encode_with_key(writer, predictor, {key_expr})?;"
+                        );
+                        let _ = writeln!(out, "        }}");
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "        self.{fname}.encode_with_key(writer, predictor, {key_expr})?;"
+                        );
+                    }
+                } else if f.has_preamble_bit {
+                    let stmt = ctx.emit_encode_value_stmt(
+                        f.type_id,
+                        indirect,
+                        "v",
+                        "writer",
+                        "predictor",
+                    );
+                    if !stmt.is_empty() {
+                        let _ = writeln!(out, "        if let Some(v) = self.{fname}.as_ref() {{");
+                        let _ = writeln!(out, "            {stmt}");
+                        let _ = writeln!(out, "        }}");
+                    }
+                } else {
+                    let stmt = ctx.emit_encode_value_stmt(
+                        f.type_id,
+                        indirect,
+                        &format!("&self.{fname}"),
+                        "writer",
+                        "predictor",
+                    );
+                    let _ = writeln!(out, "        {stmt}");
+                }
+            }
+        }
+    }
+
+    // Encode present extension additions (X.691 §19.7–§19.9).
+    if extensible && !s.ext_items.is_empty() {
+        if outline_ext {
+            let _ = writeln!(out, "        if has_extensions {{");
+            let _ = writeln!(
+                out,
+                "            self.__encode_extensions_cold(writer, predictor)?;"
+            );
+            let _ = writeln!(out, "        }}");
+        } else {
+            let _ = writeln!(out, "        if has_extensions {{");
+            emit_seq_extensions_encode_body(out, ctx, tid, s, "            ");
+            let _ = writeln!(out, "        }}");
+        }
+    }
+
+    let _ = writeln!(out, "        Ok(())");
+    let _ = writeln!(out, "    }}");
+
+    if outline_ext && extensible && !s.ext_items.is_empty() {
+        let _ = writeln!(out, "\n    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(
+            out,
+            "    fn __encode_extensions_cold(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        );
+        emit_seq_extensions_encode_body(out, ctx, tid, s, "        ");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}");
+    }
+
+    if export_pub {
+        if let Some(child_offset) = uplan.sroa_delegate_field {
+            let child_fname = &field_names[child_offset];
+            emit_decode_pdu_methods(out, has_lt, true);
+            let _ = writeln!(out, "\n    #[inline]");
+            let _ = writeln!(
+                out,
+                "    pub fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
+            );
+            let _ = writeln!(out, "        self.{child_fname}.encode_pdu(buf, predictor)");
+            let _ = writeln!(out, "    }}");
+        } else {
+            emit_pdu_convenience_methods(out, has_lt, true, rule);
+        }
+    }
+    if let Some((stride_bits, fields)) = &uplan.emit_bit_window_methods {
+        emit_batch_struct_window_methods(out, ctx, tid, *stride_bits, fields);
+    }
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_sparse_decode_arm(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    f: &FieldModel,
+    fname: &str,
+    k: usize,
+    indent: &str,
+) {
+    if f.storage == EdgeStorage::ArenaRef {
+        let inner_ty = rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), f.type_id, false, "'a");
+        let inner_stmt =
+            ctx.emit_decode_unboxed_into_stmt(f.concrete_tid, "__p", "reader", "arena");
+        let _ = writeln!(
+            out,
+            "{indent}{k} => {{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(Some(&*__p)); }} }}"
+        );
+    } else {
+        let boxed = f.storage == EdgeStorage::BoxedRef;
+        let into_stmt =
+            ctx.emit_decode_into_stmt(f.type_id, boxed, "__val_ptr", "reader", "arena");
+        let _ = writeln!(
+            out,
+            "{indent}{k} => {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
+        );
+    }
+}
+
+fn emit_batch_struct_window_methods(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    stride_bits: u32,
+    fields: &[FusedBitField],
+) {
+    let field_names = &ctx.names().field_names[&tid];
+    let shift = 64 - stride_bits;
+
+    let _ = writeln!(out, "\n    #[allow(dead_code)]");
+    let _ = writeln!(out, "    #[inline(always)]");
+    let _ = writeln!(
+        out,
+        "    fn __from_bit_window(__raw: u64) -> Result<Self, CodecError> {{"
+    );
+    if shift == 0 {
+        let _ = writeln!(out, "        let __win: u64 = __raw;");
+    } else {
+        let _ = writeln!(out, "        let __win: u64 = __raw << {shift};");
+    }
+    for f in fields {
+        let fname = &field_names[f.member_offset];
+        emit_fused_field_decode(out, ctx, fname, f, 0);
+    }
+    let _ = writeln!(out, "        Ok(Self {{");
+    for f in fields {
+        let fname = &field_names[f.member_offset];
+        let _ = writeln!(out, "            {fname},");
+    }
+    let _ = writeln!(out, "        }})");
+    let _ = writeln!(out, "    }}");
+
+    let _ = writeln!(out, "\n    #[allow(dead_code)]");
+    let _ = writeln!(out, "    #[inline(always)]");
+    let _ = writeln!(
+        out,
+        "    fn __to_bit_window(&self) -> Result<u64, CodecError> {{"
+    );
+    let _ = writeln!(out, "        let mut __win: u64 = 0;");
+    for f in fields {
+        let fname = &field_names[f.member_offset];
+        emit_fused_field_encode(out, ctx, &format!("self.{fname}"), f, 0);
+    }
+    if shift == 0 {
+        let _ = writeln!(out, "        Ok(__win)");
+    } else {
+        let _ = writeln!(out, "        Ok(__win >> {shift})");
+    }
+    let _ = writeln!(out, "    }}");
+}
+
+fn emit_seq_extensions_decode_inner(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    s: &StructModel,
+    indent: &str,
+) {
+    let rule = ctx.rule();
+    let field_names = &ctx.names().field_names[&tid];
+    let n_known = s.ext_items.len();
+    let len_enum = match rule {
+        CodegenRule::Aper => "UnconstrainedLen",
+        CodegenRule::Uper => "LengthDeterminant",
+    };
+
+    let _ = writeln!(
+        out,
+        "{indent}let __ext_n = match decode_normally_small_length(reader)? {{"
+    );
+    let _ = writeln!(out, "{indent}    {len_enum}::Complete(n) => n,");
+    let _ = writeln!(
+        out,
+        "{indent}    {len_enum}::Fragment(_) => return Err(CodecError::InvalidFragmentation),"
+    );
+    let _ = writeln!(out, "{indent}}};");
+    let _ = writeln!(out, "{indent}let mut __ext_present = [false; {n_known}];");
+    match rule {
+        CodegenRule::Aper => {
+            let _ = writeln!(out, "{indent}let mut __ext_unknown_present = 0usize;");
+            let _ = writeln!(out, "{indent}for __i in 0..__ext_n {{");
+            let _ = writeln!(out, "{indent}    if decode_bool(reader)? {{");
+            let _ = writeln!(out, "{indent}        if __i < {n_known} {{");
+            let _ = writeln!(out, "{indent}            __ext_present[__i] = true;");
+            let _ = writeln!(out, "{indent}        }} else {{");
+            let _ = writeln!(out, "{indent}            __ext_unknown_present += 1;");
+            let _ = writeln!(out, "{indent}        }}");
+            let _ = writeln!(out, "{indent}    }}");
+            let _ = writeln!(out, "{indent}}}");
+        }
+        CodegenRule::Uper => {
+            let _ = writeln!(out, "{indent}let mut __ext_unknown_count = 0usize;");
+            let _ = writeln!(out, "{indent}for __k in 0..__ext_n {{");
+            let _ = writeln!(out, "{indent}    let __b = decode_bool(reader)?;");
+            let _ = writeln!(out, "{indent}    if __k < {n_known} {{");
+            let _ = writeln!(out, "{indent}        __ext_present[__k] = __b;");
+            let _ = writeln!(out, "{indent}    }} else if __b {{");
+            let _ = writeln!(out, "{indent}        __ext_unknown_count += 1;");
+            let _ = writeln!(out, "{indent}    }}");
+            let _ = writeln!(out, "{indent}}}");
+        }
+    }
+
+    let emit_ext_member_decode = |f: &FieldModel| -> String {
+        let fname = &field_names[f.member_offset];
+        if f.storage == EdgeStorage::ArenaRef {
+            let inner_ty =
+                rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), f.type_id, false, "'a");
+            let inner_stmt =
+                ctx.emit_decode_unboxed_into_stmt(f.concrete_tid, "__p", "&mut __sub", "arena");
+            format!(
+                "{{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(Some(&*__p)); }} }}"
+            )
+        } else {
+            let boxed = f.storage == EdgeStorage::BoxedRef;
+            let into_stmt =
+                ctx.emit_decode_into_stmt(f.type_id, boxed, "__val_ptr", "&mut __sub", "arena");
+            format!(
+                "{{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
+            )
+        }
+    };
+
+    for (idx, item) in s.ext_items.iter().enumerate() {
+        let _ = writeln!(out, "{indent}if __ext_present[{idx}] {{");
+        let _ = writeln!(
+            out,
+            "{indent}    let __raw = decode_open_type_slice(reader, arena)?;"
+        );
+        let _ = writeln!(
+            out,
+            "{indent}    let mut __sub = BitReader::new_with_depth(__raw, reader.depth());"
+        );
+        match item {
+            ExtItemModel::Standalone(f) => {
+                if rule == CodegenRule::Uper {
+                    let fname = &field_names[f.member_offset];
+                    let boxed = f.storage == EdgeStorage::BoxedRef;
+                    let into_stmt = ctx.emit_decode_into_stmt(
+                        f.type_id,
+                        boxed,
+                        "__val_ptr",
+                        "&mut __sub",
+                        "arena",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}    let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }};"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}    let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }};"
+                    );
+                    let _ = writeln!(out, "{indent}    {into_stmt}");
+                    let _ = writeln!(out, "{indent}    unsafe {{ AsnOpt::mark_some_at(__slot); }}");
+                } else {
+                    let stmt = emit_ext_member_decode(f);
+                    let _ = writeln!(out, "{indent}    {stmt}");
+                }
+            }
+            ExtItemModel::Group {
+                fields,
+                preamble_bits,
+                ..
+            } => {
+                let pb = usize::from(*preamble_bits);
+                if pb > 0 {
+                    let _ = writeln!(out, "{indent}    let __gp: u64 = __sub.read_bits({pb})?;");
+                }
+                let mut g_opt = 0usize;
+                for f in fields {
+                    let stmt = emit_ext_member_decode(f);
+                    if f.has_preamble_bit {
+                        let shift = pb - 1 - g_opt;
+                        g_opt += 1;
+                        let _ = writeln!(out, "{indent}    if ((__gp >> {shift}) & 1) != 0 {stmt}");
+                    } else {
+                        let _ = writeln!(out, "{indent}    {stmt}");
+                    }
+                }
+            }
+        }
+        let _ = writeln!(out, "{indent}}}");
+    }
+
+    let unk_var = match rule {
+        CodegenRule::Aper => "__ext_unknown_present",
+        CodegenRule::Uper => "__ext_unknown_count",
+    };
+    let _ = writeln!(out, "{indent}for _ in 0..{unk_var} {{");
+    let _ = writeln!(out, "{indent}    skip_open_type(reader)?;");
+    let _ = writeln!(out, "{indent}}}");
+}
+
+fn emit_seq_extensions_encode_body(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    s: &StructModel,
+    indent: &str,
+) {
+    let field_names = &ctx.names().field_names[&tid];
+    let n_known = s.ext_items.len();
+
+    let _ = writeln!(out, "{indent}let mut __ext_present = [false; {n_known}];");
+    for (idx, item) in s.ext_items.iter().enumerate() {
+        match item {
+            ExtItemModel::Standalone(f) => {
+                let fname = &field_names[f.member_offset];
+                let _ = writeln!(out, "{indent}__ext_present[{idx}] = self.{fname}.is_some();");
+            }
+            ExtItemModel::Group { fields, .. } => {
+                let cond: Vec<String> = fields
+                    .iter()
+                    .map(|f| format!("self.{}.is_some()", field_names[f.member_offset]))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{indent}__ext_present[{idx}] = {};",
+                    cond.join(" || ")
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{indent}let _ = encode_normally_small_length(writer, {n_known})?;"
+    );
+    let _ = writeln!(out, "{indent}for &__b in &__ext_present {{");
+    let _ = writeln!(out, "{indent}    encode_bool(writer, __b)?;");
+    let _ = writeln!(out, "{indent}}}");
+
+    for (idx, item) in s.ext_items.iter().enumerate() {
+        let pred_id = (tid.as_u32().wrapping_mul(31) ^ (idx as u32)) & 1023;
+        let _ = writeln!(out, "{indent}if __ext_present[{idx}] {{");
+        let _ = writeln!(
+            out,
+            "{indent}    encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{"
+        );
+        let _ = writeln!(out, "{indent}        let _ = __pred;");
+        match item {
+            ExtItemModel::Standalone(f) => {
+                let fname = &field_names[f.member_offset];
+                let indirect = f.storage != EdgeStorage::Inline;
+                let _ = writeln!(
+                    out,
+                    "{indent}        if let Some(v) = self.{fname}.as_ref() {{"
+                );
+                let stmt =
+                    ctx.emit_encode_value_stmt(f.type_id, indirect, "v", "__sub", "__pred");
+                let _ = writeln!(out, "{indent}            {stmt}");
+                let _ = writeln!(out, "{indent}        }}");
+            }
+            ExtItemModel::Group {
+                fields,
+                preamble_bits,
+                ..
+            } => {
+                let pb = usize::from(*preamble_bits);
+                if pb > 0 {
+                    let _ = writeln!(out, "{indent}        let mut __gp: u64 = 0;");
+                    for f in fields {
+                        if f.has_preamble_bit {
+                            let fname = &field_names[f.member_offset];
+                            let _ = writeln!(
+                                out,
+                                "{indent}        __gp = (__gp << 1) | (self.{fname}.is_some() as u64);"
+                            );
+                        }
+                    }
+                    let _ = writeln!(out, "{indent}        __sub.write_bits(__gp, {pb})?;");
+                }
+                for f in fields {
+                    let fname = &field_names[f.member_offset];
+                    let indirect = f.storage != EdgeStorage::Inline;
+                    let stmt =
+                        ctx.emit_encode_value_stmt(f.type_id, indirect, "v", "__sub", "__pred");
+                    if f.has_preamble_bit {
+                        let _ = writeln!(
+                            out,
+                            "{indent}        if let Some(v) = self.{fname}.as_ref() {{ {stmt} }}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{indent}        let v = self.{fname}.as_ref().ok_or(CodecError::InvalidConstraint)?;"
+                        );
+                        let _ = writeln!(out, "{indent}        {stmt}");
+                    }
+                }
+            }
+        }
+        let _ = writeln!(out, "{indent}        Ok(())");
+        let _ = writeln!(out, "{indent}    }})?;");
+        let _ = writeln!(out, "{indent}}}");
+    }
+}

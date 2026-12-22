@@ -23,11 +23,9 @@ use vasn_ir::{
     TypeKind,
 };
 
-use crate::codegen::ir_query::{
-    IntScalar, int_constrained_bounds, int_scalar_for, ioc_entries, is_inline_bit_string,
-    is_inline_octet_string, open_type_ioc_set, resolve_alias, size_bounds_of,
-};
-use crate::codegen::model::BoxEdge;
+use crate::codegen::ir_view::{IntScalar, RuleIrView};
+use crate::codegen::model::{BoxEdge, ChoiceArmModel, EdgeStorage};
+use crate::codegen::profile::CodegenRule;
 
 /// Optional IE byte-size threshold above which optional IEs inside a flattened L2/L3 container
 /// are automatically boxed behind an 8-byte `Option<&'a T>` (`FieldOptionalKind::OPT_ARENA_REF`).
@@ -59,8 +57,6 @@ pub struct FlatIeEntry {
 pub struct FlatIeContainerPlan {
     /// Underlying `SEQUENCE OF` container [`TypeId`].
     pub seq_of_tid: TypeId,
-    /// Underlying 3-field `ProtocolIE-Field` / `ProtocolExtensionField` [`TypeId`].
-    pub item_tid: TypeId,
     /// Underlying keyed `OpenType` [`TypeId`].
     pub ot_tid: TypeId,
     /// `true` if outer wrapper `SEQUENCE { protocolIEs ..., ... }` has a 1-bit extension marker.
@@ -73,22 +69,9 @@ pub struct FlatIeContainerPlan {
     pub entries: Vec<FlatIeEntry>,
 }
 
-/// Flattened L3 empty `ProtocolExtensionContainer` (`{ ... }` with 0 known entries).
-#[derive(Clone, Debug)]
-pub struct FlatEmptyExtPlan {
-    /// Underlying 3-field `ProtocolExtensionField` [`TypeId`].
-    pub item_tid: TypeId,
-    /// Underlying keyed `OpenType` [`TypeId`].
-    pub ot_tid: TypeId,
-}
-
 /// Flattened L1 `SEQUENCE OF ProtocolIE-SingleContainer` unwrapped directly to `&'a [Inner<'a>]`.
 #[derive(Clone, Debug)]
 pub struct FlatSingleIeListPlan {
-    /// Underlying 3-field `ProtocolIE-SingleContainer` [`TypeId`].
-    pub item_tid: TypeId,
-    /// Underlying keyed `OpenType` [`TypeId`].
-    pub ot_tid: TypeId,
     /// Expected 3GPP `ProtocolIE-ID` (`0..=65535`).
     pub ie_id: u16,
     /// Canonical 3GPP `Criticality` (`0..=2`).
@@ -112,12 +95,14 @@ pub struct FlatChoiceExtPlan {
     pub wire_root_count: u16,
     /// Wire index of the `choice-Extensions` arm (`0..wire_root_count`).
     pub ext_alt_idx: u16,
-    /// Underlying `ProtocolIE-SingleContainer` [`TypeId`].
-    pub ext_item_tid: TypeId,
     /// Underlying keyed `OpenType` [`TypeId`].
     pub ext_ot_tid: TypeId,
+    /// Original `members` table start offset (for debug variant name lookup).
+    pub members_start: u32,
     /// Member offsets of regular (non-`choice-Extensions`) root alternatives in wire order.
     pub regular_member_offsets: Vec<usize>,
+    /// Regular (non-`choice-Extensions`) root alternatives in wire order (self-contained for Phases 2–4).
+    pub regular_arms: Vec<ChoiceArmModel>,
     /// Promoted known entries from `ExtIEs` in ASN.1 declaration order.
     pub ext_entries: Vec<FlatIeEntry>,
 }
@@ -133,13 +118,14 @@ pub struct FlatPduEnvelopePlan {
     pub entries: Vec<FlatIeEntry>,
 }
 
-/// Complete flattening plan attached to `CodegenPlan` when `--flatten-protocol-ie` is active.
+/// Complete Phase 1 flattening analysis lowered into `LogicalType::Flat*` on [`crate::codegen::model::DataModel`]
+/// when `--flatten-protocol-ie` is active.
 #[derive(Clone, Debug, Default)]
-pub struct FlatIePlan {
+pub(super) struct FlatIePlan {
     /// Flattened L2 containers (wrapper `SEQUENCE` or standalone `SEQUENCE OF`) and L3 non-empty ext containers.
     pub containers: BTreeMap<TypeId, FlatIeContainerPlan>,
     /// Flattened L3 empty `{ ... }` `ProtocolExtensionContainer`s (`pub type FooExt<'a> = RawExtContainer<'a>`).
-    pub empty_exts: BTreeMap<TypeId, FlatEmptyExtPlan>,
+    pub empty_exts: BTreeSet<TypeId>,
     /// Flattened L1 `SEQUENCE OF ProtocolIE-SingleContainer` lists (`&'a [Item<'a>]`).
     pub single_ie_lists: BTreeMap<TypeId, FlatSingleIeListPlan>,
     /// Flattened L1 `CHOICE`s with promoted `choice-Extensions`.
@@ -149,21 +135,15 @@ pub struct FlatIePlan {
     /// Normal `SEQUENCE`/`SET` `(parent_tid, member_offset)` edges stored as arena references
     /// (`Option<&'a FooExt<'a>>` when optional, `&'a FooExt<'a>` when mandatory) for uniform L3 shape.
     pub arena_ref_members: BTreeSet<(TypeId, usize)>,
-    /// Types in `plan.reachable` eliminated by flattening (no longer referenced after unwrapping).
+    /// Types in `reachable` eliminated by flattening (no longer referenced after unwrapping).
     pub suppressed_types: BTreeSet<TypeId>,
 }
 
 impl FlatIePlan {
-    /// Returns `true` if `tid` was completely eliminated by flattening and should not be emitted.
-    #[inline]
-    pub fn is_suppressed(&self, tid: TypeId) -> bool {
-        self.suppressed_types.contains(&tid)
-    }
-
     /// Returns `true` if `tid` emits a nominal `pub struct` or `pub enum` due to flattening
     /// (including `SEQUENCE OF` types promoted to nominal structs for L3/standalone containers).
     #[inline]
-    pub fn is_flat_nominal(&self, tid: TypeId) -> bool {
+    fn is_flat_nominal(&self, tid: TypeId) -> bool {
         self.containers.contains_key(&tid)
             || self.choice_exts.contains_key(&tid)
             || self.pdu_envelopes.contains_key(&tid)
@@ -171,15 +151,15 @@ impl FlatIePlan {
 
     /// Returns `true` if `tid` is an L3 empty extension alias (`pub type FooExt<'a> = RawExtContainer<'a>`).
     #[inline]
-    pub fn is_empty_ext(&self, tid: TypeId) -> bool {
-        self.empty_exts.contains_key(&tid)
+    fn is_empty_ext(&self, tid: TypeId) -> bool {
+        self.empty_exts.contains(&tid)
     }
 
     /// Returns `true` if `tid` is an L3 extension container (empty or non-empty) whose parent
     /// field should use the uniform release-stable `Option<&'a FooExt<'a>>` representation.
     #[inline]
-    pub fn is_l3_ext_type(&self, tid: TypeId) -> bool {
-        self.empty_exts.contains_key(&tid)
+    fn is_l3_ext_type(&self, tid: TypeId) -> bool {
+        self.empty_exts.contains(&tid)
             || self
                 .containers
                 .get(&tid)
@@ -200,7 +180,8 @@ struct IeFieldShape {
 /// Checks whether concrete `item_tid` is a non-extensible 3-field 3GPP IOC carrier:
 /// `SEQUENCE { id: INT(0..65535 | 0..255), criticality: ENUM(3), value: OpenType(key=0) }`.
 fn match_ie_field_shape(tables: &IrTables<'_>, raw_tid: TypeId) -> Option<IeFieldShape> {
-    let item_tid = resolve_alias(tables, raw_tid);
+    let ir = RuleIrView::new(tables, CodegenRule::Aper);
+    let item_tid = ir.resolve_alias(raw_tid);
     let desc = tables.aper_type(item_tid)?;
     if desc.type_kind() != Some(TypeKind::Sequence)
         || desc.is_extensible()
@@ -219,12 +200,12 @@ fn match_ie_field_shape(tables: &IrTables<'_>, raw_tid: TypeId) -> Option<IeFiel
     }
 
     // Member 0: non-extensible INTEGER constrained to (0, 65535) or (0, 255).
-    let k_tid = resolve_alias(tables, m0.type_id);
+    let k_tid = ir.resolve_alias(m0.type_id);
     let k_desc = tables.aper_type(k_tid)?;
     if k_desc.type_kind() != Some(TypeKind::Integer) || k_desc.is_extensible() {
         return None;
     }
-    let (klb, kub) = int_constrained_bounds(tables, k_tid)?;
+    let (klb, kub) = ir.int_constrained_bounds(k_tid)?;
     let key_u16 = match (klb, kub) {
         (0, 65535) => true,
         (0, 255) => false,
@@ -232,7 +213,7 @@ fn match_ie_field_shape(tables: &IrTables<'_>, raw_tid: TypeId) -> Option<IeFiel
     };
 
     // Member 1: non-extensible ENUMERATED with 3 root values (reject=0, ignore=1, notify=2).
-    let c_tid = resolve_alias(tables, m1.type_id);
+    let c_tid = ir.resolve_alias(m1.type_id);
     let c_desc = tables.aper_type(c_tid)?;
     if c_desc.type_kind() != Some(TypeKind::Enumerated)
         || c_desc.is_extensible()
@@ -244,7 +225,7 @@ fn match_ie_field_shape(tables: &IrTables<'_>, raw_tid: TypeId) -> Option<IeFiel
 
     // Member 2: OpenType keyed by member 0 (`key_member_offset == -2`) via an IocSet
     // (including empty `{ ... }` L3 extension sets where `set.count == 0`).
-    let ot_tid = resolve_alias(tables, m2.type_id);
+    let ot_tid = ir.resolve_alias(m2.type_id);
     let ot_desc = tables.aper_type(ot_tid)?;
     if ot_desc.type_kind() != Some(TypeKind::OpenType) {
         return None;
@@ -266,7 +247,7 @@ fn match_ie_field_shape(tables: &IrTables<'_>, raw_tid: TypeId) -> Option<IeFiel
         return None;
     }
     let max_key = if key_u16 { 65535i64 } else { 255i64 };
-    for (key, _) in ioc_entries(tables, sid) {
+    for (key, _) in ir.ioc_entries(sid) {
         if !(0..=max_key).contains(&key) {
             return None;
         }
@@ -384,12 +365,13 @@ fn extract_ioc_flat_entries(
 }
 
 /// Analyzes all reachable APER types to build a [`FlatIePlan`].
-pub fn analyze_flat_ie(
+pub(super) fn analyze_flat_ie(
     tables: &IrTables<'_>,
     roots: &[TypeId],
     reachable: &[TypeId],
     boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
 ) -> FlatIePlan {
+    let ir = RuleIrView::new(tables, CodegenRule::Aper);
     let mut plan = FlatIePlan::default();
 
     // Candidate L2 `ProtocolIE-Container` (`SIZE(0..65535)`) `SEQUENCE OF` types before
@@ -413,7 +395,7 @@ pub fn analyze_flat_ie(
         let Some(shape) = match_ie_field_shape(tables, elem_raw) else {
             continue;
         };
-        let (lb, ub_opt, size_ext) = size_bounds_of(tables, tid);
+        let (lb, ub_opt, size_ext) = ir.size_bounds(tid);
 
         if !size_ext && shape.key_u16 && lb == 0 && ub_opt == Some(65535) {
             // L2: `ProtocolIE-Container` (`SIZE(0..65535)`).
@@ -424,7 +406,6 @@ pub fn analyze_flat_ie(
                         tid,
                         FlatIeContainerPlan {
                             seq_of_tid: tid,
-                            item_tid: shape.item_tid,
                             ot_tid: shape.ot_tid,
                             has_outer_seq_ext: false,
                             extensible: shape.extensible,
@@ -438,19 +419,12 @@ pub fn analyze_flat_ie(
             // L3: `ProtocolExtensionContainer` (`SIZE(1..65535)`).
             if let Some(entries) = extract_ioc_flat_entries(tables, shape.sid, true, true) {
                 if entries.is_empty() {
-                    plan.empty_exts.insert(
-                        tid,
-                        FlatEmptyExtPlan {
-                            item_tid: shape.item_tid,
-                            ot_tid: shape.ot_tid,
-                        },
-                    );
+                    plan.empty_exts.insert(tid);
                 } else if entries.len() <= FLAT_IE_MAX_ENTRIES {
                     plan.containers.insert(
                         tid,
                         FlatIeContainerPlan {
                             seq_of_tid: tid,
-                            item_tid: shape.item_tid,
                             ot_tid: shape.ot_tid,
                             has_outer_seq_ext: false,
                             extensible: shape.extensible,
@@ -468,8 +442,6 @@ pub fn analyze_flat_ie(
                     plan.single_ie_lists.insert(
                         tid,
                         FlatSingleIeListPlan {
-                            item_tid: shape.item_tid,
-                            ot_tid: shape.ot_tid,
                             ie_id: e.id,
                             criticality: e.criticality,
                             key_u8: !shape.key_u16,
@@ -503,12 +475,57 @@ pub fn analyze_flat_ie(
         let Some(m0) = tables.members.get(start) else {
             continue;
         };
-        let target_seq_of = resolve_alias(tables, m0.type_id);
+        let target_seq_of = ir.resolve_alias(m0.type_id);
         if let Some(base_plan) = l2_seq_of_candidates.get(&target_seq_of) {
             let mut collapsed = base_plan.clone();
             collapsed.has_outer_seq_ext = desc.is_extensible();
             plan.containers.insert(tid, collapsed);
             wrapped_l2_seq_ofs.insert(target_seq_of);
+        }
+    }
+
+    // Pre-build O(N + E) reverse-reference map from non-container reachable types to targets so
+    // checking whether a wrapped L2 `SEQUENCE OF` is also referenced directly runs in linear time.
+    let mut direct_referrers: BTreeMap<TypeId, Vec<TypeId>> = BTreeMap::new();
+    if !wrapped_l2_seq_ofs.is_empty() {
+        for &other in reachable {
+            if plan.containers.contains_key(&other) {
+                continue;
+            }
+            let Some(d) = tables.aper_type(other) else {
+                continue;
+            };
+            match d.type_kind() {
+                Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
+                    let target = ir.resolve_alias(TypeId::new(d.payload_start));
+                    if wrapped_l2_seq_ofs.contains(&target) {
+                        direct_referrers.entry(target).or_default().push(other);
+                    }
+                }
+                Some(TypeKind::Sequence | TypeKind::Set | TypeKind::Choice) => {
+                    let s = d.payload_start as usize;
+                    let n = usize::from(d.payload_count) + usize::from(d.ext_count);
+                    if let Some(ms) = tables.members.get(s..s + n) {
+                        for m in ms {
+                            let target = ir.resolve_alias(m.type_id);
+                            if wrapped_l2_seq_ofs.contains(&target) {
+                                direct_referrers.entry(target).or_default().push(other);
+                            }
+                        }
+                    }
+                }
+                Some(TypeKind::OpenType) => {
+                    if let Some(sid) = ir.open_type_ioc_set(other) {
+                        for (_, t) in ir.ioc_entries(sid) {
+                            let target = ir.resolve_alias(t);
+                            if wrapped_l2_seq_ofs.contains(&target) {
+                                direct_referrers.entry(target).or_default().push(other);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -518,36 +535,9 @@ pub fn analyze_flat_ie(
         if !wrapped_l2_seq_ofs.contains(&seq_of_tid) {
             plan.containers.insert(seq_of_tid, base_plan);
         } else {
-            // Check if any OTHER type references `seq_of_tid` directly.
-            let referenced_elsewhere = reachable.iter().any(|&other| {
-                if plan.containers.contains_key(&other) {
-                    return false;
-                }
-                let Some(d) = tables.aper_type(other) else {
-                    return false;
-                };
-                match d.type_kind() {
-                    Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
-                        resolve_alias(tables, TypeId::new(d.payload_start)) == seq_of_tid
-                    }
-                    Some(TypeKind::Sequence | TypeKind::Set | TypeKind::Choice) => {
-                        let s = d.payload_start as usize;
-                        let n = usize::from(d.payload_count) + usize::from(d.ext_count);
-                        tables.members.get(s..s + n).is_some_and(|ms| {
-                            ms.iter()
-                                .any(|m| resolve_alias(tables, m.type_id) == seq_of_tid)
-                        })
-                    }
-                    Some(TypeKind::OpenType) => open_type_ioc_set(tables, other).is_some_and(
-                        |sid| {
-                            ioc_entries(tables, sid)
-                                .iter()
-                                .any(|&(_, t)| resolve_alias(tables, t) == seq_of_tid)
-                        },
-                    ),
-                    _ => false,
-                }
-            });
+            let referenced_elsewhere = direct_referrers
+                .get(&seq_of_tid)
+                .is_some_and(|refs| refs.iter().any(|r| !plan.containers.contains_key(r)));
             if referenced_elsewhere {
                 plan.containers.insert(seq_of_tid, base_plan);
             }
@@ -596,15 +586,32 @@ pub fn analyze_flat_ie(
             if let Some(ext_entries) = extract_ioc_flat_entries(tables, shape.sid, false, true) {
                 let regular_member_offsets: Vec<usize> =
                     (0..root_cnt).filter(|&i| i != ext_alt_idx).collect();
+                let regular_arms: Vec<ChoiceArmModel> = regular_member_offsets
+                    .iter()
+                    .map(|&off| {
+                        let m = members[off];
+                        ChoiceArmModel {
+                            member_offset: off,
+                            type_id: m.type_id,
+                            concrete_tid: ir.resolve_alias(m.type_id),
+                            storage: if boxed_edges.contains(&(tid, BoxEdge::Member(off))) {
+                                EdgeStorage::BoxedRef
+                            } else {
+                                EdgeStorage::Inline
+                            },
+                        }
+                    })
+                    .collect();
                 choice_ext_items.insert(shape.item_tid);
                 plan.choice_exts.insert(
                     tid,
                     FlatChoiceExtPlan {
                         wire_root_count: root_cnt as u16,
                         ext_alt_idx: ext_alt_idx as u16,
-                        ext_item_tid: shape.item_tid,
                         ext_ot_tid: shape.ot_tid,
+                        members_start: desc.payload_start,
                         regular_member_offsets,
+                        regular_arms,
                         ext_entries,
                     },
                 );
@@ -653,7 +660,7 @@ pub fn analyze_flat_ie(
         let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
         if let Some(members) = tables.members.get(start..start + total) {
             for (offset, m) in members.iter().enumerate() {
-                let target = resolve_alias(tables, m.type_id);
+                let target = ir.resolve_alias(m.type_id);
                 if plan.is_l3_ext_type(target)
                     && !(m.is_extension()
                         && m.ext_group_idx != vasn_ir::NO_EXT_GROUP
@@ -677,13 +684,13 @@ pub fn analyze_flat_ie(
         for idx in 0..entry_count {
             let entry = &plan.containers[&tid].entries[idx];
             let cycle_boxed = boxed_edges.contains(&(ot_tid, BoxEdge::IocKey(entry.id as i64)));
-            let target_concrete = resolve_alias(tables, entry.target_tid);
+            let target_concrete = ir.resolve_alias(entry.target_tid);
             let is_l3 = plan.is_l3_ext_type(target_concrete);
             let use_ref = if cycle_boxed || is_l3 {
                 true
             } else if !entry.is_mandatory {
                 let mut visiting = BTreeSet::new();
-                estimate_type_size(tables, &plan, boxed_edges, entry.target_tid, &mut visiting)
+                estimate_type_size(tables, &ir, &plan, boxed_edges, entry.target_tid, &mut visiting)
                     > FLAT_IE_OPT_BOX_THRESHOLD_BYTES
             } else {
                 false
@@ -704,7 +711,7 @@ pub fn analyze_flat_ie(
         let mut flags = Vec::with_capacity(entry_count);
         for idx in 0..entry_count {
             let entry = &plan.pdu_envelopes[&tid].entries[idx];
-            let target = resolve_alias(tables, entry.target_tid);
+            let target = ir.resolve_alias(entry.target_tid);
             let is_unit = tables
                 .aper_type(target)
                 .and_then(|d| d.type_kind())
@@ -729,7 +736,7 @@ pub fn analyze_flat_ie(
         for idx in 0..entry_count {
             let entry = &plan.choice_exts[&tid].ext_entries[idx];
             let cycle_boxed = boxed_edges.contains(&(ot_tid, BoxEdge::IocKey(entry.id as i64)));
-            let target_concrete = resolve_alias(tables, entry.target_tid);
+            let target_concrete = ir.resolve_alias(entry.target_tid);
             flags.push(cycle_boxed || plan.is_l3_ext_type(target_concrete));
         }
         if let Some(ch) = plan.choice_exts.get_mut(&tid) {
@@ -740,7 +747,7 @@ pub fn analyze_flat_ie(
     }
 
     // Pass 6: Prune eliminated wrapper types via flattened reachability from `roots`.
-    let active = collect_flattened_active_types(tables, roots, &plan);
+    let active = collect_flattened_active_types(tables, &ir, roots, &plan);
     for &tid in reachable {
         if !active.contains(&tid) {
             plan.suppressed_types.insert(tid);
@@ -767,12 +774,13 @@ fn is_composite_or_large(tables: &IrTables<'_>, plan: &FlatIePlan, tid: TypeId) 
 /// container should be boxed behind `Option<&'a T>` (`> 64 B`).
 fn estimate_type_size(
     tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     plan: &FlatIePlan,
     boxed_edges: &BTreeSet<(TypeId, BoxEdge)>,
     raw_tid: TypeId,
     visiting: &mut BTreeSet<TypeId>,
 ) -> usize {
-    let tid = resolve_alias(tables, raw_tid);
+    let tid = ir.resolve_alias(raw_tid);
     if !visiting.insert(tid) {
         return 8;
     }
@@ -784,7 +792,7 @@ fn estimate_type_size(
             if e.use_arena_ref {
                 sum = sum.saturating_add(8);
             } else {
-                let inner = estimate_type_size(tables, plan, boxed_edges, e.target_tid, visiting);
+                let inner = estimate_type_size(tables, ir, plan, boxed_edges, e.target_tid, visiting);
                 let field_sz = if e.is_mandatory { inner } else { inner.saturating_add(8) };
                 sum = sum.saturating_add(field_sz);
             }
@@ -800,7 +808,7 @@ fn estimate_type_size(
                 let v = if boxed_edges.contains(&(tid, BoxEdge::Member(off))) {
                     8
                 } else if let Some(m) = tables.members.get(start + off) {
-                    estimate_type_size(tables, plan, boxed_edges, m.type_id, visiting)
+                    estimate_type_size(tables, ir, plan, boxed_edges, m.type_id, visiting)
                 } else {
                     0
                 };
@@ -811,7 +819,7 @@ fn estimate_type_size(
             let v = if e.use_arena_ref {
                 8
             } else {
-                estimate_type_size(tables, plan, boxed_edges, e.target_tid, visiting)
+                estimate_type_size(tables, ir, plan, boxed_edges, e.target_tid, visiting)
             };
             max_v = max_v.max(v);
         }
@@ -820,7 +828,7 @@ fn estimate_type_size(
         match desc.type_kind() {
             Some(TypeKind::Null) => 0,
             Some(TypeKind::Boolean) => 1,
-            Some(TypeKind::Integer) => match int_scalar_for(tables, tid) {
+            Some(TypeKind::Integer) => match ir.int_scalar_for(tid) {
                 IntScalar::U8 | IntScalar::I8 => 1,
                 IntScalar::U16 | IntScalar::I16 => 2,
                 IntScalar::U32 | IntScalar::I32 => 4,
@@ -834,7 +842,7 @@ fn estimate_type_size(
                     4
                 }
             }
-            Some(TypeKind::BitString) => match is_inline_bit_string(tables, tid) {
+            Some(TypeKind::BitString) => match ir.inline_bit_string(tid) {
                 Some(b) if b <= 8 => 1,
                 Some(b) if b <= 16 => 2,
                 Some(b) if b <= 32 => 4,
@@ -842,14 +850,14 @@ fn estimate_type_size(
                 Some(_) => 16,
                 None => 24,
             },
-            Some(TypeKind::OctetString) => is_inline_octet_string(tables, tid).unwrap_or(16),
+            Some(TypeKind::OctetString) => ir.inline_octet_string(tid).unwrap_or(16),
             Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
                 if desc.storage() == Some(StorageRepr::StaticCapVec) && desc.static_cap > 0 {
                     let elem = TypeId::new(desc.payload_start);
                     let elem_sz = if boxed_edges.contains(&(tid, BoxEdge::SeqOfElem)) {
                         8
                     } else {
-                        estimate_type_size(tables, plan, boxed_edges, elem, visiting)
+                        estimate_type_size(tables, ir, plan, boxed_edges, elem, visiting)
                     };
                     elem_sz.saturating_mul(usize::from(desc.static_cap)).saturating_add(8)
                 } else {
@@ -868,7 +876,7 @@ fn estimate_type_size(
                             8
                         } else {
                             let inner =
-                                estimate_type_size(tables, plan, boxed_edges, m.type_id, visiting);
+                                estimate_type_size(tables, ir, plan, boxed_edges, m.type_id, visiting);
                             if m.has_preamble_bit() || m.is_extension() {
                                 inner.saturating_add(8)
                             } else {
@@ -889,7 +897,7 @@ fn estimate_type_size(
                         let v = if boxed_edges.contains(&(tid, BoxEdge::Member(off))) {
                             8
                         } else {
-                            estimate_type_size(tables, plan, boxed_edges, m.type_id, visiting)
+                            estimate_type_size(tables, ir, plan, boxed_edges, m.type_id, visiting)
                         };
                         max_v = max_v.max(v);
                     }
@@ -897,13 +905,13 @@ fn estimate_type_size(
                 max_v.saturating_add(8)
             }
             Some(TypeKind::OpenType) => {
-                if let Some(sid) = open_type_ioc_set(tables, tid) {
+                if let Some(sid) = ir.open_type_ioc_set(tid) {
                     let mut max_v = 24usize;
-                    for (key, target) in ioc_entries(tables, sid) {
+                    for (key, target) in ir.ioc_entries(sid) {
                         let v = if boxed_edges.contains(&(tid, BoxEdge::IocKey(key))) {
                             8
                         } else {
-                            estimate_type_size(tables, plan, boxed_edges, target, visiting)
+                            estimate_type_size(tables, ir, plan, boxed_edges, target, visiting)
                         };
                         max_v = max_v.max(v);
                     }
@@ -924,6 +932,7 @@ fn estimate_type_size(
 /// Computes the exact set of types still referenced after ProtocolIE flattening (BFS from `roots`).
 fn collect_flattened_active_types(
     tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     roots: &[TypeId],
     plan: &FlatIePlan,
 ) -> BTreeSet<TypeId> {
@@ -958,7 +967,7 @@ fn collect_flattened_active_types(
             }
             continue;
         }
-        if plan.empty_exts.contains_key(&tid) {
+        if plan.empty_exts.contains(&tid) {
             continue;
         }
         if let Some(s) = plan.single_ie_lists.get(&tid) {
@@ -998,8 +1007,8 @@ fn collect_flattened_active_types(
                 enqueue(TypeId::new(desc.payload_start), &mut active, &mut queue);
             }
             Some(TypeKind::OpenType) => {
-                if let Some(sid) = open_type_ioc_set(tables, tid) {
-                    for (_, target) in ioc_entries(tables, sid) {
+                if let Some(sid) = ir.open_type_ioc_set(tid) {
+                    for (_, target) in ir.ioc_entries(sid) {
                         enqueue(target, &mut active, &mut queue);
                     }
                 }

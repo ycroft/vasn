@@ -1,37 +1,13 @@
 //! Runtime-pruned static `.rodata` `vasn-ir` slice serialization (`SCHEMA_IR`).
+//!
+//! Pure Phase 4 renderer consuming [`crate::codegen::lower::RuntimeIrTables`].
 
 use std::fmt::Write as _;
 
-use vasn_ir::{
-    AlphabetEntry, AperTypeDesc, IR_SCHEMA_VERSION, UperTypeDesc, WideRangeEntry,
-};
+use vasn_ir::IR_SCHEMA_VERSION;
 
+pub use crate::codegen::lower::RuntimeIrTables;
 use crate::codegen::profile::CodegenRule;
-
-/// Minimal runtime-pruned `.rodata` IR slice bundle emitted into generated APER/UPER modules.
-///
-/// Only tables actually read at runtime by `vasn_codec_{aper,uper}::table` or generated
-/// custom-alphabet string codecs are populated:
-/// - `aper_types` (APER only, alias-resolved & deduplicated for Table-engine schemas)
-/// - `uper_types` (UPER only, alias-resolved & deduplicated for Table-engine leaf fields)
-/// - `wide_ranges` (only wide integer bounds referenced by surviving `aper_types` / `uper_types`)
-/// - `alphabets` / `alphabet_chars` (custom permitted alphabets referenced at runtime)
-///
-/// Dead interpreter/metadata tables (`members`, `ext_groups`, `enum_values`, `ioc`, `root_types`)
-/// are omitted completely (`&[]` / `IocTables::empty()`).
-#[derive(Clone, Debug, Default)]
-pub struct RuntimeIrTables {
-    /// Surviving APER type descriptors referenced by `APER_TABLE_SCHEMA` at runtime.
-    pub aper_types: Vec<AperTypeDesc>,
-    /// Surviving UPER type descriptors referenced by `UPER_TABLE_SCHEMA` at runtime.
-    pub uper_types: Vec<UperTypeDesc>,
-    /// Surviving wide integer range entries referenced by surviving `aper_types`/`uper_types`.
-    pub wide_ranges: Vec<WideRangeEntry>,
-    /// Custom permitted alphabets referenced at runtime (table engine or unrolled strings).
-    pub alphabets: Vec<AlphabetEntry>,
-    /// Canonical codepoints referenced by [`Self::alphabets`].
-    pub alphabet_chars: Vec<u32>,
-}
 
 /// Emits minimal runtime-pruned static `.rodata` slices and
 /// `pub static SCHEMA_IR: IrTables<'static>` containing ONLY tables read at runtime.

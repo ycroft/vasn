@@ -6,34 +6,47 @@
 
 use std::fmt::Write as _;
 
-use vasn_ir::{AperTypeDesc, EmitMode, IrTables, MemberEntry, TypeId, TypeKind};
+use vasn_ir::{TypeId, TypeKind};
 
-use crate::codegen::CodegenPlan;
-use crate::codegen::ir_query::{bit_string_scalar, int_scalar_for, open_type_ioc_set, resolve_alias};
-use crate::codegen::model::BoxEdge;
-use crate::codegen::opt::{FusedBitField, FusedBitKind, TableBitWindowRun};
+use crate::codegen::decide::{CodecDecisions, FusedBitField, FusedBitKind};
+use crate::codegen::ir_view::{RuleIrView, bit_string_scalar};
+use crate::codegen::lower::{
+    ChoiceCodecPlan, EnumCodecPlan, LoweredCodec, OpenTypeCodecPlan, UnrolledChoicePlan,
+};
+use crate::codegen::model::{ChoiceModel, DataModel, EdgeStorage, FieldModel, LogicalType};
 use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::{NameRegistry, rust_type_expr, to_snake_case};
 
-/// Rule-specific emission hooks supplied by `AperEmitCtx` and `UperEmitCtx` to shared formatting
-/// helpers in this module.
+/// Rule-specific emission hooks supplied by `AperEmitter` and `UperEmitter` to shared Phase 4
+/// formatting helpers.
 pub trait SharedEmitHooks {
-    /// Returns the encoding rule (`Aper` or `Uper`) for this backend.
+    /// Returns the bound encoding rule (`Aper` or `Uper`).
     fn rule(&self) -> CodegenRule;
-    /// Returns the source IR tables.
-    fn tables(&self) -> &IrTables<'_>;
-    /// Returns the unified 4-phase codegen plan.
-    fn plan(&self) -> &CodegenPlan;
+    /// Returns the rule-scoped read-only IR view.
+    fn ir(&self) -> &RuleIrView<'_>;
+    /// Returns the frozen Phase 1 data model.
+    fn model(&self) -> &DataModel;
+    /// Returns the verified Phase 2 codec decisions.
+    fn decisions(&self) -> &CodecDecisions;
+    /// Returns the verified Phase 3 lowered representation.
+    fn lowered(&self) -> &LoweredCodec;
     /// Returns the deterministic Rust identifier registry.
     fn names(&self) -> &NameRegistry;
-    /// Returns the Table-mode `CHOICE` index in `{APER,UPER}_TABLE_SCHEMA`, if table-eligible.
-    fn table_choice_index(&self, tid: TypeId) -> Option<u32>;
 
     /// Emits an in-place decode statement initializing `dst_ptr: *mut TargetTy`.
     fn emit_decode_into_stmt(
         &self,
         tid: TypeId,
         boxed: bool,
+        dst_ptr: &str,
+        reader_expr: &str,
+        arena_expr: &str,
+    ) -> String;
+
+    /// Emits an unboxed in-place decode statement initializing `dst_ptr: *mut TargetTy`.
+    fn emit_decode_unboxed_into_stmt(
+        &self,
+        concrete_tid: TypeId,
         dst_ptr: &str,
         reader_expr: &str,
         arena_expr: &str,
@@ -57,66 +70,6 @@ pub trait SharedEmitHooks {
         writer_expr: &str,
         pred_expr: &str,
     ) -> String;
-
-    /// Optional rule-specific `CHOICE` PDU convenience / SROA split tail (`true` if emitted).
-    fn emit_choice_pdu_tail(
-        &self,
-        _out: &mut String,
-        _tid: TypeId,
-        _export_pub: bool,
-        _has_lt: bool,
-        _vis: &str,
-    ) -> bool {
-        false
-    }
-}
-
-/// Returns `(payload_start, payload_count, ext_count, is_extensible)` for `tid` under `rule`.
-#[inline]
-fn type_member_header(
-    tables: &IrTables<'_>,
-    rule: CodegenRule,
-    tid: TypeId,
-) -> (usize, usize, usize, bool) {
-    match rule {
-        CodegenRule::Aper => {
-            let d = tables.aper_types[tid.index()];
-            (
-                d.payload_start as usize,
-                usize::from(d.payload_count),
-                usize::from(d.ext_count),
-                d.is_extensible(),
-            )
-        }
-        CodegenRule::Uper => {
-            let d = tables.uper_types[tid.index()];
-            (
-                d.payload_start as usize,
-                usize::from(d.payload_count),
-                usize::from(d.ext_count),
-                d.is_extensible(),
-            )
-        }
-    }
-}
-
-/// Returns `(type_kind, lb_or_aux, range_or_ub, payload_count)` for `tid` under `rule`.
-#[inline]
-fn scalar_type_meta(
-    tables: &IrTables<'_>,
-    rule: CodegenRule,
-    tid: TypeId,
-) -> (Option<TypeKind>, i64, u32, u16) {
-    match rule {
-        CodegenRule::Aper => {
-            let d = tables.aper_types[tid.index()];
-            (d.type_kind(), d.lb_or_aux, d.range_or_ub, d.payload_count)
-        }
-        CodegenRule::Uper => {
-            let d = tables.uper_types[tid.index()];
-            (d.type_kind(), d.lb_or_aux, d.range_or_ub, d.payload_count)
-        }
-    }
 }
 
 /// Formats `SeqOfTableFlags` bitfield literal for generated APER/UPER Table `.rodata` descriptors.
@@ -141,45 +94,6 @@ pub fn fmt_seq_of_table_flags(flags: u8) -> String {
     }
 }
 
-/// Appends `.rodata` `BitWindowSlot` and `BitWindowRunDesc` literals for one `TableBitWindowRun`,
-/// returning its `u16` run table index (or `None` if `runs_out` reached `u16::MAX`).
-pub fn push_bit_window_run_table_entries(
-    names: &NameRegistry,
-    sname_static: &str,
-    run: &TableBitWindowRun,
-    slots_out: &mut Vec<String>,
-    runs_out: &mut Vec<String>,
-) -> Option<u16> {
-    if runs_out.len() >= u16::MAX as usize {
-        return None;
-    }
-    let slots_start = slots_out.len() as u32;
-    for slot in &run.slots {
-        let field_path: String = slot
-            .path
-            .iter()
-            .map(|&(st_tid, m_off)| names.field_names[&st_tid][m_off].as_str())
-            .collect::<Vec<_>>()
-            .join(".");
-        slots_out.push(format!(
-            "    BitWindowSlot {{ byte_offset: core::mem::offset_of!({sname_static}, {field_path}) as u32, lb: {}, max_raw: {}, bit_shift: {}, bit_width: {}, storage_kind: {}.as_u8(), flags: {} }},",
-            slot.spec.lb,
-            slot.spec.max_raw,
-            slot.bit_shift,
-            slot.spec.bit_width,
-            slot.spec.slot_kind.as_rust_expr(),
-            slot.spec.flags_rust_expr(),
-        ));
-    }
-    let run_idx = runs_out.len() as u16;
-    runs_out.push(format!(
-        "    BitWindowRunDesc {{ slots_start: {slots_start}, slot_count: {}, total_bits: {}, _pad: 0 }},",
-        run.slots.len(),
-        run.total_bits,
-    ));
-    Some(run_idx)
-}
-
 /// Formats an optional `u32` constant literal (`Some(x)` / `None`).
 pub fn fmt_opt_u32(v: Option<u32>) -> String {
     match v {
@@ -194,33 +108,36 @@ pub fn emit_enum_codec(
     ctx: &impl SharedEmitHooks,
     tid: TypeId,
     export_pub: bool,
+    plan: EnumCodecPlan,
 ) {
+    let Some(LogicalType::Enum(e)) = ctx.model().logical_type(tid) else {
+        return;
+    };
     let rule = ctx.rule();
-    let (_, root_cnt_usize, ext_cnt_usize, extensible) = type_member_header(ctx.tables(), rule, tid);
-    let root_cnt = root_cnt_usize as u32;
+    let root_cnt_usize = usize::from(e.root_count);
+    let ext_cnt_usize = usize::from(e.ext_count);
+    let root_cnt = u32::from(e.root_count);
+    let extensible = e.extensible;
     let name = ctx.names().type_name(tid);
     let variants = &ctx.names().enum_variants[&tid];
     let vis = if export_pub { "pub " } else { "" };
-    let inline_attr = if ctx.plan().schedule.is_hot(tid) {
-        "#[inline(always)]"
-    } else {
-        "#[inline]"
-    };
+    let dec_inline_attr = plan.decode_inline.as_rust_attr();
+    let enc_inline_attr = plan.encode_inline.as_rust_attr();
 
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "impl {name} {{");
-    if ctx.plan().opt.is_unit_enum(tid) {
+    if plan.is_unit_enum {
         let vname = &variants[0];
-        let _ = writeln!(out, "    #[inline(always)]");
+        let _ = writeln!(out, "    {dec_inline_attr}");
         let _ = writeln!(
             out,
             "    {vis}fn decode<'a>(_reader: &mut BitReader<'a>, _arena: &mut BumpArena<'a>) -> Result<Self, CodecError> {{"
         );
         let _ = writeln!(out, "        Ok(Self::{vname})");
         let _ = writeln!(out, "    }}\n");
-        let _ = writeln!(out, "    #[inline(always)]");
+        let _ = writeln!(out, "    {enc_inline_attr}");
         let _ = writeln!(
             out,
             "    {vis}fn encode(&self, _writer: &mut BitWriter<'_>, _predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
@@ -230,7 +147,7 @@ pub fn emit_enum_codec(
         let _ = writeln!(out, "}}\n");
         return;
     }
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {dec_inline_attr}");
     let _ = writeln!(
         out,
         "    {vis}fn decode<'a>(reader: &mut BitReader<'a>, _arena: &mut BumpArena<'a>) -> Result<Self, CodecError> {{"
@@ -243,7 +160,7 @@ pub fn emit_enum_codec(
         let _ = writeln!(out, "            EnumIndex::Root({i}) => Ok(Self::{vname}),");
     }
     if extensible {
-        for (e, vname) in variants
+        for (idx, vname) in variants
             .iter()
             .skip(root_cnt_usize)
             .take(ext_cnt_usize)
@@ -251,7 +168,7 @@ pub fn emit_enum_codec(
         {
             let _ = writeln!(
                 out,
-                "            EnumIndex::Extension({e}) => Ok(Self::{vname}),"
+                "            EnumIndex::Extension({idx}) => Ok(Self::{vname}),"
             );
         }
         let _ = writeln!(
@@ -263,7 +180,7 @@ pub fn emit_enum_codec(
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
 
-    let _ = writeln!(out, "    {inline_attr}");
+    let _ = writeln!(out, "    {enc_inline_attr}");
     let _ = writeln!(
         out,
         "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, _predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
@@ -273,7 +190,7 @@ pub fn emit_enum_codec(
         let _ = writeln!(out, "            Self::{vname} => EnumIndex::Root({i}),");
     }
     if extensible {
-        for (e, vname) in variants
+        for (idx, vname) in variants
             .iter()
             .skip(root_cnt_usize)
             .take(ext_cnt_usize)
@@ -281,7 +198,7 @@ pub fn emit_enum_codec(
         {
             let _ = writeln!(
                 out,
-                "            Self::{vname} => EnumIndex::Extension({e}),"
+                "            Self::{vname} => EnumIndex::Extension({idx}),"
             );
         }
         let _ = writeln!(
@@ -335,23 +252,26 @@ pub fn emit_fused_decode_value(
     let abs_offset = base_offset + field.bit_offset;
     match &field.kind {
         FusedBitKind::Scalar { concrete_tid } => {
-            let (kind, lb, range_raw, payload_count) =
-                scalar_type_meta(ctx.tables(), ctx.rule(), *concrete_tid);
+            let Some((kind, lb, range_raw, payload_count)) = ctx.ir().scalar_meta(*concrete_tid)
+            else {
+                let _ = write!(out, "()");
+                return;
+            };
             let width = field.width;
             let raw_expr = format!(
                 "vasn_simd::ops::bit_window::extract_field(__win, {abs_offset}, {width})"
             );
             match kind {
-                Some(TypeKind::Boolean) => {
+                TypeKind::Boolean => {
                     let _ = write!(out, "{raw_expr} != 0");
                 }
-                Some(TypeKind::BitString) => {
+                TypeKind::BitString => {
                     let scalar = bit_string_scalar(width);
                     let _ = write!(out, "{raw_expr} as {scalar}");
                 }
-                Some(TypeKind::Integer) => {
+                TypeKind::Integer => {
                     let range = range_raw as u64;
-                    let scalar = int_scalar_for(ctx.tables(), *concrete_tid).as_str();
+                    let scalar = ctx.ir().int_scalar_for(*concrete_tid).as_str();
                     let _ = writeln!(out, "{{");
                     let _ = writeln!(out, "{indent}    let __v = {raw_expr};");
                     if (range & (range - 1)) != 0 {
@@ -366,7 +286,7 @@ pub fn emit_fused_decode_value(
                     );
                     let _ = write!(out, "{indent}}}");
                 }
-                Some(TypeKind::Enumerated) => {
+                TypeKind::Enumerated => {
                     let ename = ctx.names().type_name(*concrete_tid);
                     let variants = &ctx.names().enum_variants[concrete_tid];
                     let root_cnt = usize::from(payload_count);
@@ -412,16 +332,18 @@ pub fn emit_fused_field_encode(
     let abs_offset = base_offset + field.bit_offset;
     match &field.kind {
         FusedBitKind::Scalar { concrete_tid } => {
-            let (kind, lb, range_raw, _) = scalar_type_meta(ctx.tables(), ctx.rule(), *concrete_tid);
+            let Some((kind, lb, range_raw, _)) = ctx.ir().scalar_meta(*concrete_tid) else {
+                return;
+            };
             let width = field.width;
             match kind {
-                Some(TypeKind::Boolean) | Some(TypeKind::BitString) => {
+                TypeKind::Boolean | TypeKind::BitString => {
                     let _ = writeln!(
                         out,
                         "        __win = vasn_simd::ops::bit_window::pack_field(__win, {val_expr} as u64, {abs_offset}, {width});"
                     );
                 }
-                Some(TypeKind::Integer) => {
+                TypeKind::Integer => {
                     let range = range_raw as u64;
                     let _ = writeln!(out, "        {{");
                     let _ = writeln!(out, "            let __v = {val_expr} as i64;");
@@ -443,7 +365,7 @@ pub fn emit_fused_field_encode(
                     );
                     let _ = writeln!(out, "        }}");
                 }
-                Some(TypeKind::Enumerated) => {
+                TypeKind::Enumerated => {
                     let _ = writeln!(
                         out,
                         "        __win = vasn_simd::ops::bit_window::pack_field(__win, ({val_expr} as u32) as u64, {abs_offset}, {width});"
@@ -465,22 +387,19 @@ pub fn emit_fused_field_encode(
 
 /// Emits the Rust expression extracting an `OpenType` dispatch key (`i64`) from a sibling field.
 pub fn open_type_key_expr(
-    tables: &IrTables<'_>,
+    ir: &RuleIrView<'_>,
     key_fname: &str,
-    key_member: &MemberEntry,
+    key_field: &FieldModel,
     on_self: bool,
 ) -> String {
-    let concrete = resolve_alias(tables, key_member.type_id);
-    let kind = tables
-        .aper_type(concrete)
-        .and_then(AperTypeDesc::type_kind);
+    let kind = ir.type_kind(key_field.concrete_tid);
     let read_field = if on_self {
         format!("self.{key_fname}")
     } else {
         // SAFETY: `key_fname` precedes the open-type field and has already been initialized at `dst`.
         format!("unsafe {{ core::ptr::addr_of!((*dst).{key_fname}).read() }}")
     };
-    if key_member.has_preamble_bit() {
+    if key_field.has_preamble_bit {
         let extract = format!("({read_field}).get().ok_or(CodecError::InvalidConstraint)?");
         match kind {
             Some(TypeKind::Enumerated) => format!("({extract}).asn_value()"),
@@ -551,37 +470,26 @@ pub fn emit_pdu_convenience_methods(
 /// Emits top-level `decode_<alias>` / `encode_<alias>` helpers for exported `SEQUENCE OF`/`SET OF`
 /// type aliases.
 pub fn emit_alias_root_helpers(out: &mut String, ctx: &impl SharedEmitHooks) {
-    let tables = ctx.tables();
-    let plan = ctx.plan();
+    let ir = ctx.ir();
+    let model = ctx.model();
+    let decisions = ctx.decisions();
     let names = ctx.names();
     for &tid in &names.type_aliases {
-        if !plan.schedule.is_api_exported(tid) || plan.model.is_flat_suppressed(tid) {
+        if !decisions.is_api_exported(tid) || model.is_flat_suppressed(tid) {
             continue;
         }
-        let concrete = resolve_alias(tables, tid);
-        if plan.model.is_flat_nominal(concrete)
-            || plan
-                .model
-                .flat_ie
-                .as_ref()
-                .is_some_and(|fp| fp.is_empty_ext(concrete))
-        {
-            continue;
-        }
-        let Some(desc) = tables.aper_type(concrete) else {
-            continue;
-        };
-        if !matches!(desc.type_kind(), Some(TypeKind::SequenceOf | TypeKind::SetOf)) {
+        let concrete = ir.resolve_alias(tid);
+        if !matches!(model.logical_type(concrete), Some(LogicalType::SeqOf(_))) {
             continue;
         }
         let alias_name = names.type_name(tid);
         let fn_stem = to_snake_case(alias_name);
-        let ty_a = if plan.model.has_lifetime(tid) {
+        let ty_a = if model.has_lifetime(tid) {
             format!("{alias_name}<'a>")
         } else {
             alias_name.to_owned()
         };
-        let ty_elided = if plan.model.has_lifetime(tid) {
+        let ty_elided = if model.has_lifetime(tid) {
             format!("{alias_name}<'_>")
         } else {
             alias_name.to_owned()
@@ -606,172 +514,25 @@ pub fn emit_alias_root_helpers(out: &mut String, ctx: &impl SharedEmitHooks) {
     }
 }
 
-/// Emits the extension-alternative decode body for an unrolled extensible `CHOICE`.
-pub fn emit_choice_ext_decode_body(
-    out: &mut String,
-    ctx: &impl SharedEmitHooks,
-    tid: TypeId,
-    repr_c_u16: bool,
-    indent: &str,
-) {
-    let tables = ctx.tables();
-    let plan = ctx.plan();
-    let names = ctx.names();
-    let (start, root_cnt, ext_cnt, _) = type_member_header(tables, ctx.rule(), tid);
-    let total = root_cnt + ext_cnt;
-    let variants = &names.choice_variants[&tid];
-    let _ = writeln!(
-        out,
-        "{indent}let __ext_idx = decode_normally_small_nonneg_int(reader)?;"
-    );
-    let _ = writeln!(
-        out,
-        "{indent}let __raw = decode_open_type_slice(reader, arena)?;"
-    );
-    if ext_cnt > 0 {
-        let _ = writeln!(out, "{indent}return match __ext_idx {{");
-        for e in 0..ext_cnt {
-            let offset = root_cnt + e;
-            let m = tables.members[start + offset];
-            let vname = &variants[offset];
-            let boxed = plan.model.is_boxed(tid, BoxEdge::Member(offset));
-            let payload_ty = rust_type_expr(tables, &plan.model, names, m.type_id, boxed, "'a");
-            if repr_c_u16 {
-                if payload_ty == "()" {
-                    let _ = writeln!(
-                        out,
-                        "{indent}    {e} => {{ unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
-                    );
-                } else {
-                    let into_stmt =
-                        ctx.emit_decode_into_stmt(m.type_id, boxed, "__p", "&mut __sub", "arena");
-                    let _ = writeln!(
-                        out,
-                        "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }}; {into_stmt} unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
-                    );
-                }
-            } else if payload_ty == "()" {
-                let _ = writeln!(
-                    out,
-                    "{indent}    {e} => {{ unsafe {{ dst.write(Self::{vname}); }} Ok(()) }}"
-                );
-            } else {
-                let expr = ctx.emit_decode_value_expr(m.type_id, boxed, "&mut __sub", "arena");
-                let _ = writeln!(
-                    out,
-                    "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); let __v = Self::{vname}({expr}); unsafe {{ dst.write(__v); }} Ok(()) }}"
-                );
-            }
-        }
-        if repr_c_u16 {
-            let _ = writeln!(
-                out,
-                "{indent}    idx => {{ unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<ChoiceUnknownExtPayload<'a>>().write(ChoiceUnknownExtPayload {{ index: idx, raw: __raw }}); dst.cast::<u16>().write({total}u16); }} Ok(()) }}"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "{indent}    idx => {{ unsafe {{ dst.write(Self::UnknownExt {{ index: idx, raw: __raw }}); }} Ok(()) }}"
-            );
-        }
-        let _ = writeln!(out, "{indent}}};");
-    } else if repr_c_u16 {
-        let _ = writeln!(
-            out,
-            "{indent}unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<ChoiceUnknownExtPayload<'a>>().write(ChoiceUnknownExtPayload {{ index: __ext_idx, raw: __raw }}); dst.cast::<u16>().write({total}u16); }}"
-        );
-        let _ = writeln!(out, "{indent}return Ok(());");
-    } else {
-        let _ = writeln!(
-            out,
-            "{indent}unsafe {{ dst.write(Self::UnknownExt {{ index: __ext_idx, raw: __raw }}); }}"
-        );
-        let _ = writeln!(out, "{indent}return Ok(());");
-    }
-}
-
-/// Emits extension-alternative match arms for encoding an unrolled extensible `CHOICE`.
-pub fn emit_choice_ext_encode_arms(
-    out: &mut String,
-    ctx: &impl SharedEmitHooks,
-    tid: TypeId,
-    indent: &str,
-) {
-    let tables = ctx.tables();
-    let plan = ctx.plan();
-    let names = ctx.names();
-    let (start, root_cnt, ext_cnt, _) = type_member_header(tables, ctx.rule(), tid);
-    let variants = &names.choice_variants[&tid];
-    for e in 0..ext_cnt {
-        let offset = root_cnt + e;
-        let m = tables.members[start + offset];
-        let vname = &variants[offset];
-        let boxed = plan.model.is_boxed(tid, BoxEdge::Member(offset));
-        let payload_ty = rust_type_expr(tables, &plan.model, names, m.type_id, boxed, "'_");
-        let pat = if payload_ty == "()" {
-            format!("Self::{vname}")
-        } else {
-            format!("Self::{vname}(v)")
-        };
-        let pred_id = (tid.as_u32().wrapping_mul(37) ^ (e as u32)) & 1023;
-        let _ = writeln!(out, "{indent}{pat} => {{");
-        let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
-        let _ = writeln!(
-            out,
-            "{indent}    encode_normally_small_nonneg_int(writer, {e})?;"
-        );
-        if payload_ty == "()" {
-            let _ = writeln!(out, "{indent}    encode_open_type_empty(writer)");
-        } else {
-            let stmt = ctx.emit_encode_value_stmt(m.type_id, boxed, "v", "__sub", "__pred");
-            let _ = writeln!(
-                out,
-                "{indent}    encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
-            );
-        }
-        let _ = writeln!(out, "{indent}}}");
-    }
-    let _ = writeln!(out, "{indent}Self::UnknownExt {{ index, raw }} => {{");
-    let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
-    let _ = writeln!(
-        out,
-        "{indent}    encode_normally_small_nonneg_int(writer, *index)?;"
-    );
-    let _ = writeln!(out, "{indent}    encode_open_type_raw(writer, raw)");
-    let _ = writeln!(out, "{indent}}}");
-}
-
 /// Emits an IOC-dispatched `OpenType` enum codec (`__decode_with_key_into` + `encode_with_key`).
-pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: TypeId) {
-    let tables = ctx.tables();
-    let plan = ctx.plan();
+pub fn emit_open_type_codec(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    plan: &OpenTypeCodecPlan,
+) {
+    let ir = ctx.ir();
+    let model = ctx.model();
     let names = ctx.names();
     let rule = ctx.rule();
-    let Some(old_sid) = open_type_ioc_set(tables, tid) else {
+    let Some(LogicalType::KeyedOpenType(ot)) = model.logical_type(tid) else {
         return;
     };
     let name = names.type_name(tid);
-    let has_lt = plan.model.has_lifetime(tid);
-    let tier = plan.schedule.emit_mode_of(tid);
-    let is_hot = plan.schedule.is_hot(tid);
+    let has_lt = model.has_lifetime(tid);
     let variants = &names.open_type_variants[&tid];
-    let dec_inline_attr = match tier {
-        EmitMode::Table => "#[inline(never)]",
-        EmitMode::Unrolled => {
-            if is_hot {
-                "#[inline(always)]"
-            } else {
-                "#[inline]"
-            }
-        }
-    };
-    let enc_inline_attr = match rule {
-        CodegenRule::Aper => dec_inline_attr,
-        CodegenRule::Uper => match tier {
-            EmitMode::Table => "#[inline(never)]",
-            EmitMode::Unrolled => "#[inline]",
-        },
-    };
+    let dec_inline_attr = plan.decode_inline.as_rust_attr();
+    let enc_inline_attr = plan.encode_inline.as_rust_attr();
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
     } else {
@@ -783,10 +544,7 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
         "unsafe fn __decode_with_key_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, key: i64, dst: *mut Self) -> Result<(), CodecError>"
     };
     let repr_c_u16 = variants.len() < usize::from(u16::MAX);
-    let extensible = tables
-        .ioc
-        .set(old_sid)
-        .is_some_and(vasn_ir::IocSetEntry::is_extensible);
+    let extensible = ot.extensible;
 
     let _ = writeln!(out, "{impl_hdr} {{");
     let _ = writeln!(out, "    #[allow(dead_code)]");
@@ -794,7 +552,7 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
     let _ = writeln!(out, "    {dec_into_sig} {{");
     match rule {
         CodegenRule::Aper => {
-            let ot_reader_fn = if is_hot {
+            let ot_reader_fn = if plan.use_inline_reader {
                 "decode_open_type_reader"
             } else {
                 "decode_open_type_reader_outlined"
@@ -817,9 +575,10 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
     }
     let _ = writeln!(out, "        let _ = (&mut __sub, __raw, &arena, dst);");
     let _ = writeln!(out, "        match key {{");
-    for (idx, &(key, target_tid, ref vname)) in variants.iter().enumerate() {
-        let boxed = plan.model.is_boxed(tid, BoxEdge::IocKey(key));
-        let payload_ty = rust_type_expr(tables, &plan.model, names, target_tid, boxed, "'a");
+    for (idx, (entry, (_, _, vname))) in ot.entries.iter().zip(variants.iter()).enumerate() {
+        let key = entry.key;
+        let boxed = entry.storage == EdgeStorage::BoxedRef;
+        let payload_ty = rust_type_expr(ir, model, names, entry.target_tid, boxed, "'a");
         if repr_c_u16 {
             if payload_ty == "()" {
                 let _ = writeln!(
@@ -827,8 +586,13 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
                     "            {key} => {{ unsafe {{ dst.cast::<u16>().write({idx}u16); }} Ok(()) }}"
                 );
             } else {
-                let into_stmt =
-                    ctx.emit_decode_into_stmt(target_tid, boxed, "__p", "&mut __sub", "arena");
+                let into_stmt = ctx.emit_decode_into_stmt(
+                    entry.target_tid,
+                    boxed,
+                    "__p",
+                    "&mut __sub",
+                    "arena",
+                );
                 let _ = writeln!(
                     out,
                     "            {key} => {{ let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }}; {into_stmt} unsafe {{ dst.cast::<u16>().write({idx}u16); }} Ok(()) }}"
@@ -840,7 +604,7 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
                 "            {key} => {{ unsafe {{ dst.write(Self::{vname}); }} Ok(()) }}"
             );
         } else {
-            let expr = ctx.emit_decode_value_expr(target_tid, boxed, "&mut __sub", "arena");
+            let expr = ctx.emit_decode_value_expr(entry.target_tid, boxed, "&mut __sub", "arena");
             let _ = writeln!(
                 out,
                 "            {key} => {{ let __v = Self::{vname}({expr}); unsafe {{ dst.write(__v); }} Ok(()) }}"
@@ -878,9 +642,9 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
     let _ = writeln!(out, "        let __pred_id = key as u32;");
     let _ = writeln!(out, "        let _ = __pred_id;");
     let _ = writeln!(out, "        match self {{");
-    for &(key, target_tid, ref vname) in variants {
-        let boxed = plan.model.is_boxed(tid, BoxEdge::IocKey(key));
-        let payload_ty = rust_type_expr(tables, &plan.model, names, target_tid, boxed, "'_");
+    for (entry, (_, _, vname)) in ot.entries.iter().zip(variants.iter()) {
+        let boxed = entry.storage == EdgeStorage::BoxedRef;
+        let payload_ty = rust_type_expr(ir, model, names, entry.target_tid, boxed, "'_");
         let pat = if payload_ty == "()" {
             format!("Self::{vname}")
         } else {
@@ -890,10 +654,8 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
         if payload_ty == "()" {
             let _ = writeln!(out, "                encode_open_type_empty(writer)");
         } else {
-            let stmt = ctx.emit_encode_value_stmt(target_tid, boxed, "v", "__sub", "__pred");
-            let target_concrete = resolve_alias(tables, target_tid);
-            let arm_is_hot = is_hot && plan.schedule.is_hot(target_concrete);
-            if arm_is_hot {
+            let stmt = ctx.emit_encode_value_stmt(entry.target_tid, boxed, "v", "__sub", "__pred");
+            if plan.in_place_arms.contains(&entry.key) {
                 let _ = writeln!(
                     out,
                     "                encode_open_type_predicted_in_place(writer, __pred_id, predictor, |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
@@ -917,21 +679,158 @@ pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: T
     let _ = writeln!(out, "}}\n");
 }
 
+/// Emits the extension-alternative decode body for an unrolled extensible `CHOICE`.
+fn emit_choice_ext_decode_body(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    c: &ChoiceModel,
+    repr_c_u16: bool,
+    indent: &str,
+) {
+    let ir = ctx.ir();
+    let model = ctx.model();
+    let names = ctx.names();
+    let root_cnt = c.root_arms.len();
+    let ext_cnt = c.ext_arms.len();
+    let total = root_cnt + ext_cnt;
+    let variants = &names.choice_variants[&tid];
+    let _ = writeln!(
+        out,
+        "{indent}let __ext_idx = decode_normally_small_nonneg_int(reader)?;"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}let __raw = decode_open_type_slice(reader, arena)?;"
+    );
+    if ext_cnt > 0 {
+        let _ = writeln!(out, "{indent}return match __ext_idx {{");
+        for (e, arm) in c.ext_arms.iter().enumerate() {
+            let offset = arm.member_offset;
+            let vname = &variants[offset];
+            let boxed = arm.storage == EdgeStorage::BoxedRef;
+            let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'a");
+            if repr_c_u16 {
+                if payload_ty == "()" {
+                    let _ = writeln!(
+                        out,
+                        "{indent}    {e} => {{ unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
+                    );
+                } else {
+                    let into_stmt =
+                        ctx.emit_decode_into_stmt(arm.type_id, boxed, "__p", "&mut __sub", "arena");
+                    let _ = writeln!(
+                        out,
+                        "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }}; {into_stmt} unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
+                    );
+                }
+            } else if payload_ty == "()" {
+                let _ = writeln!(
+                    out,
+                    "{indent}    {e} => {{ unsafe {{ dst.write(Self::{vname}); }} Ok(()) }}"
+                );
+            } else {
+                let expr = ctx.emit_decode_value_expr(arm.type_id, boxed, "&mut __sub", "arena");
+                let _ = writeln!(
+                    out,
+                    "{indent}    {e} => {{ let mut __sub = BitReader::new_with_depth(__raw, reader.depth()); let __v = Self::{vname}({expr}); unsafe {{ dst.write(__v); }} Ok(()) }}"
+                );
+            }
+        }
+        if repr_c_u16 {
+            let _ = writeln!(
+                out,
+                "{indent}    idx => {{ unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<ChoiceUnknownExtPayload<'a>>().write(ChoiceUnknownExtPayload {{ index: idx, raw: __raw }}); dst.cast::<u16>().write({total}u16); }} Ok(()) }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{indent}    idx => {{ unsafe {{ dst.write(Self::UnknownExt {{ index: idx, raw: __raw }}); }} Ok(()) }}"
+            );
+        }
+        let _ = writeln!(out, "{indent}}};");
+    } else if repr_c_u16 {
+        let _ = writeln!(
+            out,
+            "{indent}unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<ChoiceUnknownExtPayload<'a>>().write(ChoiceUnknownExtPayload {{ index: __ext_idx, raw: __raw }}); dst.cast::<u16>().write({total}u16); }}"
+        );
+        let _ = writeln!(out, "{indent}return Ok(());");
+    } else {
+        let _ = writeln!(
+            out,
+            "{indent}unsafe {{ dst.write(Self::UnknownExt {{ index: __ext_idx, raw: __raw }}); }}"
+        );
+        let _ = writeln!(out, "{indent}return Ok(());");
+    }
+}
+
+/// Emits extension-alternative match arms for encoding an unrolled extensible `CHOICE`.
+fn emit_choice_ext_encode_arms(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    c: &ChoiceModel,
+    indent: &str,
+) {
+    let ir = ctx.ir();
+    let model = ctx.model();
+    let names = ctx.names();
+    let variants = &names.choice_variants[&tid];
+    for (e, arm) in c.ext_arms.iter().enumerate() {
+        let vname = &variants[arm.member_offset];
+        let boxed = arm.storage == EdgeStorage::BoxedRef;
+        let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'_");
+        let pat = if payload_ty == "()" {
+            format!("Self::{vname}")
+        } else {
+            format!("Self::{vname}(v)")
+        };
+        let pred_id = (tid.as_u32().wrapping_mul(37) ^ (e as u32)) & 1023;
+        let _ = writeln!(out, "{indent}{pat} => {{");
+        let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
+        let _ = writeln!(
+            out,
+            "{indent}    encode_normally_small_nonneg_int(writer, {e})?;"
+        );
+        if payload_ty == "()" {
+            let _ = writeln!(out, "{indent}    encode_open_type_empty(writer)");
+        } else {
+            let stmt = ctx.emit_encode_value_stmt(arm.type_id, boxed, "v", "__sub", "__pred");
+            let _ = writeln!(
+                out,
+                "{indent}    encode_open_type_predicted_dyn(writer, {pred_id}, predictor, &mut |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
+            );
+        }
+        let _ = writeln!(out, "{indent}}}");
+    }
+    let _ = writeln!(out, "{indent}Self::UnknownExt {{ index, raw }} => {{");
+    let _ = writeln!(out, "{indent}    encode_bool(writer, true)?;");
+    let _ = writeln!(
+        out,
+        "{indent}    encode_normally_small_nonneg_int(writer, *index)?;"
+    );
+    let _ = writeln!(out, "{indent}    encode_open_type_raw(writer, raw)");
+    let _ = writeln!(out, "{indent}}}");
+}
+
 /// Emits a `CHOICE` codec (either 1-line Table-mode delegation to `{APER,UPER}_TABLE_SCHEMA`
-/// or specialized unrolled decode/encode with optional cold extension outlining and rule-specific
-/// PDU tail).
+/// or specialized unrolled decode/encode with optional cold extension outlining and UPER SROA tail).
 pub fn emit_choice_codec(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
     tid: TypeId,
     export_pub: bool,
+    plan: &ChoiceCodecPlan,
 ) {
-    let tables = ctx.tables();
-    let plan = ctx.plan();
+    let ir = ctx.ir();
+    let model = ctx.model();
     let names = ctx.names();
     let rule = ctx.rule();
+    let Some(LogicalType::Choice(c)) = model.logical_type(tid) else {
+        return;
+    };
     let name = names.type_name(tid);
-    let has_lt = plan.model.has_lifetime(tid);
+    let has_lt = model.has_lifetime(tid);
     let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -945,21 +844,16 @@ pub fn emit_choice_codec(
     };
 
     // Table-eligible CHOICE: 1-line delegation to trusted `decode_choice_into_trusted` / `encode_choice_trusted`!
-    if let Some(choice_idx) = ctx.table_choice_index(tid) {
+    if let ChoiceCodecPlan::TableVm {
+        choice_idx,
+        wrapper_inline,
+    } = plan
+    {
         let schema_name = match rule {
             CodegenRule::Aper => "APER_TABLE_SCHEMA",
             CodegenRule::Uper => "UPER_TABLE_SCHEMA",
         };
-        let is_root = plan
-            .model
-            .roots
-            .iter()
-            .any(|&r| r == tid || resolve_alias(tables, r) == tid);
-        let wrapper_inline_attr = if is_root || plan.model.is_recursive(tid) {
-            "#[inline(never)]"
-        } else {
-            "#[inline]"
-        };
+        let wrapper_inline_attr = wrapper_inline.as_rust_attr();
         if !export_pub {
             let _ = writeln!(out, "#[allow(dead_code)]");
         }
@@ -1006,30 +900,18 @@ pub fn emit_choice_codec(
         return;
     }
 
-    let tier = plan.schedule.emit_mode_of(tid);
-    let is_hot = plan.schedule.is_hot(tid);
-    let outline_ext = plan.schedule.should_outline_extensions(tables, tid);
-    let choice_hdr_fusion = plan.opt.choice_header_fusion_of(tid);
-    let (start, root_cnt, ext_cnt, extensible) = type_member_header(tables, rule, tid);
+    let ChoiceCodecPlan::Unrolled(uplan) = plan else {
+        unreachable!()
+    };
+    let root_cnt = c.root_arms.len();
+    let ext_cnt = c.ext_arms.len();
+    let extensible = c.extensible;
     let repr_c_u16 = (root_cnt + ext_cnt) < usize::from(u16::MAX);
-    let is_recursive = plan.model.is_recursive(tid);
-    let dec_inline_attr = match tier {
-        EmitMode::Table => "#[inline(never)]",
-        EmitMode::Unrolled => {
-            if is_hot && !is_recursive && root_cnt <= 4 && ext_cnt == 0 {
-                "#[inline(always)]"
-            } else {
-                "#[inline]"
-            }
-        }
-    };
-    let enc_inline_attr = match rule {
-        CodegenRule::Aper => dec_inline_attr,
-        CodegenRule::Uper => match tier {
-            EmitMode::Table => "#[inline(never)]",
-            EmitMode::Unrolled => "#[inline]",
-        },
-    };
+    let dec_inline_attr = uplan.decode_inline.as_rust_attr();
+    let enc_inline_attr = uplan.encode_inline.as_rust_attr();
+    let outline_ext = uplan.outline_extensions;
+    let is_recursive = uplan.is_recursive;
+    let choice_hdr_fusion = uplan.header_fusion_bits;
     let cold_dec_sig = if has_lt {
         "unsafe fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     } else {
@@ -1060,7 +942,7 @@ pub fn emit_choice_codec(
             let _ = writeln!(out, "        }}");
         } else {
             let _ = writeln!(out, "        if decode_bool(reader)? {{");
-            emit_choice_ext_decode_body(out, ctx, tid, repr_c_u16, "            ");
+            emit_choice_ext_decode_body(out, ctx, tid, c, repr_c_u16, "            ");
             let _ = writeln!(out, "        }}");
         }
     }
@@ -1068,17 +950,17 @@ pub fn emit_choice_codec(
     if root_cnt == 0 {
         let _ = writeln!(out, "        Err(CodecError::InvalidChoiceIndex)");
     } else if root_cnt == 1 {
-        let m = tables.members[start];
+        let arm = &c.root_arms[0];
         let vname = &variants[0];
-        let boxed = plan.model.is_boxed(tid, BoxEdge::Member(0));
-        let payload_ty = rust_type_expr(tables, &plan.model, names, m.type_id, boxed, "'a");
+        let boxed = arm.storage == EdgeStorage::BoxedRef;
+        let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'a");
         if repr_c_u16 {
             if payload_ty == "()" {
                 let _ = writeln!(out, "        unsafe {{ dst.cast::<u16>().write(0u16); }}");
                 let _ = writeln!(out, "        Ok(())");
             } else {
                 let into_stmt =
-                    ctx.emit_decode_into_stmt(m.type_id, boxed, "__p", "reader", "arena");
+                    ctx.emit_decode_into_stmt(arm.type_id, boxed, "__p", "reader", "arena");
                 let _ = writeln!(
                     out,
                     "        let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }};"
@@ -1091,7 +973,7 @@ pub fn emit_choice_codec(
             let _ = writeln!(out, "        unsafe {{ dst.write(Self::{vname}); }}");
             let _ = writeln!(out, "        Ok(())");
         } else {
-            let expr = ctx.emit_decode_value_expr(m.type_id, boxed, "reader", "arena");
+            let expr = ctx.emit_decode_value_expr(arm.type_id, boxed, "reader", "arena");
             let _ = writeln!(out, "        let __v = Self::{vname}({expr});");
             let _ = writeln!(out, "        unsafe {{ dst.write(__v); }}");
             let _ = writeln!(out, "        Ok(())");
@@ -1101,11 +983,11 @@ pub fn emit_choice_codec(
             out,
             "        match decode_constrained_int(reader, 0, {root_cnt})? {{"
         );
-        for offset in 0..root_cnt {
-            let m = tables.members[start + offset];
+        for arm in &c.root_arms {
+            let offset = arm.member_offset;
             let vname = &variants[offset];
-            let boxed = plan.model.is_boxed(tid, BoxEdge::Member(offset));
-            let payload_ty = rust_type_expr(tables, &plan.model, names, m.type_id, boxed, "'a");
+            let boxed = arm.storage == EdgeStorage::BoxedRef;
+            let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'a");
             if repr_c_u16 {
                 if payload_ty == "()" {
                     let _ = writeln!(
@@ -1114,7 +996,7 @@ pub fn emit_choice_codec(
                     );
                 } else {
                     let into_stmt =
-                        ctx.emit_decode_into_stmt(m.type_id, boxed, "__p", "reader", "arena");
+                        ctx.emit_decode_into_stmt(arm.type_id, boxed, "__p", "reader", "arena");
                     let _ = writeln!(
                         out,
                         "            {offset} => {{ let __p = unsafe {{ dst.cast::<u8>().add(core::mem::align_of::<Self>()).cast::<{payload_ty}>() }}; {into_stmt} unsafe {{ dst.cast::<u16>().write({offset}u16); }} Ok(()) }}"
@@ -1126,7 +1008,7 @@ pub fn emit_choice_codec(
                     "            {offset} => {{ unsafe {{ dst.write(Self::{vname}); }} Ok(()) }}"
                 );
             } else {
-                let expr = ctx.emit_decode_value_expr(m.type_id, boxed, "reader", "arena");
+                let expr = ctx.emit_decode_value_expr(arm.type_id, boxed, "reader", "arena");
                 let _ = writeln!(
                     out,
                     "            {offset} => {{ let __v = Self::{vname}({expr}); unsafe {{ dst.write(__v); }} Ok(()) }}"
@@ -1148,7 +1030,7 @@ pub fn emit_choice_codec(
         let _ = writeln!(out, "    #[inline(never)]");
         let _ = writeln!(out, "    {cold_dec_sig} {{");
         let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
-        emit_choice_ext_decode_body(out, ctx, tid, repr_c_u16, "        ");
+        emit_choice_ext_decode_body(out, ctx, tid, c, repr_c_u16, "        ");
         let _ = writeln!(out, "    }}\n");
     }
 
@@ -1163,11 +1045,11 @@ pub fn emit_choice_codec(
         let _ = writeln!(out, "        self.__encode_ext_cold(writer, predictor)");
     } else {
         let _ = writeln!(out, "        match self {{");
-        for offset in 0..root_cnt {
-            let m = tables.members[start + offset];
+        for arm in &c.root_arms {
+            let offset = arm.member_offset;
             let vname = &variants[offset];
-            let boxed = plan.model.is_boxed(tid, BoxEdge::Member(offset));
-            let payload_ty = rust_type_expr(tables, &plan.model, names, m.type_id, boxed, "'_");
+            let boxed = arm.storage == EdgeStorage::BoxedRef;
+            let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'_");
             let pat = if payload_ty == "()" {
                 format!("Self::{vname}")
             } else {
@@ -1202,7 +1084,7 @@ pub fn emit_choice_codec(
             }
             if payload_ty != "()" {
                 let stmt =
-                    ctx.emit_encode_value_stmt(m.type_id, boxed, "v", "writer", "predictor");
+                    ctx.emit_encode_value_stmt(arm.type_id, boxed, "v", "writer", "predictor");
                 let _ = writeln!(out, "                {stmt}");
             }
             let _ = writeln!(out, "                Ok(())");
@@ -1222,7 +1104,7 @@ pub fn emit_choice_codec(
                     );
                 }
             } else {
-                emit_choice_ext_encode_arms(out, ctx, tid, "            ");
+                emit_choice_ext_encode_arms(out, ctx, tid, c, "            ");
             }
         }
         let _ = writeln!(out, "        }}");
@@ -1250,7 +1132,7 @@ pub fn emit_choice_codec(
             );
             let _ = writeln!(out, "        let _ = (&writer, &predictor);");
             let _ = writeln!(out, "        match self {{");
-            emit_choice_ext_encode_arms(out, ctx, tid, "            ");
+            emit_choice_ext_encode_arms(out, ctx, tid, c, "            ");
             if root_cnt > 0 {
                 let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
             }
@@ -1259,8 +1141,92 @@ pub fn emit_choice_codec(
         }
     }
 
-    if !ctx.emit_choice_pdu_tail(out, tid, export_pub, has_lt, vis) && export_pub {
+    if let Some(ref pure_arms) = uplan.sroa_split_arms {
+        emit_uper_choice_sroa_pdu_tail(out, ctx, tid, c, uplan, pure_arms, export_pub, has_lt, vis);
+    } else if export_pub {
         emit_pdu_convenience_methods(out, has_lt, true, rule);
     }
     let _ = writeln!(out, "}}\n");
+}
+
+/// Renders the UPER SROA split `encode_pdu` / `__encode_pdu_slow` tail directly from Phase 3's
+/// `UnrolledChoicePlan::sroa_split_arms` (zero SROA analysis in Phase 4).
+#[allow(clippy::too_many_arguments)]
+fn emit_uper_choice_sroa_pdu_tail(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    tid: TypeId,
+    c: &ChoiceModel,
+    uplan: &UnrolledChoicePlan,
+    pure_arms: &[usize],
+    export_pub: bool,
+    has_lt: bool,
+    vis: &str,
+) {
+    let ir = ctx.ir();
+    let model = ctx.model();
+    let names = ctx.names();
+    let root_cnt = c.root_arms.len();
+    let extensible = c.extensible;
+    let variants = &names.choice_variants[&tid];
+    if export_pub {
+        emit_decode_pdu_methods(out, has_lt, true);
+    }
+    let _ = writeln!(out, "\n    #[inline]");
+    let _ = writeln!(
+        out,
+        "    {vis}fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
+    );
+    let _ = writeln!(out, "        let _ = predictor;");
+    let _ = writeln!(out, "        match self {{");
+    for &offset in pure_arms {
+        let arm = &c.root_arms[offset];
+        let vname = &variants[offset];
+        let payload_ty = rust_type_expr(ir, model, names, arm.type_id, false, "'_");
+        let pat = if payload_ty == "()" {
+            format!("Self::{vname}")
+        } else {
+            format!("Self::{vname}(v)")
+        };
+        let _ = writeln!(out, "            {pat} => {{");
+        let _ = writeln!(out, "                let mut writer = BitWriter::new(buf);");
+        if let Some(total_hdr_bits) = uplan.header_fusion_bits {
+            let _ = writeln!(
+                out,
+                "                writer.write_bits({offset}, {total_hdr_bits})?;"
+            );
+        } else {
+            if extensible {
+                let _ = writeln!(out, "                encode_bool(&mut writer, false)?;");
+            }
+            if root_cnt > 1 {
+                let _ = writeln!(
+                    out,
+                    "                encode_constrained_int(&mut writer, 0, {root_cnt}, {offset})?;"
+                );
+            }
+        }
+        if payload_ty != "()" {
+            let stmt =
+                ctx.emit_encode_value_stmt(arm.type_id, false, "v", "&mut writer", "predictor");
+            let _ = writeln!(out, "                {stmt}");
+        }
+        let _ = writeln!(out, "                finish_uper_pdu(&mut writer)");
+        let _ = writeln!(out, "            }}");
+    }
+    let _ = writeln!(
+        out,
+        "            _ => self.__encode_pdu_slow(buf, predictor),"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "\n    #[inline(never)]");
+    let _ = writeln!(
+        out,
+        "    fn __encode_pdu_slow<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
+    );
+    let _ = writeln!(out, "        let mut writer = BitWriter::new(buf);");
+    let _ = writeln!(out, "        self.encode(&mut writer, predictor)?;");
+    let _ = writeln!(out, "        finish_uper_pdu(&mut writer)");
+    let _ = writeln!(out, "    }}");
 }

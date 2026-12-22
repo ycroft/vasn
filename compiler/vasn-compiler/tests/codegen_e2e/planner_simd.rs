@@ -6,12 +6,14 @@ use std::process::Command;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vasn_compiler::codegen::{OptPatternKind, UnrollReason};
+use vasn_compiler::codegen::{
+    ExecTier, FusedBitField, FusedBitKind, OptDelivery, OptDiagnosticKind, SeqOfDecision,
+    UnrollReason,
+};
 use vasn_compiler::{
     CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
     generate_rust, plan_codegen,
 };
-use vasn_ir::EmitMode;
 
 
 #[test]
@@ -50,11 +52,18 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
             no_std_header: true,
         };
         let plan = plan_codegen(&view, &cfg).expect("plan");
-        assert_eq!(plan.schedule.emit_mode_of(outer_tid), EmitMode::Table);
-        assert_eq!(plan.schedule.emit_mode_of(mid_tid), EmitMode::Unrolled);
-        assert!(plan.schedule.is_auto_unrolled(mid_tid));
-        assert!(!plan.schedule.is_hot(mid_tid));
-        assert!(!plan.schedule.active_fused_runs_of(mid_tid).is_empty());
+        assert_eq!(plan.decisions.tier_of(outer_tid), ExecTier::TableVm);
+        assert_eq!(plan.decisions.tier_of(mid_tid), ExecTier::Unrolled);
+        assert!(plan.decisions.is_auto_unrolled(mid_tid));
+        assert!(!plan.decisions.is_hot(mid_tid));
+        assert!(
+            !plan
+                .decisions
+                .decision(mid_tid)
+                .unwrap()
+                .fused_bit_windows
+                .is_empty()
+        );
 
         let generated = generate_rust(&view, &cfg).expect("generate");
         let mid_impl = extract_impl_block(&generated.source, "MidBitBlock");
@@ -76,18 +85,25 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
             profile: CodegenProfile::pure_table(),
             no_std_header: true,
         };
-        // Even in pure-Table mode (`unroll == UnrollPolicy::None`), `plan.opt.candidates()`
+        // Even in pure-Table mode (`unroll == UnrollPolicy::None`), `plan.decisions.diagnostics()`
         // exposes recognized optimization opportunities without activating CodegenOnly ones!
         let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan pure table");
-        assert_eq!(tbl_plan.schedule.emit_mode_of(mid_tid), EmitMode::Table);
-        assert!(tbl_plan.schedule.active_fused_runs_of(mid_tid).is_empty());
+        assert_eq!(tbl_plan.decisions.tier_of(mid_tid), ExecTier::TableVm);
         assert!(
-            tbl_plan.opt.candidates().iter().any(|m| {
+            tbl_plan
+                .decisions
+                .decision(mid_tid)
+                .unwrap()
+                .fused_bit_windows
+                .is_empty()
+        );
+        assert!(
+            tbl_plan.decisions.diagnostics().iter().any(|m| {
                 m.anchor == mid_tid
                     && m.passes_cold_gain_gate
-                    && matches!(m.kind, OptPatternKind::FixedBitWindow { .. })
+                    && matches!(m.kind, OptDiagnosticKind::FixedBitWindow { .. })
             }),
-            "pure-table plan must still expose MidBitBlock FixedBitWindow candidate in opt.candidates()"
+            "pure-table plan must still expose MidBitBlock FixedBitWindow candidate in decisions.diagnostics()"
         );
         let generated_tbl = generate_rust(&view, &tbl_cfg).expect("generate table baseline");
 
@@ -183,19 +199,25 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
         no_std_header: true,
     };
     let cold_plan = plan_codegen(&view, &cold_cfg).expect("cold plan");
-    assert_eq!(cold_plan.schedule.emit_mode_of(tid), EmitMode::Table);
-    assert!(cold_plan.schedule.reasons_of(tid).is_empty());
-    assert!(cold_plan.schedule.active_fused_runs_of(tid).is_empty());
-    assert!(cold_plan.schedule.uses_table_engine(tid));
-    // Cold-gain-gate-blocked candidates remain visible in `opt.candidates()` with
+    assert_eq!(cold_plan.decisions.tier_of(tid), ExecTier::TableVm);
+    assert!(cold_plan.decisions.reasons_of(tid).is_empty());
+    assert!(
+        cold_plan
+            .decisions
+            .decision(tid)
+            .unwrap()
+            .fused_bit_windows
+            .is_empty()
+    );
+    // Cold-gain-gate-blocked candidates remain visible in `decisions.diagnostics()` with
     // `passes_cold_gain_gate == false` for Studio / diagnostics!
     assert!(
-        cold_plan.opt.candidates().iter().any(|m| {
+        cold_plan.decisions.diagnostics().iter().any(|m| {
             m.anchor == tid
                 && !m.passes_cold_gain_gate
-                && matches!(m.kind, OptPatternKind::FixedBitWindow { .. })
+                && matches!(m.kind, OptDiagnosticKind::FixedBitWindow { .. })
         }),
-        "cold_plan.opt.candidates() must report gate-blocked FixedBitWindow candidate on LowCoverageSeq"
+        "cold_plan.decisions.diagnostics() must report gate-blocked FixedBitWindow candidate on LowCoverageSeq"
     );
 
     let cold_gen = generate_rust(&view, &cold_cfg).expect("generate cold");
@@ -213,10 +235,17 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
         no_std_header: true,
     };
     let hot_plan = plan_codegen(&view, &hot_cfg).expect("hot plan");
-    assert_eq!(hot_plan.schedule.emit_mode_of(tid), EmitMode::Unrolled);
-    assert!(hot_plan.schedule.is_hot(tid));
-    assert!(hot_plan.schedule.is_auto_unrolled(tid));
-    assert!(!hot_plan.schedule.active_fused_runs_of(tid).is_empty());
+    assert_eq!(hot_plan.decisions.tier_of(tid), ExecTier::Unrolled);
+    assert!(hot_plan.decisions.is_hot(tid));
+    assert!(hot_plan.decisions.is_auto_unrolled(tid));
+    assert!(
+        !hot_plan
+            .decisions
+            .decision(tid)
+            .unwrap()
+            .fused_bit_windows
+            .is_empty()
+    );
 
     let hot_gen = generate_rust(&view, &hot_cfg).expect("generate hot");
     let hot_impl = extract_impl_block(&hot_gen.source, "LowCoverageSeq");
@@ -267,10 +296,7 @@ fn table_struct_with_ext_count_gt_zero_gets_free_win_bit_window_and_asn_opt_comp
             no_std_header: true,
         };
         let plan = plan_codegen(&view, &cfg).expect("plan");
-        assert_eq!(plan.schedule.emit_mode_of(tid), EmitMode::Table);
-        // Stage 3B: `ext_count > 0` structs are now natively handled by the Table-mode table VM
-        // (with `BitWindowRun` + `StructExtDesc`) instead of falling back to unrolled codegen!
-        assert!(plan.schedule.uses_table_engine(tid));
+        assert_eq!(plan.decisions.tier_of(tid), ExecTier::TableVm);
 
         let generated = generate_rust(&view, &cfg).expect("generate");
         assert!(
@@ -408,16 +434,16 @@ fn hot_and_simd_monotonic_union_and_extension_outlining_invariant() {
 
     let plan = plan_codegen(&view, &cfg).expect("plan");
     // Monotonic union: DualHit has BOTH HOT and SIMD!
-    assert_eq!(plan.schedule.emit_mode_of(dual_tid), EmitMode::Unrolled);
-    assert!(plan.schedule.is_hot(dual_tid));
-    assert!(plan.schedule.is_auto_unrolled(dual_tid));
+    assert_eq!(plan.decisions.tier_of(dual_tid), ExecTier::Unrolled);
+    assert!(plan.decisions.is_hot(dual_tid));
+    assert!(plan.decisions.is_auto_unrolled(dual_tid));
     assert_eq!(
-        plan.schedule.reasons_of(dual_tid),
+        plan.decisions.reasons_of(dual_tid),
         UnrollReason::AUTO.union(UnrollReason::HOT)
     );
-    assert_eq!(plan.schedule.emit_mode_of(cold_leaf_tid), EmitMode::Table);
-    assert!(plan.schedule.is_hot(p_simd_tid));
-    assert!(plan.schedule.is_hot(p_cold_tid));
+    assert_eq!(plan.decisions.tier_of(cold_leaf_tid), ExecTier::TableVm);
+    assert!(plan.decisions.is_hot(p_simd_tid));
+    assert!(plan.decisions.is_hot(p_cold_tid));
 
     let generated = generate_rust(&view, &cfg).expect("generate");
     assert!(generated.stats.auto_unrolled_count >= 1);
@@ -472,7 +498,7 @@ fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
             no_std_header: true,
         };
         let forced_plan = plan_codegen(&view, &forced_cfg).expect("forced plan");
-        assert!(forced_plan.schedule.forced_unrolled);
+        assert!(forced_plan.decisions.forced_unrolled);
 
         let forced_gen = generate_rust(&view, &forced_cfg).expect("generate forced");
         let seq_impl = extract_impl_block(&forced_gen.source, "ExtSeq");
@@ -503,7 +529,7 @@ fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
             no_std_header: true,
         };
         let hybrid_plan = plan_codegen(&view, &hybrid_cfg).expect("hybrid plan");
-        assert!(!hybrid_plan.schedule.forced_unrolled);
+        assert!(!hybrid_plan.decisions.forced_unrolled);
 
         let hybrid_gen = generate_rust(&view, &hybrid_cfg).expect("generate hybrid");
         let seq_hyb = extract_impl_block(&hybrid_gen.source, "ExtSeq");
@@ -586,8 +612,6 @@ fn compile_generated_lib_opt3(
 
 #[test]
 fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
-    use vasn_compiler::codegen::opt::FusedBitKind;
-
     let asn = r#"
         Cross-Layer-Fbw-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
         TagEnum ::= ENUMERATED { alpha, beta, gamma }
@@ -662,34 +686,40 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
             ("Parent2", parent2_tid),
         ] {
             assert_eq!(
-                plan.schedule.emit_mode_of(tid),
-                EmitMode::Unrolled,
+                plan.decisions.tier_of(tid),
+                ExecTier::Unrolled,
                 "{label} ({rule:?}) must be promoted to Unrolled via cross-layer SIMD"
             );
             assert!(
-                plan.schedule.is_auto_unrolled(tid) && !plan.schedule.is_hot(tid),
+                plan.decisions.is_auto_unrolled(tid) && !plan.decisions.is_hot(tid),
                 "{label} ({rule:?}) must have UnrollReason::AUTO without HOT"
             );
         }
 
         // Parent3 must fuse all 3 root slots (hdr=3b + mid=(1+3+2)=6b + tail=5b = 14b) in 1 run.
-        let p3_runs = plan.schedule.active_fused_runs_of(parent3_tid);
+        let p3_runs = &plan.decisions.decision(parent3_tid).unwrap().fused_bit_windows;
         assert_eq!(p3_runs.len(), 1);
-        assert_eq!(p3_runs[0].0, 0);
-        assert_eq!(p3_runs[0].1.len(), 3);
-        assert_eq!(p3_runs[0].2, 14);
-        assert!(matches!(p3_runs[0].1[1].kind, FusedBitKind::NestedSeq { .. }));
+        assert_eq!(p3_runs[0].member_start, 0);
+        assert_eq!(p3_runs[0].fields.len(), 3);
+        assert_eq!(p3_runs[0].total_bits, 14);
+        assert!(matches!(p3_runs[0].fields[1].kind, FusedBitKind::NestedSeq { .. }));
 
         // Parent2 must fuse child (4b) + count (4b) = 8b in 1 run.
-        let p2_runs = plan.schedule.active_fused_runs_of(parent2_tid);
+        let p2_runs = &plan.decisions.decision(parent2_tid).unwrap().fused_bit_windows;
         assert_eq!(p2_runs.len(), 1);
-        assert_eq!(p2_runs[0].0, 0);
-        assert_eq!(p2_runs[0].1.len(), 2);
-        assert_eq!(p2_runs[0].2, 8);
-        assert!(matches!(p2_runs[0].1[0].kind, FusedBitKind::NestedSeq { .. }));
+        assert_eq!(p2_runs[0].member_start, 0);
+        assert_eq!(p2_runs[0].fields.len(), 2);
+        assert_eq!(p2_runs[0].total_bits, 8);
+        assert!(matches!(p2_runs[0].fields[0].kind, FusedBitKind::NestedSeq { .. }));
 
         // NullChild contains a 0-bit NULL member -> ParentNoFuseNull must NOT fuse across it!
-        assert!(plan.schedule.active_fused_runs_of(parent_null_tid).is_empty());
+        assert!(
+            plan.decisions
+                .decision(parent_null_tid)
+                .unwrap()
+                .fused_bit_windows
+                .is_empty()
+        );
 
         let gen_simd = generate_rust(&view, &simd_cfg).expect("generate simd");
         let p3_impl = extract_impl_block(&gen_simd.source, "Parent3");
@@ -937,8 +967,6 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
 
 #[test]
 fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
-    use vasn_compiler::codegen::opt::{FusedBitField, FusedBitKind};
-
     fn max_depth(field: &FusedBitField) -> usize {
         match &field.kind {
             FusedBitKind::Scalar { .. } => 1,
@@ -973,11 +1001,14 @@ fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
         let mut cross_layer_runs = 0usize;
         let mut cross_layer_structs = 0usize;
         let mut deepest = 1usize;
-        for runs in plan.schedule.fused_runs.values() {
+        let mut sparse_structs = 0usize;
+        let mut sparse_runs_total = 0usize;
+        let mut batch_struct_elem_count = 0usize;
+        for td in plan.decisions.types.values() {
             let mut has_nested = false;
-            for (_, run, _) in runs {
+            for run in &td.fused_bit_windows {
                 total_runs += 1;
-                let run_depth = run.iter().map(max_depth).max().unwrap_or(1);
+                let run_depth = run.fields.iter().map(max_depth).max().unwrap_or(1);
                 if run_depth > 1 {
                     cross_layer_runs += 1;
                     has_nested = true;
@@ -987,17 +1018,31 @@ fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
             if has_nested {
                 cross_layer_structs += 1;
             }
+            if td.emit_bit_window_methods.is_some() {
+                batch_struct_elem_count += 1;
+            }
+            if !td.sparse_preambles.is_empty() {
+                sparse_structs += 1;
+                sparse_runs_total += td.sparse_preambles.len();
+            }
         }
-        let batch_struct_count = plan.schedule.batch_structs.len();
-        let batch_struct_elem_count = plan.schedule.batch_struct_elems.len();
-        let batch_struct_fast_k = plan
-            .schedule
-            .batch_structs
+        let batch_struct_count = plan
+            .decisions
+            .seq_ofs
             .values()
-            .filter(|b| matches!(b.stride_bits, 4 | 8 | 10 | 12 | 16))
+            .filter(|d| matches!(d, SeqOfDecision::BatchStruct(_)))
             .count();
-        let sparse_structs = plan.schedule.sparse_preambles.len();
-        let sparse_runs_total: usize = plan.schedule.sparse_preambles.values().map(Vec::len).sum();
+        let batch_struct_fast_k = plan
+            .decisions
+            .seq_ofs
+            .values()
+            .filter(|d| {
+                matches!(
+                    d,
+                    SeqOfDecision::BatchStruct(b) if matches!(b.stride_bits, 4 | 8 | 10 | 12 | 16)
+                )
+            })
+            .count();
         eprintln!(
             "[{subdir} DL-DCCH-Message] fused_runs={total_runs} (cross_layer={cross_layer_runs} in {cross_layer_structs} structs, max_depth={deepest}), batch_structs={batch_struct_count} (elem_structs={batch_struct_elem_count}, simd_4_8_10_12_16={batch_struct_fast_k}), sparse_preambles={sparse_runs_total} (structs={sparse_structs})"
         );
@@ -1036,8 +1081,6 @@ fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
 
 #[test]
 fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
-    use vasn_compiler::codegen::opt::OptDelivery;
-
     // Generate 64 optional fields programmatically for the opt_count == 64 non-fusion boundary.
     let mut opt64_fields = String::new();
     for i in 0..64 {
@@ -1074,7 +1117,7 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
             }}
 
             -- Extensible SEQUENCE with 5 optionals (fused 6-bit header in BOTH APER & UPER,
-            -- Table & Unrolled) and zero CodegenOnly patterns -> must stay EmitMode::Table
+            -- Table & Unrolled) and zero CodegenOnly patterns -> must stay TableVm
             -- under unroll=auto (validates TableDriven never triggers auto-unrolling!).
             Ext5OptSeq ::= SEQUENCE {{
                 a OCTET STRING (SIZE(1..4)) OPTIONAL,
@@ -1149,7 +1192,7 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
     let tmp = TempDir::new("stage_b_parity");
 
     for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
-        // 1. Verify Phase 2 OptDelivery & Phase 3 Schedule invariants under `unroll = auto`.
+        // 1. Verify Phase 2 OptDelivery & CodecDecisions invariants under `unroll = auto`.
         let auto_cfg = CodegenConfig {
             rule,
             roots: roots.clone(),
@@ -1160,7 +1203,7 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
         assert_eq!(auto_plan.rule, rule);
 
         // Fundamental invariant: NO OptDelivery::TableDriven candidate ever passes the cold gain gate!
-        for cand in &auto_plan.opt.candidates {
+        for cand in auto_plan.decisions.diagnostics() {
             if cand.delivery == OptDelivery::TableDriven {
                 assert!(
                     !cand.passes_cold_gain_gate,
@@ -1170,33 +1213,42 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
             }
         }
         // Types with ONLY TableDriven optimizations (SeqHeaderFusion, BatchConstrainedInt, BatchBool)
-        // must remain EmitMode::Table under unroll = auto!
+        // must remain ExecTier::TableVm under unroll = auto!
         assert_eq!(
-            auto_plan.schedule.emit_mode_of(ext5_tid),
-            EmitMode::Table,
-            "{suffix}: Ext5OptSeq must stay Table under unroll=auto"
+            auto_plan.decisions.tier_of(ext5_tid),
+            ExecTier::TableVm,
+            "{suffix}: Ext5OptSeq must stay TableVm under unroll=auto"
         );
         assert_eq!(
-            auto_plan.schedule.emit_mode_of(batch_tid),
-            EmitMode::Table,
-            "{suffix}: SignedBatchPdu must stay Table under unroll=auto"
+            auto_plan.decisions.tier_of(batch_tid),
+            ExecTier::TableVm,
+            "{suffix}: SignedBatchPdu must stay TableVm under unroll=auto"
         );
 
         // Verify Phase 2 APER/UPER symmetric header fusion plans + 64-optional boundary.
         assert_eq!(
-            auto_plan.opt.seq_opt(ext5_tid).and_then(|s| s.fused_header_bits),
+            auto_plan.decisions.decision(ext5_tid).and_then(|d| d.header_fusion_bits),
             Some(6),
             "{suffix}: Ext5OptSeq must plan 6-bit fused ext+preamble"
         );
         assert_eq!(
-            auto_plan.opt.seq_opt(ext64_tid).and_then(|s| s.fused_header_bits),
+            auto_plan.decisions.decision(ext64_tid).and_then(|d| d.header_fusion_bits),
             None,
             "{suffix}: Ext64OptSeq (64 optionals) must NOT fuse ext+preamble"
         );
-        assert_eq!(
-            auto_plan.opt.choice_header_fusion.get(&ch_tid).copied(),
-            Some(4),
-            "{suffix}: ExtChoiceParity (5 root arms) must plan 4-bit fused ext(0)+idx"
+        assert!(
+            auto_plan.decisions.diagnostics().iter().any(|d| {
+                d.anchor == ch_tid
+                    && d.delivery == OptDelivery::CodegenOnly
+                    && !d.activated
+                    && matches!(
+                        d.kind,
+                        vasn_compiler::codegen::decide::OptDiagnosticKind::ChoiceHeaderFusion {
+                            total_bits: 4
+                        }
+                    )
+            }),
+            "{suffix}: ExtChoiceParity (5 root arms) must recognize 4-bit ChoiceHeaderFusion candidate"
         );
 
         // 2. Generate Pure Table and Full Unroll and verify emitted idioms.
@@ -1212,6 +1264,15 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
             profile: CodegenProfile::full_unroll(),
             no_std_header: true,
         };
+        let unr_plan = plan_codegen(&view, &unr_cfg).expect("plan unrolled");
+        assert_eq!(
+            unr_plan
+                .decisions
+                .decision(ch_tid)
+                .and_then(|d| d.header_fusion_bits),
+            Some(4),
+            "{suffix}: Unrolled ExtChoiceParity must activate 4-bit fused ext(0)+idx"
+        );
         let tbl_gen = generate_rust(&view, &tbl_cfg).expect("gen table");
         let unr_gen = generate_rust(&view, &unr_cfg).expect("gen unrolled");
 
@@ -1486,12 +1547,12 @@ fn auto_only_unrolled_outlines_cold_extensions_and_respects_auto_ext_child() {
             no_std_header: true,
         };
         let plan = plan_codegen(&view, &cfg).expect("plan auto");
-        assert!(plan.schedule.is_auto_unrolled(cold_parent_tid));
-        assert!(!plan.schedule.is_hot(cold_parent_tid));
-        assert!(plan.schedule.is_auto_unrolled(simd_parent_tid));
-        assert!(!plan.schedule.is_hot(simd_parent_tid));
-        assert!(plan.schedule.is_auto_unrolled(simd_child_tid));
-        assert_eq!(plan.schedule.emit_mode_of(cold_child_tid), EmitMode::Table);
+        assert!(plan.decisions.is_auto_unrolled(cold_parent_tid));
+        assert!(!plan.decisions.is_hot(cold_parent_tid));
+        assert!(plan.decisions.is_auto_unrolled(simd_parent_tid));
+        assert!(!plan.decisions.is_hot(simd_parent_tid));
+        assert!(plan.decisions.is_auto_unrolled(simd_child_tid));
+        assert_eq!(plan.decisions.tier_of(cold_child_tid), ExecTier::TableVm);
 
         let generated = generate_rust(&view, &cfg).expect("generate auto");
         let cold_impl = extract_impl_block(&generated.source, "AutoSeqColdExt");

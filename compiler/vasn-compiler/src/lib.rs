@@ -22,10 +22,11 @@ pub use ast::{
     ValueOrObjectAssignment, ValueOrRawObject,
 };
 pub use codegen::{
-    ApiExportPolicy, BoxEdge, CodecOptPlan, CodegenConfig, CodegenError, CodegenPlan,
-    CodegenProfile, CodegenRule, CodegenStats, CompactedIr, DataModel, EdgeStorage, GeneratedCode,
-    OptCandidate, OptDelivery, OptPatternKind, SchedulePlan, UnrollPolicy, UnrollReason,
-    analyze_codec_opts, build_data_model, generate_rust, plan_codegen, schedule_codegen,
+    ApiExportPolicy, CodecDecisions, CodegenConfig, CodegenError, CodegenPlan, CodegenProfile,
+    CodegenRule, CodegenStats, CostModel, DataModel, DecisionConfig, EdgeStorage, EmitOptions,
+    ExecTier, GeneratedCode, InlineHint, LogicalType, LoweredCodec, ModelConfig, OptDelivery,
+    OptDiagnostic, OptDiagnosticKind, RuleIrView, SeqOfDecision, TypeDecision, UnrollPolicy,
+    UnrollReason, build_data_model, decide_codegen, generate_rust, lower_codec, plan_codegen,
 };
 pub use lexer::{Keyword, LexError, LexErrorKind, Token, TokenKind, lex, line_col};
 pub use parser::{ParseError, ParseErrorKind, parse_module, parse_module_named, parse_modules};
@@ -781,9 +782,13 @@ mod tests {
             },
         )
         .expect("plan rrc_mini UPER");
+        let uper_ir = crate::codegen::RuleIrView::new(&rrc_view, crate::codegen::CodegenRule::Uper);
         assert!(
-            uper_plan.opt.batch_int_of(&rrc_view, batch_tid).is_some(),
-            "Phase 2 CodecOptPlan must recognize MiniMeasurementBatch as BatchConstrainedInt"
+            matches!(
+                uper_plan.decisions.seq_of_decision(&uper_ir, batch_tid),
+                crate::codegen::SeqOfDecision::BatchInt(_)
+            ),
+            "Phase 2 CodecDecisions must recognize MiniMeasurementBatch as BatchInt"
         );
         assert_eq!(rrc.tables.ext_groups.len(), 5);
     }

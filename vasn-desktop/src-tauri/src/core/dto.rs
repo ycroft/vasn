@@ -5,7 +5,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use vasn_compiler::{ApiExportPolicy, CodegenRule};
-use vasn_ir::EmitMode;
 use vasn_tracer::{DecodeDiagnostic, DecodeMode, DecodeStatus, EncodingRule, OutputFormat};
 use vasn_value::SpanRole;
 
@@ -163,20 +162,13 @@ pub enum UnrollTierDto {
     Unrolled,
 }
 
-impl From<EmitMode> for UnrollTierDto {
-    fn from(value: EmitMode) -> Self {
+impl From<vasn_compiler::ExecTier> for UnrollTierDto {
+    fn from(value: vasn_compiler::ExecTier) -> Self {
         match value {
-            EmitMode::Table => Self::Table,
-            EmitMode::Unrolled => Self::Unrolled,
-        }
-    }
-}
-
-impl From<UnrollTierDto> for EmitMode {
-    fn from(value: UnrollTierDto) -> Self {
-        match value {
-            UnrollTierDto::Table => Self::Table,
-            UnrollTierDto::Unrolled => Self::Unrolled,
+            vasn_compiler::ExecTier::Unrolled => Self::Unrolled,
+            vasn_compiler::ExecTier::TableVm
+            | vasn_compiler::ExecTier::FlatTable
+            | vasn_compiler::ExecTier::ColdGen => Self::Table,
         }
     }
 }

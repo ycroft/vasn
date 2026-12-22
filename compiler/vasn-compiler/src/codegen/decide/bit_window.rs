@@ -1,18 +1,15 @@
-//! Unified `FixedBitWindow` (1..4 layers) and Table-mode `BitWindowRun` pattern analyzer.
+//! Unified `FixedBitWindow` (1..4 layers) and Table-mode `BitWindowRun` analyzer over Phase 1
+//! [`DataModel`] and [`RuleIrView`] (zero access to raw `IrTables::members`).
 
-use vasn_ir::{IrTables, TypeFlags, TypeId, TypeKind};
+use vasn_ir::TypeId;
 
-use crate::codegen::ir_query::{resolve_alias, seq_member_open_type_key};
-use crate::codegen::model::{BoxEdge, DataModel};
-use crate::codegen::opt::rule_spec::{PerRuleSpec, TableBitWindowSlotSpec};
+use crate::codegen::decide::cost_model::CostModel;
+use crate::codegen::ir_view::{RuleIrView, TableBitWindowSlotSpec};
+use crate::codegen::model::{DataModel, EdgeStorage, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
 
-/// Maximum nesting depth for cross-layer `FixedBitWindow` flattening of nested fixed-width
-/// `SEQUENCE`/`SET` components (depth `0..MAX_CROSS_LAYER_FUSE_DEPTH`).
-pub const MAX_CROSS_LAYER_FUSE_DEPTH: usize = 4;
-
 /// Kind of fixed-width item packed inside a `FixedBitWindow` run.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FusedBitKind {
     /// Leaf scalar (`Boolean`, constrained `Integer`, `Enumerated`, inline `BitString`).
     Scalar {
@@ -30,7 +27,7 @@ pub enum FusedBitKind {
 
 /// Describes one fixed-width item (leaf scalar or recursively flattened `SEQUENCE`/`SET`)
 /// eligible for `FixedBitWindow` fusion.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FusedBitField {
     /// Member offset inside the immediately enclosing `SEQUENCE`/`SET`.
     pub member_offset: usize,
@@ -43,8 +40,7 @@ pub struct FusedBitField {
 }
 
 impl FusedBitField {
-    /// Returns the total number of leaf scalar fields covered by this item (`1` for a scalar,
-    /// or the sum of descendant leaf counts for a `NestedSeq`).
+    /// Returns the total number of leaf scalar fields covered by this item.
     pub fn leaf_count(&self) -> usize {
         match &self.kind {
             FusedBitKind::Scalar { .. } => 1,
@@ -54,8 +50,7 @@ impl FusedBitField {
         }
     }
 
-    /// Appends every descendant `NestedSeq` `TypeId` (pre-order) to `out` for multi-layer
-    /// `required_unroll` tracking.
+    /// Appends every descendant `NestedSeq` `TypeId` (pre-order) to `out`.
     pub fn collect_nested_seqs(&self, out: &mut Vec<TypeId>) {
         if let FusedBitKind::NestedSeq { seq_tid, children } = &self.kind {
             out.push(*seq_tid);
@@ -66,9 +61,27 @@ impl FusedBitField {
     }
 }
 
-/// One scalar slot in a Table-mode `BitWindowRun`, addressed by a field path `(owner_tid, member_offset)`
-/// chain starting from the enclosing Table struct (length 1 for 1-layer runs, length 2..=4 for
-/// cross-layer nested `offset_of!(Outer, a.b.leaf)`).
+/// One fused mandatory `FixedBitWindow` run for Unrolled / ColdGen codegen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusedBitRun {
+    /// Starting root member offset inside the enclosing `SEQUENCE`/`SET`.
+    pub member_start: usize,
+    /// Consecutive top-level fused items (`fields.len()` == absorbed root member count).
+    pub fields: Vec<FusedBitField>,
+    /// Total encoded bit width (`2..=64`).
+    pub total_bits: u32,
+}
+
+impl FusedBitRun {
+    /// Returns the number of top-level root members absorbed by this run.
+    #[inline]
+    pub fn member_count(&self) -> usize {
+        self.fields.len()
+    }
+}
+
+/// One scalar slot in a Table-mode `BitWindowRun`, addressed by a `(struct_tid, member_offset)`
+/// path chain from the enclosing Table struct (length `1..=4`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableBitWindowSlotPlan {
     /// Sequence of `(struct_tid, member_offset)` hops from the outer struct to the leaf scalar.
@@ -79,12 +92,12 @@ pub struct TableBitWindowSlotPlan {
     pub spec: TableBitWindowSlotSpec,
 }
 
-/// One fused mandatory `BitWindowRun` ready for Table VM `.rodata` emission (zero generated code).
+/// One fused mandatory `BitWindowRun` ready for Table VM `.rodata` emission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableBitWindowRun {
     /// Starting root member offset inside the enclosing `SEQUENCE`/`SET`.
     pub member_start: usize,
-    /// Number of consecutive root members absorbed by this run (`>= 2`).
+    /// Number of consecutive root members absorbed by this run (`>= 1`).
     pub member_count: usize,
     /// Total encoded bit width (`2..=64`).
     pub total_bits: u32,
@@ -93,93 +106,86 @@ pub struct TableBitWindowRun {
 }
 
 /// Validates that `raw_seq_tid` is a non-recursive, non-flattened, non-extensible, zero-preamble,
-/// non-empty `SEQUENCE`/`SET` without APER alignment flags within `MAX_CROSS_LAYER_FUSE_DEPTH`,
-/// returning its resolved `TypeId` and root member slice.
-fn fusable_fixed_seq_members<'a>(
-    tables: &'a IrTables<'a>,
-    model: &DataModel,
-    spec: PerRuleSpec,
+/// non-empty `LogicalType::Struct` without APER alignment flags within `max_depth`.
+fn fusable_fixed_struct<'m>(
+    model: &'m DataModel,
+    ir: &RuleIrView<'_>,
     raw_seq_tid: TypeId,
     depth: usize,
-) -> Option<(TypeId, &'a [vasn_ir::MemberEntry])> {
-    if depth >= MAX_CROSS_LAYER_FUSE_DEPTH {
+    max_depth: usize,
+) -> Option<(TypeId, &'m StructModel)> {
+    if depth >= max_depth {
         return None;
     }
-    let seq_tid = resolve_alias(tables, raw_seq_tid);
-    if model.is_recursive(seq_tid)
-        || model.is_flat_suppressed(seq_tid)
-        || model.is_flat_nominal(seq_tid)
+    let seq_tid = ir.resolve_alias(raw_seq_tid);
+    if model.is_recursive(seq_tid) {
+        return None;
+    }
+    let LogicalType::Struct(s) = model.logical_type(seq_tid)? else {
+        return None;
+    };
+    if s.extensible
+        || !s.ext_items.is_empty()
+        || s.preamble_bits_hint != 0
+        || s.root_fields.is_empty()
     {
         return None;
     }
-    let desc = tables.aper_type(seq_tid)?;
-    if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set))
-        || desc.is_extensible()
-        || desc.ext_count != 0
-        || desc.preamble_bits != 0
-        || desc.payload_count == 0
-    {
+    if ir.rule() == CodegenRule::Aper && s.has_aper_align_flags {
         return None;
     }
-    if spec.rule == CodegenRule::Aper
-        && (TypeFlags::has(desc.flags, TypeFlags::ALIGN_BEFORE)
-            || TypeFlags::has(desc.flags, TypeFlags::ALIGN_PAYLOAD))
-    {
-        return None;
-    }
-    let start = desc.payload_start as usize;
-    let members = tables.members.get(start..start + usize::from(desc.payload_count))?;
-    Some((seq_tid, members))
+    Some((seq_tid, s))
 }
 
-/// Recursively analyzes whether `raw_seq_tid` is a pure fixed-width non-extensible
-/// `SEQUENCE`/`SET` (`preamble_bits == 0`, `ext_count == 0`, `payload_count >= 1`, no indirect or
-/// keyed `OpenType` members, no 0-bit/`NULL` members, total width in `1..=64` bits) within
-/// `depth < MAX_CROSS_LAYER_FUSE_DEPTH`.
-///
-/// Returned child `bit_offset`s are 0-based relative to the start of `raw_seq_tid`.
+/// Recursively analyzes whether `raw_seq_tid` is a pure fixed-width non-extensible `SEQUENCE`/`SET`
+/// (`total_bits in 1..=64`) within `depth < cost.max_cross_layer_fuse_depth`.
 pub(crate) fn analyze_fixed_width_seq(
-    tables: &IrTables<'_>,
     model: &DataModel,
-    spec: PerRuleSpec,
+    ir: &RuleIrView<'_>,
+    cost: &CostModel,
     raw_seq_tid: TypeId,
     depth: usize,
 ) -> Option<(Vec<FusedBitField>, u32)> {
-    let (seq_tid, members) = fusable_fixed_seq_members(tables, model, spec, raw_seq_tid, depth)?;
-    let mut children = Vec::with_capacity(members.len());
+    let (_seq_tid, s) = fusable_fixed_struct(
+        model,
+        ir,
+        raw_seq_tid,
+        depth,
+        cost.max_cross_layer_fuse_depth,
+    )?;
+    let mut children = Vec::with_capacity(s.root_fields.len());
     let mut total_bits = 0u32;
 
-    for (offset, m) in members.iter().enumerate() {
-        if m.has_preamble_bit()
-            || m.is_extension()
-            || model.is_indirect(seq_tid, BoxEdge::Member(offset))
-            || seq_member_open_type_key(tables, seq_tid, offset).is_some()
+    for f in &s.root_fields {
+        if f.has_preamble_bit
+            || f.is_extension
+            || f.storage != EdgeStorage::Inline
+            || f.keyed_open_type.is_some()
         {
             return None;
         }
-        let field = if let Some((concrete_tid, w)) = spec.fixed_scalar_bit_width(tables, m) {
+        let field = if let Some((concrete_tid, w)) = ir.fixed_scalar_bit_width(f.type_id) {
             if w == 0 || total_bits + w > 64 {
                 return None;
             }
             FusedBitField {
-                member_offset: offset,
+                member_offset: f.member_offset,
                 bit_offset: total_bits,
                 width: w,
                 kind: FusedBitKind::Scalar { concrete_tid },
             }
         } else {
-            let child_concrete = resolve_alias(tables, m.type_id);
             let (grand_children, w) =
-                analyze_fixed_width_seq(tables, model, spec, child_concrete, depth + 1)?;
+                analyze_fixed_width_seq(model, ir, cost, f.concrete_tid, depth + 1)?;
             if w == 0 || total_bits + w > 64 {
                 return None;
             }
             FusedBitField {
-                member_offset: offset,
+                member_offset: f.member_offset,
                 bit_offset: total_bits,
                 width: w,
                 kind: FusedBitKind::NestedSeq {
-                    seq_tid: child_concrete,
+                    seq_tid: f.concrete_tid,
                     children: grand_children,
                 },
             }
@@ -194,20 +200,14 @@ pub(crate) fn analyze_fixed_width_seq(
     Some((children, total_bits))
 }
 
-/// Groups consecutive fixed-width mandatory root members (scalars or recursively flattened
-/// fixed-width `SEQUENCE`/`SET`s) of a `SEQUENCE`/`SET` into `FixedBitWindow` runs (`>= 2`
-/// consecutive parent items summing to `2..=64` bits).
-pub fn find_fused_bit_runs(
-    tables: &IrTables<'_>,
+/// Groups consecutive fixed-width mandatory root members of `s` into `FixedBitWindow` runs.
+pub(crate) fn find_fused_bit_runs(
     model: &DataModel,
-    spec: PerRuleSpec,
-    seq_tid: TypeId,
-) -> Vec<(usize, Vec<FusedBitField>, u32)> {
-    let Some(desc) = tables.aper_type(seq_tid) else {
-        return Vec::new();
-    };
-    let start = desc.payload_start as usize;
-    let root_cnt = usize::from(desc.payload_count);
+    ir: &RuleIrView<'_>,
+    cost: &CostModel,
+    s: &StructModel,
+) -> Vec<FusedBitRun> {
+    let root_cnt = s.root_fields.len();
     let mut runs = Vec::new();
     let mut i = 0usize;
 
@@ -216,15 +216,15 @@ pub fn find_fused_bit_runs(
         let mut total_bits = 0u32;
         let run_start = i;
         while i < root_cnt {
-            let m = &tables.members[start + i];
-            if m.has_preamble_bit()
-                || m.is_extension()
-                || model.is_indirect(seq_tid, BoxEdge::Member(i))
-                || seq_member_open_type_key(tables, seq_tid, i).is_some()
+            let f = &s.root_fields[i];
+            if f.has_preamble_bit
+                || f.is_extension
+                || f.storage != EdgeStorage::Inline
+                || f.keyed_open_type.is_some()
             {
                 break;
             }
-            let item = if let Some((concrete_tid, w)) = spec.fixed_scalar_bit_width(tables, m) {
+            let item = if let Some((concrete_tid, w)) = ir.fixed_scalar_bit_width(f.type_id) {
                 if total_bits + w > 64 {
                     break;
                 }
@@ -235,9 +235,8 @@ pub fn find_fused_bit_runs(
                     kind: FusedBitKind::Scalar { concrete_tid },
                 }
             } else {
-                let child_concrete = resolve_alias(tables, m.type_id);
                 let Some((children, w)) =
-                    analyze_fixed_width_seq(tables, model, spec, child_concrete, 0)
+                    analyze_fixed_width_seq(model, ir, cost, f.concrete_tid, 0)
                 else {
                     break;
                 };
@@ -249,7 +248,7 @@ pub fn find_fused_bit_runs(
                     bit_offset: total_bits,
                     width: w,
                     kind: FusedBitKind::NestedSeq {
-                        seq_tid: child_concrete,
+                        seq_tid: f.concrete_tid,
                         children,
                     },
                 }
@@ -258,8 +257,13 @@ pub fn find_fused_bit_runs(
             run.push(item);
             i += 1;
         }
+        // Unrolled `FixedBitWindow` requires at least 2 top-level root items (`total_bits >= 2`).
         if run.len() >= 2 && total_bits >= 2 {
-            runs.push((run_start, run, total_bits));
+            runs.push(FusedBitRun {
+                member_start: run_start,
+                fields: run,
+                total_bits,
+            });
         } else if run.is_empty() {
             i += 1;
         }
@@ -268,19 +272,14 @@ pub fn find_fused_bit_runs(
     runs
 }
 
-/// Shared immutable context for recursive Table `BitWindowRun` slot flattening.
 #[derive(Copy, Clone)]
 struct TableBwCtx<'a> {
-    tables: &'a IrTables<'a>,
     model: &'a DataModel,
-    spec: PerRuleSpec,
+    ir: &'a RuleIrView<'a>,
+    max_depth: usize,
 }
 
 impl TableBwCtx<'_> {
-    /// Recursively collects leaf scalar `(path, TableBitWindowSlotSpec)` entries from a mandatory,
-    /// non-extensible, zero-preamble, non-recursive nested `SEQUENCE`/`SET` (up to
-    /// [`MAX_CROSS_LAYER_FUSE_DEPTH`]) for pure `.rodata` Table `BitWindowRun` flattening via nested
-    /// `core::mem::offset_of!(Outer, child.leaf)`.
     fn collect_fixed_seq_slots(
         self,
         raw_seq_tid: TypeId,
@@ -289,19 +288,16 @@ impl TableBwCtx<'_> {
         max_remaining_bits: u32,
         depth: usize,
     ) -> Option<u32> {
-        let (seq_tid, members) =
-            fusable_fixed_seq_members(self.tables, self.model, self.spec, raw_seq_tid, depth)?;
+        let (seq_tid, s) =
+            fusable_fixed_struct(self.model, self.ir, raw_seq_tid, depth, self.max_depth)?;
         let mut added_bits = 0u32;
 
-        for (mo, m) in members.iter().enumerate() {
-            if m.has_preamble_bit()
-                || m.is_extension()
-                || self.model.is_indirect(seq_tid, BoxEdge::Member(mo))
-            {
+        for f in &s.root_fields {
+            if f.has_preamble_bit || f.is_extension || f.storage != EdgeStorage::Inline {
                 return None;
             }
-            path_prefix.push((seq_tid, mo));
-            if let Some(slot_spec) = self.spec.table_bit_window_slot(self.tables, m.type_id) {
+            path_prefix.push((seq_tid, f.member_offset));
+            if let Some(slot_spec) = self.ir.table_bit_window_slot(f.type_id) {
                 let w = u32::from(slot_spec.bit_width);
                 if w == 0 || added_bits + w > max_remaining_bits {
                     path_prefix.pop();
@@ -311,9 +307,13 @@ impl TableBwCtx<'_> {
                 out_slots.push((path_prefix.clone(), slot_spec));
             } else {
                 let rem = max_remaining_bits.saturating_sub(added_bits);
-                let Some(cb) =
-                    self.collect_fixed_seq_slots(m.type_id, path_prefix, out_slots, rem, depth + 1)
-                else {
+                let Some(cb) = self.collect_fixed_seq_slots(
+                    f.type_id,
+                    path_prefix,
+                    out_slots,
+                    rem,
+                    depth + 1,
+                ) else {
                     path_prefix.pop();
                     return None;
                 };
@@ -333,22 +333,21 @@ impl TableBwCtx<'_> {
     }
 }
 
-/// Finds consecutive mandatory runs (`>= 2` leaf scalar slots, `2..=64` total bits, flattening
-/// mandatory non-extensible fixed-width `SEQUENCE`/`SET` children up to 4 layers deep via nested
-/// `core::mem::offset_of!`) eligible for pure `.rodata` Table VM `FieldStorageKind::BitWindowRun`
-/// with zero per-type generated code.
-pub fn find_table_bit_window_runs(
-    tables: &IrTables<'_>,
+/// Finds consecutive mandatory runs (`>= 2` leaf scalar slots, `2..=64` total bits, up to 4 layers)
+/// eligible for pure `.rodata` Table VM `FieldStorageKind::BitWindowRun`.
+pub(crate) fn find_table_bit_window_runs(
     model: &DataModel,
-    spec: PerRuleSpec,
+    ir: &RuleIrView<'_>,
+    cost: &CostModel,
     seq_tid: TypeId,
+    s: &StructModel,
 ) -> Vec<TableBitWindowRun> {
-    let Some(desc) = tables.aper_type(seq_tid) else {
-        return Vec::new();
+    let ctx = TableBwCtx {
+        model,
+        ir,
+        max_depth: cost.max_cross_layer_fuse_depth,
     };
-    let ctx = TableBwCtx { tables, model, spec };
-    let start = desc.payload_start as usize;
-    let root_cnt = usize::from(desc.payload_count);
+    let root_cnt = s.root_fields.len();
     let mut runs = Vec::new();
     let mut offset = 0usize;
 
@@ -357,14 +356,11 @@ pub fn find_table_bit_window_runs(
         let mut total_bits = 0u32;
         let mut j = offset;
         while j < root_cnt {
-            let m = tables.members[start + j];
-            if m.has_preamble_bit()
-                || m.is_extension()
-                || model.is_indirect(seq_tid, BoxEdge::Member(j))
-            {
+            let f = &s.root_fields[j];
+            if f.has_preamble_bit || f.is_extension || f.storage != EdgeStorage::Inline {
                 break;
             }
-            if let Some(slot_spec) = spec.table_bit_window_slot(tables, m.type_id) {
+            if let Some(slot_spec) = ir.table_bit_window_slot(f.type_id) {
                 let w = u32::from(slot_spec.bit_width);
                 if w == 0 || total_bits + w > 64 {
                     break;
@@ -380,7 +376,7 @@ pub fn find_table_bit_window_runs(
                 let saved_len = raw_slots.len();
                 let mut prefix = vec![(seq_tid, j)];
                 if let Some(cb) =
-                    ctx.collect_fixed_seq_slots(m.type_id, &mut prefix, &mut raw_slots, rem, 0)
+                    ctx.collect_fixed_seq_slots(f.type_id, &mut prefix, &mut raw_slots, rem, 0)
                 {
                     total_bits += cb;
                     j += 1;

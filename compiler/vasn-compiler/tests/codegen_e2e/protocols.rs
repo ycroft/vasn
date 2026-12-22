@@ -6,12 +6,11 @@ use std::process::Command;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vasn_compiler::codegen::{OptPatternKind, UnrollReason};
+use vasn_compiler::codegen::{OptDiagnosticKind, UnrollReason};
 use vasn_compiler::{
     ApiExportPolicy, CodegenConfig, CodegenError, CodegenProfile, CodegenRule, CompilerConfig,
     UnrollPolicy, compile_files, compile_sources, generate_rust, plan_codegen,
 };
-use vasn_ir::EmitMode;
 
 
 #[test]

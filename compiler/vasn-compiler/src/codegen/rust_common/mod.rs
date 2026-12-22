@@ -1,6 +1,8 @@
 //! Shared Rust code generation helpers (identifier mangling, struct/enum definition emission,
-//! runtime-pruned `.rodata` IR serialization, arena slice helpers, and sparse preamble helpers).
+//! runtime-pruned `.rodata` IR serialization, unified `SEQUENCE`/`CHOICE`/`ENUM`/`OpenType`
+//! renderers, arena slice helpers, and sparse preamble helpers).
 
+pub mod emit_seq;
 pub mod emit_shared;
 pub mod naming;
 pub mod runtime_ir;
@@ -8,70 +10,58 @@ pub mod types_emit;
 
 use std::fmt::Write as _;
 
-use vasn_ir::{EmitMode, IrTables, TypeKind};
-
-use crate::codegen::ir_query::is_nominal_type;
-use crate::codegen::model::DataModel;
-use crate::codegen::opt::SparsePreambleRun;
+use crate::codegen::decide::{CodecDecisions, ExecTier, SparsePreambleRun};
+use crate::codegen::model::{DataModel, LogicalType};
 use crate::codegen::profile::CodegenStats;
-use crate::codegen::schedule::SchedulePlan;
 
+pub use emit_seq::emit_seq_codec;
 pub use emit_shared::{
-    SharedEmitHooks, emit_alias_root_helpers, emit_choice_codec, emit_choice_ext_decode_body,
-    emit_choice_ext_encode_arms, emit_decode_pdu_methods, emit_enum_codec,
-    emit_fused_decode_value, emit_fused_field_decode, emit_fused_field_encode,
+    SharedEmitHooks, emit_alias_root_helpers, emit_choice_codec, emit_decode_pdu_methods,
+    emit_enum_codec, emit_fused_decode_value, emit_fused_field_decode, emit_fused_field_encode,
     emit_open_type_codec, emit_pdu_convenience_methods, fmt_opt_u32, fmt_seq_of_table_flags,
-    open_type_key_expr, push_bit_window_run_table_entries,
+    open_type_key_expr,
 };
 pub use naming::{NameRegistry, to_pascal_case, to_snake_case};
 pub use runtime_ir::{RuntimeIrTables, emit_runtime_ir_tables};
 pub use types_emit::{emit_type_definitions, rust_type_expr};
 
-/// Computes `CodegenStats` from `tables`, `model`, `schedule`, and `names`.
+/// Computes [`CodegenStats`] from Phase 1 [`DataModel`], Phase 2 [`CodecDecisions`], and
+/// [`NameRegistry`].
 pub fn compute_stats(
-    tables: &IrTables<'_>,
     model: &DataModel,
-    schedule: &SchedulePlan,
+    decisions: &CodecDecisions,
     names: &NameRegistry,
 ) -> CodegenStats {
     let mut stats = CodegenStats::default();
-    for &tid in &model.reachable {
-        if model.is_flat_suppressed(tid) {
-            continue;
-        }
-        let is_flat_nom = model.is_flat_nominal(tid);
-        if !is_flat_nom && !is_nominal_type(tables, tid) {
+    for (tid, ltype) in model.active_types() {
+        if !ltype.is_nominal() {
             continue;
         }
         stats.emitted_types += 1;
-        match schedule.emit_mode_of(tid) {
-            EmitMode::Table => stats.table_count += 1,
-            EmitMode::Unrolled => {
+        match decisions.tier_of(tid) {
+            ExecTier::TableVm | ExecTier::FlatTable | ExecTier::ColdGen => {
+                stats.table_count += 1;
+            }
+            ExecTier::Unrolled => {
                 stats.unrolled_count += 1;
-                if schedule.is_auto_unrolled(tid) {
+                if decisions.is_auto_unrolled(tid) {
                     stats.auto_unrolled_count += 1;
                 }
-                if schedule.is_hot(tid) {
+                if decisions.is_hot(tid) {
                     stats.hot_unrolled_count += 1;
                 }
             }
         }
-        if let Some(ref fp) = model.flat_ie {
-            if fp.containers.contains_key(&tid) {
+        match ltype {
+            LogicalType::Struct(_) | LogicalType::FlatIeContainer(_) => {
                 stats.emitted_structs += 1;
-                continue;
             }
-            if fp.choice_exts.contains_key(&tid) || fp.pdu_envelopes.contains_key(&tid) {
+            LogicalType::Choice(_)
+            | LogicalType::FlatChoiceExt(_)
+            | LogicalType::FlatPduEnvelope(_) => {
                 stats.emitted_choices += 1;
-                continue;
             }
-        }
-        if let Some(desc) = tables.aper_type(tid) {
-            match desc.type_kind() {
-                Some(TypeKind::Sequence | TypeKind::Set) => stats.emitted_structs += 1,
-                Some(TypeKind::Choice) => stats.emitted_choices += 1,
-                _ => {}
-            }
+            _ => {}
         }
     }
     stats.emitted_types += names.type_aliases.len();

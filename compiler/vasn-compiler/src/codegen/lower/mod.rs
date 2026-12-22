@@ -1,0 +1,250 @@
+//! Phase 3 — Codec Lowering & Table Construction (`LoweredCodec`).
+//!
+//! Consumes strictly read-only `(&DataModel, &RuleIrView, &CodecDecisions)` — zero
+//! `CodegenConfig`, zero `CostModel`, zero `IrTables::members`, and zero target-language strings —
+//! to construct:
+//! - Minimal on-demand runtime-pruned [`RuntimeIrTables`] (replacing eager `CompactedIr`);
+//! - Strongly typed `.rodata` [`TableImage`] descriptors;
+//! - Semantically deduplicated [`CustomOpTable`] dispatch entries;
+//! - Pre-segmented, dependency-closed [`EmittedImpl`] codec plans for Phase 4.
+//!
+//! Automatically runs [`verify_lowered`] before returning.
+
+pub mod custom_ops;
+pub mod field_map;
+pub mod runtime_ir;
+pub mod table_image;
+pub mod unrolled_plan;
+pub mod verify;
+
+use std::collections::BTreeMap;
+
+use vasn_ir::{AlphabetId, TypeId};
+
+use crate::codegen::decide::CodecDecisions;
+use crate::codegen::ir_view::RuleIrView;
+use crate::codegen::model::DataModel;
+use crate::codegen::profile::{CodegenError, CodegenRule};
+
+pub use custom_ops::{
+    CanonicalTypeKey, CustomDecodeOp, CustomOpEntry, CustomOpTable, OutlinedDecodeHelper,
+    SeqOfLenDecodeSpec,
+};
+pub use runtime_ir::RuntimeIrTables;
+pub use table_image::{
+    FieldOptionalMode, FieldStorageOp, FieldTarget, LoweredBatchInt, LoweredBitWindowRun,
+    LoweredBitWindowSlot, LoweredChoiceLayout, LoweredExtItem, LoweredFieldEntry,
+    LoweredFlatChoiceExt, LoweredFlatContainer, LoweredFlatIeItem, LoweredFlatPduEnv,
+    LoweredFlatSingleIe, LoweredIocTable, LoweredSeqOfTable, LoweredStructExt, LoweredStructLayout,
+    TableImage,
+};
+pub use unrolled_plan::{
+    ChoiceCodecPlan, EmittedImpl, EmittedImplKind, EnumCodecPlan, FlatTableCodecPlan,
+    FlatTableKind, OpenTypeCodecPlan, SeqRootSegment, StructCodecPlan, UnrolledChoicePlan,
+    UnrolledSeqPlan,
+};
+pub use verify::verify_lowered;
+
+/// Phase 3 output: complete, verified, target-language-free lowered representation consumed
+/// read-only by Phase 4 pure emitters.
+#[derive(Clone, Debug)]
+pub struct LoweredCodec {
+    /// Bound encoding rule (`Aper` or `Uper`).
+    pub rule: CodegenRule,
+    /// On-demand runtime-pruned `.rodata` IR tables (`SCHEMA_IR`).
+    pub runtime_ir: RuntimeIrTables,
+    /// Remapping from original `IrTables` `AlphabetId` to runtime `SCHEMA_IR.alphabets` index.
+    pub alphabet_remaps: BTreeMap<AlphabetId, AlphabetId>,
+    /// Strongly typed `.rodata` Table VM & APER Flat-IE descriptors.
+    pub table_image: TableImage,
+    /// Semantically deduplicated index-dispatched custom codec table.
+    pub custom_ops: CustomOpTable,
+    /// Ordered, dependency-closed list of nominal `impl` blocks to emit.
+    pub emitted_impls: Vec<EmittedImpl>,
+}
+
+impl LoweredCodec {
+    /// Returns the remapped runtime [`AlphabetId`] for a known-multiplier string `tid`, if any.
+    #[inline]
+    pub fn remapped_alphabet(&self, ir: &RuleIrView<'_>, tid: TypeId) -> Option<AlphabetId> {
+        let old_aid = ir.custom_alphabet_id(tid)?;
+        self.alphabet_remaps.get(&old_aid).copied()
+    }
+}
+
+/// Executes Phase 3 (`Lower`): builds [`RuntimeIrTables`], [`TableImage`], [`CustomOpTable`],
+/// and [`EmittedImpl`] plans, then mechanically validates all index invariants via [`verify_lowered`].
+pub fn lower_codec(
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    decisions: &CodecDecisions,
+) -> Result<LoweredCodec, CodegenError> {
+    let mut rt_ir = runtime_ir::RuntimeIrBuilder::new(model, ir);
+    let mut custom_ops = custom_ops::CustomOpBuilder::new();
+    let table_image = field_map::build_table_image(model, ir, decisions, &mut rt_ir, &mut custom_ops);
+    let custom_ops = custom_ops.finish();
+    let emitted_impls = unrolled_plan::build_emitted_impls(
+        model,
+        ir,
+        decisions,
+        &table_image,
+        &custom_ops.custom_codec_deps,
+    );
+    let (runtime_ir, alphabet_remaps) = rt_ir.finish();
+
+    let lowered = LoweredCodec {
+        rule: ir.rule(),
+        runtime_ir,
+        alphabet_remaps,
+        table_image,
+        custom_ops,
+        emitted_impls,
+    };
+
+    verify_lowered(model, decisions, &lowered)?;
+    Ok(lowered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codegen::decide::{CostModel, DecisionConfig, decide_codegen};
+    use crate::codegen::model::{ModelConfig, build_data_model};
+    use crate::codegen::profile::{ApiExportPolicy, UnrollPolicy};
+    use crate::{CompilerConfig, compile_sources};
+
+    fn compile_and_lower(
+        asn: &str,
+        rule: CodegenRule,
+        roots: &[&str],
+        unroll: UnrollPolicy,
+        hot: &[&str],
+    ) -> LoweredCodec {
+        let compiled =
+            compile_sources(&[("test.asn", asn)], &CompilerConfig::default()).expect("compile ASN.1");
+        let tables = compiled.tables.as_view();
+        let mcfg = ModelConfig {
+            rule,
+            roots: roots.iter().map(|s| (*s).to_owned()).collect(),
+            flatten_protocol_ie: false,
+        };
+        let model = build_data_model(&tables, &mcfg).expect("build model");
+        let ir = RuleIrView::new(&tables, rule);
+        let dcfg = DecisionConfig {
+            unroll,
+            hot_types: hot.iter().map(|s| (*s).to_owned()).collect(),
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: CostModel::default(),
+        };
+        let decisions = decide_codegen(&model, &ir, &dcfg).expect("decide");
+        lower_codec(&model, &ir, &decisions).expect("lower")
+    }
+
+    #[test]
+    fn uper_table_lowers_bit_window_batch_int_batch_bool_and_custom_dedup() {
+        let asn = r#"
+            TestMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+                Bools ::= SEQUENCE (SIZE(1..8)) OF BOOLEAN
+                Ints  ::= SEQUENCE (SIZE(1..8)) OF INTEGER (0..15)
+                OidList1 ::= SEQUENCE (SIZE(1..8)) OF OBJECT IDENTIFIER
+                OidList2 ::= SEQUENCE (SIZE(1..8)) OF OBJECT IDENTIFIER
+                Root ::= SEQUENCE {
+                    a INTEGER (0..7),
+                    b INTEGER (0..7),
+                    c BOOLEAN,
+                    bools Bools,
+                    ints  Ints,
+                    o1    OidList1,
+                    o2    OidList2
+                }
+            END
+        "#;
+        let lowered = compile_and_lower(asn, CodegenRule::Uper, &["Root"], UnrollPolicy::None, &[]);
+
+        // BitWindowRun should cover (a, b, c) as 1 run with 3 slots.
+        assert_eq!(lowered.table_image.bit_window_runs.len(), 1);
+        assert_eq!(lowered.table_image.bit_window_slots.len(), 3);
+        // BatchBool + BatchInt both lower into UPER_BATCH_INTS.
+        assert_eq!(lowered.table_image.batch_ints.len(), 2);
+        // OidList1 and OidList2 share identical semantic type + decode/encode keys -> deduped!
+        let full_customs: Vec<_> = lowered
+            .custom_ops
+            .entries
+            .iter()
+            .filter(|e| e.encode_target.is_some())
+            .collect();
+        assert_eq!(full_customs.len(), 1);
+        assert!(lowered.custom_ops.uses_custom_slice_helper);
+    }
+
+    #[test]
+    fn aper_table_and_unrolled_lower_and_pass_verify() {
+        let asn = r#"
+            TestMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+                Sub ::= SEQUENCE {
+                    x INTEGER (0..15),
+                    y BOOLEAN
+                }
+                Ch ::= CHOICE {
+                    s Sub,
+                    n NULL
+                }
+                Root ::= SEQUENCE {
+                    sub Sub,
+                    ch  Ch,
+                    raw OCTET STRING (SIZE(1..32)),
+                    ...,
+                    [[
+                        e1 INTEGER (0..255) OPTIONAL,
+                        e2 BOOLEAN
+                    ]]
+                }
+            END
+        "#;
+        let lowered_table =
+            compile_and_lower(asn, CodegenRule::Aper, &["Root"], UnrollPolicy::None, &[]);
+        assert_eq!(lowered_table.table_image.structs.len(), 2);
+        assert_eq!(lowered_table.table_image.choices.len(), 1);
+        assert_eq!(lowered_table.table_image.struct_exts.len(), 1);
+        assert_eq!(lowered_table.table_image.ext_items.len(), 1);
+        assert!(lowered_table.table_image.ext_items[0].is_group);
+
+        let lowered_unrolled =
+            compile_and_lower(asn, CodegenRule::Aper, &["Root"], UnrollPolicy::All, &[]);
+        assert!(lowered_unrolled.table_image.is_empty());
+        assert_eq!(lowered_unrolled.emitted_impls.len(), 3);
+    }
+
+    #[test]
+    fn verify_lowered_catches_out_of_bounds_index() {
+        let asn = r#"
+            TestMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+                Root ::= SEQUENCE { x INTEGER (0..7), y BOOLEAN }
+            END
+        "#;
+        let compiled =
+            compile_sources(&[("test.asn", asn)], &CompilerConfig::default()).expect("compile ASN.1");
+        let tables = compiled.tables.as_view();
+        let mcfg = ModelConfig {
+            rule: CodegenRule::Uper,
+            roots: vec!["Root".into()],
+            flatten_protocol_ie: false,
+        };
+        let model = build_data_model(&tables, &mcfg).expect("build model");
+        let ir = RuleIrView::new(&tables, CodegenRule::Uper);
+        let dcfg = DecisionConfig {
+            unroll: UnrollPolicy::None,
+            hot_types: Vec::new(),
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: CostModel::default(),
+        };
+        let decisions = decide_codegen(&model, &ir, &dcfg).expect("decide");
+        let mut lowered = lower_codec(&model, &ir, &decisions).expect("lower");
+
+        // Corrupt a BitWindowRun index and verify verify_lowered rejects it.
+        lowered.table_image.fields[0].op = FieldStorageOp::BitWindowRun { run_idx: 999 };
+        assert!(verify_lowered(&model, &decisions, &lowered).is_err());
+    }
+}

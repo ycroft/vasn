@@ -6,12 +6,11 @@ use std::process::Command;
 use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vasn_compiler::codegen::{OptPatternKind, UnrollReason};
+use vasn_compiler::codegen::{ExecTier, OptDiagnosticKind, RuleIrView, SeqOfDecision, UnrollReason};
 use vasn_compiler::{
     CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
     generate_rust, plan_codegen,
 };
-use vasn_ir::EmitMode;
 
 
 #[test]
@@ -43,6 +42,7 @@ fn e2e_batch_struct_2_layer_simd_uper() {
     let schema = compile_sources(&[("batch_struct.asn", asn)], &CompilerConfig::default())
         .expect("compile batch_struct schema");
     let view = schema.tables.as_view();
+    let ir = RuleIrView::new(&view, CodegenRule::Uper);
     let meas_list_tid = find_tid_by_name(&view, "MeasList");
     let meas_entry_tid = find_tid_by_name(&view, "MeasEntry");
     let short_list_tid = find_tid_by_name(&view, "ShortList");
@@ -67,21 +67,27 @@ fn e2e_batch_struct_2_layer_simd_uper() {
         ("Inner2", inner2_tid),
     ] {
         assert_eq!(
-            plan.schedule.emit_mode_of(tid),
-            EmitMode::Unrolled,
+            plan.decisions.tier_of(tid),
+            ExecTier::Unrolled,
             "{label} must be promoted to Unrolled via BatchStruct SIMD"
         );
         assert!(
-            plan.schedule.is_auto_unrolled(tid) && !plan.schedule.is_hot(tid),
+            plan.decisions.is_auto_unrolled(tid) && !plan.decisions.is_hot(tid),
             "{label} must have UnrollReason::AUTO without HOT"
         );
     }
     assert_eq!(
-        plan.schedule.active_batch_struct_of(meas_list_tid).map(|b| b.stride_bits),
+        match plan.decisions.seq_of_decision(&ir, meas_list_tid) {
+            SeqOfDecision::BatchStruct(b) => Some(b.stride_bits),
+            _ => None,
+        },
         Some(24)
     );
     assert_eq!(
-        plan.schedule.active_batch_struct_of(short_list_tid).map(|b| b.stride_bits),
+        match plan.decisions.seq_of_decision(&ir, short_list_tid) {
+            SeqOfDecision::BatchStruct(b) => Some(b.stride_bits),
+            _ => None,
+        },
         Some(12)
     );
 
@@ -120,14 +126,20 @@ fn e2e_batch_struct_2_layer_simd_uper() {
         no_std_header: true,
     };
     let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan batch_struct pure table");
-    assert!(tbl_plan.schedule.batch_structs.is_empty());
+    assert!(
+        !tbl_plan
+            .decisions
+            .seq_ofs
+            .values()
+            .any(|d| matches!(d, SeqOfDecision::BatchStruct(_)))
+    );
     assert!(
         tbl_plan
-            .opt
-            .candidates()
+            .decisions
+            .diagnostics()
             .iter()
-            .any(|m| m.anchor == meas_list_tid && matches!(m.kind, OptPatternKind::BatchStruct(_))),
-        "pure-table plan must still expose MeasList BatchStruct opportunity in opt.candidates()"
+            .any(|m| m.anchor == meas_list_tid && matches!(m.kind, OptDiagnosticKind::BatchStruct { .. })),
+        "pure-table plan must still expose MeasList BatchStruct opportunity in decisions.diagnostics()"
     );
     let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
     let gen_unr = generate_rust(&view, &unr_cfg).expect("generate unrolled");
@@ -508,14 +520,15 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
             no_std_header: true,
         };
         let plan = plan_codegen(&hview, &simd_cfg).expect("plan HybridSparseConfig");
-        assert_eq!(plan.schedule.emit_mode_of(htid), EmitMode::Unrolled);
-        assert!(plan.schedule.is_auto_unrolled(htid) && !plan.schedule.is_hot(htid));
+        assert_eq!(plan.decisions.tier_of(htid), ExecTier::Unrolled);
+        assert!(plan.decisions.is_auto_unrolled(htid) && !plan.decisions.is_hot(htid));
+        let hdec = plan.decisions.decision(htid).expect("HybridSparseConfig decision");
         assert_eq!(
-            plan.schedule.active_fused_runs_of(htid).len(),
+            hdec.fused_bit_windows.len(),
             2,
             "HybridSparseConfig ({rule:?}) must fuse both mandatory scalar runs"
         );
-        let sruns = plan.schedule.active_sparse_preamble_runs_of(htid);
+        let sruns = &hdec.sparse_preambles;
         assert_eq!(sruns.len(), 1);
         assert_eq!(sruns[0].member_start, 3);
         assert_eq!(sruns[0].member_count, 16);
@@ -668,15 +681,20 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         no_std_header: true,
     };
     let cold_plan = plan_codegen(&wview, &cold_cfg).expect("plan wide cold");
-    assert_eq!(cold_plan.schedule.emit_mode_of(wtid), EmitMode::Table);
-    assert!(cold_plan.schedule.active_sparse_preamble_runs_of(wtid).is_empty());
+    assert_eq!(cold_plan.decisions.tier_of(wtid), ExecTier::TableVm);
     assert!(
-        cold_plan.opt.candidates().iter().any(|m| {
+        cold_plan
+            .decisions
+            .decision(wtid)
+            .is_some_and(|d| d.sparse_preambles.is_empty())
+    );
+    assert!(
+        cold_plan.decisions.diagnostics().iter().any(|m| {
             m.anchor == wtid
                 && !m.passes_cold_gain_gate
-                && matches!(m.kind, OptPatternKind::SparsePreamble { opt_count: 72, .. })
+                && matches!(m.kind, OptDiagnosticKind::SparsePreamble { opt_count: 72, .. })
         }),
-        "cold_plan.opt.candidates() must report gate-blocked SparsePreamble candidate on WideSparseConfig"
+        "cold_plan.decisions.diagnostics() must report gate-blocked SparsePreamble candidate on WideSparseConfig"
     );
     let gen_wide_tbl = generate_rust(&wview, &cold_cfg).expect("generate wide table");
     assert!(!gen_wide_tbl.source.contains("extract_set_indices"));
@@ -692,10 +710,11 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         no_std_header: true,
     };
     let hot_plan = plan_codegen(&wview, &hot_cfg).expect("plan wide hot");
-    assert_eq!(hot_plan.schedule.emit_mode_of(wtid), EmitMode::Unrolled);
-    assert!(hot_plan.schedule.is_hot(wtid) && hot_plan.schedule.is_auto_unrolled(wtid));
-    assert_eq!(hot_plan.schedule.active_sparse_preamble_runs_of(wtid).len(), 1);
-    assert_eq!(hot_plan.schedule.active_sparse_preamble_runs_of(wtid)[0].member_count, 72);
+    assert_eq!(hot_plan.decisions.tier_of(wtid), ExecTier::Unrolled);
+    assert!(hot_plan.decisions.is_hot(wtid) && hot_plan.decisions.is_auto_unrolled(wtid));
+    let wdec = hot_plan.decisions.decision(wtid).expect("WideSparseConfig decision");
+    assert_eq!(wdec.sparse_preambles.len(), 1);
+    assert_eq!(wdec.sparse_preambles[0].member_count, 72);
 
     let gen_wide_hot = generate_rust(&wview, &hot_cfg).expect("generate wide hot");
     let wimpl = extract_impl_block(&gen_wide_hot.source, "WideSparseConfig");
