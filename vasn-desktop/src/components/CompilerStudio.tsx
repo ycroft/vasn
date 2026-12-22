@@ -50,6 +50,7 @@ import {
   useI18n,
 } from "../i18n";
 import { InfoTip } from "./InfoTip";
+import { type RootCandidateMeta, RootPickerModal } from "./RootPickerModal";
 import { SplitPane, type SplitPaneItem } from "./SplitPane";
 import {
   type VirtualCodeJumpTarget,
@@ -57,33 +58,32 @@ import {
 } from "./VirtualCodeViewer";
 
 const COMPILER_H_RATIOS = [0.45, 0.55] as const;
-const COMPILER_LEFT_V_RATIOS = [0.67, 0.33] as const;
+const COMPILER_LEFT_V_RATIOS = [0.5, 0.5] as const;
 
 interface CompilerStudioProps {
   workspace: WorkspaceLoadedResponse | null;
   rule: EncodingRule;
-  selectedRoot: string;
   defaultExportDir?: string | null;
-  showBuildConfig?: boolean;
   profilesVersion?: number;
   recompileSeq?: number;
   generateRustSeq?: number;
   addModuleSeq?: number;
   resetLayoutSeq?: number;
   tabRequest?: { tab: "ir" | "rust"; seq: number } | null;
-  onToggleBuildConfig?: () => void;
   onRememberDir?: (dir: string | null | undefined) => void;
   onBusyChange?: (state: { compiling: boolean; generatingRust: boolean }) => void;
+  onRootsSummaryChange?: (summary: string) => void;
   onWorkspaceCompiled: (ws: WorkspaceLoadedResponse) => void;
 }
 
 type RightTab = "ir" | "rust";
-type ProfileInnerTab = "memory" | "optimization" | "json";
+type ProfileInnerTab = "structure" | "optimization" | "json";
 type ExplorerFilterPill =
   | "all"
   | "unrolled"
   | "simd"
   | "hot"
+  | "flattened"
   | "blocked"
   | "seqof"
   | "ioc";
@@ -147,6 +147,14 @@ function deriveFallbackSummary(res: GenerateRustResponse): OptimizationSummaryDt
     sparsePreambleCount: 0,
     batchIntCount: 0,
     blockedSimdCount: 0,
+    apiExportedCount: 0,
+    flatContainerCount: 0,
+    flatExtContainerCount: 0,
+    flatEmptyExtCount: 0,
+    flatChoiceExtCount: 0,
+    flatPduEnvelopeCount: 0,
+    flatSingleIeListCount: 0,
+    flatSuppressedCount: 0,
   };
 }
 
@@ -199,18 +207,16 @@ function findSourceIndexAndLine(
 export function CompilerStudio({
   workspace,
   rule,
-  selectedRoot,
   defaultExportDir = null,
-  showBuildConfig = true,
   profilesVersion = 0,
   recompileSeq = 0,
   generateRustSeq = 0,
   addModuleSeq = 0,
   resetLayoutSeq = 0,
   tabRequest = null,
-  onToggleBuildConfig,
   onRememberDir,
   onBusyChange,
+  onRootsSummaryChange,
   onWorkspaceCompiled,
 }: CompilerStudioProps) {
   const { t } = useI18n();
@@ -244,7 +250,8 @@ export function CompilerStudio({
     createDefaultBuildProfile,
   );
   const [profileInnerTab, setProfileInnerTab] =
-    useState<ProfileInnerTab>("memory");
+    useState<ProfileInnerTab>("structure");
+  const [rootPickerOpen, setRootPickerOpen] = useState(false);
   const [pathCapsText, setPathCapsText] = useState("");
   const [pathCapsError, setPathCapsError] = useState<string | null>(null);
   const [hotTypesText, setHotTypesText] = useState("");
@@ -433,15 +440,44 @@ export function CompilerStudio({
     [sources, t],
   );
 
-  // Live dry-run inspectIr: instant on workspace/rule/root change, debounced 250ms on profile edits
+  // Sync configured roots summary up to StatusBar
+  useEffect(() => {
+    const roots = profile.codegen.roots;
+    const summary =
+      roots.length === 0
+        ? ""
+        : roots.length === 1
+          ? roots[0]
+          : `${roots[0]} +${roots.length - 1}`;
+    onRootsSummaryChange?.(summary);
+  }, [profile.codegen.roots, onRootsSummaryChange]);
+
+  const configuredRootSet = useMemo(
+    () => new Set(profile.codegen.roots),
+    [profile.codegen.roots],
+  );
+  const unknownRootSet = useMemo(
+    () => new Set(irData?.unknownRoots ?? []),
+    [irData?.unknownRoots],
+  );
+  const typeMetaMap = useMemo(() => {
+    const map = new Map<string, RootCandidateMeta>();
+    for (const entry of irData?.types ?? []) {
+      if (!map.has(entry.name)) {
+        map.set(entry.name, { module: entry.module, kind: entry.kind });
+      }
+    }
+    return map;
+  }, [irData?.types]);
+
+  // Live dry-run inspectIr: instant on workspace/rule/roots/codegen-toggle changes, debounced 250ms on text edits
   const profileKey = useMemo(() => serializeBuildProfileJson(profile), [profile]);
-  const immediateIrKey = `${workspace?.workspaceId ?? ""}|${rule}|${selectedRoot}`;
+  const immediateIrKey = `${workspace?.workspaceId ?? ""}|${rule}|${profile.codegen.roots.join(",")}|${profile.codegen.apiExport}|${profile.codegen.flattenProtocolIe ? 1 : 0}`;
 
   const runInspectIr = useCallback(
     async (
       wsId: string,
       targetRule: EncodingRule,
-      targetRoot: string,
       targetProfile: BuildProfileDataDto,
     ) => {
       const reqSeq = ++irReqSeqRef.current;
@@ -450,7 +486,6 @@ export function CompilerStudio({
         const res = await vasnApi.inspectIr({
           workspaceId: wsId,
           rule: targetRule,
-          root: targetRoot || undefined,
           profile: targetProfile,
           limit: 5000,
         });
@@ -473,15 +508,15 @@ export function CompilerStudio({
     const isImmediate = lastImmediateIrKeyRef.current !== immediateIrKey;
     lastImmediateIrKeyRef.current = immediateIrKey;
     if (isImmediate) {
-      void runInspectIr(workspace.workspaceId, rule, selectedRoot, profile);
+      void runInspectIr(workspace.workspaceId, rule, profile);
       return;
     }
     const timer = window.setTimeout(() => {
-      void runInspectIr(workspace.workspaceId, rule, selectedRoot, profile);
+      void runInspectIr(workspace.workspaceId, rule, profile);
     }, 250);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspace?.workspaceId, rule, selectedRoot, profileKey, runInspectIr]);
+  }, [workspace?.workspaceId, rule, profileKey, runInspectIr]);
 
   // Build Profile Preset Actions
   const handleSelectProfilePreset = useCallback(
@@ -593,6 +628,71 @@ export function CompilerStudio({
     showProfileNotice,
     t,
   ]);
+
+  // Structure & Codegen Tab handlers (Roots, API Export, 3GPP IE Flattening)
+  const handleApplyRoots = useCallback(
+    (nextRoots: string[]) => {
+      applyProfileState({
+        ...profile,
+        codegen: { ...profile.codegen, roots: nextRoots },
+      });
+    },
+    [profile, applyProfileState],
+  );
+
+  const handleRemoveRoot = useCallback(
+    (typeName: string) => {
+      applyProfileState({
+        ...profile,
+        codegen: {
+          ...profile.codegen,
+          roots: profile.codegen.roots.filter((r) => r !== typeName),
+        },
+      });
+    },
+    [profile, applyProfileState],
+  );
+
+  const handleToggleRootType = useCallback(
+    (typeName: string) => {
+      const exists = profile.codegen.roots.includes(typeName);
+      const nextRoots = exists
+        ? profile.codegen.roots.filter((r) => r !== typeName)
+        : [...profile.codegen.roots, typeName];
+      applyProfileState({
+        ...profile,
+        codegen: { ...profile.codegen, roots: nextRoots },
+      });
+    },
+    [profile, applyProfileState],
+  );
+
+  const handleClearRoots = useCallback(() => {
+    applyProfileState({
+      ...profile,
+      codegen: { ...profile.codegen, roots: [] },
+    });
+  }, [profile, applyProfileState]);
+
+  const handleApiExportAllChange = useCallback(
+    (checked: boolean) => {
+      applyProfileState({
+        ...profile,
+        codegen: { ...profile.codegen, apiExport: checked ? "all" : "roots" },
+      });
+    },
+    [profile, applyProfileState],
+  );
+
+  const handleFlattenProtocolIeChange = useCallback(
+    (checked: boolean) => {
+      applyProfileState({
+        ...profile,
+        codegen: { ...profile.codegen, flattenProtocolIe: checked },
+      });
+    },
+    [profile, applyProfileState],
+  );
 
   // Memory Tab handlers
   const handleMemoryModeChange = useCallback(
@@ -749,16 +849,13 @@ export function CompilerStudio({
           pathCaps: nextCaps,
         },
       });
-      setProfileInnerTab("memory");
-      if (!showBuildConfig) {
-        onToggleBuildConfig?.();
-      }
+      setProfileInnerTab("structure");
       setFlashedCapPath(capPath);
       window.setTimeout(() => {
         setFlashedCapPath((cur) => (cur === capPath ? null : cur));
       }, 1500);
     },
-    [profile, applyProfileState, showBuildConfig, onToggleBuildConfig],
+    [profile, applyProfileState],
   );
 
   // Compile & Generate Rust
@@ -823,15 +920,24 @@ export function CompilerStudio({
       );
       return;
     }
+    if (profile.codegen.roots.length === 0) {
+      setProfileInnerTab("structure");
+      setCompileError(
+        new VasnApiError(
+          "NO_ROOTS_CONFIGURED",
+          t("compiler.errNoRootsConfigured"),
+        ),
+      );
+      return;
+    }
     setGeneratingRust(true);
     setCompileError(null);
     setExportStatus(null);
     try {
-      const roots = selectedRoot ? [selectedRoot] : workspace.rootTypes.slice(0, 1);
       const res = await vasnApi.generateRust({
         workspaceId: workspace.workspaceId,
         rule,
-        roots,
+        roots: profile.codegen.roots,
         profile,
         profileText: buildLegacyProfileText(profile),
         storagePolicy: deriveStoragePolicy(profile.memory),
@@ -911,7 +1017,9 @@ export function CompilerStudio({
       return;
     }
     try {
-      const safeName = `${(selectedRoot || "vasn_codec").replace(/[^A-Za-z0-9_-]/g, "_").toLowerCase()}_${rule}.rs`;
+      const stem =
+        profile.codegen.roots[0] || workspace?.name || "vasn_codec";
+      const safeName = `${stem.replace(/[^A-Za-z0-9_-]/g, "_").toLowerCase()}_${rule}.rs`;
       const picked = await vasnApi.pickExportRustPath({
         defaultDir: defaultExportDir || undefined,
         defaultName: safeName,
@@ -962,25 +1070,33 @@ export function CompilerStudio({
     onBusyChange?.({ compiling, generatingRust });
   }, [compiling, generatingRust, onBusyChange]);
 
+  const hasValidRoots = useMemo(() => {
+    if (!irData) return profile.codegen.roots.length > 0;
+    return irData.configuredRoots.length > irData.unknownRoots.length;
+  }, [irData, profile.codegen.roots.length]);
+
   // Derived Explorer datasets
   const explorerScopedTypes = useMemo(() => {
     if (!irData) return [];
+    const applyReachable = reachableOnly && hasValidRoots;
     return irData.types.filter((entry) => {
-      if (reachableOnly && entry.reachable === false) return false;
+      if (applyReachable && entry.reachable === false) return false;
       return true;
     });
-  }, [irData, reachableOnly]);
+  }, [irData, reachableOnly, hasValidRoots]);
 
   const explorerCounts = useMemo(() => {
     let unrolled = 0;
     let simd = 0;
     let hot = 0;
+    let flattened = 0;
     let blocked = 0;
     let seqof = 0;
     for (const entry of explorerScopedTypes) {
       if (entry.tier === "unrolled") unrolled++;
       if (entry.isSimd || (entry.activeOps && entry.activeOps.length > 0)) simd++;
       if (entry.isHot) hot++;
+      if (entry.flatRole || entry.isFlatSuppressed) flattened++;
       if (entry.blockedReason) blocked++;
       if (isSeqOfKind(entry.kind)) seqof++;
     }
@@ -989,6 +1105,7 @@ export function CompilerStudio({
       unrolled,
       simd,
       hot,
+      flattened,
       blocked,
       seqof,
       ioc: irData?.iocSets.length ?? 0,
@@ -1007,6 +1124,13 @@ export function CompilerStudio({
         return false;
       }
       if (explorerFilter === "hot" && !entry.isHot) return false;
+      if (
+        explorerFilter === "flattened" &&
+        !entry.flatRole &&
+        !entry.isFlatSuppressed
+      ) {
+        return false;
+      }
       if (explorerFilter === "blocked" && !entry.blockedReason) return false;
       if (explorerFilter === "seqof" && !isSeqOfKind(entry.kind)) return false;
 
@@ -1015,6 +1139,7 @@ export function CompilerStudio({
         entry.name.toLowerCase().includes(q) ||
         entry.module.toLowerCase().includes(q) ||
         entry.kind.toLowerCase().includes(q) ||
+        (entry.flatRole ?? "").toLowerCase().includes(q) ||
         (entry.activeOps ?? []).some((op) => op.toLowerCase().includes(q)) ||
         (entry.decisionReason ?? "").toLowerCase().includes(q) ||
         (entry.blockedReason ?? "").toLowerCase().includes(q)
@@ -1361,17 +1486,18 @@ export function CompilerStudio({
         <button
           type="button"
           role="tab"
-          aria-selected={profileInnerTab === "memory"}
-          className={`profile-inner-tab ${profileInnerTab === "memory" ? "active" : ""}`}
-          onClick={() => setProfileInnerTab("memory")}
+          aria-selected={profileInnerTab === "structure"}
+          className={`profile-inner-tab ${profileInnerTab === "structure" ? "active" : ""}`}
+          onClick={() => setProfileInnerTab("structure")}
         >
-          {t("compiler.profileTabMemory")}
-          {profile.memory.mode === "static_hybrid" &&
-            Object.keys(profile.memory.pathCaps).length > 0 && (
-              <span className="profile-tab-badge mono">
-                {Object.keys(profile.memory.pathCaps).length}
-              </span>
-            )}
+          {t("compiler.profileTabStructure")}
+          <span
+            className={`profile-tab-badge mono ${
+              profile.codegen.roots.length === 0 ? "is-empty" : ""
+            }`}
+          >
+            {profile.codegen.roots.length}
+          </span>
         </button>
         <button
           type="button"
@@ -1402,8 +1528,178 @@ export function CompilerStudio({
 
       {/* Inner Tab Content */}
       <div className="profile-inner-content">
-        {profileInnerTab === "memory" && (
+        {profileInnerTab === "structure" && (
           <div className="profile-tab-panel profile-tab-pane">
+            {/* Section 1: Compile Entry Roots (Compact Scrollable List + Multi-Select Picker) */}
+            <div className="compiler-roots-section">
+              <div className="profile-section-head">
+                <span className="profile-field-label">
+                  {t("compiler.rootsListLabel")}
+                  <span
+                    className={`profile-count-badge mono ${
+                      profile.codegen.roots.length === 0 ? "is-empty" : ""
+                    }`}
+                  >
+                    {profile.codegen.roots.length}
+                  </span>
+                  <InfoTip
+                    title={t("compiler.rootsListTipTitle")}
+                    lines={[
+                      t("compiler.rootsListTipLine1"),
+                      t("compiler.rootsListTipLine2"),
+                    ]}
+                    width={350}
+                  />
+                </span>
+                <div className="profile-section-actions">
+                  {profile.codegen.roots.length > 0 && (
+                    <button
+                      type="button"
+                      className="ui-btn xs"
+                      onClick={handleClearRoots}
+                    >
+                      {t("compiler.rootsClear")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="ui-btn xs tonal"
+                    disabled={!workspace}
+                    onClick={() => setRootPickerOpen(true)}
+                  >
+                    + {t("common.add")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="profile-roots-list" role="list">
+                {profile.codegen.roots.length === 0 ? (
+                  <div className="profile-roots-empty">
+                    {t("compiler.rootsEmptyHint")}
+                  </div>
+                ) : (
+                  profile.codegen.roots.map((rootName) => {
+                    const isUnknown = unknownRootSet.has(rootName);
+                    const meta = typeMetaMap.get(rootName);
+                    return (
+                      <div
+                        key={rootName}
+                        role="listitem"
+                        className={`profile-root-row ${isUnknown ? "is-unknown" : ""}`}
+                      >
+                        <button
+                          type="button"
+                          className="profile-root-name mono"
+                          title={rootName}
+                          onClick={() => {
+                            const entry = irData?.types.find(
+                              (x) => x.name === rootName,
+                            );
+                            if (entry) {
+                              setSelectedTypeId(entry.typeId);
+                              handleJumpToAsn(entry);
+                            }
+                          }}
+                        >
+                          {rootName}
+                        </button>
+                        {isUnknown ? (
+                          <span className="profile-root-unknown-tag">
+                            {t("compiler.rootUnknownBadge")}
+                          </span>
+                        ) : (
+                          <span className="profile-root-mod mono">
+                            {meta?.module || ""}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="profile-root-remove"
+                          onClick={() => handleRemoveRoot(rootName)}
+                          title={t("compiler.rootRemoveTitle", {
+                            name: rootName,
+                          })}
+                          aria-label={t("compiler.rootRemoveTitle", {
+                            name: rootName,
+                          })}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+
+            <div className="profile-divider" />
+
+            {/* Section 2: Code Generation Options (API Export & 3GPP ProtocolIE Flattening) */}
+            <div className="profile-codegen-opts">
+              <label className="profile-check-row">
+                <input
+                  type="checkbox"
+                  checked={profile.codegen.apiExport === "all"}
+                  onChange={(e) => handleApiExportAllChange(e.target.checked)}
+                />
+                <span>{t("compiler.apiExportAllLabel")}</span>
+                <InfoTip
+                  title={t("compiler.apiExportAllTipTitle")}
+                  lines={[
+                    t("compiler.apiExportAllTipLine1"),
+                    t("compiler.apiExportAllTipLine2"),
+                  ]}
+                  width={350}
+                />
+              </label>
+
+              <label className="profile-check-row">
+                <input
+                  type="checkbox"
+                  checked={profile.codegen.flattenProtocolIe}
+                  onChange={(e) =>
+                    handleFlattenProtocolIeChange(e.target.checked)
+                  }
+                />
+                <span>{t("compiler.flattenIeLabel")}</span>
+                <span className="profile-rule-tag mono">APER</span>
+                <InfoTip
+                  title={t("compiler.flattenIeTipTitle")}
+                  lines={[
+                    t("compiler.flattenIeTipLine1"),
+                    t("compiler.flattenIeTipLine2"),
+                  ]}
+                  width={360}
+                />
+              </label>
+
+              {profile.codegen.flattenProtocolIe && rule === "uper" && (
+                <div className="profile-option-note is-muted">
+                  {t("compiler.flattenUperNote")}
+                </div>
+              )}
+
+              {profile.codegen.flattenProtocolIe &&
+                rule === "aper" &&
+                irData?.flatIeApplied &&
+                irData.planSummary && (
+                  <div className="profile-option-note mono">
+                    {t("compiler.flattenStatsNote", {
+                      containers: irData.planSummary.flatContainerCount,
+                      exts:
+                        irData.planSummary.flatExtContainerCount +
+                        irData.planSummary.flatEmptyExtCount,
+                      choices: irData.planSummary.flatChoiceExtCount,
+                      envelopes: irData.planSummary.flatPduEnvelopeCount,
+                      suppressed: irData.planSummary.flatSuppressedCount,
+                    })}
+                  </div>
+                )}
+            </div>
+
+            <div className="profile-divider" />
+
+            {/* Section 3: Container Memory Storage Policy */}
             <div className="profile-form-row">
               <span className="profile-field-label">
                 {t("compiler.memoryPolicyLabel")}
@@ -1609,6 +1905,8 @@ export function CompilerStudio({
               ) : (
                 <span className="profile-json-ok mono">
                   schemaVersion: {profile.schemaVersion} ·{" "}
+                  {profile.codegen.roots.length} roots · api=
+                  {profile.codegen.apiExport} ·{" "}
                   {deriveStoragePolicy(profile.memory)}
                 </span>
               )}
@@ -1635,22 +1933,20 @@ export function CompilerStudio({
   );
 
   // =========================================================================
-  // Left Column Assembly (2/3 ASN.1 Viewer : 1/3 Build Profile via SplitPane)
+  // Left Column Assembly (50% ASN.1 Viewer : 50% Build Profile via SplitPane)
   // =========================================================================
   const leftBottomDrawerPane = (
     <div className="compiler-config-drawer open">
       <div className="compiler-drawer-header">
-        <button
-          type="button"
-          className="compiler-drawer-toggle"
-          onClick={() => onToggleBuildConfig?.()}
-          aria-expanded={true}
+        <span className="pane-title">{t("compiler.profilePanelTitle")}</span>
+        <span
+          className={`compiler-drawer-meta mono ${
+            profile.codegen.roots.length === 0 ? "is-warn" : ""
+          }`}
         >
-          <span className="compiler-drawer-caret">▾</span>
-          <span className="pane-title">{t("compiler.profilePanelTitle")}</span>
-        </button>
-        <span className="compiler-drawer-meta mono">
-          {rule.toUpperCase()} · {selectedRoot || "—"}
+          {rule.toUpperCase()} · {profile.codegen.roots.length} Root
+          {profile.codegen.roots.length === 1 ? "" : "s"} · API:
+          {profile.codegen.apiExport}
         </span>
       </div>
       {leftBottomConfigPane}
@@ -1659,22 +1955,18 @@ export function CompilerStudio({
 
   const leftVerticalPanes: SplitPaneItem[] = [
     { id: "compiler-asn-pane", minSize: 160, content: leftTopSourcePane },
-    { id: "compiler-profile-pane", minSize: 180, content: leftBottomDrawerPane },
+    { id: "compiler-profile-pane", minSize: 200, content: leftBottomDrawerPane },
   ];
 
   const leftCol = (
     <section className="compiler-col" aria-label={t("compiler.leftAria")}>
-      {showBuildConfig ? (
-        <SplitPane
-          direction="vertical"
-          storageKey="vasn-split-compiler-left-v2"
-          defaultRatios={COMPILER_LEFT_V_RATIOS}
-          panes={leftVerticalPanes}
-          resetSeq={resetLayoutSeq}
-        />
-      ) : (
-        leftTopSourcePane
-      )}
+      <SplitPane
+        direction="vertical"
+        storageKey="vasn-split-compiler-left-v3"
+        defaultRatios={COMPILER_LEFT_V_RATIOS}
+        panes={leftVerticalPanes}
+        resetSeq={resetLayoutSeq}
+      />
     </section>
   );
 
@@ -1695,6 +1987,15 @@ export function CompilerStudio({
     },
     { id: "simd", label: t("compiler.filterSimd"), count: explorerCounts.simd },
     { id: "hot", label: t("compiler.filterHot"), count: explorerCounts.hot },
+    ...(irData?.flatIeApplied || explorerCounts.flattened > 0
+      ? [
+          {
+            id: "flattened" as const,
+            label: t("compiler.filterFlattened"),
+            count: explorerCounts.flattened,
+          },
+        ]
+      : []),
     {
       id: "blocked",
       label: t("compiler.filterBlocked"),
@@ -1746,10 +2047,15 @@ export function CompilerStudio({
                 value={explorerSearch}
                 onChange={(e) => setExplorerSearch(e.target.value)}
               />
-              <label className="explorer-reachable-check">
+              <label
+                className={`explorer-reachable-check ${
+                  !hasValidRoots ? "is-muted" : ""
+                }`}
+              >
                 <input
                   type="checkbox"
-                  checked={reachableOnly}
+                  checked={hasValidRoots ? reachableOnly : false}
+                  disabled={!hasValidRoots}
                   onChange={(e) => setReachableOnly(e.target.checked)}
                 />
                 <span>{t("compiler.explorerReachableOnly")}</span>
@@ -1778,6 +2084,30 @@ export function CompilerStudio({
               ))}
             </div>
           </div>
+
+          {/* Guidance banners when roots are empty or partially unknown */}
+          {!hasValidRoots && workspace && (
+            <div className="explorer-guidance-banner">
+              <span>{t("compiler.explorerNoRootsBanner")}</span>
+              <button
+                type="button"
+                className="ui-btn xs tonal"
+                onClick={() => setRootPickerOpen(true)}
+              >
+                + {t("compiler.rootsAddBtn")}
+              </button>
+            </div>
+          )}
+          {irData && irData.unknownRoots.length > 0 && (
+            <div className="explorer-guidance-banner is-warn">
+              <span>
+                {t("compiler.explorerUnknownRootsBanner", {
+                  count: irData.unknownRoots.length,
+                  names: irData.unknownRoots.join(", "),
+                })}
+              </span>
+            </div>
+          )}
 
           {/* Explorer Main Table Body */}
           <div className="ir-scroll-body">
@@ -1835,19 +2165,22 @@ export function CompilerStudio({
                 <thead>
                   <tr>
                     <th>{t("compiler.colTypeName")}</th>
-                    <th style={{ width: 126 }}>{t("compiler.colKindBits")}</th>
-                    <th style={{ width: 124 }}>{t("compiler.colStrategy")}</th>
+                    <th style={{ width: 120 }}>{t("compiler.colKindBits")}</th>
+                    <th style={{ width: 122 }}>{t("compiler.colStrategy")}</th>
                     <th>{t("compiler.colOpsStatus")}</th>
-                    <th style={{ width: 108 }}>{t("compiler.colActions")}</th>
+                    <th style={{ width: 158 }}>{t("compiler.colActions")}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredExplorerTypes.map((entry) => {
                     const isSelected = selectedTypeId === entry.typeId;
+                    const isRootPinned = configuredRootSet.has(entry.name);
+                    const isNamedType = !entry.name.startsWith("<");
                     const isHotPinned = profile.optimization.hotTypes.includes(
                       entry.name,
                     );
-                    const isUnrolled = entry.tier === "unrolled";
+                    const isSuppressed = Boolean(entry.isFlatSuppressed);
+                    const isUnrolled = !isSuppressed && entry.tier === "unrolled";
                     const reasonTag = isUnrolled
                       ? entry.isHot && entry.isSimd
                         ? "HOT+SIMD"
@@ -1879,7 +2212,9 @@ export function CompilerStudio({
                     return (
                       <tr
                         key={entry.typeId}
-                        className={`explorer-row ${isSelected ? "is-selected" : ""}`}
+                        className={`explorer-row ${isSelected ? "is-selected" : ""} ${
+                          isSuppressed ? "is-suppressed" : ""
+                        }`}
                         onClick={() =>
                           setSelectedTypeId((cur) =>
                             cur === entry.typeId ? null : entry.typeId,
@@ -1887,32 +2222,44 @@ export function CompilerStudio({
                         }
                       >
                         <td>
-                          <button
-                            type="button"
-                            className="explorer-type-link mono"
-                            title={
-                              entry.sourceFile
-                                ? t("compiler.jumpToAsnTitle", {
-                                    file: basenameOf(entry.sourceFile),
-                                    line: entry.sourceLine ?? 1,
-                                  })
-                                : entry.name
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setSelectedTypeId(entry.typeId);
-                              handleJumpToAsn(entry);
-                            }}
-                          >
-                            {entry.name}
-                          </button>
+                          <div className="explorer-type-head">
+                            <button
+                              type="button"
+                              className="explorer-type-link mono"
+                              title={
+                                entry.sourceFile
+                                  ? t("compiler.jumpToAsnTitle", {
+                                      file: basenameOf(entry.sourceFile),
+                                      line: entry.sourceLine ?? 1,
+                                    })
+                                  : entry.name
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedTypeId(entry.typeId);
+                                handleJumpToAsn(entry);
+                              }}
+                            >
+                              {entry.name}
+                            </button>
+                            {isRootPinned && (
+                              <span className="explorer-root-badge mono">
+                                ROOT
+                              </span>
+                            )}
+                            {entry.isApiExported && (
+                              <span className="explorer-api-badge mono">
+                                API
+                              </span>
+                            )}
+                          </div>
                           <div className="explorer-type-sub mono">
                             <span>{entry.module}</span>
                             {entry.isExtensible && <span>· ext</span>}
                             {entry.staticCap > 0 && (
                               <span>· cap={entry.staticCap}</span>
                             )}
-                            {entry.reachable === false && (
+                            {hasValidRoots && entry.reachable === false && (
                               <span className="explorer-unreach-tag">
                                 · {t("compiler.unreachableTag")}
                               </span>
@@ -1928,26 +2275,37 @@ export function CompilerStudio({
                         </td>
                         <td>
                           <div className="explorer-strategy-cell">
-                            <span
-                              className={`strategy-badge ${
-                                isUnrolled ? "unrolled" : "table"
-                              }`}
-                            >
-                              {isUnrolled
-                                ? t("compiler.badgeUnrolled")
-                                : t("compiler.badgeTable")}
-                            </span>
-                            {reasonTag && (
-                              <span
-                                className={`type-tier-reason ${reasonClass}`}
-                              >
-                                {reasonTag}
+                            {isSuppressed ? (
+                              <span className="strategy-badge suppressed">
+                                {t("compiler.badgeSuppressed")}
                               </span>
+                            ) : (
+                              <>
+                                <span
+                                  className={`strategy-badge ${
+                                    isUnrolled ? "unrolled" : "table"
+                                  }`}
+                                >
+                                  {isUnrolled
+                                    ? t("compiler.badgeUnrolled")
+                                    : t("compiler.badgeTable")}
+                                </span>
+                                {reasonTag && (
+                                  <span
+                                    className={`type-tier-reason ${reasonClass}`}
+                                  >
+                                    {reasonTag}
+                                  </span>
+                                )}
+                              </>
                             )}
                           </div>
                         </td>
                         <td>
                           <div className="explorer-ops-cell">
+                            {entry.flatRole && (
+                              <span className="flat-pill">{entry.flatRole}</span>
+                            )}
                             {ops.map((op) => (
                               <span key={op} className="simd-pill">
                                 {op}
@@ -1961,13 +2319,38 @@ export function CompilerStudio({
                                 {t("compiler.blockedTag")}
                               </span>
                             )}
-                            {ops.length === 0 && !entry.blockedReason && (
-                              <span className="muted-cell">—</span>
-                            )}
+                            {!entry.flatRole &&
+                              ops.length === 0 &&
+                              !entry.blockedReason && (
+                                <span className="muted-cell">—</span>
+                              )}
                           </div>
                         </td>
                         <td onClick={(e) => e.stopPropagation()}>
                           <div className="explorer-actions-cell">
+                            {isNamedType && (
+                              <button
+                                type="button"
+                                className={`ui-btn xs explorer-root-btn ${
+                                  isRootPinned ? "is-root" : ""
+                                }`}
+                                title={
+                                  isRootPinned
+                                    ? t("compiler.actionRemoveRootTitle", {
+                                        name: entry.name,
+                                      })
+                                    : t("compiler.actionAddRootTitle", {
+                                        name: entry.name,
+                                      })
+                                }
+                                aria-pressed={isRootPinned}
+                                onClick={() => handleToggleRootType(entry.name)}
+                              >
+                                {isRootPinned
+                                  ? t("compiler.actionRemoveRoot")
+                                  : t("compiler.actionAddRoot")}
+                              </button>
+                            )}
                             <button
                               type="button"
                               className={`explorer-star-btn ${
@@ -2273,6 +2656,55 @@ export function CompilerStudio({
                     <tbody>
                       <tr>
                         <td className="strong-cell">
+                          {t("compiler.optRowRoots")}
+                        </td>
+                        <td className="mono num-cell">
+                          {(rustResult.configuredRoots ?? profile.codegen.roots).length}
+                        </td>
+                        <td className="muted-cell mono">
+                          {(rustResult.configuredRoots ?? profile.codegen.roots).join(", ") || "—"}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="strong-cell">
+                          {t("compiler.optRowApiExport")}
+                        </td>
+                        <td className="mono num-cell">
+                          {rustSummary.apiExportedCount}
+                        </td>
+                        <td className="muted-cell">
+                          {(rustResult.apiExport ?? profile.codegen.apiExport) === "all"
+                            ? t("compiler.optRowApiExportAllDesc")
+                            : t("compiler.optRowApiExportRootsDesc")}
+                        </td>
+                      </tr>
+                      {rustResult.flatIeApplied && (
+                        <tr>
+                          <td className="strong-cell">
+                            {t("compiler.optRowFlattenIe")}
+                          </td>
+                          <td className="mono num-cell">
+                            {rustSummary.flatContainerCount +
+                              rustSummary.flatExtContainerCount +
+                              rustSummary.flatEmptyExtCount +
+                              rustSummary.flatChoiceExtCount +
+                              rustSummary.flatPduEnvelopeCount +
+                              rustSummary.flatSingleIeListCount}
+                          </td>
+                          <td className="muted-cell mono">
+                            {t("compiler.optRowFlattenIeDesc", {
+                              containers: rustSummary.flatContainerCount,
+                              exts: rustSummary.flatExtContainerCount,
+                              emptyExts: rustSummary.flatEmptyExtCount,
+                              choices: rustSummary.flatChoiceExtCount,
+                              envelopes: rustSummary.flatPduEnvelopeCount,
+                              suppressed: rustSummary.flatSuppressedCount,
+                            })}
+                          </td>
+                        </tr>
+                      )}
+                      <tr>
+                        <td className="strong-cell">
                           {t("compiler.optRowTable")}
                         </td>
                         <td className="mono num-cell">
@@ -2381,6 +2813,15 @@ export function CompilerStudio({
         defaultRatios={COMPILER_H_RATIOS}
         panes={horizontalPanes}
         resetSeq={resetLayoutSeq}
+      />
+      <RootPickerModal
+        open={rootPickerOpen}
+        rootTypes={workspace?.rootTypes ?? []}
+        recommendedRoots={workspace?.recommendedRoots ?? []}
+        typeMetaMap={typeMetaMap}
+        selectedRoots={profile.codegen.roots}
+        onApply={handleApplyRoots}
+        onClose={() => setRootPickerOpen(false)}
       />
     </div>
   );

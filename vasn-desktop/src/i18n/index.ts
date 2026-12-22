@@ -531,9 +531,66 @@ const EN_TRANSLATIONS = {
   "compiler.profileConfirmSave": "Save Profile",
   "compiler.profileSavedNotice": "Saved profile '{name}'",
   "compiler.profileDeletedNotice": "Deleted profile '{name}'",
+  "compiler.profileTabStructure": "Structure & Memory",
   "compiler.profileTabMemory": "Memory",
   "compiler.profileTabOpt": "Optimization",
   "compiler.profileTabJson": "JSON",
+  "compiler.rootsListLabel": "Entry Roots",
+  "compiler.rootsListTipTitle": "Compile Entry Roots (1..N)",
+  "compiler.rootsListTipLine1":
+    "Specifies one or more top-level ASN.1 types to compile into a single Rust crate. All shared sub-types are deduplicated automatically.",
+  "compiler.rootsListTipLine2":
+    "At least one root is required before generating Rust code. Built-in Default leaves roots empty so you choose the exact PDUs for your protocol.",
+  "compiler.rootsClear": "Clear",
+  "compiler.rootsEmptyHint":
+    "No entry roots configured yet. Click + Add above or + Root in the right type list.",
+  "compiler.rootUnknownBadge": "Unknown",
+  "compiler.rootRemoveTitle": "Remove root '{name}'",
+  "compiler.rootPickerTitle": "Select Compile Entry Roots",
+  "compiler.rootPickerSearchPlaceholder": "Search type or module name…",
+  "compiler.rootPickerEmpty": "No matching ASN.1 types found.",
+  "compiler.rootPickerCandidateTag": "Entry",
+  "compiler.rootPickerMoreHint":
+    "{count} more types hidden — type a keyword to narrow results.",
+  "compiler.rootPickerSelectedCount": "{count} selected",
+  "compiler.rootPickerConfirm": "Apply",
+  "compiler.codegenOptionsLabel": "Code Generation Options",
+  "compiler.apiExportAllLabel": "Export public API for all reachable types",
+  "compiler.apiExportAllTipTitle": "Public Rust Codec API Scope (--api)",
+  "compiler.apiExportAllTipLine1":
+    "Unchecked (default: roots): Only configured entry root types expose pub fn decode_pdu / encode_pdu, minimizing public surface and binary .text size.",
+  "compiler.apiExportAllTipLine2":
+    "Checked (all): Every reachable nominal struct/enum exposes pub fn decode_pdu / encode_pdu.",
+  "compiler.flattenIeLabel": "3GPP ProtocolIE Flattening",
+  "compiler.flattenIeTipTitle": "3GPP APER ProtocolIE Structural Flattening",
+  "compiler.flattenIeTipLine1":
+    "Automatically flattens 3GPP S1AP / X2AP / NGAP / XnAP ProtocolIE-Container, ProtocolExtensionContainer, choice-Extensions, and InitiatingMessage/Outcome envelopes into direct Rust fields.",
+  "compiler.flattenIeTipLine2":
+    "Applies to APER only; automatically skipped when generating UPER without modifying your saved profile.",
+  "compiler.flattenUperNote":
+    "APER only — automatically skipped under current UPER rule.",
+  "compiler.flattenStatsNote":
+    "Flattened: {containers} containers · {exts} ext containers · {choices} choice-ext · {envelopes} envelopes · {suppressed} wrappers eliminated",
+  "compiler.errNoRootsConfigured":
+    "Please add at least one entry root type in Build Profile before generating Rust code.",
+  "compiler.explorerNoRootsBanner":
+    "No entry roots configured — browsing all schema types. Select 1 or more roots to run reachability & optimization planning.",
+  "compiler.explorerUnknownRootsBanner":
+    "{count} configured root(s) not found in this workspace ({names}).",
+  "compiler.rootsAddBtn": "Add Roots",
+  "compiler.filterFlattened": "Flattened",
+  "compiler.actionAddRoot": "+ Root",
+  "compiler.actionRemoveRoot": "✓ Root",
+  "compiler.actionAddRootTitle": "Add '{name}' as a compile entry root",
+  "compiler.actionRemoveRootTitle": "Remove '{name}' from compile entry roots",
+  "compiler.badgeSuppressed": "Suppressed",
+  "compiler.optRowRoots": "Entry Roots",
+  "compiler.optRowApiExport": "Public API Entries",
+  "compiler.optRowApiExportRootsDesc": "Roots only (--api=roots)",
+  "compiler.optRowApiExportAllDesc": "All reachable nominal types (--api=all)",
+  "compiler.optRowFlattenIe": "3GPP ProtocolIE Flattening",
+  "compiler.optRowFlattenIeDesc":
+    "{containers} L2 containers · {exts} L3 ext · {emptyExts} empty ext · {choices} choice-ext · {envelopes} envelopes ({suppressed} eliminated)",
   "compiler.memoryPolicyLabel": "Container Memory Policy",
   "compiler.memoryModePool": "Full Memory Pool",
   "compiler.memoryModeStaticHybrid": "Static Hybrid",
@@ -598,7 +655,7 @@ const EN_TRANSLATIONS = {
   "compiler.tabExplorer": "Type & Optimization Explorer",
   "compiler.explorerSearchPlaceholder":
     "Search type name, module, operator, reason…",
-  "compiler.explorerReachableOnly": "Reachable from root only",
+  "compiler.explorerReachableOnly": "Reachable from roots only",
   "compiler.filterAll": "All",
   "compiler.filterUnrolled": "Unrolled",
   "compiler.filterSimd": "SIMD Hit",
@@ -1186,9 +1243,65 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.profileConfirmSave": "确认保存",
   "compiler.profileSavedNotice": "已保存配置方案「{name}」",
   "compiler.profileDeletedNotice": "已删除配置方案「{name}」",
+  "compiler.profileTabStructure": "结构与内存",
   "compiler.profileTabMemory": "内存分配",
   "compiler.profileTabOpt": "展开优化",
   "compiler.profileTabJson": "JSON 配置",
+  "compiler.rootsListLabel": "编译入口 Roots",
+  "compiler.rootsListTipTitle": "编译入口 Roots（1..N）",
+  "compiler.rootsListTipLine1":
+    "指定一个或多个顶层 ASN.1 入口类型，编译生成到同一份 Rust 代码中；共享子类型自动去重，不会重复生成。",
+  "compiler.rootsListTipLine2":
+    "生成 Rust 代码前至少需配置 1 个入口类型；内置默认预设不预填任何 Root，由用户按业务协议自行添加。",
+  "compiler.rootsClear": "清空",
+  "compiler.rootsEmptyHint":
+    "尚未配置入口类型，点击上方「+ 添加」或在右侧列表点击「+ Root」添加。",
+  "compiler.rootUnknownBadge": "未知",
+  "compiler.rootRemoveTitle": "移除入口「{name}」",
+  "compiler.rootPickerTitle": "添加编译入口 Roots",
+  "compiler.rootPickerSearchPlaceholder": "搜索类型名或模块名…",
+  "compiler.rootPickerEmpty": "未找到匹配的 ASN.1 类型。",
+  "compiler.rootPickerCandidateTag": "入口候选",
+  "compiler.rootPickerMoreHint":
+    "还有 {count} 个类型未展示，请输入关键字进一步筛选。",
+  "compiler.rootPickerSelectedCount": "已选 {count} 项",
+  "compiler.rootPickerConfirm": "确定",
+  "compiler.codegenOptionsLabel": "代码生成选项",
+  "compiler.apiExportAllLabel": "导出全部可达类型 API",
+  "compiler.apiExportAllTipTitle": "公开 Rust 编解码 API 范围（--api）",
+  "compiler.apiExportAllTipLine1":
+    "默认不勾选（roots）：仅对已配置的编译入口 Roots 暴露 pub fn decode_pdu / encode_pdu，保持极简公开接口与更小的 .text 体积。",
+  "compiler.apiExportAllTipLine2":
+    "勾选（all）：为全部可达的名义结构体与枚举暴露 pub fn decode_pdu / encode_pdu。",
+  "compiler.flattenIeLabel": "3GPP ProtocolIE 扁平化",
+  "compiler.flattenIeTipTitle": "3GPP APER ProtocolIE 结构扁平化",
+  "compiler.flattenIeTipLine1":
+    "自动将 3GPP S1AP / X2AP / NGAP / XnAP 的 ProtocolIE-Container、ProtocolExtensionContainer、choice-Extensions 与顶层 PDU 信封扁平化为直接 Rust 字段。",
+  "compiler.flattenIeTipLine2":
+    "仅 APER 生效；切换到 UPER 时会自动跳过，不会改写已保存的配置方案。",
+  "compiler.flattenUperNote": "仅 APER 生效（当前 UPER 自动跳过）",
+  "compiler.flattenStatsNote":
+    "已扁平化：{containers} 容器 · {exts} 扩展容器 · {choices} 选择扩展 · {envelopes} 信封 · 消除 {suppressed} 包装类",
+  "compiler.errNoRootsConfigured":
+    "生成 Rust 代码前，请先在「编译配置 → 结构与内存」中至少添加 1 个编译入口 Root。",
+  "compiler.explorerNoRootsBanner":
+    "尚未配置编译入口 Root，当前展示全量类型以便浏览与选择；添加 1 个或多个入口后将自动执行可达性与优化分析。",
+  "compiler.explorerUnknownRootsBanner":
+    "有 {count} 个已配置入口在当前协议工作区中不存在（{names}）。",
+  "compiler.rootsAddBtn": "添加入口",
+  "compiler.filterFlattened": "已扁平化",
+  "compiler.actionAddRoot": "+ Root",
+  "compiler.actionRemoveRoot": "✓ Root",
+  "compiler.actionAddRootTitle": "将「{name}」设为编译入口 Root",
+  "compiler.actionRemoveRootTitle": "将「{name}」移出编译入口 Roots",
+  "compiler.badgeSuppressed": "已消除",
+  "compiler.optRowRoots": "编译入口 (Roots)",
+  "compiler.optRowApiExport": "公开 API 入口",
+  "compiler.optRowApiExportRootsDesc": "仅编译入口 Roots（--api=roots）",
+  "compiler.optRowApiExportAllDesc": "全部可达名义类型（--api=all）",
+  "compiler.optRowFlattenIe": "3GPP ProtocolIE 扁平化",
+  "compiler.optRowFlattenIeDesc":
+    "{containers} L2 容器 · {exts} L3 扩展 · {emptyExts} 空扩展 · {choices} 选择扩展 · {envelopes} 信封（消除 {suppressed} 个包装类）",
   "compiler.memoryPolicyLabel": "容器内存策略",
   "compiler.memoryModePool": "全部内存池化",
   "compiler.memoryModeStaticHybrid": "静态混合方式",
@@ -1251,7 +1364,7 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
 
   "compiler.tabExplorer": "类型与优化分析",
   "compiler.explorerSearchPlaceholder": "搜索类型名、模块、算子、决策原因…",
-  "compiler.explorerReachableOnly": "仅当前根可达",
+  "compiler.explorerReachableOnly": "仅当前入口可达",
   "compiler.filterAll": "全部",
   "compiler.filterUnrolled": "已展开",
   "compiler.filterSimd": "命中 SIMD",

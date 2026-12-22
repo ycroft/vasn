@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { EncodingRule, WorkspaceLoadedResponse } from "../api/types";
 import { useI18n } from "../i18n";
 import { CompilerStudio } from "./CompilerStudio";
-import { RootCombobox } from "./RootCombobox";
 import type { TabStatusReport } from "./TraceTab";
 
 interface CompilerTabProps {
@@ -34,15 +33,9 @@ export function CompilerTab({
   const [workspace, setWorkspace] =
     useState<WorkspaceLoadedResponse>(initialWorkspace);
   const [rule, setRule] = useState<EncodingRule>(initialWorkspace.defaultRule);
-  const [selectedRoot, setSelectedRoot] = useState<string>(
-    initialWorkspace.defaultRoot ||
-      initialWorkspace.recommendedRoots[0] ||
-      initialWorkspace.rootTypes[0] ||
-      "",
-  );
+  const [rootsSummary, setRootsSummary] = useState<string>("");
 
-  // Per-tab local Compiler controls (strictly inside this Compiler Tab!)
-  const [showBuildConfig, setShowBuildConfig] = useState(true);
+  // Per-tab local Compiler controls
   const [recompileSeq, setRecompileSeq] = useState(0);
   const [generateRustSeq, setGenerateRustSeq] = useState(0);
   const [addModuleSeq, setAddModuleSeq] = useState(0);
@@ -50,25 +43,13 @@ export function CompilerTab({
     compiling: false,
     generatingRust: false,
   });
-  const resetSeqRef = useRef(resetLayoutSeq);
-
-  useEffect(() => {
-    if (resetLayoutSeq !== resetSeqRef.current) {
-      resetSeqRef.current = resetLayoutSeq;
-      setShowBuildConfig(true);
-    }
-  }, [resetLayoutSeq]);
 
   const handleWorkspaceCompiled = useCallback(
     (ws: WorkspaceLoadedResponse) => {
       setWorkspace(ws);
-      const nextRoot = ws.rootTypes.includes(selectedRoot)
-        ? selectedRoot
-        : ws.defaultRoot || ws.recommendedRoots[0] || ws.rootTypes[0] || "";
-      setSelectedRoot(nextRoot);
       onTitleChange(tabId, ws.name);
     },
-    [selectedRoot, tabId, onTitleChange],
+    [tabId, onTitleChange],
   );
 
   useEffect(() => {
@@ -81,9 +62,6 @@ export function CompilerTab({
       } else if (mod && !e.shiftKey && e.key.toLowerCase() === "g") {
         e.preventDefault();
         setGenerateRustSeq((s) => s + 1);
-      } else if (mod && !e.shiftKey && e.key.toLowerCase() === "j") {
-        e.preventDefault();
-        setShowBuildConfig((v) => !v);
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -96,17 +74,17 @@ export function CompilerTab({
       kind: "compiler",
       workspace,
       rule,
-      selectedRoot,
+      selectedRoot: rootsSummary,
       trace: null,
       loading: false,
       selectionSummary: null,
       showInspectorDock: false,
     });
-  }, [isActive, tabId, workspace, rule, selectedRoot, onStatusReport]);
+  }, [isActive, tabId, workspace, rule, rootsSummary, onStatusReport]);
 
   return (
     <div className="tab-pane-container">
-      {/* Focused Compiler Tab Toolbar (Strictly current-tab compile/codegen controls — no schema/file switcher!) */}
+      {/* Focused Compiler Tab Toolbar */}
       <div
         className="tab-toolbar"
         role="toolbar"
@@ -123,14 +101,6 @@ export function CompilerTab({
             <option value="aper">APER</option>
             <option value="uper">UPER</option>
           </select>
-
-          <span className="ws-label">{t("bar.root")}</span>
-          <RootCombobox
-            rootTypes={workspace.rootTypes}
-            recommendedRoots={workspace.recommendedRoots}
-            selectedRoot={selectedRoot}
-            onChangeRoot={setSelectedRoot}
-          />
         </div>
 
         <span className="tb-sep" aria-hidden="true" />
@@ -180,33 +150,20 @@ export function CompilerTab({
               : t("compiler.generateRust")}
           </button>
         </div>
-
-        <div className="ws-spacer" />
-
-        <button
-          type="button"
-          className={`ui-btn xs ${showBuildConfig ? "active" : ""}`}
-          onClick={() => setShowBuildConfig((v) => !v)}
-          title={`${t("menu.viewBuildConfig")} (Ctrl+J)`}
-        >
-          {t("compiler.configDrawerTitle")} {showBuildConfig ? "▾" : "▴"}
-        </button>
       </div>
 
       <CompilerStudio
         workspace={workspace}
         rule={rule}
-        selectedRoot={selectedRoot}
         defaultExportDir={defaultExportDir}
-        showBuildConfig={showBuildConfig}
         profilesVersion={profilesVersion}
         recompileSeq={recompileSeq}
         generateRustSeq={generateRustSeq}
         addModuleSeq={addModuleSeq}
         resetLayoutSeq={resetLayoutSeq}
-        onToggleBuildConfig={() => setShowBuildConfig((v) => !v)}
         onRememberDir={onRememberDir}
         onBusyChange={setBusyState}
+        onRootsSummaryChange={setRootsSummary}
         onWorkspaceCompiled={handleWorkspaceCompiled}
       />
     </div>

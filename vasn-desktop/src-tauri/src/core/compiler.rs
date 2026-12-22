@@ -22,7 +22,7 @@ use vasn_ir::{
 };
 
 use crate::core::dto::{
-    ApiError, ApiResult, BuildProfileDataDto, EncodingRuleDto, ExportRustRequest,
+    ApiError, ApiExportModeDto, ApiResult, BuildProfileDataDto, EncodingRuleDto, ExportRustRequest,
     ExportRustResponse, GenerateRustRequest, GenerateRustResponse, InspectIrRequest,
     IrInspectResponse, IrIocSetDto, IrMemberPreviewDto, IrTypeEntryDto, MemoryStorageModeDto,
     OptimizationSummaryDto, SourceFileDto, TypeTierDto, UnrollTierDto,
@@ -39,6 +39,18 @@ const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
 /// Monotonic counter ensuring collision-free temporary export filenames.
 static EXPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Deduplicates and merges profile roots followed by request roots (preserving order).
+fn merge_roots(profile_roots: &[String], req_roots: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in profile_roots.iter().chain(req_roots.iter()) {
+        let name = raw.trim();
+        if !name.is_empty() && !out.iter().any(|x| x == name) {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
 /// Resolves structured `BuildProfileDataDto` (or legacy text/storage/cap fallback) into a
 /// [`CodegenProfile`] and an optional in-memory [`CompilerConfig`] (only returned when non-default
 /// storage policy or path caps require recompiling the workspace IR).
@@ -49,6 +61,7 @@ fn resolve_profile_and_compiler_config(
     fallback_caps: &BTreeMap<String, u16>,
 ) -> ApiResult<(CodegenProfile, Option<CompilerConfig>)> {
     if let Some(p) = profile {
+        let roots = merge_roots(&p.codegen.roots, &[]);
         let hot_types = if p.optimization.hot_enabled {
             let mut deduped = Vec::new();
             for raw in &p.optimization.hot_types {
@@ -63,6 +76,7 @@ fn resolve_profile_and_compiler_config(
         };
 
         let codegen_profile = CodegenProfile {
+            roots,
             unroll: if p.optimization.simd_auto_unroll {
                 UnrollPolicy::Auto
             } else {
@@ -70,7 +84,8 @@ fn resolve_profile_and_compiler_config(
             },
             hot_types,
             hot_depth: p.optimization.hot_depth.clamp(1, 32),
-            ..CodegenProfile::default()
+            api_export: p.codegen.api_export.into(),
+            flatten_protocol_ie: p.codegen.flatten_protocol_ie,
         };
 
         let comp_cfg = match p.memory.mode {
@@ -116,7 +131,10 @@ fn resolve_profile_and_compiler_config(
 }
 
 /// Inspects compiled APER or UPER `vasn-ir` descriptors, IOC dispatch sets, and live dry-run
-/// planner decisions for the selected root & build profile.
+/// planner decisions for the configured entry roots & build profile.
+///
+/// When no valid roots are configured yet, returns all schema types with `reachable = false` and
+/// an empty `plan_summary` so the user can browse, search, and pick entry roots cleanly.
 pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspectResponse> {
     let ws = state.get_workspace(&req.workspace_id)?;
 
@@ -136,34 +154,51 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
     };
     let meta = tables.debug.unwrap_or_else(DebugMeta::empty);
 
-    let selected_root = req
-        .root
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            if !ws.default_root.is_empty() {
-                Some(ws.default_root.clone())
-            } else {
-                tables
-                    .root_types
-                    .first()
-                    .and_then(|&tid| meta.type_name(tid))
-                    .map(ToOwned::to_owned)
-            }
-        });
+    let configured_roots = merge_roots(&hot_profile.roots, &req.roots);
+    let type_count = tables.aper_types.len();
+    let known_names: HashSet<&str> = (0..type_count)
+        .filter_map(|idx| meta.type_name(TypeId::new(idx as u32)))
+        .collect();
 
-    let config = CodegenConfig {
-        rule: req.rule.into(),
-        roots: selected_root.iter().cloned().collect(),
-        profile: hot_profile,
-        no_std_header: true,
+    let mut valid_roots = Vec::new();
+    let mut unknown_roots = Vec::new();
+    for root in &configured_roots {
+        if known_names.contains(root.as_str()) {
+            valid_roots.push(root.clone());
+        } else {
+            unknown_roots.push(root.clone());
+        }
+    }
+
+    let plan = if valid_roots.is_empty() {
+        None
+    } else {
+        let config = CodegenConfig {
+            rule: req.rule.into(),
+            roots: valid_roots,
+            profile: CodegenProfile {
+                roots: Vec::new(),
+                ..hot_profile
+            },
+            no_std_header: true,
+        };
+        Some(plan_codegen(&tables, &config).map_err(map_codegen_err)?)
     };
-    let plan = plan_codegen(&tables, &config).map_err(map_codegen_err)?;
-    let plan_summary = build_optimization_summary(&tables, &plan);
 
-    let reachable_set: HashSet<TypeId> = plan.model.reachable.iter().copied().collect();
+    let plan_summary = plan
+        .as_ref()
+        .map(|p| build_optimization_summary(&tables, p))
+        .unwrap_or_default();
+    let flat_ie_applied = plan.as_ref().is_some_and(|p| p.model.flat_ie.is_some());
+
+    let root_set: HashSet<TypeId> = plan
+        .as_ref()
+        .map(|p| p.model.roots.iter().copied().collect())
+        .unwrap_or_default();
+    let reachable_set: HashSet<TypeId> = plan
+        .as_ref()
+        .map(|p| p.model.reachable.iter().copied().collect())
+        .unwrap_or_default();
     let source_locs = build_source_location_index(&ws.sources);
     let suggested_caps = build_suggested_cap_paths(&tables, &meta);
 
@@ -179,20 +214,22 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         .clamp(1, MAX_IR_LIMIT);
 
     let mut matched = Vec::new();
-    let type_count = tables.aper_types.len();
+    let has_valid_roots = plan.is_some();
 
     for idx in 0..type_count {
         let tid = TypeId::new(idx as u32);
         let entry = build_ir_type_entry(
             &tables,
             &meta,
-            &plan,
+            plan.as_ref(),
+            &root_set,
             &reachable_set,
             &source_locs,
             &suggested_caps,
             tid,
             req.rule,
             simd_auto_unroll,
+            has_valid_roots,
         );
         if let Some(ref q) = query_lower {
             let matches = entry.name.to_ascii_lowercase().contains(q)
@@ -200,6 +237,10 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
                 || entry.kind.to_ascii_lowercase().contains(q)
                 || entry.regime.to_ascii_lowercase().contains(q)
                 || entry.storage.to_ascii_lowercase().contains(q)
+                || entry
+                    .flat_role
+                    .as_deref()
+                    .is_some_and(|r| r.to_ascii_lowercase().contains(q))
                 || entry
                     .active_ops
                     .iter()
@@ -232,10 +273,10 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
             } else {
                 3u8
             };
-            (rank, !e.reachable, e.type_id)
+            (rank, !e.is_root, !e.reachable, e.is_flat_suppressed, e.type_id)
         });
     } else {
-        matched.sort_by_key(|e| (!e.reachable, e.type_id));
+        matched.sort_by_key(|e| (!e.is_root, !e.reachable, e.is_flat_suppressed, e.type_id));
     }
 
     let total_types = matched.len();
@@ -249,7 +290,9 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
         types: matched,
         ioc_sets,
         plan_summary,
-        selected_root,
+        configured_roots,
+        unknown_roots,
+        flat_ie_applied,
     })
 }
 
@@ -264,10 +307,22 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         &req.path_caps,
     )?;
 
+    let configured_roots = merge_roots(&profile.roots, &req.roots);
+    if configured_roots.is_empty() {
+        return Err(ApiError::new(
+            "NO_ROOTS_CONFIGURED",
+            "at least one entry root ASN.1 type must be configured before generating Rust code",
+        ));
+    }
+
+    let api_export = ApiExportModeDto::from(profile.api_export);
     let config = CodegenConfig {
         rule: req.rule.into(),
-        roots: req.roots,
-        profile,
+        roots: configured_roots.clone(),
+        profile: CodegenProfile {
+            roots: Vec::new(),
+            ..profile
+        },
         no_std_header: true,
     };
 
@@ -286,12 +341,18 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
     let plan = plan_codegen(&tables, &config).map_err(map_codegen_err)?;
     let generated = compiler_generate_rust(&tables, &config).map_err(map_codegen_err)?;
     let summary = build_optimization_summary(&tables, &plan);
+    let flat_ie_applied = plan.model.flat_ie.is_some();
+    let root_set: HashSet<TypeId> = plan.model.roots.iter().copied().collect();
     let names = NameRegistry::build(&tables, &plan.model);
     let code_lines = build_code_line_index(&generated.source);
 
     let mut type_tiers = Vec::new();
     for &tid in &plan.model.reachable {
-        if !is_nominal_type(&tables, tid) {
+        if plan.model.is_flat_suppressed(tid) {
+            continue;
+        }
+        let is_flat_nom = plan.model.is_flat_nominal(tid);
+        if !is_flat_nom && !is_nominal_type(&tables, tid) {
             continue;
         }
         let name = meta
@@ -305,6 +366,7 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         let rust_name = names.type_name(tid);
         let code_line = code_lines.get(rust_name).copied();
         let active_ops = collect_active_ops(&tables, &plan, tid);
+        let flat_role = flat_role_of(&plan, tid).map(str::to_owned);
 
         type_tiers.push(TypeTierDto {
             type_id: tid.as_u32(),
@@ -313,6 +375,9 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
             tier: UnrollTierDto::from(plan.schedule.emit_mode_of(tid)),
             is_simd: plan.schedule.is_auto_unrolled(tid),
             is_hot: plan.schedule.is_hot(tid),
+            is_root: root_set.contains(&tid),
+            is_api_exported: plan.schedule.is_api_exported(tid),
+            flat_role,
             active_ops,
             code_line,
         });
@@ -326,6 +391,9 @@ pub fn generate_rust(state: &AppState, req: GenerateRustRequest) -> ApiResult<Ge
         byte_len,
         line_count,
         rule: req.rule,
+        configured_roots,
+        api_export,
+        flat_ie_applied,
         total_types: generated.stats.emitted_types,
         struct_count: generated.stats.emitted_structs,
         choice_count: generated.stats.emitted_choices,
@@ -483,14 +551,41 @@ fn run_is_cross_layer(fields: &[FusedBitField]) -> bool {
         .any(|f| matches!(f.kind, FusedBitKind::NestedSeq { .. }))
 }
 
+fn flat_role_of(plan: &CodegenPlan, tid: TypeId) -> Option<&'static str> {
+    let fp = plan.model.flat_ie.as_ref()?;
+    if fp.pdu_envelopes.contains_key(&tid) {
+        Some("FlatPduEnvelope")
+    } else if fp.choice_exts.contains_key(&tid) {
+        Some("FlatChoiceExt")
+    } else if let Some(c) = fp.containers.get(&tid) {
+        if c.is_ext_container {
+            Some("FlatExtContainer")
+        } else {
+            Some("FlatContainer")
+        }
+    } else if fp.empty_exts.contains_key(&tid) {
+        Some("FlatEmptyExt")
+    } else if fp.single_ie_lists.contains_key(&tid) {
+        Some("FlatSingleIeList")
+    } else {
+        None
+    }
+}
+
 fn build_optimization_summary(
     tables: &IrTables<'_>,
     plan: &CodegenPlan,
 ) -> OptimizationSummaryDto {
     let mut summary = OptimizationSummaryDto::default();
+    let root_set: HashSet<TypeId> = plan.model.roots.iter().copied().collect();
 
     for &tid in &plan.model.reachable {
-        if is_nominal_type(tables, tid) {
+        if plan.model.is_flat_suppressed(tid) {
+            continue;
+        }
+        let is_flat_nom = plan.model.is_flat_nominal(tid);
+        let is_nom = is_flat_nom || is_nominal_type(tables, tid);
+        if is_nom {
             summary.total_nominal_types += 1;
             match plan.schedule.emit_mode_of(tid) {
                 EmitMode::Table => summary.table_count += 1,
@@ -505,6 +600,27 @@ fn build_optimization_summary(
                 }
             }
         }
+        if (is_nom || root_set.contains(&tid)) && plan.schedule.is_api_exported(tid) {
+            summary.api_exported_count += 1;
+        }
+    }
+
+    if let Some(ref fp) = plan.model.flat_ie {
+        summary.flat_container_count = fp
+            .containers
+            .values()
+            .filter(|c| !c.is_ext_container)
+            .count();
+        summary.flat_ext_container_count = fp
+            .containers
+            .values()
+            .filter(|c| c.is_ext_container)
+            .count();
+        summary.flat_empty_ext_count = fp.empty_exts.len();
+        summary.flat_choice_ext_count = fp.choice_exts.len();
+        summary.flat_pdu_envelope_count = fp.pdu_envelopes.len();
+        summary.flat_single_ie_list_count = fp.single_ie_lists.len();
+        summary.flat_suppressed_count = fp.suppressed_types.len();
     }
 
     summary.batch_int_count = plan
@@ -569,9 +685,6 @@ fn collect_active_ops(
         Some(SeqOfOptPlan::BatchBool(_)) => ops.push("BatchBool".to_owned()),
         Some(SeqOfOptPlan::BatchConstrainedInt(_)) => ops.push("BatchInt".to_owned()),
         _ => {}
-    }
-    if plan.model.is_flat_nominal(tid) {
-        ops.push("FlatProtocolIe".to_owned());
     }
     ops
 }
@@ -640,16 +753,33 @@ fn build_blocked_reason(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_decision_reason(
+    has_valid_roots: bool,
     reachable: bool,
+    is_flat_suppressed: bool,
+    flat_role: Option<&str>,
     tier: UnrollTierDto,
     is_simd: bool,
     is_hot: bool,
     active_ops: &[String],
     blocked_reason: Option<&str>,
 ) -> String {
+    if !has_valid_roots {
+        return "No entry roots configured".to_owned();
+    }
     if !reachable {
-        return "Unreachable from selected root".to_owned();
+        return "Unreachable from configured roots".to_owned();
+    }
+    if is_flat_suppressed {
+        return "Suppressed by 3GPP ProtocolIE flattening".to_owned();
+    }
+    let mut tags: Vec<&str> = Vec::new();
+    if let Some(role) = flat_role {
+        tags.push(role);
+    }
+    for op in active_ops {
+        tags.push(op.as_str());
     }
     match tier {
         UnrollTierDto::Unrolled => {
@@ -659,10 +789,10 @@ fn build_decision_reason(
                 (true, false) => "Hot-path Unrolled",
                 (false, false) => "Unrolled",
             };
-            if active_ops.is_empty() {
+            if tags.is_empty() {
                 base.to_owned()
             } else {
-                format!("{base} ({})", active_ops.join(", "))
+                format!("{base} ({})", tags.join(", "))
             }
         }
         UnrollTierDto::Table => {
@@ -672,8 +802,8 @@ fn build_decision_reason(
                 } else {
                     "Table (SIMD candidate below gain gate)".to_owned()
                 }
-            } else if !active_ops.is_empty() {
-                format!("Table ({})", active_ops.join(", "))
+            } else if !tags.is_empty() {
+                format!("Table ({})", tags.join(", "))
             } else {
                 "Table (compact IR engine)".to_owned()
             }
@@ -921,7 +1051,7 @@ fn build_suggested_cap_paths(
 fn build_member_previews(
     tables: &IrTables<'_>,
     meta: &DebugMeta<'_>,
-    plan: &CodegenPlan,
+    plan: Option<&CodegenPlan>,
     tid: TypeId,
     rule: EncodingRuleDto,
     reachable: bool,
@@ -940,15 +1070,13 @@ fn build_member_previews(
     let start = aper_desc.payload_start as usize;
     let total = usize::from(aper_desc.payload_count) + usize::from(aper_desc.ext_count);
     let end = start.saturating_add(total).min(tables.members.len());
-    let fused_runs = if reachable {
-        plan.schedule.active_fused_runs_of(tid)
-    } else {
-        &[]
+    let fused_runs = match (plan, reachable) {
+        (Some(p), true) => p.schedule.active_fused_runs_of(tid),
+        _ => &[],
     };
-    let sparse_runs = if reachable {
-        plan.schedule.active_sparse_preamble_runs_of(tid)
-    } else {
-        &[]
+    let sparse_runs = match (plan, reachable) {
+        (Some(p), true) => p.schedule.active_sparse_preamble_runs_of(tid),
+        _ => &[],
     };
 
     let mut members = Vec::with_capacity(end.saturating_sub(start));
@@ -1032,13 +1160,15 @@ fn build_code_line_index(source: &str) -> HashMap<String, usize> {
 fn build_ir_type_entry(
     tables: &IrTables<'_>,
     meta: &DebugMeta<'_>,
-    plan: &CodegenPlan,
+    plan: Option<&CodegenPlan>,
+    root_set: &HashSet<TypeId>,
     reachable_set: &HashSet<TypeId>,
     source_locs: &SourceLocationIndex,
     suggested_caps: &HashMap<TypeId, String>,
     tid: TypeId,
     rule: EncodingRuleDto,
     simd_auto_unroll: bool,
+    has_valid_roots: bool,
 ) -> IrTypeEntryDto {
     let module = meta.type_module(tid).unwrap_or("").to_owned();
     let name = meta
@@ -1046,25 +1176,40 @@ fn build_ir_type_entry(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("<anon:{}>", tid.as_u32()));
     let reachable = reachable_set.contains(&tid);
-    let tier = if reachable {
-        UnrollTierDto::from(plan.schedule.emit_mode_of(tid))
-    } else {
-        UnrollTierDto::Table
-    };
-    let is_simd = reachable && plan.schedule.is_auto_unrolled(tid);
-    let is_hot = reachable && plan.schedule.is_hot(tid);
-    let active_ops = if reachable {
-        collect_active_ops(tables, plan, tid)
-    } else {
-        Vec::new()
-    };
-    let blocked_reason = if reachable {
-        build_blocked_reason(plan, tid, simd_auto_unroll)
+    let is_root = root_set.contains(&tid);
+    let is_flat_suppressed =
+        reachable && plan.is_some_and(|p| p.model.is_flat_suppressed(tid));
+    let flat_role = if reachable && !is_flat_suppressed {
+        plan.and_then(|p| flat_role_of(p, tid)).map(str::to_owned)
     } else {
         None
     };
+    let is_api_exported = reachable
+        && !is_flat_suppressed
+        && plan.is_some_and(|p| p.schedule.is_api_exported(tid));
+    let tier = match (plan, reachable && !is_flat_suppressed) {
+        (Some(p), true) => UnrollTierDto::from(p.schedule.emit_mode_of(tid)),
+        _ => UnrollTierDto::Table,
+    };
+    let is_simd = reachable
+        && !is_flat_suppressed
+        && plan.is_some_and(|p| p.schedule.is_auto_unrolled(tid));
+    let is_hot = reachable
+        && !is_flat_suppressed
+        && plan.is_some_and(|p| p.schedule.is_hot(tid));
+    let active_ops = match (plan, reachable && !is_flat_suppressed) {
+        (Some(p), true) => collect_active_ops(tables, p, tid),
+        _ => Vec::new(),
+    };
+    let blocked_reason = match (plan, reachable && !is_flat_suppressed) {
+        (Some(p), true) => build_blocked_reason(p, tid, simd_auto_unroll),
+        _ => None,
+    };
     let decision_reason = build_decision_reason(
+        has_valid_roots,
         reachable,
+        is_flat_suppressed,
+        flat_role.as_deref(),
         tier,
         is_simd,
         is_hot,
@@ -1119,6 +1264,10 @@ fn build_ir_type_entry(
                 tier,
                 is_simd,
                 is_hot,
+                is_root,
+                is_api_exported,
+                is_flat_suppressed,
+                flat_role,
                 active_ops,
                 blocked_reason,
                 decision_reason,
@@ -1168,6 +1317,10 @@ fn build_ir_type_entry(
                 tier,
                 is_simd,
                 is_hot,
+                is_root,
+                is_api_exported,
+                is_flat_suppressed,
+                flat_role,
                 active_ops,
                 blocked_reason,
                 decision_reason,
@@ -1374,6 +1527,10 @@ fn map_codegen_err(err: CodegenError) -> ApiError {
             "PROFILE_ERROR",
             format!("profile syntax error on line {line}"),
             message,
+        ),
+        CodegenError::EmptyRoots => ApiError::new(
+            "NO_ROOTS_CONFIGURED",
+            "at least one entry root ASN.1 type must be configured before generating Rust code",
         ),
         CodegenError::InvalidConfig(msg) => {
             ApiError::with_detail("BAD_REQUEST", "invalid codegen configuration", msg)

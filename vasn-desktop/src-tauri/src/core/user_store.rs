@@ -24,7 +24,13 @@ use crate::core::workspace::{
 };
 
 /// Schema version for built-in 3GPP protocol seeding under `~/.vasn/protocols/builtin/`.
-const BUILTIN_SEED_VERSION: u32 = 2;
+const BUILTIN_SEED_VERSION: u32 = 3;
+
+/// Deprecated synthetic umbrella root modules removed in seed version 3; deleted on upgrade.
+const DEPRECATED_BUILTIN_FILES: &[(&str, &str)] = &[
+    ("lte-rrc", "LTE-RRC-Root.asn"),
+    ("nr-rrc", "NR-RRC-Root.asn"),
+];
 
 /// Maximum size for a single `.hex` / `.bin` signaling file (4 MiB).
 const MAX_HEX_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -87,7 +93,7 @@ const BUILTIN_PROTOCOLS: &[BuiltinProtocolSpec] = &[
         spec: "3GPP TS 36.331 V17.5.0",
         description: "4G E-UTRA Radio Resource Control (UE <-> eNB, UPER)",
         default_rule: EncodingRuleDto::Uper,
-        default_root: "LTE-RRC-Root-PDU",
+        default_root: "UL-CCCH-Message",
     },
     BuiltinProtocolSpec {
         id: "nr-rrc",
@@ -95,7 +101,7 @@ const BUILTIN_PROTOCOLS: &[BuiltinProtocolSpec] = &[
         spec: "3GPP TS 38.331 V17.5.0",
         description: "5G NR Radio Resource Control (UE <-> gNB, UPER)",
         default_rule: EncodingRuleDto::Uper,
-        default_root: "NR-RRC-Root-PDU",
+        default_root: "UL-CCCH-Message",
     },
 ];
 
@@ -329,6 +335,14 @@ impl UserStore {
                     e.to_string(),
                 )
             })?;
+            for &(dep_proto, dep_file) in DEPRECATED_BUILTIN_FILES {
+                if dep_proto == spec.id {
+                    let stale = dst_dir.join(dep_file);
+                    if stale.is_file() {
+                        let _ = fs::remove_file(&stale);
+                    }
+                }
+            }
             for src_file in list_asn_files_in_dir(&src_dir) {
                 if let Some(name) = src_file.file_name() {
                     let dst_file = dst_dir.join(name);
@@ -1553,6 +1567,15 @@ fn validate_and_normalize_profile(mut profile: BuildProfileDataDto) -> ApiResult
         clean_caps.insert(key.to_owned(), v);
     }
     profile.memory.path_caps = clean_caps;
+
+    let mut clean_roots = Vec::new();
+    for r in profile.codegen.roots {
+        let trimmed = r.trim();
+        if !trimmed.is_empty() && !clean_roots.iter().any(|x| x == trimmed) {
+            clean_roots.push(trimmed.to_owned());
+        }
+    }
+    profile.codegen.roots = clean_roots;
 
     let mut clean_hot = Vec::new();
     for t in profile.optimization.hot_types {

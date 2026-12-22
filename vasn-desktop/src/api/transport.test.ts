@@ -183,6 +183,11 @@ describe("vasnApi transport dispatch", () => {
   it("dispatches generate_rust with structured BuildProfile (no forceTier) and parses OptimizationSummary", async () => {
     const profile = {
       schemaVersion: 1,
+      codegen: {
+        roots: ["S1AP-PDU"],
+        apiExport: "roots" as const,
+        flattenProtocolIe: false,
+      },
       memory: {
         mode: "pool" as const,
         autoStaticThreshold: 16,
@@ -220,6 +225,14 @@ describe("vasnApi transport dispatch", () => {
         sparsePreambleCount: 0,
         batchIntCount: 0,
         blockedSimdCount: 0,
+        apiExportedCount: 1,
+        flatContainerCount: 0,
+        flatExtContainerCount: 0,
+        flatEmptyExtCount: 0,
+        flatChoiceExtCount: 0,
+        flatPduEnvelopeCount: 0,
+        flatSingleIeListCount: 0,
+        flatSuppressedCount: 0,
       },
       typeTiers: [
         {
@@ -297,6 +310,11 @@ describe("vasnApi transport dispatch", () => {
   it("dispatches list_profiles, save_profile, delete_profile via Tauri invoke and HTTP bridge", async () => {
     const profile = {
       schemaVersion: 1,
+      codegen: {
+        roots: ["UL-CCCH-Message"],
+        apiExport: "roots" as const,
+        flattenProtocolIe: false,
+      },
       memory: { mode: "static_hybrid" as const, autoStaticThreshold: 64, pathCaps: {} },
       optimization: {
         simdAutoUnroll: true,

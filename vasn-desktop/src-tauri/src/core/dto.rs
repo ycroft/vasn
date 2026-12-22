@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use vasn_compiler::CodegenRule;
+use vasn_compiler::{ApiExportPolicy, CodegenRule};
 use vasn_ir::EmitMode;
 use vasn_tracer::{DecodeDiagnostic, DecodeMode, DecodeStatus, EncodingRule, OutputFormat};
 use vasn_value::SpanRole;
@@ -78,7 +78,7 @@ impl ApiError {
             "PROTOCOL_EXISTS" => 409,
             "PAYLOAD_TOO_LARGE" => 413,
             "COMPILE_ERROR" | "DECODE_ERROR" | "ENCODE_ERROR" | "FORMAT_ERROR"
-            | "CODEGEN_ERROR" | "PROFILE_ERROR" => 422,
+            | "CODEGEN_ERROR" | "PROFILE_ERROR" | "NO_ROOTS_CONFIGURED" => 422,
             "HEADERS_TOO_LARGE" => 431,
             "NOT_IMPLEMENTED" => 501,
             "SERVICE_UNAVAILABLE" => 503,
@@ -399,12 +399,53 @@ fn default_profile_schema_version() -> u32 {
     1
 }
 
+/// Public Rust codec API export scope (`"roots"` default, or `"all"`).
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiExportModeDto {
+    #[default]
+    Roots,
+    All,
+}
+
+impl From<ApiExportModeDto> for ApiExportPolicy {
+    fn from(value: ApiExportModeDto) -> Self {
+        match value {
+            ApiExportModeDto::Roots => Self::Roots,
+            ApiExportModeDto::All => Self::All,
+        }
+    }
+}
+
+impl From<ApiExportPolicy> for ApiExportModeDto {
+    fn from(value: ApiExportPolicy) -> Self {
+        match value {
+            ApiExportPolicy::Roots => Self::Roots,
+            ApiExportPolicy::All => Self::All,
+        }
+    }
+}
+
+/// Codegen entry roots, public API scope, and 3GPP structural flattening options in a build profile.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildProfileCodegenDto {
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default)]
+    pub api_export: ApiExportModeDto,
+    #[serde(default)]
+    pub flatten_protocol_ie: bool,
+}
+
 /// Versioned structured Build Profile persisted as `*.vasn-profile.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildProfileDataDto {
     #[serde(default = "default_profile_schema_version")]
     pub schema_version: u32,
+    #[serde(default)]
+    pub codegen: BuildProfileCodegenDto,
     #[serde(default)]
     pub memory: BuildProfileMemoryDto,
     #[serde(default)]
@@ -415,6 +456,7 @@ impl Default for BuildProfileDataDto {
     fn default() -> Self {
         Self {
             schema_version: default_profile_schema_version(),
+            codegen: BuildProfileCodegenDto::default(),
             memory: BuildProfileMemoryDto::default(),
             optimization: BuildProfileOptimizationDto::default(),
         }
@@ -600,6 +642,22 @@ pub struct OptimizationSummaryDto {
     pub sparse_preamble_count: usize,
     pub batch_int_count: usize,
     pub blocked_simd_count: usize,
+    #[serde(default)]
+    pub api_exported_count: usize,
+    #[serde(default)]
+    pub flat_container_count: usize,
+    #[serde(default)]
+    pub flat_ext_container_count: usize,
+    #[serde(default)]
+    pub flat_empty_ext_count: usize,
+    #[serde(default)]
+    pub flat_choice_ext_count: usize,
+    #[serde(default)]
+    pub flat_pdu_envelope_count: usize,
+    #[serde(default)]
+    pub flat_single_ie_list_count: usize,
+    #[serde(default)]
+    pub flat_suppressed_count: usize,
 }
 
 /// Lightweight member preview inside an inspected `SEQUENCE`/`SET`/`CHOICE` IR descriptor.
@@ -638,6 +696,14 @@ pub struct IrTypeEntryDto {
     pub tier: UnrollTierDto,
     pub is_simd: bool,
     pub is_hot: bool,
+    #[serde(default)]
+    pub is_root: bool,
+    #[serde(default)]
+    pub is_api_exported: bool,
+    #[serde(default)]
+    pub is_flat_suppressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_role: Option<String>,
     pub active_ops: Vec<String>,
     pub blocked_reason: Option<String>,
     pub decision_reason: String,
@@ -668,7 +734,9 @@ pub struct IrInspectResponse {
     pub types: Vec<IrTypeEntryDto>,
     pub ioc_sets: Vec<IrIocSetDto>,
     pub plan_summary: OptimizationSummaryDto,
-    pub selected_root: Option<String>,
+    pub configured_roots: Vec<String>,
+    pub unknown_roots: Vec<String>,
+    pub flat_ie_applied: bool,
 }
 
 /// Per-type 2-tier (`Table` / `Unrolled`) + SIMD-first hybrid unrolling assignment summary.
@@ -681,6 +749,12 @@ pub struct TypeTierDto {
     pub tier: UnrollTierDto,
     pub is_simd: bool,
     pub is_hot: bool,
+    #[serde(default)]
+    pub is_root: bool,
+    #[serde(default)]
+    pub is_api_exported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat_role: Option<String>,
     pub active_ops: Vec<String>,
     pub code_line: Option<usize>,
 }
@@ -693,6 +767,9 @@ pub struct GenerateRustResponse {
     pub byte_len: usize,
     pub line_count: usize,
     pub rule: EncodingRuleDto,
+    pub configured_roots: Vec<String>,
+    pub api_export: ApiExportModeDto,
+    pub flat_ie_applied: bool,
     pub total_types: usize,
     pub struct_count: usize,
     pub choice_count: usize,
@@ -839,7 +916,7 @@ pub struct InspectIrRequest {
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
-    pub root: Option<String>,
+    pub roots: Vec<String>,
     #[serde(default)]
     pub profile: Option<BuildProfileDataDto>,
 }

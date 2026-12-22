@@ -8,14 +8,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{
-    AddCustomProtocolRequest, AppState, BuildProfileDataDto, BuildProfileMemoryDto,
-    BuildProfileOptimizationDto, CompileSourcesRequest, DecodePduRequest,
-    DeleteCustomProtocolRequest, DeleteProfileRequest, EncodeAndTraceRequest, EncodingRuleDto,
-    ExportRustRequest, GenerateRustRequest, InspectIrRequest, LoadLocalPathsRequest,
-    LoadProtocolRequest, MemoryStorageModeDto, PayloadFormatDto, ProtocolSourceKindDto,
-    SaveHexFileRequest, SaveProfileRequest, SourceFileDto, UnrollTierDto, UserConfigDto,
-    decode_pdu, encode_and_trace, export_rust_file, generate_rust, inspect_ir, read_hex_file,
-    save_hex_file,
+    AddCustomProtocolRequest, ApiExportModeDto, AppState, BuildProfileCodegenDto,
+    BuildProfileDataDto, BuildProfileMemoryDto, BuildProfileOptimizationDto, CompileSourcesRequest,
+    DecodePduRequest, DeleteCustomProtocolRequest, DeleteProfileRequest, EncodeAndTraceRequest,
+    EncodingRuleDto, ExportRustRequest, GenerateRustRequest, InspectIrRequest,
+    LoadLocalPathsRequest, LoadProtocolRequest, MemoryStorageModeDto, PayloadFormatDto,
+    ProtocolSourceKindDto, SaveHexFileRequest, SaveProfileRequest, SourceFileDto, UnrollTierDto,
+    UserConfigDto, decode_pdu, encode_and_trace, export_rust_file, generate_rust, inspect_ir,
+    read_hex_file, save_hex_file,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -432,6 +432,46 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         })
         .expect("load s1ap");
 
+    // 0. Empty roots: `inspect_ir` returns all schema types (unreachable) without error,
+    //    while `generate_rust` strictly refuses codegen with `NO_ROOTS_CONFIGURED`.
+    let empty_ir = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            query: Some("S1AP-PDU".to_owned()),
+            limit: Some(50),
+            roots: vec![],
+            profile: Some(BuildProfileDataDto::default()),
+        },
+    )
+    .expect("inspect_ir with empty roots must succeed");
+    assert!(empty_ir.configured_roots.is_empty());
+    assert!(empty_ir.unknown_roots.is_empty());
+    assert!(!empty_ir.flat_ie_applied);
+    assert_eq!(empty_ir.plan_summary.total_nominal_types, 0);
+    assert!(
+        empty_ir
+            .types
+            .iter()
+            .find(|t| t.name == "S1AP-PDU")
+            .is_some_and(|t| !t.reachable && !t.is_root)
+    );
+    let empty_gen_err = generate_rust(
+        &state,
+        GenerateRustRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            roots: vec![],
+            profile: Some(BuildProfileDataDto::default()),
+            profile_text: String::new(),
+            storage_policy: None,
+            path_caps: BTreeMap::new(),
+        },
+    )
+    .expect_err("generate_rust with zero roots must error");
+    assert_eq!(empty_gen_err.code, "NO_ROOTS_CONFIGURED");
+
     let ir = inspect_ir(
         &state,
         InspectIrRequest {
@@ -439,14 +479,15 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
             rule: EncodingRuleDto::Aper,
             query: Some("S1AP-PDU".to_owned()),
             limit: Some(50),
-            root: None,
+            roots: vec!["S1AP-PDU".to_owned()],
             profile: None,
         },
     )
     .expect("inspect_ir");
     assert!(ws.stats.type_count > 500);
     assert!(ir.total_types >= 1);
-    assert_eq!(ir.selected_root.as_deref(), Some("S1AP-PDU"));
+    assert_eq!(ir.configured_roots, vec!["S1AP-PDU".to_owned()]);
+    assert!(ir.unknown_roots.is_empty());
     assert_eq!(
         ir.plan_summary.table_count + ir.plan_summary.unrolled_count,
         ir.plan_summary.total_nominal_types
@@ -457,6 +498,7 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
             + ir.plan_summary.hot_and_simd_count,
         ir.plan_summary.unrolled_count
     );
+    assert_eq!(ir.plan_summary.api_exported_count, 1);
 
     let pdu_ir = ir
         .types
@@ -464,6 +506,8 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         .find(|t| t.name == "S1AP-PDU")
         .expect("S1AP-PDU must be present in inspect_ir");
     assert!(pdu_ir.reachable);
+    assert!(pdu_ir.is_root);
+    assert!(pdu_ir.is_api_exported);
     assert!(
         pdu_ir.source_file.as_deref().is_some_and(|f| f.ends_with(".asn")),
         "expected ASN.1 source_file for S1AP-PDU, got {:?}",
@@ -485,9 +529,14 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         "# VASN Codegen Profile\nunroll = auto\nhot_depth = 4\n"
     );
 
-    // 1. Structured profile with hot = S1AP-PDU and simd_auto_unroll = true
+    // 1. Structured profile with roots = [S1AP-PDU], hot = S1AP-PDU, api_export = Roots (default)
     let hot_profile = BuildProfileDataDto {
         schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["S1AP-PDU".to_owned()],
+            api_export: ApiExportModeDto::Roots,
+            flatten_protocol_ie: false,
+        },
         memory: BuildProfileMemoryDto::default(),
         optimization: BuildProfileOptimizationDto {
             simd_auto_unroll: true,
@@ -501,7 +550,7 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         GenerateRustRequest {
             workspace_id: ws.workspace_id.clone(),
             rule: EncodingRuleDto::Aper,
-            roots: vec!["S1AP-PDU".to_owned()],
+            roots: vec![],
             profile: Some(hot_profile),
             profile_text: String::new(),
             storage_policy: None,
@@ -510,6 +559,14 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
     )
     .expect("generate_rust hybrid");
     assert!(hybrid.code.contains("pub struct") || hybrid.code.contains("pub enum"));
+    assert_eq!(hybrid.configured_roots, vec!["S1AP-PDU".to_owned()]);
+    assert_eq!(hybrid.api_export, ApiExportModeDto::Roots);
+    assert!(!hybrid.flat_ie_applied);
+    assert_eq!(
+        hybrid.code.matches("pub fn decode_pdu").count(),
+        1,
+        "default apiExport=roots must only export root S1AP-PDU decode_pdu"
+    );
     assert!(hybrid.line_count > 50);
     assert!(hybrid.table_count > 0, "expected cold types in Table tier");
     assert!(hybrid.unrolled_count > 0, "expected hot/SIMD types in Unrolled tier");
@@ -543,6 +600,8 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
         .expect("S1AP-PDU must appear in type_tiers");
     assert_eq!(pdu_tier.tier, UnrollTierDto::Unrolled);
     assert!(pdu_tier.is_hot);
+    assert!(pdu_tier.is_root);
+    assert!(pdu_tier.is_api_exported);
     let pdu_line_no = pdu_tier
         .code_line
         .expect("S1AP-PDU must have exact code_line in generated Rust");
@@ -562,6 +621,8 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
     assert_eq!(json_val["unrolledCount"], hybrid.unrolled_count);
     assert_eq!(json_val["simdUnrolledCount"], hybrid.simd_unrolled_count);
     assert_eq!(json_val["hotUnrolledCount"], hybrid.hot_unrolled_count);
+    assert_eq!(json_val["apiExport"], "roots");
+    assert_eq!(json_val["flatIeApplied"], false);
     assert_eq!(
         json_val["summary"]["totalNominalTypes"],
         hybrid.summary.total_nominal_types
@@ -580,9 +641,14 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
     assert_eq!(pdu_json["codeLine"], pdu_line_no);
     assert!(pdu_json["activeOps"].is_array());
 
-    // 2. Pure-Table structured profile (simd_auto_unroll = false, hot_enabled = false)
-    let pure_table_profile = BuildProfileDataDto {
+    // 2. Pure-Table structured profile with `flatten_protocol_ie = true` & `api_export = All`
+    let flat_profile = BuildProfileDataDto {
         schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["S1AP-PDU".to_owned()],
+            api_export: ApiExportModeDto::All,
+            flatten_protocol_ie: true,
+        },
         memory: BuildProfileMemoryDto::default(),
         optimization: BuildProfileOptimizationDto {
             simd_auto_unroll: false,
@@ -591,22 +657,59 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
             hot_depth: 4,
         },
     };
+    let flat_ir = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Aper,
+            query: None,
+            limit: Some(5000),
+            roots: vec![],
+            profile: Some(flat_profile.clone()),
+        },
+    )
+    .expect("inspect_ir S1AP with flatten_protocol_ie");
+    assert!(flat_ir.flat_ie_applied);
+    assert_eq!(flat_ir.plan_summary.flat_pdu_envelope_count, 3);
+    assert!(flat_ir.plan_summary.flat_container_count > 10);
+    assert!(flat_ir.plan_summary.flat_suppressed_count > 100);
+    assert!(
+        flat_ir
+            .types
+            .iter()
+            .any(|t| t.flat_role.as_deref() == Some("FlatPduEnvelope"))
+    );
+    assert!(flat_ir.types.iter().any(|t| t.is_flat_suppressed));
+
     let pure_table = generate_rust(
         &state,
         GenerateRustRequest {
             workspace_id: ws.workspace_id.clone(),
             rule: EncodingRuleDto::Aper,
-            roots: vec!["S1AP-PDU".to_owned()],
-            profile: Some(pure_table_profile),
+            roots: vec![],
+            profile: Some(flat_profile),
             profile_text: String::new(),
             storage_policy: None,
             path_caps: BTreeMap::new(),
         },
     )
-    .expect("generate_rust pure table");
+    .expect("generate_rust pure table + flatten");
     assert_eq!(pure_table.unrolled_count, 0);
     assert_eq!(pure_table.simd_unrolled_count, 0);
     assert_eq!(pure_table.hot_unrolled_count, 0);
+    assert_eq!(pure_table.api_export, ApiExportModeDto::All);
+    assert!(pure_table.flat_ie_applied);
+    assert!(pure_table.code.matches("pub fn decode_pdu").count() > 50);
+    assert!(!pure_table.code.contains("pub struct ProtocolExtensionField"));
+    assert_eq!(
+        pure_table.summary.total_nominal_types,
+        pure_table.table_count + pure_table.unrolled_count
+    );
+    assert_eq!(
+        pure_table.type_tiers.len(),
+        pure_table.summary.total_nominal_types
+    );
+    assert!(pure_table.total_types >= pure_table.summary.total_nominal_types);
     assert!(pure_table.table_count > 0);
     assert!(
         pure_table
@@ -678,10 +781,13 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
     assert_eq!(def_json["profile"]["optimization"]["simdAutoUnroll"], true);
     assert_eq!(def_json["profile"]["optimization"]["hotEnabled"], false);
 
-    // Verify backward-compatible deserialization of legacy `"static_cap"` + `"staticCap"` JSON
+    // Verify backward-compatible deserialization of legacy JSON lacking `codegen` and using `"static_cap"`
     let legacy_json = r#"{"schemaVersion":1,"memory":{"mode":"static_cap","staticCap":32,"pathCaps":{"BigList":8}},"optimization":{"simdAutoUnroll":true,"hotEnabled":false,"hotTypes":[],"hotDepth":4}}"#;
     let legacy_parsed: BuildProfileDataDto =
         serde_json::from_str(legacy_json).expect("deserialize legacy static_cap profile JSON");
+    assert!(legacy_parsed.codegen.roots.is_empty());
+    assert_eq!(legacy_parsed.codegen.api_export, ApiExportModeDto::Roots);
+    assert!(!legacy_parsed.codegen.flatten_protocol_ie);
     assert_eq!(
         legacy_parsed.memory.mode,
         MemoryStorageModeDto::StaticHybrid
@@ -689,6 +795,9 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
     assert_eq!(legacy_parsed.memory.auto_static_threshold, 32);
     assert_eq!(legacy_parsed.memory.path_caps.get("BigList"), Some(&8));
     let reserialized = serde_json::to_value(&legacy_parsed).expect("reserialize legacy profile");
+    assert_eq!(reserialized["codegen"]["roots"], serde_json::json!([]));
+    assert_eq!(reserialized["codegen"]["apiExport"], "roots");
+    assert_eq!(reserialized["codegen"]["flattenProtocolIe"], false);
     assert_eq!(reserialized["memory"]["mode"], "static_hybrid");
     assert_eq!(reserialized["memory"]["autoStaticThreshold"], 32);
 
@@ -777,6 +886,11 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
     path_caps.insert("S1SetupRequest.protocolIEs".to_owned(), 16);
     let mcu_profile = BuildProfileDataDto {
         schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["S1AP-PDU".to_owned(), " S1AP-PDU ".to_owned()],
+            api_export: ApiExportModeDto::Roots,
+            flatten_protocol_ie: true,
+        },
         memory: BuildProfileMemoryDto {
             mode: MemoryStorageModeDto::StaticHybrid,
             auto_static_threshold: 16,
@@ -800,6 +914,8 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
         .expect("save Zeta profile");
     assert_eq!(saved_z.id, "zeta-static-mcu");
     assert!(!saved_z.is_builtin);
+    assert_eq!(saved_z.profile.codegen.roots, vec!["S1AP-PDU".to_owned()]);
+    assert!(saved_z.profile.codegen.flatten_protocol_ie);
     assert!(
         saved_z
             .file_path
@@ -807,6 +923,7 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
             .is_some_and(|p| p.ends_with("zeta-static-mcu.vasn-profile.json"))
     );
     let z_json = serde_json::to_value(&saved_z).expect("serialize saved profile");
+    assert_eq!(z_json["profile"]["codegen"]["flattenProtocolIe"], true);
     assert_eq!(z_json["profile"]["memory"]["mode"], "static_hybrid");
     assert_eq!(z_json["profile"]["memory"]["autoStaticThreshold"], 16);
 
@@ -952,7 +1069,7 @@ END
         })
         .expect("compile DryRunMod");
 
-    // 1. Default profile (Pool, simd_auto_unroll = true, hot_enabled = false)
+    // 1. Default profile (Pool, simd_auto_unroll = true, hot_enabled = false) with RootMsg
     let ir = inspect_ir(
         &state,
         InspectIrRequest {
@@ -960,13 +1077,14 @@ END
             rule: EncodingRuleDto::Uper,
             query: None,
             limit: Some(200),
-            root: Some("RootMsg".to_owned()),
+            roots: vec!["RootMsg".to_owned()],
             profile: Some(BuildProfileDataDto::default()),
         },
     )
     .expect("inspect_ir default");
 
-    assert_eq!(ir.selected_root.as_deref(), Some("RootMsg"));
+    assert_eq!(ir.configured_roots, vec!["RootMsg".to_owned()]);
+    assert!(ir.unknown_roots.is_empty());
     assert!(
         ir.plan_summary.fixed_bit_window_count >= 1,
         "expected FixedBitWindow runs: {:?}",
@@ -1068,6 +1186,10 @@ END
     caps.insert("FixedSeqOf".to_owned(), 8);
     let pool_with_caps = BuildProfileDataDto {
         schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["RootMsg".to_owned(), "NonExistentFromOtherProto".to_owned()],
+            ..BuildProfileCodegenDto::default()
+        },
         memory: BuildProfileMemoryDto {
             mode: MemoryStorageModeDto::Pool,
             auto_static_threshold: 32,
@@ -1082,11 +1204,15 @@ END
             rule: EncodingRuleDto::Uper,
             query: None,
             limit: Some(200),
-            root: Some("RootMsg".to_owned()),
+            roots: vec![],
             profile: Some(pool_with_caps),
         },
     )
     .expect("inspect_ir pool with saved caps");
+    assert_eq!(
+        ir_pool.unknown_roots,
+        vec!["NonExistentFromOtherProto".to_owned()]
+    );
 
     let fixed_seq_of_pool = ir_pool
         .types
@@ -1107,6 +1233,10 @@ END
     // 3. Mode 2 (StaticHybrid): manual path_caps > auto_static_threshold (16) > Pool fallback
     let hybrid_profile = BuildProfileDataDto {
         schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["RootMsg".to_owned()],
+            ..BuildProfileCodegenDto::default()
+        },
         memory: BuildProfileMemoryDto {
             mode: MemoryStorageModeDto::StaticHybrid,
             auto_static_threshold: 16,
@@ -1126,7 +1256,7 @@ END
             rule: EncodingRuleDto::Uper,
             query: None,
             limit: Some(200),
-            root: Some("RootMsg".to_owned()),
+            roots: vec![],
             profile: Some(hybrid_profile),
         },
     )
@@ -1173,6 +1303,10 @@ END
     // 4. StaticHybrid with auto_static_threshold == 0 disables auto threshold (manual caps only)
     let hybrid_manual_only = BuildProfileDataDto {
         schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["RootMsg".to_owned()],
+            ..BuildProfileCodegenDto::default()
+        },
         memory: BuildProfileMemoryDto {
             mode: MemoryStorageModeDto::StaticHybrid,
             auto_static_threshold: 0,
@@ -1187,7 +1321,7 @@ END
             rule: EncodingRuleDto::Uper,
             query: None,
             limit: Some(200),
-            root: Some("RootMsg".to_owned()),
+            roots: vec![],
             profile: Some(hybrid_manual_only),
         },
     )
@@ -1321,21 +1455,33 @@ fn parse_storage_policy_accepts_static_hybrid_and_legacy_aliases() {
 }
 
 #[test]
-fn rrc_unified_root_modules_rank_first_and_generate_all_channels_and_containers() {
-    let user_dir = temp_user_dir("rrc_unified_roots");
+fn native_rrc_protocols_drop_synthetic_root_modules_and_support_multi_root_codegen() {
+    let user_dir = temp_user_dir("rrc_native_multi_root");
+
+    // Pre-populate stale v2 synthetic *-Root.asn files to prove seed v3 cleans them up on startup.
+    let stale_nr = user_dir.join("protocols/builtin/nr-rrc/NR-RRC-Root.asn");
+    let stale_lte = user_dir.join("protocols/builtin/lte-rrc/LTE-RRC-Root.asn");
+    fs::create_dir_all(stale_nr.parent().unwrap()).expect("mkdir nr-rrc");
+    fs::create_dir_all(stale_lte.parent().unwrap()).expect("mkdir lte-rrc");
+    fs::write(&stale_nr, "-- stale v2 synthetic root").expect("write stale nr");
+    fs::write(&stale_lte, "-- stale v2 synthetic root").expect("write stale lte");
+    fs::write(
+        user_dir.join("protocols/registry.json"),
+        r#"{"builtinSeedVersion":2,"customProtocols":[]}"#,
+    )
+    .expect("write v2 registry");
+
     let state = AppState::with_user_dir(user_dir.clone(), None);
 
-    // NR RRC: NR-RRC-Root-PDU must be default & #1 recommended, while air-interface channels stay recommended
+    // NR RRC: native 3GPP modules only (no NR-RRC-Root.asn), default Trace root = UL-CCCH-Message
     let ws_nr = state
         .load_protocol(LoadProtocolRequest {
             protocol_id: "nr-rrc".to_owned(),
         })
-        .expect("load built-in nr-rrc with NR-RRC-Root.asn");
-    assert_eq!(ws_nr.default_root, "NR-RRC-Root-PDU");
-    assert_eq!(
-        ws_nr.recommended_roots.first().map(String::as_str),
-        Some("NR-RRC-Root-PDU")
-    );
+        .expect("load native built-in nr-rrc");
+    assert!(!stale_nr.exists(), "seed v3 must delete stale NR-RRC-Root.asn");
+    assert!(!ws_nr.sources.iter().any(|s| s.filename == "NR-RRC-Root.asn"));
+    assert_eq!(ws_nr.default_root, "UL-CCCH-Message");
     assert!(ws_nr.recommended_roots.iter().any(|r| r == "DL-DCCH-Message"));
     assert!(ws_nr.recommended_roots.iter().any(|r| r == "UL-DCCH-Message"));
 
@@ -1344,16 +1490,23 @@ fn rrc_unified_root_modules_rank_first_and_generate_all_channels_and_containers(
         GenerateRustRequest {
             workspace_id: ws_nr.workspace_id.clone(),
             rule: EncodingRuleDto::Uper,
-            roots: vec!["NR-RRC-Root-PDU".to_owned()],
+            roots: vec![
+                "DL-DCCH-Message".to_owned(),
+                "UL-CCCH-Message".to_owned(),
+                "HandoverCommand".to_owned(),
+                "UE-NR-Capability".to_owned(),
+                "CellGroupConfig".to_owned(),
+                "VarShortMAC-Input".to_owned(),
+            ],
             profile: None,
             profile_text: String::new(),
             storage_policy: None,
             path_caps: BTreeMap::new(),
         },
     )
-    .expect("one-shot generate NR RRC Rust");
+    .expect("multi-root generate NR RRC Rust");
+    assert_eq!(gen_nr.code.matches("pub fn decode_pdu").count(), 6);
     for sym in [
-        "pub enum NrRrcRootPdu",
         "pub struct DlDcchMessage",
         "pub struct UlCcchMessage",
         "pub struct HandoverCommand",
@@ -1367,17 +1520,15 @@ fn rrc_unified_root_modules_rank_first_and_generate_all_channels_and_containers(
         );
     }
 
-    // LTE RRC: LTE-RRC-Root-PDU must be default & #1 recommended, covering E-UTRA + NB-IoT + containers + MAC-I
+    // LTE RRC: native 3GPP modules only (no LTE-RRC-Root.asn), default Trace root = UL-CCCH-Message
     let ws_lte = state
         .load_protocol(LoadProtocolRequest {
             protocol_id: "lte-rrc".to_owned(),
         })
-        .expect("load built-in lte-rrc with LTE-RRC-Root.asn");
-    assert_eq!(ws_lte.default_root, "LTE-RRC-Root-PDU");
-    assert_eq!(
-        ws_lte.recommended_roots.first().map(String::as_str),
-        Some("LTE-RRC-Root-PDU")
-    );
+        .expect("load native built-in lte-rrc");
+    assert!(!stale_lte.exists(), "seed v3 must delete stale LTE-RRC-Root.asn");
+    assert!(!ws_lte.sources.iter().any(|s| s.filename == "LTE-RRC-Root.asn"));
+    assert_eq!(ws_lte.default_root, "UL-CCCH-Message");
     assert!(ws_lte.recommended_roots.iter().any(|r| r == "DL-DCCH-Message"));
 
     let gen_lte = crate::core::compiler::generate_rust(
@@ -1385,16 +1536,22 @@ fn rrc_unified_root_modules_rank_first_and_generate_all_channels_and_containers(
         GenerateRustRequest {
             workspace_id: ws_lte.workspace_id.clone(),
             rule: EncodingRuleDto::Uper,
-            roots: vec!["LTE-RRC-Root-PDU".to_owned()],
+            roots: vec![
+                "DL-DCCH-Message".to_owned(),
+                "DL-DCCH-Message-NB".to_owned(),
+                "HandoverPreparationInformation".to_owned(),
+                "UE-EUTRA-Capability".to_owned(),
+                "VarShortMAC-Input".to_owned(),
+            ],
             profile: None,
             profile_text: String::new(),
             storage_policy: None,
             path_caps: BTreeMap::new(),
         },
     )
-    .expect("one-shot generate LTE RRC Rust");
+    .expect("multi-root generate LTE RRC Rust");
+    assert_eq!(gen_lte.code.matches("pub fn decode_pdu").count(), 5);
     for sym in [
-        "pub enum LteRrcRootPdu",
         "pub struct DlDcchMessage",
         "pub struct DlDcchMessageNb",
         "pub struct HandoverPreparationInformation",

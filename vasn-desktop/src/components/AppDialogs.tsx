@@ -99,7 +99,7 @@ export function AppDialogs({ activeDialog, onClose }: AppDialogsProps) {
                 </tr>
                 <tr>
                   <td><kbd>Ctrl</kbd>+<kbd>J</kbd></td>
-                  <td>{t("menu.viewInspectorDock")} / {t("menu.viewBuildConfig")}</td>
+                  <td>{t("menu.viewInspectorDock")}</td>
                 </tr>
               </tbody>
             </table>

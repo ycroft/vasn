@@ -227,7 +227,14 @@ export interface TraceResponse {
 
 // Build Profile & Optimization Planning DTOs (Wave 2)
 
+export type ApiExportMode = "roots" | "all";
 export type MemoryStorageMode = "pool" | "static_hybrid";
+
+export interface BuildProfileCodegenDto {
+  roots: string[];
+  apiExport: ApiExportMode;
+  flattenProtocolIe: boolean;
+}
 
 export interface BuildProfileMemoryDto {
   mode: MemoryStorageMode;
@@ -244,6 +251,7 @@ export interface BuildProfileOptimizationDto {
 
 export interface BuildProfileDataDto {
   schemaVersion: number;
+  codegen: BuildProfileCodegenDto;
   memory: BuildProfileMemoryDto;
   optimization: BuildProfileOptimizationDto;
 }
@@ -292,6 +300,14 @@ export interface OptimizationSummaryDto {
   sparsePreambleCount: number;
   batchIntCount: number;
   blockedSimdCount: number;
+  apiExportedCount: number;
+  flatContainerCount: number;
+  flatExtContainerCount: number;
+  flatEmptyExtCount: number;
+  flatChoiceExtCount: number;
+  flatPduEnvelopeCount: number;
+  flatSingleIeListCount: number;
+  flatSuppressedCount: number;
 }
 
 export interface IrMemberPreviewDto {
@@ -324,6 +340,10 @@ export interface IrTypeEntryDto {
   tier: UnrollTierName;
   isSimd: boolean;
   isHot: boolean;
+  isRoot?: boolean;
+  isApiExported?: boolean;
+  isFlatSuppressed?: boolean;
+  flatRole?: string | null;
   activeOps: string[];
   blockedReason?: string | null;
   decisionReason?: string | null;
@@ -345,7 +365,9 @@ export interface IrIocSetDto {
 export interface IrInspectResponse {
   rule: EncodingRule;
   totalTypes: number;
-  selectedRoot?: string | null;
+  configuredRoots: string[];
+  unknownRoots: string[];
+  flatIeApplied: boolean;
   planSummary?: OptimizationSummaryDto | null;
   types: IrTypeEntryDto[];
   iocSets: IrIocSetDto[];
@@ -358,6 +380,9 @@ export interface TypeTierDto {
   tier: UnrollTierName;
   isSimd: boolean;
   isHot: boolean;
+  isRoot?: boolean;
+  isApiExported?: boolean;
+  flatRole?: string | null;
   activeOps: string[];
   codeLine?: number | null;
 }
@@ -367,6 +392,9 @@ export interface GenerateRustResponse {
   byteLen: number;
   lineCount: number;
   rule: EncodingRule;
+  configuredRoots?: string[];
+  apiExport?: ApiExportMode;
+  flatIeApplied?: boolean;
   totalTypes: number;
   structCount: number;
   choiceCount: number;
@@ -464,7 +492,7 @@ export interface InspectIrRequest {
   rule: EncodingRule;
   query?: string;
   limit?: number;
-  root?: string | null;
+  roots?: string[];
   profile?: BuildProfileDataDto | null;
 }
 

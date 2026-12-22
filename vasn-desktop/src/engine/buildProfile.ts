@@ -1,4 +1,6 @@
 import type {
+  ApiExportMode,
+  BuildProfileCodegenDto,
   BuildProfileDataDto,
   BuildProfileMemoryDto,
   MemoryStorageMode,
@@ -18,6 +20,11 @@ export const MAX_HOT_DEPTH = 16;
 export function createDefaultBuildProfile(): BuildProfileDataDto {
   return {
     schemaVersion: BUILD_PROFILE_SCHEMA_VERSION,
+    codegen: {
+      roots: [],
+      apiExport: "roots",
+      flattenProtocolIe: false,
+    },
     memory: {
       mode: "pool",
       autoStaticThreshold: DEFAULT_AUTO_STATIC_THRESHOLD,
@@ -49,8 +56,14 @@ export function createFallbackBuiltinSavedProfile(
 export function cloneBuildProfile(
   profile: BuildProfileDataDto,
 ): BuildProfileDataDto {
+  const cg = profile.codegen ?? createDefaultBuildProfile().codegen;
   return {
     schemaVersion: profile.schemaVersion,
+    codegen: {
+      roots: [...cg.roots],
+      apiExport: cg.apiExport,
+      flattenProtocolIe: cg.flattenProtocolIe,
+    },
     memory: {
       mode: profile.memory.mode,
       autoStaticThreshold: profile.memory.autoStaticThreshold,
@@ -70,6 +83,19 @@ export function normalizeBuildProfile(
 ): BuildProfileDataDto {
   const def = createDefaultBuildProfile();
   if (!input || typeof input !== "object") return def;
+
+  const rawCg = input.codegen as Partial<BuildProfileCodegenDto> | undefined;
+  const roots = Array.isArray(rawCg?.roots)
+    ? dedupeNonEmptyStrings(
+        rawCg.roots.filter((item): item is string => typeof item === "string"),
+      )
+    : [];
+  const apiExport: ApiExportMode =
+    rawCg?.apiExport === "all" ? "all" : "roots";
+  const flattenProtocolIe =
+    typeof rawCg?.flattenProtocolIe === "boolean"
+      ? rawCg.flattenProtocolIe
+      : def.codegen.flattenProtocolIe;
 
   const rawMem = input.memory as
     | (Omit<Partial<BuildProfileMemoryDto>, "mode"> & {
@@ -135,6 +161,7 @@ export function normalizeBuildProfile(
       input.schemaVersion >= 1
         ? input.schemaVersion
         : BUILD_PROFILE_SCHEMA_VERSION,
+    codegen: { roots, apiExport, flattenProtocolIe },
     memory: { mode, autoStaticThreshold, pathCaps },
     optimization: { simdAutoUnroll, hotEnabled, hotTypes, hotDepth },
   };
@@ -146,6 +173,8 @@ export function profilesEqual(
 ): boolean {
   if (
     a.schemaVersion !== b.schemaVersion ||
+    a.codegen.apiExport !== b.codegen.apiExport ||
+    a.codegen.flattenProtocolIe !== b.codegen.flattenProtocolIe ||
     a.memory.mode !== b.memory.mode ||
     a.memory.autoStaticThreshold !== b.memory.autoStaticThreshold ||
     a.optimization.simdAutoUnroll !== b.optimization.simdAutoUnroll ||
@@ -153,6 +182,10 @@ export function profilesEqual(
     a.optimization.hotDepth !== b.optimization.hotDepth
   ) {
     return false;
+  }
+  if (a.codegen.roots.length !== b.codegen.roots.length) return false;
+  for (let i = 0; i < a.codegen.roots.length; i++) {
+    if (a.codegen.roots[i] !== b.codegen.roots[i]) return false;
   }
   const aKeys = Object.keys(a.memory.pathCaps).sort();
   const bKeys = Object.keys(b.memory.pathCaps).sort();
@@ -251,6 +284,45 @@ export function parseBuildProfileJson(raw: string): {
     schemaVersion < 1
   ) {
     return { error: "`schemaVersion` must be a positive integer" };
+  }
+
+  // Optional `codegen` block for seamless backward compatibility with older profile JSON files.
+  let roots: string[] = [];
+  let apiExport: ApiExportMode = "roots";
+  let flattenProtocolIe = false;
+  if (obj.codegen !== undefined) {
+    if (!obj.codegen || typeof obj.codegen !== "object" || Array.isArray(obj.codegen)) {
+      return { error: "`codegen` must be an object" };
+    }
+    const cg = obj.codegen as Record<string, unknown>;
+    if (cg.roots !== undefined) {
+      if (!Array.isArray(cg.roots)) {
+        return { error: "`codegen.roots` must be a string array" };
+      }
+      const nextRoots: string[] = [];
+      for (const item of cg.roots) {
+        if (typeof item !== "string") {
+          return { error: "`codegen.roots` entries must be strings" };
+        }
+        const clean = item.trim();
+        if (clean && !nextRoots.includes(clean)) {
+          nextRoots.push(clean);
+        }
+      }
+      roots = nextRoots;
+    }
+    if (cg.apiExport !== undefined) {
+      if (cg.apiExport !== "roots" && cg.apiExport !== "all") {
+        return { error: '`codegen.apiExport` must be "roots" or "all"' };
+      }
+      apiExport = cg.apiExport;
+    }
+    if (cg.flattenProtocolIe !== undefined) {
+      if (typeof cg.flattenProtocolIe !== "boolean") {
+        return { error: "`codegen.flattenProtocolIe` must be a boolean" };
+      }
+      flattenProtocolIe = cg.flattenProtocolIe;
+    }
   }
 
   if (!obj.memory || typeof obj.memory !== "object" || Array.isArray(obj.memory)) {
@@ -354,6 +426,11 @@ export function parseBuildProfileJson(raw: string): {
   return {
     profile: {
       schemaVersion,
+      codegen: {
+        roots,
+        apiExport,
+        flattenProtocolIe,
+      },
       memory: {
         mode,
         autoStaticThreshold,
@@ -377,6 +454,9 @@ export function deriveStoragePolicy(memory: BuildProfileMemoryDto): string {
 
 export function buildLegacyProfileText(profile: BuildProfileDataDto): string {
   const lines: string[] = [];
+  if (profile.codegen.roots.length > 0) {
+    lines.push(`roots = ${profile.codegen.roots.join(", ")}`);
+  }
   if (
     profile.optimization.hotEnabled &&
     profile.optimization.hotTypes.length > 0
@@ -387,6 +467,10 @@ export function buildLegacyProfileText(profile: BuildProfileDataDto): string {
   lines.push(
     `unroll = ${profile.optimization.simdAutoUnroll ? "auto" : "none"}`,
   );
+  lines.push(`api = ${profile.codegen.apiExport}`);
+  if (profile.codegen.flattenProtocolIe) {
+    lines.push("flatten_protocol_ie = true");
+  }
   return lines.join("\n");
 }
 

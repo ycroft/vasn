@@ -19,6 +19,11 @@ describe("buildProfile helpers", () => {
     const def = createDefaultBuildProfile();
     expect(def).toEqual({
       schemaVersion: 1,
+      codegen: {
+        roots: [],
+        apiExport: "roots",
+        flattenProtocolIe: false,
+      },
       memory: {
         mode: "pool",
         autoStaticThreshold: DEFAULT_AUTO_STATIC_THRESHOLD,
@@ -43,6 +48,11 @@ describe("buildProfile helpers", () => {
   it("supports static_hybrid with autoStaticThreshold = 0 (manual pathCaps only)", () => {
     const manualOnly = {
       schemaVersion: 1,
+      codegen: {
+        roots: ["S1AP-PDU"],
+        apiExport: "roots" as const,
+        flattenProtocolIe: true,
+      },
       memory: {
         mode: "static_hybrid" as const,
         autoStaticThreshold: 0,
@@ -63,11 +73,12 @@ describe("buildProfile helpers", () => {
     expect(deriveStoragePolicy(manualOnly.memory)).toBe("static-hybrid=0");
 
     const normalized = normalizeBuildProfile(manualOnly);
+    expect(normalized.codegen).toEqual(manualOnly.codegen);
     expect(normalized.memory.mode).toBe("static_hybrid");
     expect(normalized.memory.autoStaticThreshold).toBe(0);
   });
 
-  it("migrates legacy static_cap / staticCap fields gracefully in normalizeBuildProfile and parseBuildProfileJson", () => {
+  it("migrates legacy JSON lacking codegen and using static_cap / staticCap gracefully", () => {
     const legacyJson = JSON.stringify({
       schemaVersion: 1,
       memory: {
@@ -85,6 +96,11 @@ describe("buildProfile helpers", () => {
 
     const parsed = parseBuildProfileJson(legacyJson);
     expect(parsed.error).toBeUndefined();
+    expect(parsed.profile?.codegen).toEqual({
+      roots: [],
+      apiExport: "roots",
+      flattenProtocolIe: false,
+    });
     expect(parsed.profile?.memory).toEqual({
       mode: "static_hybrid",
       autoStaticThreshold: 48,
@@ -92,6 +108,8 @@ describe("buildProfile helpers", () => {
     });
 
     const serialized = serializeBuildProfileJson(parsed.profile!);
+    expect(serialized).toContain('"apiExport": "roots"');
+    expect(serialized).toContain('"flattenProtocolIe": false');
     expect(serialized).toContain('"mode": "static_hybrid"');
     expect(serialized).toContain('"autoStaticThreshold": 48');
     expect(serialized).not.toContain("static_cap");
@@ -108,6 +126,11 @@ describe("buildProfile helpers", () => {
         pathCaps: Record<string, number>;
       },
     });
+    expect(normalized.codegen).toEqual({
+      roots: [],
+      apiExport: "roots",
+      flattenProtocolIe: false,
+    });
     expect(normalized.memory).toEqual({
       mode: "static_hybrid",
       autoStaticThreshold: 24,
@@ -115,7 +138,39 @@ describe("buildProfile helpers", () => {
     });
   });
 
-  it("rejects unsupported memory mode, out-of-range autoStaticThreshold, and forceTier / unrollAll keys", () => {
+  it("rejects invalid codegen, memory mode, out-of-range autoStaticThreshold, and forceTier keys", () => {
+    const badApi = parseBuildProfileJson(
+      JSON.stringify({
+        schemaVersion: 1,
+        codegen: { roots: ["S1AP-PDU"], apiExport: "custom", flattenProtocolIe: false },
+        memory: { mode: "pool", autoStaticThreshold: 16, pathCaps: {} },
+        optimization: {
+          simdAutoUnroll: true,
+          hotEnabled: false,
+          hotTypes: [],
+          hotDepth: 4,
+        },
+      }),
+    );
+    expect(badApi.profile).toBeUndefined();
+    expect(badApi.error).toContain("codegen.apiExport");
+
+    const badFlatten = parseBuildProfileJson(
+      JSON.stringify({
+        schemaVersion: 1,
+        codegen: { roots: [], apiExport: "roots", flattenProtocolIe: "yes" },
+        memory: { mode: "pool", autoStaticThreshold: 16, pathCaps: {} },
+        optimization: {
+          simdAutoUnroll: true,
+          hotEnabled: false,
+          hotTypes: [],
+          hotDepth: 4,
+        },
+      }),
+    );
+    expect(badFlatten.profile).toBeUndefined();
+    expect(badFlatten.error).toContain("codegen.flattenProtocolIe");
+
     const badMode = parseBuildProfileJson(
       JSON.stringify({
         schemaVersion: 1,
@@ -225,6 +280,11 @@ describe("buildProfile helpers", () => {
 
     const profile = {
       schemaVersion: 1,
+      codegen: {
+        roots: ["S1AP-PDU"],
+        apiExport: "all" as const,
+        flattenProtocolIe: true,
+      },
       memory: {
         mode: "static_hybrid" as const,
         autoStaticThreshold: 48,
@@ -239,7 +299,7 @@ describe("buildProfile helpers", () => {
     };
     expect(deriveStoragePolicy(profile.memory)).toBe("static-hybrid=48");
     expect(buildLegacyProfileText(profile)).toBe(
-      "hot = S1AP-PDU\nhot_depth = 6\nunroll = none",
+      "roots = S1AP-PDU\nhot = S1AP-PDU\nhot_depth = 6\nunroll = none\napi = all\nflatten_protocol_ie = true",
     );
   });
 });
