@@ -18,7 +18,6 @@ use crate::codegen::rust_common::rust_type_expr;
 
 
 use super::*;
-use super::choice::*;
 use super::expr::*;
 use super::seq::*;
 use super::table_classify::*;
@@ -70,31 +69,13 @@ pub(super) fn build_aper_table_schema(ctx: &mut AperEmitCtx<'_, '_, '_>) -> Stri
         let mut offset = 0usize;
         while offset < root_cnt {
             if let Some(&run) = bw_by_start.get(&offset) {
-                if ctx.bit_window_runs.len() < u16::MAX as usize {
-                    let slots_start = ctx.bit_window_slots.len() as u32;
-                    for slot in &run.slots {
-                        let field_path: String = slot
-                            .path
-                            .iter()
-                            .map(|&(st_tid, m_off)| ctx.names.field_names[&st_tid][m_off].as_str())
-                            .collect::<Vec<_>>()
-                            .join(".");
-                        ctx.bit_window_slots.push(format!(
-                            "    BitWindowSlot {{ byte_offset: core::mem::offset_of!({sname_static}, {field_path}) as u32, lb: {}, max_raw: {}, bit_shift: {}, bit_width: {}, storage_kind: {}.as_u8(), flags: {} }},",
-                            slot.spec.lb,
-                            slot.spec.max_raw,
-                            slot.bit_shift,
-                            slot.spec.bit_width,
-                            slot.spec.slot_kind.as_rust_expr(),
-                            slot.spec.flags_rust_expr(),
-                        ));
-                    }
-                    let run_idx = ctx.bit_window_runs.len() as u32;
-                    ctx.bit_window_runs.push(format!(
-                        "    BitWindowRunDesc {{ slots_start: {slots_start}, slot_count: {}, total_bits: {}, _pad: 0 }},",
-                        run.slots.len(),
-                        run.total_bits,
-                    ));
+                if let Some(run_idx) = push_bit_window_run_table_entries(
+                    ctx.names,
+                    &sname_static,
+                    run,
+                    &mut ctx.bit_window_slots,
+                    &mut ctx.bit_window_runs,
+                ) {
                     field_entries.push(format!(
                         "    FieldLayoutEntry {{ offset: 0, type_id: TypeId::INVALID, storage_kind: FieldStorageKind::BitWindowRun.as_u8(), is_optional: FieldOptionalKind::MANDATORY, opt_value_offset: 0, aux: {run_idx} }},",
                     ));

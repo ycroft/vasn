@@ -1436,3 +1436,144 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
         );
     }
 }
+
+#[test]
+fn auto_only_unrolled_outlines_cold_extensions_and_respects_auto_ext_child() {
+    let asn = r#"
+        Auto-Cold-Outlining-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        ColdExtChild ::= SEQUENCE {
+            payload OCTET STRING (SIZE(1..16))
+        }
+        SimdExtChild ::= SEQUENCE {
+            a BOOLEAN,
+            b INTEGER (0..7),
+            c BIT STRING (SIZE(4))
+        }
+        AutoSeqColdExt ::= SEQUENCE {
+            f1 BOOLEAN,
+            f2 INTEGER (0..7),
+            f3 BIT STRING (SIZE(5)),
+            ...,
+            ext ColdExtChild OPTIONAL
+        }
+        AutoSeqSimdExt ::= SEQUENCE {
+            f1 BOOLEAN,
+            f2 INTEGER (0..7),
+            f3 BIT STRING (SIZE(5)),
+            ...,
+            ext SimdExtChild OPTIONAL
+        }
+        END
+    "#;
+    let schema = compile_sources(&[("auto_cold.asn", asn)], &CompilerConfig::default())
+        .expect("compile auto_cold schema");
+    let view = schema.tables.as_view();
+    let cold_parent_tid = find_tid_by_name(&view, "AutoSeqColdExt");
+    let simd_parent_tid = find_tid_by_name(&view, "AutoSeqSimdExt");
+    let simd_child_tid = find_tid_by_name(&view, "SimdExtChild");
+    let cold_child_tid = find_tid_by_name(&view, "ColdExtChild");
+
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("auto_cold_outlining");
+
+    for rule in [CodegenRule::Aper, CodegenRule::Uper] {
+        // Pure `unroll = auto` with ZERO `hot_types`.
+        let cfg = CodegenConfig {
+            rule,
+            roots: vec!["AutoSeqColdExt".to_owned(), "AutoSeqSimdExt".to_owned()],
+            profile: CodegenProfile::default(),
+            no_std_header: true,
+        };
+        let plan = plan_codegen(&view, &cfg).expect("plan auto");
+        assert!(plan.schedule.is_auto_unrolled(cold_parent_tid));
+        assert!(!plan.schedule.is_hot(cold_parent_tid));
+        assert!(plan.schedule.is_auto_unrolled(simd_parent_tid));
+        assert!(!plan.schedule.is_hot(simd_parent_tid));
+        assert!(plan.schedule.is_auto_unrolled(simd_child_tid));
+        assert_eq!(plan.schedule.emit_mode_of(cold_child_tid), EmitMode::Table);
+
+        let generated = generate_rust(&view, &cfg).expect("generate auto");
+        let cold_impl = extract_impl_block(&generated.source, "AutoSeqColdExt");
+        assert!(
+            cold_impl.contains("__decode_extensions_cold")
+                && cold_impl.contains("__encode_extensions_cold"),
+            "AUTO-only AutoSeqColdExt ({rule:?}) must outline cold extensions:\n{cold_impl}"
+        );
+        let simd_impl = extract_impl_block(&generated.source, "AutoSeqSimdExt");
+        assert!(
+            !simd_impl.contains("__decode_extensions_cold")
+                && !simd_impl.contains("__encode_extensions_cold"),
+            "AUTO-only AutoSeqSimdExt ({rule:?}) has an AUTO extension child and must NOT outline:\n{simd_impl}"
+        );
+
+        // Verify generated code compiles cleanly under `-O3 -D warnings`.
+        let suffix = rule.as_str();
+        compile_generated_lib_opt3(
+            &tmp.path,
+            &format!("auto_cold_{suffix}"),
+            &generated.source,
+            rule,
+            &rlib_dir,
+        );
+    }
+}
+
+#[test]
+fn open_type_enum_inline_policy_respects_hot_vs_auto() {
+    let asn = r#"
+        OpenType-Inline-Policy-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        MY-IE ::= CLASS {
+            &id    INTEGER (0..255) UNIQUE,
+            &Value
+        } WITH SYNTAX {
+            &Value IDENTIFIED BY &id
+        }
+
+        IeSet MY-IE ::= {
+            { INTEGER (0..15) IDENTIFIED BY 1 } |
+            { BOOLEAN         IDENTIFIED BY 2 } |
+            { INTEGER (0..31) IDENTIFIED BY 3 },
+            ...
+        }
+
+        HotMsg ::= SEQUENCE {
+            id    MY-IE.&id({IeSet}),
+            value MY-IE.&Value({IeSet}{@id})
+        }
+
+        AutoMsg ::= SEQUENCE {
+            f1    BOOLEAN,
+            f2    INTEGER (0..7),
+            id    MY-IE.&id({IeSet}),
+            value MY-IE.&Value({IeSet}{@id})
+        }
+        END
+    "#;
+    let schema = compile_sources(&[("ot_policy.asn", asn)], &CompilerConfig::default())
+        .expect("compile ot_policy schema");
+    let view = schema.tables.as_view();
+
+    for rule in [CodegenRule::Aper, CodegenRule::Uper] {
+        let cfg = CodegenConfig {
+            rule,
+            roots: vec!["HotMsg".to_owned(), "AutoMsg".to_owned()],
+            profile: CodegenProfile {
+                hot_types: vec!["HotMsg".to_owned()],
+                hot_depth: 2,
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let generated = generate_rust(&view, &cfg).expect("generate ot_policy");
+        let hot_impl = extract_impl_block(&generated.source, "HotMsgValue");
+        let auto_impl = extract_impl_block(&generated.source, "AutoMsgValue");
+        assert!(
+            hot_impl.contains("#[inline(always)]"),
+            "HOT OpenTypeEnum ({rule:?}) must keep #[inline(always)] for 1-to-1 caller inlining:\n{hot_impl}"
+        );
+        assert!(
+            !auto_impl.contains("#[inline(always)]"),
+            "Non-HOT OpenTypeEnum ({rule:?}) must NOT use #[inline(always)]:\n{auto_impl}"
+        );
+    }
+}

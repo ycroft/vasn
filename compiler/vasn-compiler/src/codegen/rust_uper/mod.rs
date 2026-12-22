@@ -20,15 +20,18 @@ use vasn_ir::{IrTables, NO_PAYLOAD, StorageRepr, TypeFlags, TypeId, TypeKind};
 use crate::codegen::CodegenPlan;
 use crate::codegen::ir_query::{IntScalar, open_type_ioc_set, resolve_alias};
 use crate::codegen::model::BoxEdge;
-use crate::codegen::profile::{CodegenConfig, CodegenError, GeneratedCode};
+use crate::codegen::profile::{CodegenConfig, CodegenError, CodegenRule, GeneratedCode};
 use crate::codegen::rust_common::{
-    NameRegistry, RuntimeIrTables, compute_stats, emit_arena_slice_helper, emit_runtime_ir_tables,
-    emit_type_definitions, rust_type_expr,
+    NameRegistry, RuntimeIrTables, SharedEmitHooks, compute_stats, emit_alias_root_helpers,
+    emit_arena_slice_helper, emit_choice_codec, emit_decode_pdu_methods, emit_enum_codec,
+    emit_fused_decode_value, emit_fused_field_decode, emit_fused_field_encode,
+    emit_open_type_codec, emit_runtime_ir_tables, emit_type_definitions,
+    fmt_opt_u32 as fmt_opt_usize, fmt_seq_of_table_flags, open_type_key_expr,
+    push_bit_window_run_table_entries, rust_type_expr,
 };
 use crate::codegen::schedule::{collect_internal_codec_deps, mark_internal_codec_dep};
 
 
-use choice::*;
 use expr::*;
 use seq::*;
 use table_builder::*;
@@ -214,21 +217,69 @@ pub(super) struct UperEmitCtx<'t, 'p, 'n> {
     pub(super) custom_codec_deps: BTreeSet<TypeId>,
 }
 
-pub(super) fn fmt_seq_of_table_flags(flags: u8) -> String {
-    let mut parts: Vec<&'static str> = Vec::new();
-    if (flags & (1 << 0)) != 0 {
-        parts.push("SeqOfTableFlags::EXTENSIBLE");
+pub(super) fn emit_pdu_convenience_methods(out: &mut String, has_lt: bool, has_decode_into: bool) {
+    crate::codegen::rust_common::emit_pdu_convenience_methods(
+        out,
+        has_lt,
+        has_decode_into,
+        CodegenRule::Uper,
+    );
+}
+
+impl SharedEmitHooks for UperEmitCtx<'_, '_, '_> {
+    fn rule(&self) -> CodegenRule {
+        CodegenRule::Uper
     }
-    if (flags & (1 << 1)) != 0 {
-        parts.push("SeqOfTableFlags::ELEM_RECURSIVE");
+    fn tables(&self) -> &IrTables<'_> {
+        self.tables
     }
-    if (flags & (1 << 2)) != 0 {
-        parts.push("SeqOfTableFlags::IS_CHOICE");
+    fn plan(&self) -> &CodegenPlan {
+        self.plan
     }
-    if parts.is_empty() {
-        "SeqOfTableFlags::NONE".to_owned()
-    } else {
-        parts.join(" | ")
+    fn names(&self) -> &NameRegistry {
+        self.names
+    }
+    fn table_choice_index(&self, tid: TypeId) -> Option<u32> {
+        self.choice_indices.get(&tid).map(|&idx| idx as u32)
+    }
+    fn emit_decode_into_stmt(
+        &self,
+        tid: TypeId,
+        boxed: bool,
+        dst_ptr: &str,
+        reader_expr: &str,
+        arena_expr: &str,
+    ) -> String {
+        expr::emit_decode_into_stmt(self, tid, boxed, dst_ptr, reader_expr, arena_expr)
+    }
+    fn emit_decode_value_expr(
+        &self,
+        tid: TypeId,
+        boxed: bool,
+        reader_expr: &str,
+        arena_expr: &str,
+    ) -> String {
+        expr::emit_decode_value_expr(self, tid, boxed, reader_expr, arena_expr)
+    }
+    fn emit_encode_value_stmt(
+        &self,
+        tid: TypeId,
+        boxed: bool,
+        val_expr: &str,
+        writer_expr: &str,
+        pred_expr: &str,
+    ) -> String {
+        expr::emit_encode_value_stmt(self, tid, boxed, val_expr, writer_expr, pred_expr)
+    }
+    fn emit_choice_pdu_tail(
+        &self,
+        out: &mut String,
+        tid: TypeId,
+        export_pub: bool,
+        has_lt: bool,
+        vis: &str,
+    ) -> bool {
+        choice::emit_uper_choice_sroa_pdu_tail(out, self, tid, export_pub, has_lt, vis)
     }
 }
 
@@ -512,7 +563,12 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// Registers a decode-only custom entry (used as an element of a `SEQUENCE OF` or `boxed`
     /// field), reusing any existing entry with the same `(field_ty_a, dec_arm)`.
     pub(super) fn register_decode_only_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
+        mark_internal_codec_dep(
+            self.tables,
+            &self.plan.model,
+            &mut self.custom_codec_deps,
+            field_tid,
+        );
         let field_ty_a =
             rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);
@@ -540,7 +596,12 @@ impl<'t, 'p, 'n> UperEmitCtx<'t, 'p, 'n> {
     /// Registers a deduplicated index-dispatched `Custom` field codec arm (decode + encode),
     /// preserving deterministic insertion order.
     pub(super) fn register_custom_entry(&mut self, field_tid: TypeId, boxed: bool) -> u16 {
-        mark_internal_codec_dep(self.tables, &mut self.custom_codec_deps, field_tid);
+        mark_internal_codec_dep(
+            self.tables,
+            &self.plan.model,
+            &mut self.custom_codec_deps,
+            field_tid,
+        );
         let field_ty_a =
             rust_type_expr(self.tables, &self.plan.model, self.names, field_tid, boxed, "'a");
         let dec_arm = self.build_custom_decode_arm(field_tid, boxed);

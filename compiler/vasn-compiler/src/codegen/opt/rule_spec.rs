@@ -158,6 +158,55 @@ impl PerRuleSpec {
             )
     }
 
+    /// Extracts unaligned bit-field metadata `(kind, is_constrained_bitfield, bit_width, payload_start, payload_count)`
+    /// for a non-extensible concrete type that does not require APER octet alignment.
+    fn unaligned_fixed_meta(
+        self,
+        tables: &IrTables<'_>,
+        concrete: TypeId,
+    ) -> Option<(TypeKind, bool, u8, u32, u16)> {
+        match self.rule {
+            CodegenRule::Aper => {
+                let d = tables.aper_type(concrete)?;
+                if d.is_extensible()
+                    || TypeFlags::has(d.flags, TypeFlags::ALIGN_BEFORE)
+                    || TypeFlags::has(d.flags, TypeFlags::ALIGN_PAYLOAD)
+                {
+                    return None;
+                }
+                Some((
+                    d.type_kind()?,
+                    d.regime() == Some(AperRegime::ConstrainedBitField),
+                    d.bit_width,
+                    d.payload_start,
+                    d.payload_count,
+                ))
+            }
+            CodegenRule::Uper => {
+                let d = tables.uper_type(concrete)?;
+                if d.is_extensible() {
+                    return None;
+                }
+                Some((
+                    d.type_kind()?,
+                    d.regime() == Some(UperRegime::ConstrainedBitField),
+                    d.bit_width,
+                    d.payload_start,
+                    d.payload_count,
+                ))
+            }
+        }
+    }
+
+    /// Maximum unaligned bit-field widths `(int_bits, enum_bits, bit_string_bits)` for this rule.
+    #[inline]
+    const fn max_unaligned_widths(self) -> (u8, u8, u32) {
+        match self.rule {
+            CodegenRule::Aper => (8, 8, 16),
+            CodegenRule::Uper => (64, 32, 64),
+        }
+    }
+
     /// Checks whether a mandatory non-extension root member is an unaligned fixed-width scalar
     /// (`1..=64` bits) eligible for `FixedBitWindow` fusion.
     pub fn fixed_scalar_bit_width(
@@ -169,87 +218,32 @@ impl PerRuleSpec {
             return None;
         }
         let concrete = resolve_alias(tables, m.type_id);
-        match self.rule {
-            CodegenRule::Aper => {
-                let d = tables.aper_type(concrete)?;
-                if d.is_extensible()
-                    || TypeFlags::has(d.flags, TypeFlags::ALIGN_BEFORE)
-                    || TypeFlags::has(d.flags, TypeFlags::ALIGN_PAYLOAD)
-                {
+        let (kind, is_cbf, bw, payload_start, payload_count) =
+            self.unaligned_fixed_meta(tables, concrete)?;
+        let (max_int, max_enum, max_bs) = self.max_unaligned_widths();
+        let w = match kind {
+            TypeKind::Boolean => 1,
+            TypeKind::Integer
+                if is_cbf && (1..=max_int).contains(&bw) && payload_start == NO_PAYLOAD =>
+            {
+                u32::from(bw)
+            }
+            TypeKind::Enumerated
+                if is_cbf && (1..=max_enum).contains(&bw) && payload_count >= 2 =>
+            {
+                u32::from(bw)
+            }
+            TypeKind::BitString => {
+                let bits = is_inline_bit_string(tables, concrete)?;
+                if (1..=max_bs).contains(&bits) {
+                    bits
+                } else {
                     return None;
                 }
-                match d.type_kind()? {
-                    TypeKind::Boolean => Some((concrete, 1)),
-                    TypeKind::Integer => {
-                        if d.regime() == Some(AperRegime::ConstrainedBitField)
-                            && (1..=8).contains(&d.bit_width)
-                            && d.payload_start == NO_PAYLOAD
-                        {
-                            Some((concrete, u32::from(d.bit_width)))
-                        } else {
-                            None
-                        }
-                    }
-                    TypeKind::Enumerated => {
-                        if d.regime() == Some(AperRegime::ConstrainedBitField)
-                            && (1..=8).contains(&d.bit_width)
-                            && d.payload_count >= 2
-                        {
-                            Some((concrete, u32::from(d.bit_width)))
-                        } else {
-                            None
-                        }
-                    }
-                    TypeKind::BitString => {
-                        let bits = is_inline_bit_string(tables, concrete)?;
-                        if (1..=16).contains(&bits) {
-                            Some((concrete, bits))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
             }
-            CodegenRule::Uper => {
-                let d = tables.uper_type(concrete)?;
-                if d.is_extensible() {
-                    return None;
-                }
-                match d.type_kind()? {
-                    TypeKind::Boolean => Some((concrete, 1)),
-                    TypeKind::Integer => {
-                        if d.regime() == Some(UperRegime::ConstrainedBitField)
-                            && (1..=64).contains(&d.bit_width)
-                            && d.payload_start == NO_PAYLOAD
-                        {
-                            Some((concrete, u32::from(d.bit_width)))
-                        } else {
-                            None
-                        }
-                    }
-                    TypeKind::Enumerated => {
-                        if d.regime() == Some(UperRegime::ConstrainedBitField)
-                            && (1..=32).contains(&d.bit_width)
-                            && d.payload_count >= 2
-                        {
-                            Some((concrete, u32::from(d.bit_width)))
-                        } else {
-                            None
-                        }
-                    }
-                    TypeKind::BitString => {
-                        let bits = is_inline_bit_string(tables, concrete)?;
-                        if (1..=64).contains(&bits) {
-                            Some((concrete, bits))
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            }
-        }
+            _ => return None,
+        };
+        Some((concrete, w))
     }
 
     /// Checks whether a mandatory, non-indirect field qualifies as a Table-mode `BitWindowSlot`
@@ -260,200 +254,85 @@ impl PerRuleSpec {
         field_tid: TypeId,
     ) -> Option<TableBitWindowSlotSpec> {
         let concrete = resolve_alias(tables, field_tid);
-        match self.rule {
-            CodegenRule::Aper => {
-                let d = tables.aper_type(concrete)?;
-                if d.is_extensible()
-                    || TypeFlags::has(d.flags, TypeFlags::ALIGN_BEFORE)
-                    || TypeFlags::has(d.flags, TypeFlags::ALIGN_PAYLOAD)
-                {
+        let (kind, is_cbf, bw, payload_start, payload_count) =
+            self.unaligned_fixed_meta(tables, concrete)?;
+        let (max_int, max_enum, max_bs) = self.max_unaligned_widths();
+
+        match kind {
+            TypeKind::Boolean => Some(TableBitWindowSlotSpec {
+                lb: 0,
+                max_raw: 1,
+                bit_width: 1,
+                slot_kind: TableBitWindowSlotKind::Bool,
+                check_range: false,
+                is_enum: false,
+            }),
+            TypeKind::Integer
+                if is_cbf && (1..=max_int).contains(&bw) && payload_start == NO_PAYLOAD =>
+            {
+                let (lb128, ub128) = int_constrained_bounds(tables, concrete)?;
+                let lb = i32::try_from(lb128).ok()?;
+                let range = ub128.checked_sub(lb128)?.checked_add(1)?;
+                if range < 2 {
                     return None;
                 }
-                match d.type_kind()? {
-                    TypeKind::Boolean => Some(TableBitWindowSlotSpec {
-                        lb: 0,
-                        max_raw: 1,
-                        bit_width: 1,
-                        slot_kind: TableBitWindowSlotKind::Bool,
-                        check_range: false,
-                        is_enum: false,
-                    }),
-                    TypeKind::Integer => {
-                        if d.regime() != Some(AperRegime::ConstrainedBitField)
-                            || !(1..=8).contains(&d.bit_width)
-                            || d.payload_start != NO_PAYLOAD
-                        {
-                            return None;
-                        }
-                        let (lb128, ub128) = int_constrained_bounds(tables, concrete)?;
-                        let lb = i32::try_from(lb128).ok()?;
-                        let range = ub128.checked_sub(lb128)?.checked_add(1)?;
-                        if range < 2 {
-                            return None;
-                        }
-                        let w = d.bit_width;
-                        let domain = 1u128 << w;
-                        let max_raw = u32::try_from(range - 1).ok()?;
-                        let check_range = (range as u128) < domain;
-                        let slot_kind = int_scalar_to_slot_kind(int_scalar_for(tables, concrete))?;
-                        Some(TableBitWindowSlotSpec {
-                            lb,
-                            max_raw,
-                            bit_width: w,
-                            slot_kind,
-                            check_range,
-                            is_enum: false,
-                        })
-                    }
-                    TypeKind::Enumerated => {
-                        if d.regime() != Some(AperRegime::ConstrainedBitField)
-                            || !(1..=8).contains(&d.bit_width)
-                            || d.payload_count < 2
-                        {
-                            return None;
-                        }
-                        let w = d.bit_width;
-                        let domain = 1u32 << w;
-                        let root_cnt = u32::from(d.payload_count);
-                        let max_raw = root_cnt - 1;
-                        let check_range = root_cnt < domain;
-                        let slot_kind = enum_bits_to_slot_kind(non_ext_enum_repr_bits(root_cnt as usize));
-                        Some(TableBitWindowSlotSpec {
-                            lb: 0,
-                            max_raw,
-                            bit_width: w,
-                            slot_kind,
-                            check_range,
-                            is_enum: true,
-                        })
-                    }
-                    TypeKind::BitString => {
-                        let bits = is_inline_bit_string(tables, concrete)?;
-                        if !(1..=16).contains(&bits) {
-                            return None;
-                        }
-                        let slot_kind = if bits <= 8 {
-                            TableBitWindowSlotKind::U8
-                        } else {
-                            TableBitWindowSlotKind::U16
-                        };
-                        Some(TableBitWindowSlotSpec {
-                            lb: 0,
-                            max_raw: ((1u64 << bits) - 1) as u32,
-                            bit_width: bits as u8,
-                            slot_kind,
-                            check_range: false,
-                            is_enum: false,
-                        })
-                    }
-                    _ => None,
-                }
+                let domain = 1u128 << bw;
+                let max_raw_u128 = (range - 1) as u128;
+                let (check_range, max_raw) = if (range as u128) < domain {
+                    (true, u32::try_from(max_raw_u128).ok()?)
+                } else {
+                    (false, max_raw_u128.min(u32::MAX as u128) as u32)
+                };
+                let slot_kind = int_scalar_to_slot_kind(int_scalar_for(tables, concrete))?;
+                Some(TableBitWindowSlotSpec {
+                    lb,
+                    max_raw,
+                    bit_width: bw,
+                    slot_kind,
+                    check_range,
+                    is_enum: false,
+                })
             }
-            CodegenRule::Uper => {
-                let d = tables.uper_type(concrete)?;
-                if d.is_extensible() {
+            TypeKind::Enumerated
+                if is_cbf && (1..=max_enum).contains(&bw) && payload_count >= 2 =>
+            {
+                let domain = 1u64 << bw;
+                let root_cnt = u64::from(payload_count);
+                Some(TableBitWindowSlotSpec {
+                    lb: 0,
+                    max_raw: (root_cnt - 1) as u32,
+                    bit_width: bw,
+                    slot_kind: enum_bits_to_slot_kind(non_ext_enum_repr_bits(root_cnt as usize)),
+                    check_range: root_cnt < domain,
+                    is_enum: true,
+                })
+            }
+            TypeKind::BitString => {
+                let bits = is_inline_bit_string(tables, concrete)?;
+                if !(1..=max_bs).contains(&bits) {
                     return None;
                 }
-                match d.type_kind()? {
-                    TypeKind::Boolean => Some(TableBitWindowSlotSpec {
-                        lb: 0,
-                        max_raw: 1,
-                        bit_width: 1,
-                        slot_kind: TableBitWindowSlotKind::Bool,
-                        check_range: false,
-                        is_enum: false,
-                    }),
-                    TypeKind::Integer => {
-                        if d.regime() != Some(UperRegime::ConstrainedBitField)
-                            || !(1..=64).contains(&d.bit_width)
-                            || d.payload_start != NO_PAYLOAD
-                        {
-                            return None;
-                        }
-                        let (lb128, ub128) = int_constrained_bounds(tables, concrete)?;
-                        let lb = i32::try_from(lb128).ok()?;
-                        let range = ub128.checked_sub(lb128)?.checked_add(1)?;
-                        if range < 2 {
-                            return None;
-                        }
-                        let w = d.bit_width;
-                        let domain = 1u128 << w;
-                        let max_raw_u128 = (range - 1) as u128;
-                        let (check_range, max_raw) = if (range as u128) < domain {
-                            let mr = u32::try_from(max_raw_u128).ok()?;
-                            (true, mr)
-                        } else {
-                            let mr = if max_raw_u128 > u32::MAX as u128 {
-                                u32::MAX
-                            } else {
-                                max_raw_u128 as u32
-                            };
-                            (false, mr)
-                        };
-                        let slot_kind = int_scalar_to_slot_kind(int_scalar_for(tables, concrete))?;
-                        Some(TableBitWindowSlotSpec {
-                            lb,
-                            max_raw,
-                            bit_width: w,
-                            slot_kind,
-                            check_range,
-                            is_enum: false,
-                        })
-                    }
-                    TypeKind::Enumerated => {
-                        if d.regime() != Some(UperRegime::ConstrainedBitField)
-                            || !(1..=32).contains(&d.bit_width)
-                            || d.payload_count < 2
-                        {
-                            return None;
-                        }
-                        let w = d.bit_width;
-                        let domain = 1u64 << w;
-                        let root_cnt = u64::from(d.payload_count);
-                        let max_raw = (root_cnt - 1) as u32;
-                        let check_range = root_cnt < domain;
-                        let slot_kind =
-                            enum_bits_to_slot_kind(non_ext_enum_repr_bits(root_cnt as usize));
-                        Some(TableBitWindowSlotSpec {
-                            lb: 0,
-                            max_raw,
-                            bit_width: w,
-                            slot_kind,
-                            check_range,
-                            is_enum: true,
-                        })
-                    }
-                    TypeKind::BitString => {
-                        let bits = is_inline_bit_string(tables, concrete)?;
-                        if !(1..=64).contains(&bits) {
-                            return None;
-                        }
-                        let slot_kind = if bits <= 8 {
-                            TableBitWindowSlotKind::U8
-                        } else if bits <= 16 {
-                            TableBitWindowSlotKind::U16
-                        } else if bits <= 32 {
-                            TableBitWindowSlotKind::U32
-                        } else {
-                            TableBitWindowSlotKind::U64
-                        };
-                        let max_raw = if bits >= 32 {
-                            u32::MAX
-                        } else {
-                            ((1u64 << bits) - 1) as u32
-                        };
-                        Some(TableBitWindowSlotSpec {
-                            lb: 0,
-                            max_raw,
-                            bit_width: bits as u8,
-                            slot_kind,
-                            check_range: false,
-                            is_enum: false,
-                        })
-                    }
-                    _ => None,
-                }
+                let slot_kind = match bits {
+                    1..=8 => TableBitWindowSlotKind::U8,
+                    9..=16 => TableBitWindowSlotKind::U16,
+                    17..=32 => TableBitWindowSlotKind::U32,
+                    _ => TableBitWindowSlotKind::U64,
+                };
+                let max_raw = if bits >= 32 {
+                    u32::MAX
+                } else {
+                    ((1u64 << bits) - 1) as u32
+                };
+                Some(TableBitWindowSlotSpec {
+                    lb: 0,
+                    max_raw,
+                    bit_width: bits as u8,
+                    slot_kind,
+                    check_range: false,
+                    is_enum: false,
+                })
             }
+            _ => None,
         }
     }
 }

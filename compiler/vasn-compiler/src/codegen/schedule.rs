@@ -185,14 +185,14 @@ impl SchedulePlan {
     /// Returns `true` if `tid` (`SEQUENCE`/`SET`/`CHOICE`) should outline its extension branch into
     /// a `#[cold] #[inline(never)]` helper.
     ///
-    /// Enabled when `tid` is `HOT`:
+    /// Enabled for every `EmitMode::Unrolled` type (whether `AUTO`, `HOT`, or `all`):
     /// - Under blanket `unroll = all` (`self.forced_unrolled == true`), always returns `true`
-    ///   so root-path hot code keeps cold extension branches out-of-line.
-    /// - Under normal hybrid planning (`self.forced_unrolled == false`), returns `false` if any
+    ///   so root-path code keeps cold extension branches out-of-line.
+    /// - Under hybrid planning (`self.forced_unrolled == false`), returns `false` if any
     ///   extension member/alternative itself has `HOT` or `AUTO` unrolling (preserving explicit
     ///   hot/SIMD extension branches from being forced `#[cold]`).
     pub fn should_outline_extensions(&self, tables: &IrTables<'_>, tid: TypeId) -> bool {
-        if !self.is_hot(tid) {
+        if self.emit_mode_of(tid) != EmitMode::Unrolled {
             return false;
         }
         if self.forced_unrolled {
@@ -297,10 +297,8 @@ pub fn can_table_keyed_open_type_member(
     };
     let start = desc.payload_start as usize;
     let root_cnt = usize::from(desc.payload_count);
-    if key_idx >= root_cnt {
-        return false;
-    }
-    if model.is_boxed(seq_tid, BoxEdge::Member(member_offset))
+    if key_idx >= root_cnt
+        || model.is_boxed(seq_tid, BoxEdge::Member(member_offset))
         || model.is_boxed(seq_tid, BoxEdge::Member(key_idx))
     {
         return false;
@@ -322,9 +320,7 @@ pub fn can_table_keyed_open_type_member(
 }
 
 /// Returns `true` if `tid` is a `SEQUENCE`/`SET` that cannot use the shared `table::decode_struct_trusted`
-/// engine even when assigned `EmitMode::Table` (narrow fallback: only if a keyed `OpenType`
-/// depends on a non-scalar/optional/boxed/non-extensible key, or an extension group exceeds 255
-/// optional preamble bits).
+/// engine even when assigned `EmitMode::Table`.
 pub(crate) fn is_naturally_non_table_seq(
     tables: &IrTables<'_>,
     model: &DataModel,
@@ -376,23 +372,26 @@ fn propagate_hot_paths(
         return hot_set;
     }
 
-    let mut hot_seeds = Vec::new();
+    let mut queue: VecDeque<(TypeId, u8)> = VecDeque::new();
     if let Some(debug) = tables.debug {
         for &tid in reachable {
             if let Some(name) = debug.type_name(tid) {
                 if config.profile.hot_types.iter().any(|h| h == name) {
-                    hot_seeds.push(resolve_alias(tables, tid));
+                    let seed = resolve_alias(tables, tid);
+                    if hot_set.insert(seed) {
+                        queue.push_back((seed, 0));
+                    }
                 }
             }
         }
     }
 
-    let mut queue: VecDeque<(TypeId, u8)> = VecDeque::new();
-    for seed in hot_seeds {
-        if hot_set.insert(seed) {
-            queue.push_back((seed, 0));
+    let mut enqueue = |queue: &mut VecDeque<(TypeId, u8)>, child_raw: TypeId, next_depth: u8| {
+        let child = resolve_alias(tables, child_raw);
+        if hot_set.insert(child) {
+            queue.push_back((child, next_depth));
         }
-    }
+    };
 
     while let Some((tid, depth)) = queue.pop_front() {
         if depth >= config.profile.hot_depth {
@@ -401,19 +400,16 @@ fn propagate_hot_paths(
         let Some(desc) = tables.aper_type(tid) else {
             continue;
         };
+        let next = depth + 1;
         match desc.type_kind() {
             Some(TypeKind::Sequence | TypeKind::Set) => {
-                // Propagate HOT ONLY along mandatory root members (keep optional & extension
-                // subtrees cold in Table per AGENTS.md §3.2!).
+                // Propagate HOT ONLY along mandatory root members (keep optional & extension cold).
                 let start = desc.payload_start as usize;
                 let root_cnt = usize::from(desc.payload_count);
                 if let Some(members) = tables.members.get(start..start + root_cnt) {
                     for m in members {
                         if !m.has_preamble_bit() && !m.is_extension() {
-                            let child = resolve_alias(tables, m.type_id);
-                            if hot_set.insert(child) {
-                                queue.push_back((child, depth + 1));
-                            }
+                            enqueue(&mut queue, m.type_id, next);
                         }
                     }
                 }
@@ -423,30 +419,19 @@ fn propagate_hot_paths(
                 let root_cnt = usize::from(desc.payload_count);
                 if let Some(members) = tables.members.get(start..start + root_cnt) {
                     for m in members {
-                        let child = resolve_alias(tables, m.type_id);
-                        if hot_set.insert(child) {
-                            queue.push_back((child, depth + 1));
-                        }
+                        enqueue(&mut queue, m.type_id, next);
                     }
                 }
             }
             Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
-                let elem = resolve_alias(tables, TypeId::new(desc.payload_start));
-                if hot_set.insert(elem) {
-                    queue.push_back((elem, depth + 1));
-                }
+                enqueue(&mut queue, TypeId::new(desc.payload_start), next);
             }
             Some(TypeKind::OpenType) => {
-                // Propagate HOT into small IOC sets (e.g. per-message IE sets <= 16 entries);
-                // large PDU-level IOC sets only specialize procedures explicitly marked hot!
                 if let Some(sid) = open_type_ioc_set(tables, tid) {
                     let entries = ioc_entries(tables, sid);
                     if entries.len() <= 16 {
                         for (_, target) in entries {
-                            let c = resolve_alias(tables, target);
-                            if hot_set.insert(c) {
-                                queue.push_back((c, depth + 1));
-                            }
+                            enqueue(&mut queue, target, next);
                         }
                     }
                 }
@@ -456,6 +441,12 @@ fn propagate_hot_paths(
     }
 
     hot_set
+}
+
+#[inline]
+fn add_reason(map: &mut BTreeMap<TypeId, UnrollReason>, tid: TypeId, reason: UnrollReason) {
+    let prev = map.get(&tid).copied().unwrap_or(UnrollReason::NONE);
+    map.insert(tid, prev.union(reason));
 }
 
 type EmitModeAssign = (
@@ -482,8 +473,6 @@ fn assign_emit_modes(
     let mut batch_struct_elems = BTreeMap::new();
     let mut sparse_preambles = BTreeMap::new();
 
-    // Pure Table configuration (`unroll == UnrollPolicy::None && hot_types.is_empty()`):
-    // zero unrolled types, zero `CodegenOnly` activations (all `TableDriven` optimizations still fire!).
     if config.profile.is_pure_table() {
         for &tid in &model.reachable {
             emit_modes.insert(tid, EmitMode::Table);
@@ -506,16 +495,9 @@ fn assign_emit_modes(
             emit_modes.insert(tid, EmitMode::Unrolled);
             unroll_reasons.insert(tid, UnrollReason::HOT);
         }
-        for c in &opt.candidates {
-            if c.delivery != OptDelivery::CodegenOnly {
-                continue;
-            }
+        for c in opt.candidates.iter().filter(|c| c.delivery == OptDelivery::CodegenOnly) {
             for &t in &c.required_unroll {
-                let prev = unroll_reasons
-                    .get(&t)
-                    .copied()
-                    .unwrap_or(UnrollReason::HOT);
-                unroll_reasons.insert(t, prev.union(UnrollReason::AUTO));
+                add_reason(&mut unroll_reasons, t, UnrollReason::HOT.union(UnrollReason::AUTO));
             }
             match &c.kind {
                 OptPatternKind::FixedBitWindow { runs, .. } => {
@@ -553,50 +535,33 @@ fn assign_emit_modes(
 
     let hot_set = propagate_hot_paths(tables, config, &model.reachable);
 
-    // Apply `AUTO`: atomic multi-layer unroll ONLY for `CodegenOnly` candidates passing the Cold Gain Gate.
     if auto_enabled {
         for c in &opt.candidates {
             if c.delivery == OptDelivery::CodegenOnly && c.passes_cold_gain_gate {
                 for &t in &c.required_unroll {
                     emit_modes.insert(t, EmitMode::Unrolled);
-                    let prev = unroll_reasons
-                        .get(&t)
-                        .copied()
-                        .unwrap_or(UnrollReason::NONE);
-                    unroll_reasons.insert(t, prev.union(UnrollReason::AUTO));
+                    add_reason(&mut unroll_reasons, t, UnrollReason::AUTO);
                 }
             }
         }
     }
 
-    // Apply `HOT`: monotonic union onto `emit_modes` and `unroll_reasons` (never overwriting AUTO).
     for &tid in &hot_set {
         emit_modes.insert(tid, EmitMode::Unrolled);
-        let prev = unroll_reasons
-            .get(&tid)
-            .copied()
-            .unwrap_or(UnrollReason::NONE);
-        unroll_reasons.insert(tid, prev.union(UnrollReason::HOT));
+        add_reason(&mut unroll_reasons, tid, UnrollReason::HOT);
     }
 
     // Activate `BatchStruct` first so any `HOT`-promoted `SEQUENCE OF` promotes its `elem_tid`
-    // before `FixedBitWindow` and `SparsePreamble` activation runs (zero TypeId-order dependence!).
+    // before `FixedBitWindow` and `SparsePreamble` activation runs.
     let mut deferred_fbw = Vec::new();
     let mut deferred_sparse = Vec::new();
-    for c in &opt.candidates {
-        if c.delivery != OptDelivery::CodegenOnly {
-            continue;
-        }
+    for c in opt.candidates.iter().filter(|c| c.delivery == OptDelivery::CodegenOnly) {
         match &c.kind {
             OptPatternKind::BatchStruct(plan) => {
                 if emit_modes.get(&c.anchor).copied() == Some(EmitMode::Unrolled) {
                     for &t in &c.required_unroll {
                         emit_modes.insert(t, EmitMode::Unrolled);
-                        let prev = unroll_reasons
-                            .get(&t)
-                            .copied()
-                            .unwrap_or(UnrollReason::NONE);
-                        unroll_reasons.insert(t, prev.union(UnrollReason::AUTO));
+                        add_reason(&mut unroll_reasons, t, UnrollReason::AUTO);
                     }
                     batch_struct_elems
                         .entry(plan.elem_tid)
@@ -614,7 +579,6 @@ fn assign_emit_modes(
         }
     }
 
-    // Unconditional `FixedBitWindow` activation on already-unrolled or naturally non-table anchors.
     for (anchor, required_unroll, runs) in deferred_fbw {
         let anchor_unrolled = emit_modes.get(&anchor).copied() == Some(EmitMode::Unrolled);
         let anchor_free_win =
@@ -623,22 +587,15 @@ fn assign_emit_modes(
             fused_runs.insert(anchor, runs.to_vec());
             if anchor_unrolled {
                 for &t in required_unroll {
-                    if auto_enabled
-                        || emit_modes.get(&t).copied() == Some(EmitMode::Unrolled)
-                    {
+                    if auto_enabled || emit_modes.get(&t).copied() == Some(EmitMode::Unrolled) {
                         emit_modes.insert(t, EmitMode::Unrolled);
-                        let prev = unroll_reasons
-                            .get(&t)
-                            .copied()
-                            .unwrap_or(UnrollReason::NONE);
-                        unroll_reasons.insert(t, prev.union(UnrollReason::AUTO));
+                        add_reason(&mut unroll_reasons, t, UnrollReason::AUTO);
                     }
                 }
             }
         }
     }
 
-    // Unconditional `SparsePreamble` activation on already-unrolled or naturally non-table anchors.
     for (anchor, runs) in deferred_sparse {
         let anchor_unrolled = emit_modes.get(&anchor).copied() == Some(EmitMode::Unrolled);
         let anchor_free_win =
@@ -646,11 +603,7 @@ fn assign_emit_modes(
         if anchor_unrolled || anchor_free_win {
             sparse_preambles.insert(anchor, runs.to_vec());
             if anchor_unrolled {
-                let prev = unroll_reasons
-                    .get(&anchor)
-                    .copied()
-                    .unwrap_or(UnrollReason::NONE);
-                unroll_reasons.insert(anchor, prev.union(UnrollReason::AUTO));
+                add_reason(&mut unroll_reasons, anchor, UnrollReason::AUTO);
             }
         }
     }
@@ -691,23 +644,19 @@ fn compute_table_eligible(
     model: &DataModel,
     emit_modes: &BTreeMap<TypeId, EmitMode>,
 ) -> BTreeSet<TypeId> {
-    let mut eligible = BTreeSet::new();
-    for &tid in &model.reachable {
-        if emit_modes.get(&tid).copied() != Some(EmitMode::Table) {
-            continue;
-        }
-        let Some(desc) = tables.aper_type(tid) else {
-            continue;
-        };
-        if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
-            continue;
-        }
-        if is_naturally_non_table_seq(tables, model, tid) {
-            continue;
-        }
-        eligible.insert(tid);
-    }
-    eligible
+    model
+        .reachable
+        .iter()
+        .copied()
+        .filter(|&tid| {
+            emit_modes.get(&tid).copied() == Some(EmitMode::Table)
+                && matches!(
+                    tables.aper_type(tid).and_then(|d| d.type_kind()),
+                    Some(TypeKind::Sequence | TypeKind::Set)
+                )
+                && !is_naturally_non_table_seq(tables, model, tid)
+        })
+        .collect()
 }
 
 fn compute_table_eligible_choices(
@@ -715,24 +664,21 @@ fn compute_table_eligible_choices(
     model: &DataModel,
     emit_modes: &BTreeMap<TypeId, EmitMode>,
 ) -> BTreeSet<TypeId> {
-    let mut eligible = BTreeSet::new();
-    for &tid in &model.reachable {
-        if emit_modes.get(&tid).copied() != Some(EmitMode::Table) {
-            continue;
-        }
-        let Some(desc) = tables.aper_type(tid) else {
-            continue;
-        };
-        if desc.type_kind() != Some(TypeKind::Choice) {
-            continue;
-        }
-        let root_cnt = usize::from(desc.payload_count);
-        let total = root_cnt + usize::from(desc.ext_count);
-        if root_cnt >= 1 && total < usize::from(u16::MAX) {
-            eligible.insert(tid);
-        }
-    }
-    eligible
+    model
+        .reachable
+        .iter()
+        .copied()
+        .filter(|&tid| {
+            if emit_modes.get(&tid).copied() != Some(EmitMode::Table) {
+                return false;
+            }
+            tables.aper_type(tid).is_some_and(|d| {
+                d.type_kind() == Some(TypeKind::Choice)
+                    && d.payload_count >= 1
+                    && usize::from(d.payload_count) + usize::from(d.ext_count) < usize::from(u16::MAX)
+            })
+        })
+        .collect()
 }
 
 fn compute_table_open_types(
@@ -809,19 +755,14 @@ fn resolve_api_allowlist(
             ));
         };
         for name in types {
-            let mut found = None;
-            for idx in 0..tables.aper_types.len() {
-                let tid = TypeId::new(idx as u32);
-                if debug.type_name(tid) == Some(name.as_str()) {
-                    found = Some(tid);
-                    break;
-                }
-            }
-            let Some(tid) = found else {
-                return Err(CodegenError::InvalidConfig(format!(
-                    "unknown `--api` allowlist ASN.1 type `{name}`"
-                )));
-            };
+            let tid = (0..tables.aper_types.len())
+                .map(|i| TypeId::new(i as u32))
+                .find(|&id| debug.type_name(id) == Some(name.as_str()))
+                .ok_or_else(|| {
+                    CodegenError::InvalidConfig(format!(
+                        "unknown `--api` allowlist ASN.1 type `{name}`"
+                    ))
+                })?;
             allowed.insert(tid);
             allowed.insert(resolve_alias(tables, tid));
         }
@@ -830,46 +771,16 @@ fn resolve_api_allowlist(
     Ok(Some(allowed))
 }
 
-/// Records any nominal codec [`TypeId`] (`SEQUENCE`/`SET`/`CHOICE`/`ENUMERATED`) that would be
-/// directly called via `Type::decode` / `.encode()` when encoding or decoding `field_tid`
-/// (recursively unwrapping `Alias` and `SEQUENCE OF`/`SET OF` layers).
+/// Records any nominal codec [`TypeId`] (`SEQUENCE`/`SET`/`CHOICE`/`ENUMERATED`, respecting
+/// `model.flat_ie`) directly invoked when encoding or decoding `tid` (unwrapping `Alias` and
+/// `SEQUENCE OF`/`SET OF`).
 pub(crate) fn mark_internal_codec_dep(
-    tables: &IrTables<'_>,
-    out: &mut BTreeSet<TypeId>,
-    mut tid: TypeId,
-) {
-    let mut hops = 0usize;
-    while hops < 64 {
-        hops += 1;
-        tid = resolve_alias(tables, tid);
-        let Some(desc) = tables.aper_type(tid) else {
-            break;
-        };
-        match desc.type_kind() {
-            Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
-                tid = TypeId::new(desc.payload_start);
-            }
-            Some(
-                TypeKind::Sequence | TypeKind::Set | TypeKind::Choice | TypeKind::Enumerated,
-            ) => {
-                out.insert(tid);
-                break;
-            }
-            _ => break,
-        }
-    }
-}
-
-/// Flattened-aware variant of [`mark_internal_codec_dep`] for [`collect_internal_codec_deps`].
-pub(crate) fn mark_internal_codec_dep_with_model(
     tables: &IrTables<'_>,
     model: &DataModel,
     out: &mut BTreeSet<TypeId>,
     mut tid: TypeId,
 ) {
-    let mut hops = 0usize;
-    while hops < 64 {
-        hops += 1;
+    for _ in 0..64 {
         tid = resolve_alias(tables, tid);
         if let Some(ref fp) = model.flat_ie {
             if fp.is_flat_nominal(tid) {
@@ -888,12 +799,8 @@ pub(crate) fn mark_internal_codec_dep_with_model(
             break;
         };
         match desc.type_kind() {
-            Some(TypeKind::SequenceOf | TypeKind::SetOf) => {
-                tid = TypeId::new(desc.payload_start);
-            }
-            Some(
-                TypeKind::Sequence | TypeKind::Set | TypeKind::Choice | TypeKind::Enumerated,
-            ) => {
+            Some(TypeKind::SequenceOf | TypeKind::SetOf) => tid = TypeId::new(desc.payload_start),
+            Some(TypeKind::Sequence | TypeKind::Set | TypeKind::Choice | TypeKind::Enumerated) => {
                 out.insert(tid);
                 break;
             }
@@ -912,7 +819,6 @@ pub(crate) fn collect_internal_codec_deps(
 ) -> BTreeSet<TypeId> {
     let mut needed = custom_deps.clone();
 
-    // 1. Exported alias roots / allowlisted SEQUENCE OF aliases call their target type's decode/encode.
     for &tid in &model.reachable {
         if model.is_flat_suppressed(tid) {
             continue;
@@ -920,13 +826,9 @@ pub(crate) fn collect_internal_codec_deps(
         if schedule.is_api_exported(tid)
             && tables.aper_type(tid).and_then(|d| d.type_kind()) == Some(TypeKind::Alias)
         {
-            mark_internal_codec_dep_with_model(tables, model, &mut needed, tid);
+            mark_internal_codec_dep(tables, model, &mut needed, tid);
         }
-    }
-
-    // 2. Unrolled SEQUENCE/SET/CHOICE types emit their own decode/encode and call their children.
-    for &tid in &model.reachable {
-        if model.is_flat_suppressed(tid) || model.is_flat_nominal(tid) {
+        if model.is_flat_nominal(tid) {
             continue;
         }
         let Some(desc) = tables.aper_type(tid) else {
@@ -939,7 +841,7 @@ pub(crate) fn collect_internal_codec_deps(
                 let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
                 if let Some(members) = tables.members.get(start..start + total) {
                     for m in members {
-                        mark_internal_codec_dep_with_model(tables, model, &mut needed, m.type_id);
+                        mark_internal_codec_dep(tables, model, &mut needed, m.type_id);
                     }
                 }
             }
@@ -949,14 +851,14 @@ pub(crate) fn collect_internal_codec_deps(
                 let total = usize::from(desc.payload_count) + usize::from(desc.ext_count);
                 if let Some(alts) = tables.members.get(start..start + total) {
                     for a in alts {
-                        mark_internal_codec_dep_with_model(tables, model, &mut needed, a.type_id);
+                        mark_internal_codec_dep(tables, model, &mut needed, a.type_id);
                     }
                 }
             }
             Some(TypeKind::OpenType) if schedule.needs_unrolled_open_type_codec(tid) => {
                 if let Some(set_id) = open_type_ioc_set(tables, tid) {
                     for (_, target_tid) in ioc_entries(tables, set_id) {
-                        mark_internal_codec_dep_with_model(tables, model, &mut needed, target_tid);
+                        mark_internal_codec_dep(tables, model, &mut needed, target_tid);
                     }
                 }
             }

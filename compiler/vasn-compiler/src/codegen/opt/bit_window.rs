@@ -92,6 +92,46 @@ pub struct TableBitWindowRun {
     pub slots: Vec<TableBitWindowSlotPlan>,
 }
 
+/// Validates that `raw_seq_tid` is a non-recursive, non-flattened, non-extensible, zero-preamble,
+/// non-empty `SEQUENCE`/`SET` without APER alignment flags within `MAX_CROSS_LAYER_FUSE_DEPTH`,
+/// returning its resolved `TypeId` and root member slice.
+fn fusable_fixed_seq_members<'a>(
+    tables: &'a IrTables<'a>,
+    model: &DataModel,
+    spec: PerRuleSpec,
+    raw_seq_tid: TypeId,
+    depth: usize,
+) -> Option<(TypeId, &'a [vasn_ir::MemberEntry])> {
+    if depth >= MAX_CROSS_LAYER_FUSE_DEPTH {
+        return None;
+    }
+    let seq_tid = resolve_alias(tables, raw_seq_tid);
+    if model.is_recursive(seq_tid)
+        || model.is_flat_suppressed(seq_tid)
+        || model.is_flat_nominal(seq_tid)
+    {
+        return None;
+    }
+    let desc = tables.aper_type(seq_tid)?;
+    if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set))
+        || desc.is_extensible()
+        || desc.ext_count != 0
+        || desc.preamble_bits != 0
+        || desc.payload_count == 0
+    {
+        return None;
+    }
+    if spec.rule == CodegenRule::Aper
+        && (TypeFlags::has(desc.flags, TypeFlags::ALIGN_BEFORE)
+            || TypeFlags::has(desc.flags, TypeFlags::ALIGN_PAYLOAD))
+    {
+        return None;
+    }
+    let start = desc.payload_start as usize;
+    let members = tables.members.get(start..start + usize::from(desc.payload_count))?;
+    Some((seq_tid, members))
+}
+
 /// Recursively analyzes whether `raw_seq_tid` is a pure fixed-width non-extensible
 /// `SEQUENCE`/`SET` (`preamble_bits == 0`, `ext_count == 0`, `payload_count >= 1`, no indirect or
 /// keyed `OpenType` members, no 0-bit/`NULL` members, total width in `1..=64` bits) within
@@ -105,38 +145,8 @@ pub(crate) fn analyze_fixed_width_seq(
     raw_seq_tid: TypeId,
     depth: usize,
 ) -> Option<(Vec<FusedBitField>, u32)> {
-    if depth >= MAX_CROSS_LAYER_FUSE_DEPTH {
-        return None;
-    }
-    let seq_tid = resolve_alias(tables, raw_seq_tid);
-    if model.is_recursive(seq_tid)
-        || model.is_flat_suppressed(seq_tid)
-        || model.is_flat_nominal(seq_tid)
-    {
-        return None;
-    }
-    let desc = tables.aper_type(seq_tid)?;
-    if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
-        return None;
-    }
-    if desc.is_extensible()
-        || desc.ext_count != 0
-        || desc.preamble_bits != 0
-        || desc.payload_count == 0
-    {
-        return None;
-    }
-    if spec.rule == CodegenRule::Aper
-        && (TypeFlags::has(desc.flags, TypeFlags::ALIGN_BEFORE)
-            || TypeFlags::has(desc.flags, TypeFlags::ALIGN_PAYLOAD))
-    {
-        return None;
-    }
-
-    let start = desc.payload_start as usize;
-    let root_cnt = usize::from(desc.payload_count);
-    let members = tables.members.get(start..start + root_cnt)?;
-    let mut children = Vec::with_capacity(root_cnt);
+    let (seq_tid, members) = fusable_fixed_seq_members(tables, model, spec, raw_seq_tid, depth)?;
+    let mut children = Vec::with_capacity(members.len());
     let mut total_bits = 0u32;
 
     for (offset, m) in members.iter().enumerate() {
@@ -279,37 +289,8 @@ impl TableBwCtx<'_> {
         max_remaining_bits: u32,
         depth: usize,
     ) -> Option<u32> {
-        if depth >= MAX_CROSS_LAYER_FUSE_DEPTH {
-            return None;
-        }
-        let seq_tid = resolve_alias(self.tables, raw_seq_tid);
-        if self.model.is_recursive(seq_tid)
-            || self.model.is_flat_suppressed(seq_tid)
-            || self.model.is_flat_nominal(seq_tid)
-        {
-            return None;
-        }
-        let desc = self.tables.aper_type(seq_tid)?;
-        if !matches!(desc.type_kind(), Some(TypeKind::Sequence | TypeKind::Set)) {
-            return None;
-        }
-        if desc.is_extensible()
-            || desc.ext_count != 0
-            || desc.preamble_bits != 0
-            || desc.payload_count == 0
-        {
-            return None;
-        }
-        if self.spec.rule == CodegenRule::Aper
-            && (TypeFlags::has(desc.flags, TypeFlags::ALIGN_BEFORE)
-                || TypeFlags::has(desc.flags, TypeFlags::ALIGN_PAYLOAD))
-        {
-            return None;
-        }
-
-        let start = desc.payload_start as usize;
-        let root_cnt = usize::from(desc.payload_count);
-        let members = self.tables.members.get(start..start + root_cnt)?;
+        let (seq_tid, members) =
+            fusable_fixed_seq_members(self.tables, self.model, self.spec, raw_seq_tid, depth)?;
         let mut added_bits = 0u32;
 
         for (mo, m) in members.iter().enumerate() {

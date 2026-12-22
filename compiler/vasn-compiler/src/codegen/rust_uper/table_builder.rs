@@ -54,31 +54,13 @@ pub(super) fn build_uper_table_schema(ctx: &mut UperEmitCtx<'_, '_, '_>) -> Stri
         let mut offset = 0usize;
         while offset < root_cnt {
             if let Some(&run) = bw_by_start.get(&offset) {
-                if ctx.bit_window_runs.len() < u16::MAX as usize {
-                    let slots_start = ctx.bit_window_slots.len() as u32;
-                    for slot in &run.slots {
-                        let field_path: String = slot
-                            .path
-                            .iter()
-                            .map(|&(st_tid, m_off)| ctx.names.field_names[&st_tid][m_off].as_str())
-                            .collect::<Vec<_>>()
-                            .join(".");
-                        ctx.bit_window_slots.push(format!(
-                            "    BitWindowSlot {{ byte_offset: core::mem::offset_of!({sname_static}, {field_path}) as u32, lb: {}, max_raw: {}, bit_shift: {}, bit_width: {}, storage_kind: {}.as_u8(), flags: {} }},",
-                            slot.spec.lb,
-                            slot.spec.max_raw,
-                            slot.bit_shift,
-                            slot.spec.bit_width,
-                            slot.spec.slot_kind.as_rust_expr(),
-                            slot.spec.flags_rust_expr(),
-                        ));
-                    }
-                    let run_idx = ctx.bit_window_runs.len() as u16;
-                    ctx.bit_window_runs.push(format!(
-                        "    BitWindowRunDesc {{ slots_start: {slots_start}, slot_count: {}, total_bits: {}, _pad: 0 }},",
-                        run.slots.len(),
-                        run.total_bits,
-                    ));
+                if let Some(run_idx) = push_bit_window_run_table_entries(
+                    ctx.names,
+                    &sname_static,
+                    run,
+                    &mut ctx.bit_window_slots,
+                    &mut ctx.bit_window_runs,
+                ) {
                     field_entries.push(format!(
                         "    FieldLayoutEntry::mandatory(0, TypeId::INVALID, FieldStorageKind::BitWindowRun, 1, {run_idx}),",
                     ));

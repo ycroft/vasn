@@ -23,7 +23,6 @@ use crate::codegen::rust_common::{
 
 
 use super::*;
-use super::choice::*;
 use super::expr::*;
 use super::seq::*;
 use super::table_builder::*;

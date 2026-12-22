@@ -1,6 +1,7 @@
 //! Shared Rust code generation helpers (identifier mangling, struct/enum definition emission,
 //! runtime-pruned `.rodata` IR serialization, arena slice helpers, and sparse preamble helpers).
 
+pub mod emit_shared;
 pub mod naming;
 pub mod runtime_ir;
 pub mod types_emit;
@@ -15,6 +16,13 @@ use crate::codegen::opt::SparsePreambleRun;
 use crate::codegen::profile::CodegenStats;
 use crate::codegen::schedule::SchedulePlan;
 
+pub use emit_shared::{
+    SharedEmitHooks, emit_alias_root_helpers, emit_choice_codec, emit_choice_ext_decode_body,
+    emit_choice_ext_encode_arms, emit_decode_pdu_methods, emit_enum_codec,
+    emit_fused_decode_value, emit_fused_field_decode, emit_fused_field_encode,
+    emit_open_type_codec, emit_pdu_convenience_methods, fmt_opt_u32, fmt_seq_of_table_flags,
+    open_type_key_expr, push_bit_window_run_table_entries,
+};
 pub use naming::{NameRegistry, to_pascal_case, to_snake_case};
 pub use runtime_ir::{RuntimeIrTables, emit_runtime_ir_tables};
 pub use types_emit::{emit_type_definitions, rust_type_expr};
