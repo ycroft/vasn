@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{
     AddCustomProtocolRequest, ApiExportModeDto, AppState, BuildProfileCodegenDto,
-    BuildProfileDataDto, BuildProfileMemoryDto, BuildProfileOptimizationDto, CompileSourcesRequest,
+    BuildProfileCostModelDto, BuildProfileDataDto, BuildProfileMemoryDto,
+    BuildProfileOptimizationDto, CompileSourcesRequest,
     DecodePduRequest, DeleteCustomProtocolRequest, DeleteProfileRequest, EncodeAndTraceRequest,
     EncodingRuleDto, ExportRustRequest, GenerateRustRequest, InspectIrRequest,
     LoadLocalPathsRequest, LoadProtocolRequest, MemoryStorageModeDto, PayloadFormatDto,
@@ -543,6 +544,7 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
             hot_enabled: true,
             hot_types: vec!["S1AP-PDU".to_owned()],
             hot_depth: 4,
+            ..BuildProfileOptimizationDto::default()
         },
     };
     let hybrid = generate_rust(
@@ -655,6 +657,7 @@ fn compiler_inspect_ir_codegen_and_export_work_on_real_s1ap() {
             hot_enabled: false,
             hot_types: vec!["S1AP-PDU".to_owned()],
             hot_depth: 4,
+            ..BuildProfileOptimizationDto::default()
         },
     };
     let flat_ir = inspect_ir(
@@ -901,6 +904,7 @@ fn build_profiles_store_crud_and_custom_profiles_dir_work() {
             hot_enabled: true,
             hot_types: vec!["S1AP-PDU".to_owned(), "S1SetupRequest".to_owned()],
             hot_depth: 6,
+            ..BuildProfileOptimizationDto::default()
         },
     };
 
@@ -1247,6 +1251,7 @@ END
             hot_enabled: true,
             hot_types: vec!["MostlyVar".to_owned()],
             hot_depth: 2,
+            ..BuildProfileOptimizationDto::default()
         },
     };
     let ir_capped = inspect_ir(
@@ -1606,6 +1611,7 @@ END
                 "UnreachablePdu".to_owned(),
             ],
             hot_depth: 4,
+            ..BuildProfileOptimizationDto::default()
         },
     };
 
@@ -1652,4 +1658,159 @@ END
 
     let _ = fs::remove_dir_all(&user_dir);
 }
+
+#[test]
+fn studio_cost_model_persists_validates_and_drives_live_inspect_ir() {
+    let user_dir = temp_user_dir("cost_model_studio");
+    let state = AppState::with_user_dir(user_dir.clone(), None);
+
+    // 1. Legacy saved JSON without `costModel` deserializes cleanly with defaults.
+    let legacy_json = r#"{
+        "schemaVersion": 1,
+        "codegen": { "roots": ["MostlyVar"], "apiExport": "roots", "flattenProtocolIe": false },
+        "memory": { "mode": "pool", "autoStaticThreshold": 16, "pathCaps": {} },
+        "optimization": { "simdAutoUnroll": true, "hotEnabled": false, "hotTypes": [], "hotDepth": 4 }
+    }"#;
+    let parsed_legacy: BuildProfileDataDto =
+        serde_json::from_str(legacy_json).expect("legacy profile JSON must deserialize");
+    assert_eq!(
+        parsed_legacy.optimization.cost_model,
+        BuildProfileCostModelDto::default()
+    );
+
+    // 2. Invalid costModel thresholds are rejected with INVALID_PROFILE (HTTP 400).
+    let mut bad_profile = BuildProfileDataDto::default();
+    bad_profile.optimization.cost_model.min_bit_window_coverage_den = 0;
+    let save_err = state
+        .save_profile(SaveProfileRequest {
+            id: None,
+            name: "Bad Cost".to_owned(),
+            description: String::new(),
+            profile: bad_profile,
+        })
+        .expect_err("zero coverage denominator must fail save_profile");
+    assert_eq!(save_err.code, "INVALID_PROFILE");
+    assert_eq!(save_err.http_status(), 400);
+
+    // 3. Valid customized costModel persists & roundtrips via user_store.
+    let mut tuned_profile = BuildProfileDataDto {
+        schema_version: 1,
+        codegen: BuildProfileCodegenDto {
+            roots: vec!["MostlyVar".to_owned()],
+            ..BuildProfileCodegenDto::default()
+        },
+        memory: BuildProfileMemoryDto::default(),
+        optimization: BuildProfileOptimizationDto {
+            simd_auto_unroll: true,
+            hot_enabled: false,
+            hot_types: Vec::new(),
+            hot_depth: 4,
+            cost_model: BuildProfileCostModelDto {
+                min_bit_window_saved_reads: 1,
+                min_bit_window_coverage_num: 1,
+                min_bit_window_coverage_den: 4,
+                ..BuildProfileCostModelDto::default()
+            },
+        },
+    };
+    let saved = state
+        .save_profile(SaveProfileRequest {
+            id: None,
+            name: "Tuned Cost".to_owned(),
+            description: "Aggressive bit-window unroll".to_owned(),
+            profile: tuned_profile.clone(),
+        })
+        .expect("save tuned profile");
+    assert_eq!(saved.profile.optimization.cost_model.min_bit_window_saved_reads, 1);
+    assert_eq!(saved.profile.optimization.cost_model.min_bit_window_coverage_den, 4);
+
+    // 4. Live `inspect_ir` reflects costModel changes in real time!
+    let asn = r#"
+CostStudioMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    MostlyVar ::= SEQUENCE {
+        f0 INTEGER (0..7),
+        f1 BOOLEAN,
+        v0 OCTET STRING,
+        v1 OCTET STRING,
+        v2 OCTET STRING,
+        v3 OCTET STRING,
+        v4 OCTET STRING
+    }
+END
+"#;
+    let ws = state
+        .compile_sources(CompileSourcesRequest {
+            name: "cost-studio".to_owned(),
+            sources: vec![SourceFileDto {
+                filename: "cost_studio.asn".to_owned(),
+                content: asn.to_owned(),
+            }],
+            storage_policy: None,
+            path_caps: BTreeMap::new(),
+        })
+        .expect("compile cost-studio");
+
+    let mut default_profile = tuned_profile.clone();
+    default_profile.optimization.cost_model = BuildProfileCostModelDto::default();
+    let ir_default = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(100),
+            roots: vec![],
+            profile: Some(default_profile),
+        },
+    )
+    .expect("inspect_ir default cost");
+    let mv_default = ir_default
+        .types
+        .iter()
+        .find(|t| t.name == "MostlyVar")
+        .expect("MostlyVar default");
+    assert_eq!(mv_default.tier, UnrollTierDto::Table);
+    assert!(mv_default.blocked_reason.is_some());
+
+    let ir_tuned = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id.clone(),
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(100),
+            roots: vec![],
+            profile: Some(tuned_profile.clone()),
+        },
+    )
+    .expect("inspect_ir tuned cost");
+    let mv_tuned = ir_tuned
+        .types
+        .iter()
+        .find(|t| t.name == "MostlyVar")
+        .expect("MostlyVar tuned");
+    assert_eq!(mv_tuned.tier, UnrollTierDto::Unrolled);
+    assert!(mv_tuned.blocked_reason.is_none());
+    assert!(mv_tuned.active_ops.contains(&"FixedBitWindow".to_owned()));
+
+    // Ensure mutated inline invalid costModel is also rejected during inspect_ir.
+    tuned_profile.optimization.cost_model.max_cross_layer_fuse_depth = 0;
+    let invalid_ir_err = inspect_ir(
+        &state,
+        InspectIrRequest {
+            workspace_id: ws.workspace_id,
+            rule: EncodingRuleDto::Uper,
+            query: None,
+            limit: Some(10),
+            roots: vec![],
+            profile: Some(tuned_profile),
+        },
+    )
+    .expect_err("invalid inline costModel must fail inspect_ir");
+    assert_eq!(invalid_ir_err.code, "INVALID_PROFILE");
+    assert_eq!(invalid_ir_err.http_status(), 400);
+
+    let _ = fs::remove_dir_all(&user_dir);
+}
+
 

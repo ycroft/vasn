@@ -76,8 +76,9 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
     let legacy_msg = legacy_err.to_string();
     assert!(
         legacy_msg.contains("unknown profile directive `force_tier`")
-            && legacy_msg
-                .contains("expected roots, unroll, hot, hot_depth, api, or flatten_protocol_ie"),
+            && legacy_msg.contains(
+                "expected roots, unroll, hot, hot_depth, api, flatten_protocol_ie, or cost.<field>"
+            ),
         "unexpected legacy force_tier error message: {legacy_msg}"
     );
     assert!(CodegenProfile::parse("force_tier = table").is_err());

@@ -6363,6 +6363,127 @@ body.resizing-row * {
   line-height: 1.4;
 }
 
+.profile-inline-warn {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--warn, #d97706);
+  line-height: 1.35;
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warn, #d97706) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn, #d97706) 30%, transparent);
+}
+
+.profile-cost-accordion {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.profile-cost-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  background: var(--bg-surface);
+}
+
+.profile-cost-toggle {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.profile-cost-chevron {
+  display: inline-block;
+  width: 10px;
+  font-size: 9px;
+  color: var(--text-muted);
+}
+
+.profile-cost-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.profile-cost-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.profile-cost-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.profile-cost-group-title {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.profile-cost-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 6px 10px;
+}
+
+.profile-cost-field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.profile-cost-field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.profile-cost-ratio {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.profile-cost-ratio .profile-num-input {
+  width: 54px;
+}
+
+.profile-cost-slash {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
 .profile-json-pane {
   gap: 5px;
 }

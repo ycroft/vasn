@@ -64,7 +64,7 @@ impl DecisionConfig {
             hot_types: config.profile.hot_types.clone(),
             hot_depth: config.profile.hot_depth,
             api_export: config.profile.api_export,
-            cost: CostModel::default(),
+            cost: config.profile.cost,
         }
     }
 
@@ -427,7 +427,8 @@ pub fn decide_codegen(
     ir: &RuleIrView<'_>,
     config: &DecisionConfig,
 ) -> Result<CodecDecisions, CodegenError> {
-    // ── Step 0: Strict `--hot` Type Validation (Unconditional Across All Policies) ──
+    // ── Step 0: Strict Config & `--hot` Type Validation (Unconditional Across All Policies) ──
+    config.cost.validate().map_err(CodegenError::InvalidConfig)?;
     let hot_seeds = resolve_hot_seed_types(model, ir, config)?;
 
     let mut diagnostics: Vec<OptDiagnostic> = Vec::new();
@@ -1870,5 +1871,66 @@ mod tests {
         let item_tid = find_tid(&ir, &model, "ItemVal");
         assert!(decs.decision(item_tid).unwrap().reasons.is_hot());
     }
+
+    #[test]
+    fn cost_profile_overrides_drive_decide_codegen_gates() {
+        let asn = r#"
+            CostGateMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+                -- 2 fused fields (saved_reads = 1) + 5 variable fields => root_cnt = 7.
+                -- Default gate requires saved_reads >= 2 OR coverage >= 1/3 (2*3 < 7*1 => blocked).
+                MostlyVar ::= SEQUENCE {
+                    f0 INTEGER (0..7),
+                    f1 BOOLEAN,
+                    v0 OCTET STRING,
+                    v1 OCTET STRING,
+                    v2 OCTET STRING,
+                    v3 OCTET STRING,
+                    v4 OCTET STRING
+                }
+            END
+        "#;
+        let compiled = compile_sources(&[("cost_gate.asn", asn)], &CompilerConfig::default())
+            .expect("compile CostGateMod");
+        let tables = compiled.tables.as_view();
+
+        let default_prof = CodegenProfile::parse("unroll = auto").expect("default profile");
+        let default_cfg = CodegenConfig {
+            rule: CodegenRule::Uper,
+            roots: vec!["MostlyVar".to_owned()],
+            profile: default_prof,
+            ..CodegenConfig::default()
+        };
+        let plan_default =
+            crate::codegen::plan_codegen(&tables, &default_cfg).expect("plan default");
+        let ir = RuleIrView::new(&tables, CodegenRule::Uper);
+        let mv_tid = find_tid(&ir, &plan_default.model, "MostlyVar");
+        assert_eq!(
+            plan_default.decisions.decision(mv_tid).unwrap().tier,
+            ExecTier::TableVm,
+            "default CostModel must block MostlyVar at cold gain gate"
+        );
+
+        let tuned_prof = CodegenProfile::parse(
+            "unroll = auto\ncost.min_bit_window_saved_reads = 1\ncost.min_bit_window_coverage_ratio = 1/4",
+        )
+        .expect("tuned profile");
+        assert_eq!(tuned_prof.cost.min_bit_window_saved_reads, 1);
+        assert_eq!(tuned_prof.cost.min_bit_window_coverage_ratio, (1, 4));
+        let tuned_cfg = CodegenConfig {
+            rule: CodegenRule::Uper,
+            roots: vec!["MostlyVar".to_owned()],
+            profile: tuned_prof,
+            ..CodegenConfig::default()
+        };
+        let plan_tuned = crate::codegen::plan_codegen(&tables, &tuned_cfg).expect("plan tuned");
+        let dec = plan_tuned.decisions.decision(mv_tid).unwrap();
+        assert_eq!(
+            dec.tier,
+            ExecTier::Unrolled,
+            "tuned CostModel must unlock MostlyVar into Unrolled"
+        );
+        assert!(!dec.fused_bit_windows.is_empty());
+    }
 }
+
 

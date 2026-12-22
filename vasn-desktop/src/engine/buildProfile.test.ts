@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   buildLegacyProfileText,
+  countCustomizedCostModelFields,
   createDefaultBuildProfile,
+  createDefaultCostModel,
   DEFAULT_AUTO_STATIC_THRESHOLD,
   deriveStoragePolicy,
   formatHotTypesText,
@@ -34,8 +36,10 @@ describe("buildProfile helpers", () => {
         hotEnabled: false,
         hotTypes: [],
         hotDepth: 4,
+        costModel: createDefaultCostModel(),
       },
     });
+    expect(countCustomizedCostModelFields(def.optimization.costModel)).toBe(0);
 
     const json = serializeBuildProfileJson(def);
     const parsed = parseBuildProfileJson(json);
@@ -63,6 +67,7 @@ describe("buildProfile helpers", () => {
         hotEnabled: false,
         hotTypes: [],
         hotDepth: 4,
+        costModel: createDefaultCostModel(),
       },
     };
 
@@ -78,7 +83,7 @@ describe("buildProfile helpers", () => {
     expect(normalized.memory.autoStaticThreshold).toBe(0);
   });
 
-  it("migrates legacy JSON lacking codegen and using static_cap / staticCap gracefully", () => {
+  it("migrates legacy JSON lacking codegen/costModel and using static_cap / staticCap gracefully", () => {
     const legacyJson = JSON.stringify({
       schemaVersion: 1,
       memory: {
@@ -106,12 +111,16 @@ describe("buildProfile helpers", () => {
       autoStaticThreshold: 48,
       pathCaps: { "E-RABToBeSetupList.items": 32 },
     });
+    expect(parsed.profile?.optimization.costModel).toEqual(
+      createDefaultCostModel(),
+    );
 
     const serialized = serializeBuildProfileJson(parsed.profile!);
     expect(serialized).toContain('"apiExport": "roots"');
     expect(serialized).toContain('"flattenProtocolIe": false');
     expect(serialized).toContain('"mode": "static_hybrid"');
     expect(serialized).toContain('"autoStaticThreshold": 48');
+    expect(serialized).toContain('"costModel"');
     expect(serialized).not.toContain("static_cap");
     expect(serialized).not.toContain("staticCap");
 
@@ -136,9 +145,10 @@ describe("buildProfile helpers", () => {
       autoStaticThreshold: 24,
       pathCaps: {},
     });
+    expect(normalized.optimization.costModel).toEqual(createDefaultCostModel());
   });
 
-  it("rejects invalid codegen, memory mode, out-of-range autoStaticThreshold, and forceTier keys", () => {
+  it("rejects invalid codegen, memory mode, out-of-range autoStaticThreshold, forceTier, and invalid costModel keys", () => {
     const badApi = parseBuildProfileJson(
       JSON.stringify({
         schemaVersion: 1,
@@ -235,6 +245,57 @@ describe("buildProfile helpers", () => {
     );
     expect(badDepth.profile).toBeUndefined();
     expect(badDepth.error).toContain("hotDepth");
+
+    const badCostZeroDen = parseBuildProfileJson(
+      JSON.stringify({
+        schemaVersion: 1,
+        memory: { mode: "pool", autoStaticThreshold: 16, pathCaps: {} },
+        optimization: {
+          simdAutoUnroll: true,
+          hotEnabled: false,
+          hotTypes: [],
+          hotDepth: 4,
+          costModel: { minBitWindowCoverageDen: 0 },
+        },
+      }),
+    );
+    expect(badCostZeroDen.profile).toBeUndefined();
+    expect(badCostZeroDen.error).toContain("minBitWindowCoverageDen");
+
+    const badCostRatio = parseBuildProfileJson(
+      JSON.stringify({
+        schemaVersion: 1,
+        memory: { mode: "pool", autoStaticThreshold: 16, pathCaps: {} },
+        optimization: {
+          simdAutoUnroll: true,
+          hotEnabled: false,
+          hotTypes: [],
+          hotDepth: 4,
+          costModel: {
+            minBitWindowCoverageNum: 4,
+            minBitWindowCoverageDen: 3,
+          },
+        },
+      }),
+    );
+    expect(badCostRatio.profile).toBeUndefined();
+    expect(badCostRatio.error).toContain("minBitWindowCoverageNum");
+
+    const badFuseDepth = parseBuildProfileJson(
+      JSON.stringify({
+        schemaVersion: 1,
+        memory: { mode: "pool", autoStaticThreshold: 16, pathCaps: {} },
+        optimization: {
+          simdAutoUnroll: true,
+          hotEnabled: false,
+          hotTypes: [],
+          hotDepth: 4,
+          costModel: { maxCrossLayerFuseDepth: 0 },
+        },
+      }),
+    );
+    expect(badFuseDepth.profile).toBeUndefined();
+    expect(badFuseDepth.error).toContain("maxCrossLayerFuseDepth");
   });
 
   it("parses and formats per-path list capacities with validation", () => {
@@ -269,7 +330,7 @@ describe("buildProfile helpers", () => {
     });
   });
 
-  it("parses hot types from commas or newlines and builds legacy profile text", () => {
+  it("parses hot types from commas or newlines and builds legacy profile text with non-default cost.* lines only", () => {
     const parsed = parseHotTypesText(
       "S1AP-PDU, InitiatingMessage\nS1AP-PDU\nS1SetupRequest",
     );
@@ -295,11 +356,43 @@ describe("buildProfile helpers", () => {
         hotEnabled: true,
         hotTypes: ["S1AP-PDU"],
         hotDepth: 6,
+        costModel: createDefaultCostModel(),
       },
     };
     expect(deriveStoragePolicy(profile.memory)).toBe("static-hybrid=48");
     expect(buildLegacyProfileText(profile)).toBe(
       "roots = S1AP-PDU\nhot = S1AP-PDU\nhot_depth = 6\nunroll = none\napi = all\nflatten_protocol_ie = true",
     );
+
+    // Non-default CostModel fields are emitted as `cost.*` lines and counted accurately.
+    const tuned = {
+      ...profile,
+      optimization: {
+        ...profile.optimization,
+        costModel: {
+          ...createDefaultCostModel(),
+          maxColdUnrollRootFields: 32,
+          minBitWindowCoverageNum: 1,
+          minBitWindowCoverageDen: 4,
+          maxCrossLayerFuseDepth: 2,
+        },
+      },
+    };
+    expect(countCustomizedCostModelFields(tuned.optimization.costModel)).toBe(3);
+    expect(profilesEqual(profile, tuned)).toBe(false);
+    expect(buildLegacyProfileText(tuned)).toBe(
+      [
+        "roots = S1AP-PDU",
+        "hot = S1AP-PDU",
+        "hot_depth = 6",
+        "unroll = none",
+        "api = all",
+        "flatten_protocol_ie = true",
+        "cost.max_cold_unroll_root_fields = 32",
+        "cost.min_bit_window_coverage_ratio = 1/4",
+        "cost.max_cross_layer_fuse_depth = 2",
+      ].join("\n"),
+    );
   });
 });
+

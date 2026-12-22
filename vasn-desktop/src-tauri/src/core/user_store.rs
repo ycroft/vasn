@@ -1549,6 +1549,9 @@ fn validate_and_normalize_profile(mut profile: BuildProfileDataDto) -> ApiResult
             ),
         ));
     }
+    if let Err(msg) = profile.optimization.cost_model.to_cost_model().validate() {
+        return Err(ApiError::new("INVALID_PROFILE", msg));
+    }
     let mut clean_caps = BTreeMap::new();
     for (k, v) in profile.memory.path_caps {
         let key = k.trim();

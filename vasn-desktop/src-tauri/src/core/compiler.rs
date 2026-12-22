@@ -74,6 +74,11 @@ fn resolve_profile_and_compiler_config(
             Vec::new()
         };
 
+        let cost = p.optimization.cost_model.to_cost_model();
+        if let Err(msg) = cost.validate() {
+            return Err(ApiError::new("INVALID_PROFILE", msg));
+        }
+
         let codegen_profile = CodegenProfile {
             roots,
             unroll: if p.optimization.simd_auto_unroll {
@@ -85,6 +90,7 @@ fn resolve_profile_and_compiler_config(
             hot_depth: p.optimization.hot_depth.clamp(1, 32),
             api_export: p.codegen.api_export.into(),
             flatten_protocol_ie: p.codegen.flatten_protocol_ie,
+            cost,
         };
 
         let comp_cfg = match p.memory.mode {

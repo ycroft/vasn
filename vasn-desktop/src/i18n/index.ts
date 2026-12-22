@@ -577,6 +577,8 @@ const EN_TRANSLATIONS = {
     "No entry roots configured — browsing all schema types. Select 1 or more roots to run reachability & optimization planning.",
   "compiler.explorerUnknownRootsBanner":
     "{count} configured root(s) not found in this workspace ({names}).",
+  "compiler.explorerUnknownHotTypesBanner":
+    "{count} hot type(s) not found or unreachable from current roots ({names}) — Rust code generation will fail.",
   "compiler.rootsAddBtn": "Add Roots",
   "compiler.filterFlattened": "Flattened",
   "compiler.actionAddRoot": "+ Root",
@@ -636,6 +638,44 @@ const EN_TRANSLATIONS = {
   "compiler.optHotTypesPlaceholder":
     "Comma or newline separated, e.g. S1AP-PDU, InitiatingMessage",
   "compiler.optHotDepthLabel": "Depth",
+  "compiler.optHotUnknownWarn":
+    "{count} hot type(s) not found or unreachable from current roots ({names}). Code generation will fail until fixed.",
+  "compiler.optCostTitle": "Advanced Cost Model",
+  "compiler.optCostCustomizedBadge": "{count} customized",
+  "compiler.optCostResetBtn": "Reset Defaults",
+  "compiler.optCostGroupColdGate": "Cold Auto-Unroll Gate",
+  "compiler.optCostGroupBitSparse": "Bit-Window & Sparse Scan",
+  "compiler.optCostGroupHotInlineSroa": "Hot Propagation, Inlining & SROA",
+  "compiler.optCostMaxColdRootFields": "Max Cold Root Fields",
+  "compiler.optCostMaxColdRootFieldsTip":
+    "Maximum root member count for cold automatic unrolling (FixedBitWindow / SparsePreamble) unless coverage ratio passes (0..=1024, default 24).",
+  "compiler.optCostMinSavedReads": "Min Saved Bit-Reads",
+  "compiler.optCostMinSavedReadsTip":
+    "Minimum saved bit-reads (fused_leaf_fields - run_count) for cold FixedBitWindow auto-unrolling (1..=64, default 2).",
+  "compiler.optCostMinCoverageRatio": "Min Coverage Ratio",
+  "compiler.optCostMinCoverageRatioTip":
+    "Top-level root-field coverage fraction num/den (0 <= num <= den, 1 <= den <= 1000, default 1/3); meeting it bypasses the cold root-count ceiling.",
+  "compiler.optCostMinSparseRun": "Min Sparse Preamble Run",
+  "compiler.optCostMinSparseRunTip":
+    "Minimum contiguous root OPTIONAL/DEFAULT run length required to activate SparsePreamble jump scanning (2..=256, default 8).",
+  "compiler.optCostMaxCrossLayerDepth": "Max Cross-Layer Depth",
+  "compiler.optCostMaxCrossLayerDepthTip":
+    "Maximum nesting depth for cross-layer FixedBitWindow / TableBitWindow flattening (1..=8, default 4).",
+  "compiler.optCostMaxHotIocEntries": "Max Hot IOC Entries",
+  "compiler.optCostMaxHotIocEntriesTip":
+    "Maximum OpenType IOC set size through which --hot BFS propagates automatically (0..=1024, default 16).",
+  "compiler.optCostMaxInlineSeq": "Max Inline SEQ Fields",
+  "compiler.optCostMaxInlineSeqTip":
+    "Maximum root field count for HOT non-recursive zero-extension SEQUENCE/SET #[inline(always)] promotion (0..=256, default 8).",
+  "compiler.optCostMaxInlineChoice": "Max Inline CHOICE Arms",
+  "compiler.optCostMaxInlineChoiceTip":
+    "Maximum root alternative count for HOT non-recursive zero-extension CHOICE #[inline(always)] promotion (0..=256, default 4).",
+  "compiler.optCostMaxSroaDepth": "Max SROA Depth",
+  "compiler.optCostMaxSroaDepthTip":
+    "Maximum recursion depth when checking UPER pure-register SROA bitwriter eligibility (0..=16, default 8).",
+  "compiler.optCostMaxSroaWrapperDepth": "Max SROA Wrapper Depth",
+  "compiler.optCostMaxSroaWrapperDepthTip":
+    "Maximum single-field wrapper SEQUENCE nesting depth for UPER SROA encode_pdu delegation (0..=16, default 4).",
   "compiler.optStatusPureTable":
     "No unrolling enabled — all types use shared Table-driven descriptors (minimal code size).",
   "compiler.optStatusSimdOnly":
@@ -1288,6 +1328,8 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
     "尚未配置编译入口 Root，当前展示全量类型以便浏览与选择；添加 1 个或多个入口后将自动执行可达性与优化分析。",
   "compiler.explorerUnknownRootsBanner":
     "有 {count} 个已配置入口在当前协议工作区中不存在（{names}）。",
+  "compiler.explorerUnknownHotTypesBanner":
+    "有 {count} 个热点类型不存在或从当前入口不可达（{names}）——生成 Rust 代码时将严格报错。",
   "compiler.rootsAddBtn": "添加入口",
   "compiler.filterFlattened": "已扁平化",
   "compiler.actionAddRoot": "+ Root",
@@ -1346,6 +1388,44 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.optHotTypesPlaceholder":
     "逗号或换行分隔，例如：S1AP-PDU, InitiatingMessage",
   "compiler.optHotDepthLabel": "展开深度",
+  "compiler.optHotUnknownWarn":
+    "有 {count} 个热点类型不存在或从当前入口不可达（{names}）。生成代码时会严格报错阻断。",
+  "compiler.optCostTitle": "高级成本模型阈值",
+  "compiler.optCostCustomizedBadge": "{count} 项自定义",
+  "compiler.optCostResetBtn": "恢复默认",
+  "compiler.optCostGroupColdGate": "冷展开收益门控",
+  "compiler.optCostGroupBitSparse": "位窗与稀疏扫描",
+  "compiler.optCostGroupHotInlineSroa": "热点传播、内联与 SROA",
+  "compiler.optCostMaxColdRootFields": "冷展开根字段上限",
+  "compiler.optCostMaxColdRootFieldsTip":
+    "冷路径自动展开（FixedBitWindow / SparsePreamble）允许的最大根字段数（0..=1024，默认 24；满足覆盖率门控时可豁免）。",
+  "compiler.optCostMinSavedReads": "最小节省位读取数",
+  "compiler.optCostMinSavedReadsTip":
+    "冷路径 FixedBitWindow 自动展开所需的最少节省位读取次数（1..=64，默认 2）。",
+  "compiler.optCostMinCoverageRatio": "最小位窗覆盖率",
+  "compiler.optCostMinCoverageRatioTip":
+    "顶层字段覆盖率分数 num/den（0 <= num <= den，1 <= den <= 1000，默认 1/3）；满足时可豁免冷展开根字段上限。",
+  "compiler.optCostMinSparseRun": "最小稀疏可选连续段",
+  "compiler.optCostMinSparseRunTip":
+    "触发 SparsePreamble 稀疏跳跃扫描的最少连续 OPTIONAL/DEFAULT 根字段数（2..=256，默认 8）。",
+  "compiler.optCostMaxCrossLayerDepth": "跨层位窗最大深度",
+  "compiler.optCostMaxCrossLayerDepthTip":
+    "FixedBitWindow / TableBitWindow 跨层拉平嵌套定宽 SEQUENCE 的最大层数（1..=8，默认 4）。",
+  "compiler.optCostMaxHotIocEntries": "热点 IOC 传播上限",
+  "compiler.optCostMaxHotIocEntriesTip":
+    "热点 BFS 自动穿透 OpenType IOC 集合的最大条目数（0..=1024，默认 16）。",
+  "compiler.optCostMaxInlineSeq": "热点 SEQ 强制内联上限",
+  "compiler.optCostMaxInlineSeqTip":
+    "热点无扩展非递归 SEQUENCE/SET 标注 #[inline(always)] 的最大根字段数（0..=256，默认 8）。",
+  "compiler.optCostMaxInlineChoice": "热点 CHOICE 强制内联上限",
+  "compiler.optCostMaxInlineChoiceTip":
+    "热点无扩展非递归 CHOICE 标注 #[inline(always)] 的最大分支数（0..=256，默认 4）。",
+  "compiler.optCostMaxSroaDepth": "SROA 分析最大深度",
+  "compiler.optCostMaxSroaDepthTip":
+    "UPER 纯寄存器 SROA 位写器资格判定的最大递归深度（0..=16，默认 8）。",
+  "compiler.optCostMaxSroaWrapperDepth": "SROA 包装转发深度",
+  "compiler.optCostMaxSroaWrapperDepthTip":
+    "UPER 单字段包装 SEQUENCE 转发至内层 SROA encode_pdu 的最大层数（0..=16，默认 4）。",
   "compiler.optStatusPureTable":
     "当前未启用任何展开，将全量采用共享码表驱动（极小代码体积）",
   "compiler.optStatusSimdOnly":

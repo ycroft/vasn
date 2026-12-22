@@ -63,6 +63,129 @@ impl Default for CostModel {
 }
 
 impl CostModel {
+    /// Validates all 10 heuristic thresholds against their allowed compiler bounds.
+    ///
+    /// Called both by `.vasn-profile` / CLI `--cost` parsing and unconditionally at the start of
+    /// Phase 2 (`decide_codegen`) so invalid API-constructed cost models cannot trigger division
+    /// by zero or disable `BatchStruct` / single-layer bit-window analysis.
+    pub fn validate(&self) -> Result<(), String> {
+        check_usize_range(
+            "max_cold_unroll_root_fields",
+            self.max_cold_unroll_root_fields,
+            0,
+            1024,
+        )?;
+        check_usize_range(
+            "min_bit_window_saved_reads",
+            self.min_bit_window_saved_reads,
+            1,
+            64,
+        )?;
+        let (num, den) = self.min_bit_window_coverage_ratio;
+        if !(1..=1000).contains(&den) || num > den {
+            return Err(format!(
+                "invalid `cost.min_bit_window_coverage_ratio` `{num}/{den}` (expected `<num>/<den>` with `1 <= den <= 1000` and `0 <= num <= den`)"
+            ));
+        }
+        check_usize_range("min_sparse_preamble_run", self.min_sparse_preamble_run, 2, 256)?;
+        check_usize_range(
+            "max_hot_ioc_propagation_entries",
+            self.max_hot_ioc_propagation_entries,
+            0,
+            1024,
+        )?;
+        check_usize_range(
+            "max_inline_always_seq_fields",
+            self.max_inline_always_seq_fields,
+            0,
+            256,
+        )?;
+        check_usize_range(
+            "max_inline_always_choice_arms",
+            self.max_inline_always_choice_arms,
+            0,
+            256,
+        )?;
+        check_usize_range(
+            "max_cross_layer_fuse_depth",
+            self.max_cross_layer_fuse_depth,
+            1,
+            8,
+        )?;
+        check_usize_range(
+            "max_sroa_analysis_depth",
+            self.max_sroa_analysis_depth,
+            0,
+            16,
+        )?;
+        check_usize_range("max_sroa_wrapper_depth", self.max_sroa_wrapper_depth, 0, 16)?;
+        Ok(())
+    }
+
+    /// Parses and applies a single `cost.<field> = <value>` override onto `self`.
+    ///
+    /// Accepts bare field names (e.g. `"max_cold_unroll_root_fields"`); callers handling prefixed
+    /// directives should strip the leading `"cost."` first.
+    pub fn set_field(&mut self, field: &str, raw_val: &str) -> Result<(), String> {
+        let val = raw_val.trim();
+        let mut next = *self;
+        match field {
+            "max_cold_unroll_root_fields" => {
+                next.max_cold_unroll_root_fields = parse_cost_usize(field, val)?;
+            }
+            "min_bit_window_saved_reads" => {
+                next.min_bit_window_saved_reads = parse_cost_usize(field, val)?;
+            }
+            "min_bit_window_coverage_ratio" => {
+                let Some((raw_num, raw_den)) = val.split_once('/') else {
+                    return Err(format!(
+                        "invalid `cost.min_bit_window_coverage_ratio` `{val}` (expected `<num>/<den>`, e.g. `1/3`)"
+                    ));
+                };
+                let num = raw_num.trim().parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid `cost.min_bit_window_coverage_ratio` numerator `{raw_num}` (expected unsigned integer)"
+                    )
+                })?;
+                let den = raw_den.trim().parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid `cost.min_bit_window_coverage_ratio` denominator `{raw_den}` (expected unsigned integer)"
+                    )
+                })?;
+                next.min_bit_window_coverage_ratio = (num, den);
+            }
+            "min_sparse_preamble_run" => {
+                next.min_sparse_preamble_run = parse_cost_usize(field, val)?;
+            }
+            "max_hot_ioc_propagation_entries" => {
+                next.max_hot_ioc_propagation_entries = parse_cost_usize(field, val)?;
+            }
+            "max_inline_always_seq_fields" => {
+                next.max_inline_always_seq_fields = parse_cost_usize(field, val)?;
+            }
+            "max_inline_always_choice_arms" => {
+                next.max_inline_always_choice_arms = parse_cost_usize(field, val)?;
+            }
+            "max_cross_layer_fuse_depth" => {
+                next.max_cross_layer_fuse_depth = parse_cost_usize(field, val)?;
+            }
+            "max_sroa_analysis_depth" => {
+                next.max_sroa_analysis_depth = parse_cost_usize(field, val)?;
+            }
+            "max_sroa_wrapper_depth" => {
+                next.max_sroa_wrapper_depth = parse_cost_usize(field, val)?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown `cost.*` field `{other}` (expected max_cold_unroll_root_fields, min_bit_window_saved_reads, min_bit_window_coverage_ratio, min_sparse_preamble_run, max_hot_ioc_propagation_entries, max_inline_always_seq_fields, max_inline_always_choice_arms, max_cross_layer_fuse_depth, max_sroa_analysis_depth, or max_sroa_wrapper_depth)"
+                ));
+            }
+        }
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
     /// Evaluates the Plan 2+ cold gain gate for a `FixedBitWindow` candidate.
     #[inline]
     pub const fn passes_bit_window_cold_gate(
@@ -83,3 +206,71 @@ impl CostModel {
         root_cnt <= self.max_cold_unroll_root_fields
     }
 }
+
+fn parse_cost_usize(field: &str, raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid `cost.{field}` integer `{raw}`"))
+}
+
+fn check_usize_range(field: &str, val: usize, min: usize, max: usize) -> Result<(), String> {
+    if val < min || val > max {
+        Err(format!(
+            "`cost.{field}` must be in {min}..={max} (got {val})"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CostModel;
+
+    #[test]
+    fn cost_model_default_validates_and_parses_all_ten_fields() {
+        let mut c = CostModel::default();
+        assert!(c.validate().is_ok());
+
+        for (k, v) in [
+            ("max_cold_unroll_root_fields", "32"),
+            ("min_bit_window_saved_reads", "1"),
+            ("min_bit_window_coverage_ratio", "1/4"),
+            ("min_sparse_preamble_run", "6"),
+            ("max_hot_ioc_propagation_entries", "24"),
+            ("max_inline_always_seq_fields", "12"),
+            ("max_inline_always_choice_arms", "6"),
+            ("max_cross_layer_fuse_depth", "3"),
+            ("max_sroa_analysis_depth", "10"),
+            ("max_sroa_wrapper_depth", "5"),
+        ] {
+            c.set_field(k, v).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
+        }
+        assert_eq!(c.max_cold_unroll_root_fields, 32);
+        assert_eq!(c.min_bit_window_saved_reads, 1);
+        assert_eq!(c.min_bit_window_coverage_ratio, (1, 4));
+        assert_eq!(c.min_sparse_preamble_run, 6);
+        assert_eq!(c.max_hot_ioc_propagation_entries, 24);
+        assert_eq!(c.max_inline_always_seq_fields, 12);
+        assert_eq!(c.max_inline_always_choice_arms, 6);
+        assert_eq!(c.max_cross_layer_fuse_depth, 3);
+        assert_eq!(c.max_sroa_analysis_depth, 10);
+        assert_eq!(c.max_sroa_wrapper_depth, 5);
+    }
+
+    #[test]
+    fn cost_model_rejects_out_of_bounds_and_invalid_ratios() {
+        let mut c = CostModel::default();
+        assert!(c.set_field("max_cold_unroll_root_fields", "1025").is_err());
+        assert!(c.set_field("min_bit_window_saved_reads", "0").is_err());
+        assert!(c.set_field("min_bit_window_coverage_ratio", "1/0").is_err());
+        assert!(c.set_field("min_bit_window_coverage_ratio", "5/3").is_err());
+        assert!(c.set_field("min_bit_window_coverage_ratio", "0.33").is_err());
+        assert!(c.set_field("min_sparse_preamble_run", "1").is_err());
+        assert!(c.set_field("max_cross_layer_fuse_depth", "0").is_err());
+        assert!(c.set_field("max_cross_layer_fuse_depth", "9").is_err());
+        assert!(c.set_field("max_sroa_analysis_depth", "17").is_err());
+        assert!(c.set_field("unknown_knob", "1").is_err());
+        assert_eq!(c, CostModel::default());
+    }
+}
+

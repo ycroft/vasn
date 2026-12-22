@@ -242,11 +242,26 @@ export interface BuildProfileMemoryDto {
   pathCaps: Record<string, number>;
 }
 
+export interface BuildProfileCostModelDto {
+  maxColdUnrollRootFields: number;
+  minBitWindowSavedReads: number;
+  minBitWindowCoverageNum: number;
+  minBitWindowCoverageDen: number;
+  minSparsePreambleRun: number;
+  maxHotIocPropagationEntries: number;
+  maxInlineAlwaysSeqFields: number;
+  maxInlineAlwaysChoiceArms: number;
+  maxCrossLayerFuseDepth: number;
+  maxSroaAnalysisDepth: number;
+  maxSroaWrapperDepth: number;
+}
+
 export interface BuildProfileOptimizationDto {
   simdAutoUnroll: boolean;
   hotEnabled: boolean;
   hotTypes: string[];
   hotDepth: number;
+  costModel: BuildProfileCostModelDto;
 }
 
 export interface BuildProfileDataDto {
@@ -367,6 +382,7 @@ export interface IrInspectResponse {
   totalTypes: number;
   configuredRoots: string[];
   unknownRoots: string[];
+  unknownHotTypes?: string[];
   flatIeApplied: boolean;
   planSummary?: OptimizationSummaryDto | null;
   types: IrTypeEntryDto[];

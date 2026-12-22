@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDefaultCostModel } from "../engine/buildProfile";
 import { parseApiError, vasnApi, VasnApiError } from "./transport";
 
 describe("parseApiError", () => {
@@ -198,6 +199,7 @@ describe("vasnApi transport dispatch", () => {
         hotEnabled: true,
         hotTypes: ["S1AP-PDU"],
         hotDepth: 4,
+        costModel: createDefaultCostModel(),
       },
     };
     const mockResponse = {
@@ -321,6 +323,7 @@ describe("vasnApi transport dispatch", () => {
         hotEnabled: false,
         hotTypes: [],
         hotDepth: 4,
+        costModel: createDefaultCostModel(),
       },
     };
     const listResp = {

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-use vasn_compiler::{ApiExportPolicy, CodegenRule};
+use vasn_compiler::{ApiExportPolicy, CodegenRule, CostModel};
 use vasn_tracer::{DecodeDiagnostic, DecodeMode, DecodeStatus, EncodingRule, OutputFormat};
 use vasn_value::SpanRole;
 
@@ -362,6 +362,117 @@ fn default_hot_depth() -> u8 {
     4
 }
 
+fn default_max_cold_unroll_root_fields() -> u32 {
+    24
+}
+
+fn default_min_bit_window_saved_reads() -> u32 {
+    2
+}
+
+fn default_min_bit_window_coverage_num() -> u32 {
+    1
+}
+
+fn default_min_bit_window_coverage_den() -> u32 {
+    3
+}
+
+fn default_min_sparse_preamble_run() -> u32 {
+    8
+}
+
+fn default_max_hot_ioc_propagation_entries() -> u32 {
+    16
+}
+
+fn default_max_inline_always_seq_fields() -> u32 {
+    8
+}
+
+fn default_max_inline_always_choice_arms() -> u32 {
+    4
+}
+
+fn default_max_cross_layer_fuse_depth() -> u32 {
+    4
+}
+
+fn default_max_sroa_analysis_depth() -> u32 {
+    8
+}
+
+fn default_max_sroa_wrapper_depth() -> u32 {
+    4
+}
+
+/// Centralized Phase 2 `CostModel` heuristic thresholds persisted in a build profile.
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildProfileCostModelDto {
+    #[serde(default = "default_max_cold_unroll_root_fields")]
+    pub max_cold_unroll_root_fields: u32,
+    #[serde(default = "default_min_bit_window_saved_reads")]
+    pub min_bit_window_saved_reads: u32,
+    #[serde(default = "default_min_bit_window_coverage_num")]
+    pub min_bit_window_coverage_num: u32,
+    #[serde(default = "default_min_bit_window_coverage_den")]
+    pub min_bit_window_coverage_den: u32,
+    #[serde(default = "default_min_sparse_preamble_run")]
+    pub min_sparse_preamble_run: u32,
+    #[serde(default = "default_max_hot_ioc_propagation_entries")]
+    pub max_hot_ioc_propagation_entries: u32,
+    #[serde(default = "default_max_inline_always_seq_fields")]
+    pub max_inline_always_seq_fields: u32,
+    #[serde(default = "default_max_inline_always_choice_arms")]
+    pub max_inline_always_choice_arms: u32,
+    #[serde(default = "default_max_cross_layer_fuse_depth")]
+    pub max_cross_layer_fuse_depth: u32,
+    #[serde(default = "default_max_sroa_analysis_depth")]
+    pub max_sroa_analysis_depth: u32,
+    #[serde(default = "default_max_sroa_wrapper_depth")]
+    pub max_sroa_wrapper_depth: u32,
+}
+
+impl Default for BuildProfileCostModelDto {
+    fn default() -> Self {
+        Self {
+            max_cold_unroll_root_fields: default_max_cold_unroll_root_fields(),
+            min_bit_window_saved_reads: default_min_bit_window_saved_reads(),
+            min_bit_window_coverage_num: default_min_bit_window_coverage_num(),
+            min_bit_window_coverage_den: default_min_bit_window_coverage_den(),
+            min_sparse_preamble_run: default_min_sparse_preamble_run(),
+            max_hot_ioc_propagation_entries: default_max_hot_ioc_propagation_entries(),
+            max_inline_always_seq_fields: default_max_inline_always_seq_fields(),
+            max_inline_always_choice_arms: default_max_inline_always_choice_arms(),
+            max_cross_layer_fuse_depth: default_max_cross_layer_fuse_depth(),
+            max_sroa_analysis_depth: default_max_sroa_analysis_depth(),
+            max_sroa_wrapper_depth: default_max_sroa_wrapper_depth(),
+        }
+    }
+}
+
+impl BuildProfileCostModelDto {
+    /// Converts this DTO into the compiler's Phase 2 [`CostModel`].
+    pub fn to_cost_model(&self) -> CostModel {
+        CostModel {
+            max_cold_unroll_root_fields: self.max_cold_unroll_root_fields as usize,
+            min_bit_window_saved_reads: self.min_bit_window_saved_reads as usize,
+            min_bit_window_coverage_ratio: (
+                self.min_bit_window_coverage_num as usize,
+                self.min_bit_window_coverage_den as usize,
+            ),
+            min_sparse_preamble_run: self.min_sparse_preamble_run as usize,
+            max_hot_ioc_propagation_entries: self.max_hot_ioc_propagation_entries as usize,
+            max_inline_always_seq_fields: self.max_inline_always_seq_fields as usize,
+            max_inline_always_choice_arms: self.max_inline_always_choice_arms as usize,
+            max_cross_layer_fuse_depth: self.max_cross_layer_fuse_depth as usize,
+            max_sroa_analysis_depth: self.max_sroa_analysis_depth as usize,
+            max_sroa_wrapper_depth: self.max_sroa_wrapper_depth as usize,
+        }
+    }
+}
+
 /// Structured 2-tier SIMD-first optimization policy in a build profile.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -374,6 +485,8 @@ pub struct BuildProfileOptimizationDto {
     pub hot_types: Vec<String>,
     #[serde(default = "default_hot_depth")]
     pub hot_depth: u8,
+    #[serde(default)]
+    pub cost_model: BuildProfileCostModelDto,
 }
 
 impl Default for BuildProfileOptimizationDto {
@@ -383,6 +496,7 @@ impl Default for BuildProfileOptimizationDto {
             hot_enabled: false,
             hot_types: Vec::new(),
             hot_depth: default_hot_depth(),
+            cost_model: BuildProfileCostModelDto::default(),
         }
     }
 }

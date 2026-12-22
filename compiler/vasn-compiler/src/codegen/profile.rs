@@ -6,6 +6,8 @@
 
 use std::fmt;
 
+use crate::codegen::decide::CostModel;
+
 /// Target ITU-T X.691 PER encoding rule for code generation.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CodegenRule {
@@ -155,6 +157,8 @@ pub struct CodegenProfile {
     /// Opt-in 3GPP ProtocolIE / SingleContainer / ProtocolExtensionContainer structural
     /// flattening for APER codegen (default: `false`, preserving pure ASN.1 transfer-syntax types).
     pub flatten_protocol_ie: bool,
+    /// Centralized Phase 2 optimization & inlining cost thresholds (`cost.<field> = <value>`).
+    pub cost: CostModel,
 }
 
 impl Default for CodegenProfile {
@@ -166,6 +170,7 @@ impl Default for CodegenProfile {
             hot_depth: 4,
             api_export: ApiExportPolicy::Roots,
             flatten_protocol_ie: false,
+            cost: CostModel::default(),
         }
     }
 }
@@ -211,6 +216,7 @@ impl CodegenProfile {
     /// - `hot_depth = <u8>`
     /// - `api = roots | all` (default: `roots`)
     /// - `flatten_protocol_ie = true | false`
+    /// - `cost.<field> = <value>` (overrides individual [`CostModel`] thresholds)
     pub fn parse(src: &str) -> Result<Self, CodegenError> {
         let mut profile = Self::default();
 
@@ -286,11 +292,21 @@ impl CodegenProfile {
                         }
                     };
                 }
+                k if k.starts_with("cost.") => {
+                    let field = &k["cost.".len()..];
+                    profile
+                        .cost
+                        .set_field(field, val)
+                        .map_err(|message| CodegenError::ProfileParse {
+                            line: line_no,
+                            message,
+                        })?;
+                }
                 other => {
                     return Err(CodegenError::ProfileParse {
                         line: line_no,
                         message: format!(
-                            "unknown profile directive `{other}` (expected roots, unroll, hot, hot_depth, api, or flatten_protocol_ie)"
+                            "unknown profile directive `{other}` (expected roots, unroll, hot, hot_depth, api, flatten_protocol_ie, or cost.<field>)"
                         ),
                     });
                 }

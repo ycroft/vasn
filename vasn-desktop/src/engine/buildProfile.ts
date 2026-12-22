@@ -1,6 +1,7 @@
 import type {
   ApiExportMode,
   BuildProfileCodegenDto,
+  BuildProfileCostModelDto,
   BuildProfileDataDto,
   BuildProfileMemoryDto,
   MemoryStorageMode,
@@ -16,6 +17,167 @@ export const MIN_STATIC_CAP = 1;
 export const MAX_STATIC_CAP = 65535;
 export const MIN_HOT_DEPTH = 1;
 export const MAX_HOT_DEPTH = 16;
+
+export type CostModelIntFieldKey = keyof BuildProfileCostModelDto;
+
+export const COST_MODEL_BOUNDS: Record<
+  CostModelIntFieldKey,
+  { min: number; max: number; default: number }
+> = {
+  maxColdUnrollRootFields: { min: 0, max: 1024, default: 24 },
+  minBitWindowSavedReads: { min: 1, max: 64, default: 2 },
+  minBitWindowCoverageNum: { min: 0, max: 1000, default: 1 },
+  minBitWindowCoverageDen: { min: 1, max: 1000, default: 3 },
+  minSparsePreambleRun: { min: 2, max: 256, default: 8 },
+  maxHotIocPropagationEntries: { min: 0, max: 1024, default: 16 },
+  maxInlineAlwaysSeqFields: { min: 0, max: 256, default: 8 },
+  maxInlineAlwaysChoiceArms: { min: 0, max: 256, default: 4 },
+  maxCrossLayerFuseDepth: { min: 1, max: 8, default: 4 },
+  maxSroaAnalysisDepth: { min: 0, max: 16, default: 8 },
+  maxSroaWrapperDepth: { min: 0, max: 16, default: 4 },
+};
+
+export function createDefaultCostModel(): BuildProfileCostModelDto {
+  return {
+    maxColdUnrollRootFields: COST_MODEL_BOUNDS.maxColdUnrollRootFields.default,
+    minBitWindowSavedReads: COST_MODEL_BOUNDS.minBitWindowSavedReads.default,
+    minBitWindowCoverageNum: COST_MODEL_BOUNDS.minBitWindowCoverageNum.default,
+    minBitWindowCoverageDen: COST_MODEL_BOUNDS.minBitWindowCoverageDen.default,
+    minSparsePreambleRun: COST_MODEL_BOUNDS.minSparsePreambleRun.default,
+    maxHotIocPropagationEntries:
+      COST_MODEL_BOUNDS.maxHotIocPropagationEntries.default,
+    maxInlineAlwaysSeqFields: COST_MODEL_BOUNDS.maxInlineAlwaysSeqFields.default,
+    maxInlineAlwaysChoiceArms:
+      COST_MODEL_BOUNDS.maxInlineAlwaysChoiceArms.default,
+    maxCrossLayerFuseDepth: COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.default,
+    maxSroaAnalysisDepth: COST_MODEL_BOUNDS.maxSroaAnalysisDepth.default,
+    maxSroaWrapperDepth: COST_MODEL_BOUNDS.maxSroaWrapperDepth.default,
+  };
+}
+
+export function normalizeCostModel(
+  input: Partial<BuildProfileCostModelDto> | null | undefined,
+): BuildProfileCostModelDto {
+  const def = createDefaultCostModel();
+  if (!input || typeof input !== "object") return def;
+
+  const den = clampInt(
+    input.minBitWindowCoverageDen,
+    COST_MODEL_BOUNDS.minBitWindowCoverageDen.min,
+    COST_MODEL_BOUNDS.minBitWindowCoverageDen.max,
+    def.minBitWindowCoverageDen,
+  );
+  const num = clampInt(
+    input.minBitWindowCoverageNum,
+    COST_MODEL_BOUNDS.minBitWindowCoverageNum.min,
+    den,
+    Math.min(def.minBitWindowCoverageNum, den),
+  );
+
+  return {
+    maxColdUnrollRootFields: clampInt(
+      input.maxColdUnrollRootFields,
+      COST_MODEL_BOUNDS.maxColdUnrollRootFields.min,
+      COST_MODEL_BOUNDS.maxColdUnrollRootFields.max,
+      def.maxColdUnrollRootFields,
+    ),
+    minBitWindowSavedReads: clampInt(
+      input.minBitWindowSavedReads,
+      COST_MODEL_BOUNDS.minBitWindowSavedReads.min,
+      COST_MODEL_BOUNDS.minBitWindowSavedReads.max,
+      def.minBitWindowSavedReads,
+    ),
+    minBitWindowCoverageNum: num,
+    minBitWindowCoverageDen: den,
+    minSparsePreambleRun: clampInt(
+      input.minSparsePreambleRun,
+      COST_MODEL_BOUNDS.minSparsePreambleRun.min,
+      COST_MODEL_BOUNDS.minSparsePreambleRun.max,
+      def.minSparsePreambleRun,
+    ),
+    maxHotIocPropagationEntries: clampInt(
+      input.maxHotIocPropagationEntries,
+      COST_MODEL_BOUNDS.maxHotIocPropagationEntries.min,
+      COST_MODEL_BOUNDS.maxHotIocPropagationEntries.max,
+      def.maxHotIocPropagationEntries,
+    ),
+    maxInlineAlwaysSeqFields: clampInt(
+      input.maxInlineAlwaysSeqFields,
+      COST_MODEL_BOUNDS.maxInlineAlwaysSeqFields.min,
+      COST_MODEL_BOUNDS.maxInlineAlwaysSeqFields.max,
+      def.maxInlineAlwaysSeqFields,
+    ),
+    maxInlineAlwaysChoiceArms: clampInt(
+      input.maxInlineAlwaysChoiceArms,
+      COST_MODEL_BOUNDS.maxInlineAlwaysChoiceArms.min,
+      COST_MODEL_BOUNDS.maxInlineAlwaysChoiceArms.max,
+      def.maxInlineAlwaysChoiceArms,
+    ),
+    maxCrossLayerFuseDepth: clampInt(
+      input.maxCrossLayerFuseDepth,
+      COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.min,
+      COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.max,
+      def.maxCrossLayerFuseDepth,
+    ),
+    maxSroaAnalysisDepth: clampInt(
+      input.maxSroaAnalysisDepth,
+      COST_MODEL_BOUNDS.maxSroaAnalysisDepth.min,
+      COST_MODEL_BOUNDS.maxSroaAnalysisDepth.max,
+      def.maxSroaAnalysisDepth,
+    ),
+    maxSroaWrapperDepth: clampInt(
+      input.maxSroaWrapperDepth,
+      COST_MODEL_BOUNDS.maxSroaWrapperDepth.min,
+      COST_MODEL_BOUNDS.maxSroaWrapperDepth.max,
+      def.maxSroaWrapperDepth,
+    ),
+  };
+}
+
+export function costModelsEqual(
+  a: BuildProfileCostModelDto,
+  b: BuildProfileCostModelDto,
+): boolean {
+  return (
+    a.maxColdUnrollRootFields === b.maxColdUnrollRootFields &&
+    a.minBitWindowSavedReads === b.minBitWindowSavedReads &&
+    a.minBitWindowCoverageNum === b.minBitWindowCoverageNum &&
+    a.minBitWindowCoverageDen === b.minBitWindowCoverageDen &&
+    a.minSparsePreambleRun === b.minSparsePreambleRun &&
+    a.maxHotIocPropagationEntries === b.maxHotIocPropagationEntries &&
+    a.maxInlineAlwaysSeqFields === b.maxInlineAlwaysSeqFields &&
+    a.maxInlineAlwaysChoiceArms === b.maxInlineAlwaysChoiceArms &&
+    a.maxCrossLayerFuseDepth === b.maxCrossLayerFuseDepth &&
+    a.maxSroaAnalysisDepth === b.maxSroaAnalysisDepth &&
+    a.maxSroaWrapperDepth === b.maxSroaWrapperDepth
+  );
+}
+
+/** Counts how many of the 10 logical CostModel parameters differ from defaults. */
+export function countCustomizedCostModelFields(
+  cost: BuildProfileCostModelDto,
+): number {
+  const def = createDefaultCostModel();
+  let count = 0;
+  if (cost.maxColdUnrollRootFields !== def.maxColdUnrollRootFields) count++;
+  if (cost.minBitWindowSavedReads !== def.minBitWindowSavedReads) count++;
+  if (
+    cost.minBitWindowCoverageNum !== def.minBitWindowCoverageNum ||
+    cost.minBitWindowCoverageDen !== def.minBitWindowCoverageDen
+  ) {
+    count++;
+  }
+  if (cost.minSparsePreambleRun !== def.minSparsePreambleRun) count++;
+  if (cost.maxHotIocPropagationEntries !== def.maxHotIocPropagationEntries) {
+    count++;
+  }
+  if (cost.maxInlineAlwaysSeqFields !== def.maxInlineAlwaysSeqFields) count++;
+  if (cost.maxInlineAlwaysChoiceArms !== def.maxInlineAlwaysChoiceArms) count++;
+  if (cost.maxCrossLayerFuseDepth !== def.maxCrossLayerFuseDepth) count++;
+  if (cost.maxSroaAnalysisDepth !== def.maxSroaAnalysisDepth) count++;
+  if (cost.maxSroaWrapperDepth !== def.maxSroaWrapperDepth) count++;
+  return count;
+}
 
 export function createDefaultBuildProfile(): BuildProfileDataDto {
   return {
@@ -35,6 +197,7 @@ export function createDefaultBuildProfile(): BuildProfileDataDto {
       hotEnabled: false,
       hotTypes: [],
       hotDepth: 4,
+      costModel: createDefaultCostModel(),
     },
   };
 }
@@ -57,6 +220,7 @@ export function cloneBuildProfile(
   profile: BuildProfileDataDto,
 ): BuildProfileDataDto {
   const cg = profile.codegen ?? createDefaultBuildProfile().codegen;
+  const cm = profile.optimization.costModel ?? createDefaultCostModel();
   return {
     schemaVersion: profile.schemaVersion,
     codegen: {
@@ -74,6 +238,7 @@ export function cloneBuildProfile(
       hotEnabled: profile.optimization.hotEnabled,
       hotTypes: [...profile.optimization.hotTypes],
       hotDepth: profile.optimization.hotDepth,
+      costModel: { ...cm },
     },
   };
 }
@@ -153,6 +318,7 @@ export function normalizeBuildProfile(
     MAX_HOT_DEPTH,
     def.optimization.hotDepth,
   );
+  const costModel = normalizeCostModel(rawOpt?.costModel);
 
   return {
     schemaVersion:
@@ -163,7 +329,7 @@ export function normalizeBuildProfile(
         : BUILD_PROFILE_SCHEMA_VERSION,
     codegen: { roots, apiExport, flattenProtocolIe },
     memory: { mode, autoStaticThreshold, pathCaps },
-    optimization: { simdAutoUnroll, hotEnabled, hotTypes, hotDepth },
+    optimization: { simdAutoUnroll, hotEnabled, hotTypes, hotDepth, costModel },
   };
 }
 
@@ -179,7 +345,11 @@ export function profilesEqual(
     a.memory.autoStaticThreshold !== b.memory.autoStaticThreshold ||
     a.optimization.simdAutoUnroll !== b.optimization.simdAutoUnroll ||
     a.optimization.hotEnabled !== b.optimization.hotEnabled ||
-    a.optimization.hotDepth !== b.optimization.hotDepth
+    a.optimization.hotDepth !== b.optimization.hotDepth ||
+    !costModelsEqual(
+      a.optimization.costModel ?? createDefaultCostModel(),
+      b.optimization.costModel ?? createDefaultCostModel(),
+    )
   ) {
     return false;
   }
@@ -423,6 +593,11 @@ export function parseBuildProfileJson(raw: string): {
     };
   }
 
+  const parsedCost = parseCostModelJson(opt.costModel);
+  if (parsedCost.error || !parsedCost.costModel) {
+    return { error: parsedCost.error };
+  }
+
   return {
     profile: {
       schemaVersion,
@@ -441,9 +616,51 @@ export function parseBuildProfileJson(raw: string): {
         hotEnabled: opt.hotEnabled,
         hotTypes,
         hotDepth,
+        costModel: parsedCost.costModel,
       },
     },
   };
+}
+
+function parseCostModelJson(raw: unknown): {
+  costModel?: BuildProfileCostModelDto;
+  error?: string;
+} {
+  const def = createDefaultCostModel();
+  if (raw === undefined) {
+    return { costModel: def };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { error: "`optimization.costModel` must be an object" };
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: BuildProfileCostModelDto = { ...def };
+
+  for (const key of Object.keys(COST_MODEL_BOUNDS) as CostModelIntFieldKey[]) {
+    const val = obj[key];
+    if (val === undefined) continue;
+    const bounds = COST_MODEL_BOUNDS[key];
+    if (
+      typeof val !== "number" ||
+      !Number.isInteger(val) ||
+      val < bounds.min ||
+      val > bounds.max
+    ) {
+      return {
+        error: `\`optimization.costModel.${key}\` must be an integer in ${bounds.min}..=${bounds.max}`,
+      };
+    }
+    out[key] = val;
+  }
+
+  if (out.minBitWindowCoverageNum > out.minBitWindowCoverageDen) {
+    return {
+      error:
+        "`optimization.costModel.minBitWindowCoverageNum` must be <= `minBitWindowCoverageDen`",
+    };
+  }
+
+  return { costModel: out };
 }
 
 export function deriveStoragePolicy(memory: BuildProfileMemoryDto): string {
@@ -471,6 +688,57 @@ export function buildLegacyProfileText(profile: BuildProfileDataDto): string {
   if (profile.codegen.flattenProtocolIe) {
     lines.push("flatten_protocol_ie = true");
   }
+
+  const def = createDefaultCostModel();
+  const cost = profile.optimization.costModel ?? def;
+  if (cost.maxColdUnrollRootFields !== def.maxColdUnrollRootFields) {
+    lines.push(
+      `cost.max_cold_unroll_root_fields = ${cost.maxColdUnrollRootFields}`,
+    );
+  }
+  if (cost.minBitWindowSavedReads !== def.minBitWindowSavedReads) {
+    lines.push(
+      `cost.min_bit_window_saved_reads = ${cost.minBitWindowSavedReads}`,
+    );
+  }
+  if (
+    cost.minBitWindowCoverageNum !== def.minBitWindowCoverageNum ||
+    cost.minBitWindowCoverageDen !== def.minBitWindowCoverageDen
+  ) {
+    lines.push(
+      `cost.min_bit_window_coverage_ratio = ${cost.minBitWindowCoverageNum}/${cost.minBitWindowCoverageDen}`,
+    );
+  }
+  if (cost.minSparsePreambleRun !== def.minSparsePreambleRun) {
+    lines.push(`cost.min_sparse_preamble_run = ${cost.minSparsePreambleRun}`);
+  }
+  if (cost.maxHotIocPropagationEntries !== def.maxHotIocPropagationEntries) {
+    lines.push(
+      `cost.max_hot_ioc_propagation_entries = ${cost.maxHotIocPropagationEntries}`,
+    );
+  }
+  if (cost.maxInlineAlwaysSeqFields !== def.maxInlineAlwaysSeqFields) {
+    lines.push(
+      `cost.max_inline_always_seq_fields = ${cost.maxInlineAlwaysSeqFields}`,
+    );
+  }
+  if (cost.maxInlineAlwaysChoiceArms !== def.maxInlineAlwaysChoiceArms) {
+    lines.push(
+      `cost.max_inline_always_choice_arms = ${cost.maxInlineAlwaysChoiceArms}`,
+    );
+  }
+  if (cost.maxCrossLayerFuseDepth !== def.maxCrossLayerFuseDepth) {
+    lines.push(
+      `cost.max_cross_layer_fuse_depth = ${cost.maxCrossLayerFuseDepth}`,
+    );
+  }
+  if (cost.maxSroaAnalysisDepth !== def.maxSroaAnalysisDepth) {
+    lines.push(`cost.max_sroa_analysis_depth = ${cost.maxSroaAnalysisDepth}`);
+  }
+  if (cost.maxSroaWrapperDepth !== def.maxSroaWrapperDepth) {
+    lines.push(`cost.max_sroa_wrapper_depth = ${cost.maxSroaWrapperDepth}`);
+  }
+
   return lines.join("\n");
 }
 
@@ -495,3 +763,4 @@ function dedupeNonEmptyStrings(items: string[]): string[] {
   }
   return out;
 }
+

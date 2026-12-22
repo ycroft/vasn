@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use vasn_compiler::{
     ApiExportPolicy, CodegenConfig, CodegenProfile, CodegenRule, CompiledSchema, CompilerConfig,
-    StoragePolicy, UnrollPolicy, compile_files, generate_rust,
+    CostModel, StoragePolicy, UnrollPolicy, compile_files, generate_rust,
 };
 use vasn_ir::{
     AlphabetEntry, AperTypeDesc, EnumValueEntry, ExtGroupEntry, IocDispatchKind, IocSetEntry,
@@ -57,6 +57,7 @@ enum Command {
         unroll_override: Option<UnrollPolicy>,
         api_override: Option<ApiExportPolicy>,
         flatten_protocol_ie: bool,
+        cost_overrides: Vec<(String, String)>,
     },
 }
 
@@ -76,12 +77,13 @@ fn usage() -> String {
            vasn-compiler-cli check    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli stats    <files...> [--storage pool|static-hybrid=<N>] [--cap <Path>=<N>]\n  \
            vasn-compiler-cli dump-ir  <files...> [--rule aper|uper] [--type <Name>] [--storage ...] [--cap ...]\n  \
-           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--api roots|all] [--flatten-protocol-ie] [--storage ...] [--cap ...]\n\n\
-         UNROLL OPTIONS (orthogonal to --hot / --profile):\n  \
+           vasn-compiler-cli gen-rust <files...> --rule aper|uper --out <file.rs> [--root <Type>]... [--profile <file>] [--unroll none|auto|all] [--hot <Type>]... [--cost <field>=<val>]... [--api roots|all] [--flatten-protocol-ie] [--storage ...] [--cap ...]\n\n\
+         UNROLL & COST OPTIONS (orthogonal to --hot / --profile):\n  \
            --unroll none               Pure Table: 100% table-driven (smallest BIN; table engine still uses runtime SIMD)\n  \
            --unroll auto               Auto-Unroll: table-driven base + automatic high-ROI unrolling (default)\n  \
            --unroll all                Full-Unroll: blanket unrolling across all reachable types\n  \
-           --hot <Type>                Hot-Guided overlay: specialize <Type> along mandatory paths (composes with none|auto)\n\n\
+           --hot <Type>                Hot-Guided overlay: specialize <Type> along mandatory paths (composes with none|auto)\n  \
+           --cost <field>=<value>      Override a CostModel threshold (repeatable; e.g. `max_cold_unroll_root_fields=32`, `min_bit_window_coverage_ratio=1/4`)\n\n\
          API & 3GPP OPTIONS:\n  \
            --root <Type>               Entry root ASN.1 type (repeatable; at least one required via --root or --profile `roots = ...`)\n  \
            --api roots|all             Public encode/decode API export scope: `roots` (default, entry roots only) or `all` (every reachable type)\n  \
@@ -118,6 +120,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut unroll_override: Option<UnrollPolicy> = None;
     let mut api_override: Option<ApiExportPolicy> = None;
     let mut flatten_protocol_ie = false;
+    let mut cost_overrides: Vec<(String, String)> = Vec::new();
 
     let mut i = 1usize;
     while i < args.len() {
@@ -229,6 +232,16 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 let val = &s["--api=".len()..];
                 api_override = Some(ApiExportPolicy::parse(val).map_err(|e| e.to_string())?);
             }
+            "--cost" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing `<field>=<value>` after `--cost`".to_owned())?;
+                cost_overrides.push(parse_cost_override(val)?);
+            }
+            s if s.starts_with("--cost=") => {
+                cost_overrides.push(parse_cost_override(&s["--cost=".len()..])?);
+            }
             "--flatten-protocol-ie" => {
                 flatten_protocol_ie = true;
             }
@@ -278,12 +291,26 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 unroll_override,
                 api_override,
                 flatten_protocol_ie,
+                cost_overrides,
             })
         }
         other => Err(format!(
             "unknown subcommand `{other}` (expected check, stats, dump-ir, or gen-rust)"
         )),
     }
+}
+
+fn parse_cost_override(raw: &str) -> Result<(String, String), String> {
+    let Some((raw_field, raw_val)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid `--cost` value `{raw}` (expected `<field>=<value>`, e.g. `max_cold_unroll_root_fields=32`)"
+        ));
+    };
+    let field = raw_field.trim().strip_prefix("cost.").unwrap_or(raw_field.trim());
+    let val = raw_val.trim();
+    let mut probe = CostModel::default();
+    probe.set_field(field, val)?;
+    Ok((field.to_owned(), val.to_owned()))
 }
 
 fn parse_storage_policy(raw: &str) -> Result<StoragePolicy, String> {
@@ -894,6 +921,7 @@ fn run(args: &[String]) -> Result<String, String> {
             unroll_override,
             api_override,
             flatten_protocol_ie,
+            cost_overrides,
         } => {
             let mut profile = if let Some(path) = profile_path {
                 let raw = fs::read_to_string(&path)
@@ -915,6 +943,12 @@ fn run(args: &[String]) -> Result<String, String> {
             }
             if flatten_protocol_ie {
                 profile.flatten_protocol_ie = true;
+            }
+            for (field, val) in cost_overrides {
+                profile
+                    .cost
+                    .set_field(&field, &val)
+                    .map_err(|e| format!("error: {e}"))?;
             }
             if roots.is_empty() && profile.roots.is_empty() {
                 return Err(
@@ -1094,6 +1128,9 @@ mod tests {
             "all",
             "--cap",
             "S1SetupRequest.protocolIEs=16",
+            "--cost",
+            "max_cold_unroll_root_fields=32",
+            "--cost=cost.min_bit_window_coverage_ratio=1/4",
         ]
         .iter()
         .map(|s| (*s).to_owned())
@@ -1109,6 +1146,7 @@ mod tests {
                 hot_types,
                 unroll_override,
                 api_override,
+                cost_overrides,
                 ..
             } => {
                 assert_eq!(files, vec!["s1ap.asn"]);
@@ -1119,6 +1157,16 @@ mod tests {
                 assert_eq!(unroll_override, Some(UnrollPolicy::None));
                 assert_eq!(api_override, Some(ApiExportPolicy::All));
                 assert_eq!(config.path_caps.get("S1SetupRequest.protocolIEs"), Some(&16));
+                assert_eq!(
+                    cost_overrides,
+                    vec![
+                        ("max_cold_unroll_root_fields".to_owned(), "32".to_owned()),
+                        (
+                            "min_bit_window_coverage_ratio".to_owned(),
+                            "1/4".to_owned()
+                        ),
+                    ]
+                );
             }
             other => panic!("expected GenRust, got {other:?}"),
         }
@@ -1149,6 +1197,31 @@ mod tests {
             other => panic!("expected GenRust, got {other:?}"),
         }
 
+        // Invalid `--cost` arguments must fail fast during CLI argument parsing.
+        for bad_cost in [
+            "--cost=unknown_knob=1",
+            "--cost=min_bit_window_coverage_ratio=1/0",
+            "--cost=max_cross_layer_fuse_depth=0",
+            "--cost=missing_equals",
+        ] {
+            let bad_args: Vec<String> = [
+                "gen-rust",
+                "s1ap.asn",
+                "--rule",
+                "aper",
+                "--out",
+                "/tmp/out.rs",
+                bad_cost,
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+            assert!(
+                parse_args(&bad_args).is_err(),
+                "expected invalid cost flag `{bad_cost}` to fail"
+            );
+        }
+
         // Legacy/removed flags and custom type allowlists must be rejected.
         for legacy in [
             "--force-tier",
@@ -1176,3 +1249,4 @@ mod tests {
         }
     }
 }
+
