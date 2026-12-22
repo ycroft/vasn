@@ -361,7 +361,9 @@ fn format_stats(schema: &CompiledSchema) -> String {
         + t.ioc.keys_u16.len() * size_of::<u16>()
         + t.ioc.keys_i64.len() * size_of::<i64>()
         + t.ioc.types.len() * size_of::<TypeId>()
-        + t.ioc.criticalities.len();
+        + t.ioc.criticalities.len()
+        + t.ioc.presences.len()
+        + t.ioc.decl_ranks.len() * size_of::<u16>();
     let total_hot = aper_bytes
         + uper_bytes
         + members_bytes
@@ -378,7 +380,8 @@ fn format_stats(schema: &CompiledSchema) -> String {
                 + d.type_modules.len()
                 + d.member_names.len()
                 + d.enum_names.len()
-                + d.ioc_set_names.len())
+                + d.ioc_set_names.len()
+                + d.ioc_key_names.len())
                 * size_of::<vasn_ir::StrId>()
     });
 
@@ -833,9 +836,6 @@ fn format_type_flags(flags: u8) -> String {
     if TypeFlags::has(flags, TypeFlags::CONTAINING_BITSTR) {
         parts.push("CONTAINING_BITSTR");
     }
-    if TypeFlags::has(flags, TypeFlags::IS_EMPTY_PDU) {
-        parts.push("EMPTY_PDU");
-    }
     parts.join("|")
 }
 
@@ -850,9 +850,6 @@ fn format_member_flags(flags: u16) -> String {
     if MemberFlags::has(flags, MemberFlags::EXT_ADDITION) {
         parts.push("EXT");
     }
-    if MemberFlags::has(flags, MemberFlags::EXT_GROUP_START) {
-        parts.push("GRP_START");
-    }
     if MemberFlags::has(flags, MemberFlags::OPEN_TYPE) {
         parts.push("OPEN");
     }
@@ -861,9 +858,6 @@ fn format_member_flags(flags: u16) -> String {
     }
     if MemberFlags::has(flags, MemberFlags::CONTAINING) {
         parts.push("CONTAINING");
-    }
-    if MemberFlags::has(flags, MemberFlags::IMPLICIT_TAG) {
-        parts.push("IMPLICIT");
     }
     parts.join("|")
 }
@@ -977,7 +971,7 @@ mod tests {
 
     #[test]
     fn banner_reports_compiler_wiring() {
-        assert_eq!(banner(), "vasn-compiler-cli (ir=2, parser=vasn-peg)");
+        assert_eq!(banner(), "vasn-compiler-cli (ir=3, parser=vasn-peg)");
     }
 
     #[test]

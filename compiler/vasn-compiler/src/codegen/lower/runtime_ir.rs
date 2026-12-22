@@ -135,8 +135,7 @@ impl RuntimeIrBuilder {
         d.static_cap = 0;
         d.ext_count = 0;
         d.bit_width = 0;
-        d.emit_mode = 0;
-        d._reserved = 0;
+        d._reserved = [0, 0];
         d.storage_repr = 0;
 
         match d.type_kind() {
@@ -234,8 +233,7 @@ impl RuntimeIrBuilder {
         d.static_cap = 0;
         d.ext_count = 0;
         d.bit_width = 0;
-        d.emit_mode = 0;
-        d._reserved = 0;
+        d._reserved = [0, 0];
         d.storage_repr = 0;
         d.preamble_bits = 0;
 

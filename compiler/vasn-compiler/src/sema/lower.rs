@@ -12,7 +12,7 @@ use vasn_ir::{
 use crate::ast::{
     AlternativeTypeLists, Assignment, ComponentModifier, ComponentTypeLists, Constraint,
     ConstraintSpec, ExtensionAddition, ExtensionAdditionAlternative, NamedNumber,
-    RestrictedStringKind, SequenceOfType, SetAssignmentBody, TagDefault, TagMode, Type, TypeKind,
+    RestrictedStringKind, SequenceOfType, SetAssignmentBody, TagDefault, Type, TypeKind,
 };
 use crate::sema::constraints::{
     EnclosingField, EnclosingFrame, compute_canonical_tag, compute_effective_alphabet,
@@ -150,8 +150,8 @@ impl<'a> LowerCtx<'a> {
 
         // Phase D: Post-lowering refinement pass (once all forward-referenced types are finalized):
         // - Propagate storage_repr/static_cap/fixed_bit_width across Alias chains;
-        // - Populate BatchConstrainedInt SIMD hints on homogeneous constrained-int SEQUENCE OF;
-        // - Populate FixedBitWindow SIMD hints on non-extensible fixed-bit SEQUENCE/SET.
+        // - Backfill forward-referenced OPEN_TYPE / CONTAINING member flags;
+        // - Compute total fixed_bit_width on non-extensible fixed-bit SEQUENCE/SET.
         self.post_pass_refine();
 
         Ok(())
@@ -491,10 +491,8 @@ impl<'a> LowerCtx<'a> {
             }
             TypeKind::Null => {
                 let mut aper = AperTypeDesc::new_primitive(IrTypeKind::Null, AperRegime::None);
-                aper.flags = TypeFlags::IS_EMPTY_PDU;
                 aper.storage_repr = StorageRepr::InlineScalar.as_u8();
                 let mut uper = UperTypeDesc::new_primitive(IrTypeKind::Null, UperRegime::None);
-                uper.flags = TypeFlags::IS_EMPTY_PDU;
                 uper.storage_repr = StorageRepr::InlineScalar.as_u8();
                 self.set_slot(slot_tid, aper, uper);
                 Ok(())
@@ -813,12 +811,7 @@ impl<'a> LowerCtx<'a> {
                         aper.aper_regime = AperRegime::ZeroBits.as_u8();
                         aper.bit_width = 0;
                         aper.fixed_bit_width = 0;
-                        aper.flags = ext_flag
-                            | if !eff.extensible {
-                                TypeFlags::IS_EMPTY_PDU
-                            } else {
-                                TypeFlags::NONE
-                            };
+                        aper.flags = ext_flag;
                     }
                     Some(r @ 2..=255) => {
                         let bw = ceil_log2_u128(r);
@@ -856,12 +849,7 @@ impl<'a> LowerCtx<'a> {
                         uper.uper_regime = UperRegime::ZeroBits.as_u8();
                         uper.bit_width = 0;
                         uper.fixed_bit_width = 0;
-                        uper.flags = ext_flag
-                            | if !eff.extensible {
-                                TypeFlags::IS_EMPTY_PDU
-                            } else {
-                                TypeFlags::NONE
-                            };
+                        uper.flags = ext_flag;
                     }
                     _ => {
                         let bw = (128 - span.leading_zeros()) as u8;
@@ -962,12 +950,7 @@ impl<'a> LowerCtx<'a> {
         match root_count {
             0 | 1 => {
                 aper.aper_regime = AperRegime::ZeroBits.as_u8();
-                aper.flags = ext_flag
-                    | if !resolved.extensible {
-                        TypeFlags::IS_EMPTY_PDU
-                    } else {
-                        TypeFlags::NONE
-                    };
+                aper.flags = ext_flag;
                 uper.uper_regime = UperRegime::ZeroBits.as_u8();
                 uper.flags = aper.flags;
             }
@@ -1076,7 +1059,7 @@ impl<'a> LowerCtx<'a> {
             let ub = eff.ub.unwrap();
             if ub == 0 && !eff.extensible {
                 aper.aper_regime = AperRegime::ZeroBits.as_u8();
-                aper.flags = base_flags | TypeFlags::IS_EMPTY_PDU;
+                aper.flags = base_flags;
             } else if ub <= 16 {
                 aper.aper_regime = AperRegime::FixedUnaligned.as_u8();
                 aper.fixed_bit_width = if !eff.extensible { ub as u16 } else { 0 };
@@ -1111,7 +1094,7 @@ impl<'a> LowerCtx<'a> {
             let ub = eff.ub.unwrap();
             if ub == 0 && !eff.extensible {
                 uper.uper_regime = UperRegime::ZeroBits.as_u8();
-                uper.flags = base_flags | TypeFlags::IS_EMPTY_PDU;
+                uper.flags = base_flags;
             } else {
                 uper.uper_regime = UperRegime::FixedSize.as_u8();
                 uper.fixed_bit_width = if !eff.extensible { ub as u16 } else { 0 };
@@ -1189,7 +1172,7 @@ impl<'a> LowerCtx<'a> {
             let bits = (ub * 8).min(u128::from(u16::MAX)) as u16;
             if ub == 0 && !eff.extensible {
                 aper.aper_regime = AperRegime::ZeroBits.as_u8();
-                aper.flags = base_flags | TypeFlags::IS_EMPTY_PDU;
+                aper.flags = base_flags;
             } else if ub <= 2 {
                 aper.aper_regime = AperRegime::FixedUnaligned.as_u8();
                 aper.fixed_bit_width = if !eff.extensible { bits } else { 0 };
@@ -1225,7 +1208,7 @@ impl<'a> LowerCtx<'a> {
             let ub = eff.ub.unwrap();
             if ub == 0 && !eff.extensible {
                 uper.uper_regime = UperRegime::ZeroBits.as_u8();
-                uper.flags = base_flags | TypeFlags::IS_EMPTY_PDU;
+                uper.flags = base_flags;
             } else {
                 uper.uper_regime = UperRegime::FixedSize.as_u8();
                 uper.fixed_bit_width = if !eff.extensible && ub * 8 <= u128::from(u16::MAX) {
@@ -1349,7 +1332,7 @@ impl<'a> LowerCtx<'a> {
             let total_bits = aub.saturating_mul(b_a);
             if aub == 0 && !eff_size.extensible {
                 aper.aper_regime = AperRegime::ZeroBits.as_u8();
-                aper.flags = base_flags | aper_compact | TypeFlags::IS_EMPTY_PDU;
+                aper.flags = base_flags | aper_compact;
             } else if total_bits <= 16 {
                 aper.aper_regime = AperRegime::FixedUnaligned.as_u8();
                 aper.fixed_bit_width = if !eff_size.extensible {
@@ -1397,7 +1380,7 @@ impl<'a> LowerCtx<'a> {
             let total_bits = aub.saturating_mul(b_u);
             if aub == 0 && !eff_size.extensible {
                 uper.uper_regime = UperRegime::ZeroBits.as_u8();
-                uper.flags = base_flags | uper_compact | TypeFlags::IS_EMPTY_PDU;
+                uper.flags = base_flags | uper_compact;
             } else {
                 uper.uper_regime = UperRegime::FixedSize.as_u8();
                 uper.fixed_bit_width = if !eff_size.extensible && total_bits <= u128::from(u16::MAX)
@@ -1513,9 +1496,6 @@ impl<'a> LowerCtx<'a> {
             if is_opt_or_def {
                 root_preamble_count += 1;
             }
-            if is_implicit_tag(self.symtab, sc.mod_idx, &sc.ty) {
-                flags |= MemberFlags::IMPLICIT_TAG;
-            }
 
             let saved_member_idx = self.current_member_idx.replace(member_idx);
             let guard = if is_opt_or_def {
@@ -1606,9 +1586,6 @@ impl<'a> LowerCtx<'a> {
                             ComponentModifier::Optional => flags |= MemberFlags::OPTIONAL,
                             ComponentModifier::Default(_) => flags |= MemberFlags::DEFAULT,
                         }
-                        if is_implicit_tag(self.symtab, sc.mod_idx, &sc.ty) {
-                            flags |= MemberFlags::IMPLICIT_TAG;
-                        }
                         let saved_member_idx = self.current_member_idx.replace(ext_member_idx);
                         self.path_stack.push(sc.name.clone());
                         let field_tid_res =
@@ -1651,7 +1628,7 @@ impl<'a> LowerCtx<'a> {
                     let local_start = local_members.len();
                     let mut group_opt_def: u16 = 0;
 
-                    for (idx_in_group, sc) in expanded.into_iter().enumerate() {
+                    for sc in expanded {
                         let ext_member_idx = local_members.len();
                         if let Some(EnclosingFrame::Struct { fields }) =
                             self.enclosing_stack.last_mut()
@@ -1676,9 +1653,6 @@ impl<'a> LowerCtx<'a> {
                             },
                         );
                         let mut flags = MemberFlags::EXT_ADDITION;
-                        if idx_in_group == 0 {
-                            flags |= MemberFlags::EXT_GROUP_START;
-                        }
                         match &sc.modifier {
                             ComponentModifier::Required => {}
                             ComponentModifier::Optional => {
@@ -1689,9 +1663,6 @@ impl<'a> LowerCtx<'a> {
                                 flags |= MemberFlags::DEFAULT;
                                 group_opt_def += 1;
                             }
-                        }
-                        if is_implicit_tag(self.symtab, sc.mod_idx, &sc.ty) {
-                            flags |= MemberFlags::IMPLICIT_TAG;
                         }
 
                         let saved_member_idx = self.current_member_idx.replace(ext_member_idx);
@@ -1719,12 +1690,10 @@ impl<'a> LowerCtx<'a> {
                     let member_count = (local_members.len() - local_start) as u16;
                     let mut gflags = ExtGroupFlags::NONE;
                     let ver_u16 = match version {
-                        Some(lit) => {
-                            gflags |= ExtGroupFlags::HAS_VERSION;
-                            lit.as_i128()
-                                .and_then(|v| u16::try_from(v).ok())
-                                .unwrap_or(0)
-                        }
+                        Some(lit) => lit
+                            .as_i128()
+                            .and_then(|v| u16::try_from(v).ok())
+                            .unwrap_or(0),
                         None => 0,
                     };
                     if group_opt_def == member_count {
@@ -1795,13 +1764,11 @@ impl<'a> LowerCtx<'a> {
         }
 
         let extensible = lists.extensible || self.symtab.module(mod_idx).extensibility_implied;
-        let mut flags = TypeFlags::NONE;
-        if extensible {
-            flags |= TypeFlags::EXTENSIBLE;
-        }
-        if !extensible && root_count == 0 {
-            flags |= TypeFlags::IS_EMPTY_PDU;
-        }
+        let flags = if extensible {
+            TypeFlags::EXTENSIBLE
+        } else {
+            TypeFlags::NONE
+        };
 
         let preamble_bits = if root_preamble_count >= usize::from(PREAMBLE_BITS_OVERFLOW) {
             PREAMBLE_BITS_OVERFLOW
@@ -1876,9 +1843,6 @@ impl<'a> LowerCtx<'a> {
 
         for (tag_canonical, _, nt) in tagged_roots {
             let mut flags = MemberFlags::NONE;
-            if is_implicit_tag(self.symtab, mod_idx, &nt.ty) {
-                flags |= MemberFlags::IMPLICIT_TAG;
-            }
             self.path_stack.push(nt.name.clone());
             let alt_tid_res = self.lower_type_expr(mod_idx, &nt.ty, env, &nt.name);
             self.path_stack.pop();
@@ -1923,9 +1887,6 @@ impl<'a> LowerCtx<'a> {
                     },
                 );
                 let mut flags = MemberFlags::EXT_ADDITION;
-                if is_implicit_tag(self.symtab, mod_idx, &nt.ty) {
-                    flags |= MemberFlags::IMPLICIT_TAG;
-                }
                 self.path_stack.push(nt.name.clone());
                 let alt_tid_res = self.lower_type_expr(mod_idx, &nt.ty, env, &nt.name);
                 self.path_stack.pop();
@@ -2119,7 +2080,7 @@ impl<'a> LowerCtx<'a> {
             let ub = eff.ub.unwrap();
             if ub == 0 && !eff.extensible {
                 aper.aper_regime = AperRegime::ZeroBits.as_u8();
-                aper.flags = base_flags | TypeFlags::IS_EMPTY_PDU;
+                aper.flags = base_flags;
             } else {
                 aper.aper_regime = AperRegime::FixedUnaligned.as_u8();
                 aper.flags = base_flags;
@@ -2145,7 +2106,7 @@ impl<'a> LowerCtx<'a> {
             let ub = eff.ub.unwrap();
             if ub == 0 && !eff.extensible {
                 uper.uper_regime = UperRegime::ZeroBits.as_u8();
-                uper.flags = base_flags | TypeFlags::IS_EMPTY_PDU;
+                uper.flags = base_flags;
             } else {
                 uper.uper_regime = UperRegime::FixedSize.as_u8();
                 uper.flags = base_flags;
@@ -2547,8 +2508,8 @@ impl<'a> LowerCtx<'a> {
 
     /// Post-lowering pass resolving forward-reference-dependent metadata:
     /// 1. `Alias` storage/width propagation;
-    /// 2. `SequenceOf`/`SetOf` `BatchConstrainedInt` SIMD hint;
-    /// 3. `Sequence`/`Set` `FixedBitWindow` SIMD hint & `fixed_bit_width`.
+    /// 2. Forward-referenced `OPEN_TYPE` / `CONTAINING` member flag backfill;
+    /// 3. Non-extensible fixed-width `Sequence`/`Set` total `fixed_bit_width`.
     fn post_pass_refine(&mut self) {
         let count = self.tables.aper_types.len();
 
@@ -2673,13 +2634,3 @@ fn extract_class_field_name(ty: &Type) -> Option<String> {
     }
 }
 
-fn is_implicit_tag(symtab: &SymbolTable<'_>, mod_idx: ModIdx, ty: &Type) -> bool {
-    match &ty.kind {
-        TypeKind::Tagged { mode, .. } => match mode {
-            Some(TagMode::Implicit) => true,
-            Some(TagMode::Explicit) => false,
-            None => symtab.module(mod_idx).tag_default == TagDefault::Implicit,
-        },
-        _ => symtab.module(mod_idx).tag_default == TagDefault::Automatic,
-    }
-}

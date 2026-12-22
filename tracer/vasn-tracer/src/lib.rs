@@ -39,6 +39,6 @@ mod tests {
     #[test]
     fn tracer_links_ir_value_and_compiler_consistently() {
         assert!(ir_schema_consistent());
-        assert_eq!(TRACER_IR_SCHEMA_VERSION, 2);
+        assert_eq!(TRACER_IR_SCHEMA_VERSION, 3);
     }
 }

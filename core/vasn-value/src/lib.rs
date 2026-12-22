@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn value_crate_supports_no_std_alloc_and_links_ir() {
         let versions = vec![VALUE_IR_SCHEMA_VERSION, vasn_ir::IR_SCHEMA_VERSION];
-        assert_eq!(versions, [2, 2]);
+        assert_eq!(versions, [3, 3]);
     }
 
     #[test]

@@ -46,7 +46,7 @@ pub fn emit_runtime_ir_tables(
         for d in &runtime_ir.aper_types {
             let _ = writeln!(
                 out,
-                "    vasn_ir::AperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, aper_regime: {}, bit_width: {}, emit_mode: {}, _reserved: {}, storage_repr: {}, preamble_bits: {} }},",
+                "    vasn_ir::AperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, aper_regime: {}, bit_width: {}, _reserved: [{}, {}], storage_repr: {}, preamble_bits: {} }},",
                 d.lb_or_aux,
                 d.payload_start,
                 d.range_or_ub,
@@ -58,8 +58,8 @@ pub fn emit_runtime_ir_tables(
                 d.flags,
                 d.aper_regime,
                 d.bit_width,
-                d.emit_mode,
-                d._reserved,
+                d._reserved[0],
+                d._reserved[1],
                 d.storage_repr,
                 d.preamble_bits,
             );
@@ -79,7 +79,7 @@ pub fn emit_runtime_ir_tables(
         for d in &runtime_ir.uper_types {
             let _ = writeln!(
                 out,
-                "    vasn_ir::UperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, uper_regime: {}, bit_width: {}, emit_mode: {}, _reserved: {}, storage_repr: {}, preamble_bits: {} }},",
+                "    vasn_ir::UperTypeDesc {{ lb_or_aux: {}, payload_start: {}, range_or_ub: {}, fixed_bit_width: {}, static_cap: {}, payload_count: {}, ext_count: {}, kind: {}, flags: {}, uper_regime: {}, bit_width: {}, _reserved: [{}, {}], storage_repr: {}, preamble_bits: {} }},",
                 d.lb_or_aux,
                 d.payload_start,
                 d.range_or_ub,
@@ -91,8 +91,8 @@ pub fn emit_runtime_ir_tables(
                 d.flags,
                 d.uper_regime,
                 d.bit_width,
-                d.emit_mode,
-                d._reserved,
+                d._reserved[0],
+                d._reserved[1],
                 d.storage_repr,
                 d.preamble_bits,
             );

@@ -91,11 +91,6 @@ define_ir_id!(
 );
 
 define_ir_id!(
-    /// Identifier for an ASN.1 module in compiled schema metadata.
-    ModuleId
-);
-
-define_ir_id!(
     /// Index into `str_spans` in [`crate::DebugMeta`].
     StrId
 );
@@ -115,7 +110,6 @@ const _: () = {
     assert!(core::mem::size_of::<MemberId>() == 4);
     assert!(core::mem::size_of::<IocSetId>() == 4);
     assert!(core::mem::size_of::<ExtGroupId>() == 4);
-    assert!(core::mem::size_of::<ModuleId>() == 4);
     assert!(core::mem::size_of::<StrId>() == 4);
     assert!(core::mem::size_of::<WideRangeId>() == 4);
     assert!(core::mem::size_of::<AlphabetId>() == 4);

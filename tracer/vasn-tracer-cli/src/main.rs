@@ -603,7 +603,7 @@ mod tests {
 
     #[test]
     fn banner_reports_tracer_wiring() {
-        assert_eq!(banner(), "vasn-tracer-cli (ir=2, consistent=true)");
+        assert_eq!(banner(), "vasn-tracer-cli (ir=3, consistent=true)");
     }
 
     #[test]

@@ -326,34 +326,6 @@ impl StorageRepr {
     }
 }
 
-/// Per-type code generation form (`Table` vs `Unrolled`, `AGENTS.md §3.2`).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum EmitMode {
-    /// Compact shared `T/M` table-driven engine (`#[repr(C)]` + `AsnOpt<T>`).
-    Table = 0,
-    /// Specialized unrolled Rust codec driven by `AUTO` heuristic gain analysis and/or `HOT` profile paths.
-    Unrolled = 1,
-}
-
-impl EmitMode {
-    /// Converts a raw `u8` discriminant into an [`EmitMode`].
-    #[inline]
-    pub const fn try_from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Table),
-            1 => Some(Self::Unrolled),
-            _ => None,
-        }
-    }
-
-    /// Returns the raw `u8` discriminant.
-    #[inline]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-}
-
 /// Bitflag constants for [`MemberEntry::flags`] (`u16`).
 pub struct MemberFlags;
 
@@ -366,16 +338,12 @@ impl MemberFlags {
     pub const DEFAULT: u16 = 1 << 1;
     /// Component is an extension addition after `...` (X.691 §19.6–§19.9).
     pub const EXT_ADDITION: u16 = 1 << 2;
-    /// Component is the first member of an `ExtensionAdditionGroup` `[[ ... ]]` (X.691 §19.9).
-    pub const EXT_GROUP_START: u16 = 1 << 3;
     /// Component is an Open Type field (X.681, X.691 §11.2); `default_or_ioc` holds `IocSetId` if constrained.
     pub const OPEN_TYPE: u16 = 1 << 4;
     /// Component is the `UNIQUE` key field of an IOC table constraint (X.681, X.682).
     pub const UNIQUE: u16 = 1 << 5;
     /// Component carries a `CONTAINING T` contents constraint (X.682 §11); `default_or_ioc` holds target `TypeId`.
     pub const CONTAINING: u16 = 1 << 6;
-    /// Component uses `IMPLICIT` tagging (X.680 §31).
-    pub const IMPLICIT_TAG: u16 = 1 << 7;
 
     /// Returns `true` if all bits in `mask` are set in `flags`.
     #[inline]
@@ -404,9 +372,6 @@ impl TypeFlags {
     pub const HAS_NAMED_BITS: u8 = 1 << 5;
     /// `BIT STRING (CONTAINING T)` carrier rule (X.691 §11.1.3.2).
     pub const CONTAINING_BITSTR: u8 = 1 << 6;
-    /// Complete encoding produces 0 bits (e.g. `NULL`, empty `SEQUENCE {}`, `range == 1`),
-    /// requiring outermost padding per X.691 §11.1.3–§11.1.4.
-    pub const IS_EMPTY_PDU: u8 = 1 << 7;
 
     /// Returns `true` if all bits in `mask` are set in `flags`.
     #[inline]
@@ -421,8 +386,6 @@ pub struct ExtGroupFlags;
 impl ExtGroupFlags {
     /// No flags set.
     pub const NONE: u16 = 0;
-    /// Extension addition group specifies an explicit X.680 version number `[[ v: ... ]]`.
-    pub const HAS_VERSION: u16 = 1 << 0;
     /// Every member in the group is `OPTIONAL` or `DEFAULT`, so the X.691 §19.9 all-absent rule applies.
     pub const ALL_OPTIONAL: u16 = 1 << 1;
 
@@ -531,10 +494,8 @@ pub struct AperTypeDesc {
     pub aper_regime: u8,
     /// Bit width (`1..=8` for `ConstrainedBitField`, `b_A` for char strings, `max_octets` for `IndefiniteAligned`).
     pub bit_width: u8,
-    /// Discriminant of [`EmitMode`].
-    pub emit_mode: u8,
-    /// Reserved alignment padding byte (must be `0` per [`crate::IrValidator`]).
-    pub _reserved: u8,
+    /// Reserved alignment padding bytes (must be `[0, 0]` per [`crate::IrValidator`]).
+    pub _reserved: [u8; 2],
     /// Discriminant of [`StorageRepr`].
     pub storage_repr: u8,
     /// Number of root `OPTIONAL`/`DEFAULT` preamble bits (`0..=254`; [`PREAMBLE_BITS_OVERFLOW`] if `>= 255`).
@@ -557,8 +518,7 @@ impl AperTypeDesc {
             flags: TypeFlags::NONE,
             aper_regime: aper_regime.as_u8(),
             bit_width: 0,
-            emit_mode: EmitMode::Table.as_u8(),
-            _reserved: 0,
+            _reserved: [0, 0],
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,
         }
@@ -574,12 +534,6 @@ impl AperTypeDesc {
     #[inline]
     pub const fn regime(&self) -> Option<AperRegime> {
         AperRegime::try_from_u8(self.aper_regime)
-    }
-
-    /// Decodes [`Self::emit_mode`] into [`EmitMode`].
-    #[inline]
-    pub const fn emit_mode(&self) -> Option<EmitMode> {
-        EmitMode::try_from_u8(self.emit_mode)
     }
 
     /// Decodes [`Self::storage_repr`] into [`StorageRepr`].
@@ -624,10 +578,8 @@ pub struct UperTypeDesc {
     pub uper_regime: u8,
     /// Exact bit width (`ceil(log2(range))` for `ConstrainedBitField`, or `b_U` for known-multiplier char strings).
     pub bit_width: u8,
-    /// Discriminant of [`EmitMode`].
-    pub emit_mode: u8,
-    /// Reserved alignment padding byte (must be `0` per [`crate::IrValidator`]).
-    pub _reserved: u8,
+    /// Reserved alignment padding bytes (must be `[0, 0]` per [`crate::IrValidator`]).
+    pub _reserved: [u8; 2],
     /// Discriminant of [`StorageRepr`].
     pub storage_repr: u8,
     /// Number of root `OPTIONAL`/`DEFAULT` preamble bits (`0..=254`; [`PREAMBLE_BITS_OVERFLOW`] if `>= 255`).
@@ -650,8 +602,7 @@ impl UperTypeDesc {
             flags: TypeFlags::NONE,
             uper_regime: uper_regime.as_u8(),
             bit_width: 0,
-            emit_mode: EmitMode::Table.as_u8(),
-            _reserved: 0,
+            _reserved: [0, 0],
             storage_repr: StorageRepr::InlineScalar.as_u8(),
             preamble_bits: 0,
         }
@@ -667,12 +618,6 @@ impl UperTypeDesc {
     #[inline]
     pub const fn regime(&self) -> Option<UperRegime> {
         UperRegime::try_from_u8(self.uper_regime)
-    }
-
-    /// Decodes [`Self::emit_mode`] into [`EmitMode`].
-    #[inline]
-    pub const fn emit_mode(&self) -> Option<EmitMode> {
-        EmitMode::try_from_u8(self.emit_mode)
     }
 
     /// Decodes [`Self::storage_repr`] into [`StorageRepr`].

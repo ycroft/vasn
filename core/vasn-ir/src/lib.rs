@@ -21,16 +21,16 @@ pub mod tables;
 pub mod validate;
 
 /// Semantic version of the `vasn-ir` binary table layout.
-pub const IR_SCHEMA_VERSION: u32 = 2;
+pub const IR_SCHEMA_VERSION: u32 = 3;
 
 pub use cold::{DebugMeta, StrSpan};
 pub use hot::{
-    AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, EmitMode, EnumValueEntry,
-    ExtGroupEntry, ExtGroupFlags, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP,
-    NO_PAYLOAD, PREAMBLE_BITS_OVERFLOW, StorageRepr, TagClass, TypeFlags, TypeKind, UperRegime,
-    UperTypeDesc, WideRangeEntry, pack_canonical_tag,
+    AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, EnumValueEntry, ExtGroupEntry,
+    ExtGroupFlags, MemberEntry, MemberFlags, NO_DEFAULT_OR_IOC, NO_EXT_GROUP, NO_PAYLOAD,
+    PREAMBLE_BITS_OVERFLOW, StorageRepr, TagClass, TypeFlags, TypeKind, UperRegime, UperTypeDesc,
+    WideRangeEntry, pack_canonical_tag,
 };
-pub use ids::{AlphabetId, ExtGroupId, IocSetId, MemberId, ModuleId, StrId, TypeId, WideRangeId};
+pub use ids::{AlphabetId, ExtGroupId, IocSetId, MemberId, StrId, TypeId, WideRangeId};
 pub use ioc::{
     IocDispatchKind, IocLookupResult, IocSetEntry, IocTables, NO_CRITICALITIES, NO_DECL_RANK,
     NO_PRESENCE, PRESENCE_CONDITIONAL, PRESENCE_MANDATORY, PRESENCE_OPTIONAL,
@@ -52,8 +52,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ir_schema_version_is_two() {
-        assert_eq!(IR_SCHEMA_VERSION, 2);
+    fn ir_schema_version_is_three() {
+        assert_eq!(IR_SCHEMA_VERSION, 3);
     }
 
     #[test]
@@ -62,7 +62,6 @@ mod tests {
         assert_eq!(size_of::<MemberId>(), 4);
         assert_eq!(size_of::<IocSetId>(), 4);
         assert_eq!(size_of::<ExtGroupId>(), 4);
-        assert_eq!(size_of::<ModuleId>(), 4);
         assert_eq!(size_of::<StrId>(), 4);
         assert_eq!(size_of::<WideRangeId>(), 4);
         assert_eq!(size_of::<AlphabetId>(), 4);
@@ -108,7 +107,6 @@ mod tests {
         assert_eq!(MemberId::from(3), MemberId::new(3));
         assert!(!IocSetId::INVALID.is_valid());
         assert!(!ExtGroupId::INVALID.is_valid());
-        assert!(!ModuleId::INVALID.is_valid());
         assert!(!StrId::INVALID.is_valid());
         assert!(!WideRangeId::INVALID.is_valid());
         assert!(!AlphabetId::INVALID.is_valid());
@@ -138,11 +136,6 @@ mod tests {
             assert_eq!(StorageRepr::try_from_u8(raw).unwrap().as_u8(), raw);
         }
         assert!(StorageRepr::try_from_u8(5).is_none());
-
-        for raw in 0..=1u8 {
-            assert_eq!(EmitMode::try_from_u8(raw).unwrap().as_u8(), raw);
-        }
-        assert!(EmitMode::try_from_u8(2).is_none());
 
         for raw in 0..=3u8 {
             assert_eq!(IocDispatchKind::try_from_u8(raw).unwrap().as_u8(), raw);
@@ -448,9 +441,7 @@ mod tests {
                 type_id: TypeId::new(1),
                 default_or_ioc: NO_DEFAULT_OR_IOC,
                 tag_canonical: pack_canonical_tag(TagClass::CONTEXT, 1),
-                flags: MemberFlags::OPTIONAL
-                    | MemberFlags::EXT_ADDITION
-                    | MemberFlags::EXT_GROUP_START,
+                flags: MemberFlags::OPTIONAL | MemberFlags::EXT_ADDITION,
                 ext_group_idx: 0,
             },
         ];
@@ -460,7 +451,7 @@ mod tests {
             member_count: 1,
             version: 16,
             preamble_bits: 1,
-            flags: ExtGroupFlags::HAS_VERSION | ExtGroupFlags::ALL_OPTIONAL,
+            flags: ExtGroupFlags::ALL_OPTIONAL,
             _pad: 0,
         }];
 
@@ -844,14 +835,13 @@ mod tests {
             })
         );
 
-        // 12. Invalid EmitMode discriminant (>= 2)
-        let mut bad_emit_aper = b_aper;
-        let mut bad_emit_uper = b_uper;
-        bad_emit_aper[0].emit_mode = 2;
-        bad_emit_uper[0].emit_mode = 2;
+        // 12. Non-zero _reserved[0] byte must be rejected
+        let mut bad_res0_aper = b_aper;
+        let bad_res0_uper = b_uper;
+        bad_res0_aper[0]._reserved[0] = 1;
         let t = IrTables {
-            aper_types: &bad_emit_aper,
-            uper_types: &bad_emit_uper,
+            aper_types: &bad_res0_aper,
+            uper_types: &bad_res0_uper,
             ..IrTables::empty()
         };
         assert_eq!(
@@ -861,10 +851,10 @@ mod tests {
             })
         );
 
-        // 13. Non-zero _reserved byte must be rejected
+        // 13. Non-zero _reserved[1] (APER) and _reserved (UPER) bytes must be rejected
         let mut bad_res_aper = b_aper;
         let mut bad_res_uper = b_uper;
-        bad_res_aper[0]._reserved = 1;
+        bad_res_aper[0]._reserved = [0, 1];
         let t = IrTables {
             aper_types: &bad_res_aper,
             uper_types: &bad_res_uper,
@@ -876,8 +866,8 @@ mod tests {
                 type_id: TypeId::new(0),
             })
         );
-        bad_res_aper[0]._reserved = 0;
-        bad_res_uper[0]._reserved = 1;
+        bad_res_aper[0]._reserved = [0, 0];
+        bad_res_uper[0]._reserved = [0, 1];
         let t = IrTables {
             aper_types: &bad_res_aper,
             uper_types: &bad_res_uper,
