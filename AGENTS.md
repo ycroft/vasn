@@ -99,7 +99,7 @@ To balance **peak throughput** against **binary `.text` size & L1i cache hit rat
 1. **Cross-Layer `FixedBitWindow` (1..N layers, default max depth 4)**: Flattens mandatory, non-extensible, zero-preamble, non-recursive fixed-width child `SEQUENCE`/`SET`s directly into parent 64-bit `bit_window` loads/stores across APER & UPER (both Table VM `BitWindowRun` and Unrolled).
 2. **2-Layer `BatchStruct` & `BatchBool` SIMD (UPER)**: Atomically unrolls `[seq_of, elem_seq]` fixed-width structs into `vasn_codec_uper::{decode,encode}_batch_fixed_struct` and accelerates `SEQUENCE OF BOOLEAN` (including single-`bool` wrapper structs) via 6-ISA `vasn_simd::ops::bit_bool`.
 3. **1-Layer Sparse `PreambleScan` (APER & UPER)**: Detects contiguous `>= 8` root `OPTIONAL`/`DEFAULT` runs (strictly disjoint from `FixedBitWindow`, so both compose on the same struct) and emits `leading_zeros()` sparse jump loops (`8..=64` optional fields) or `vasn_simd::ops::preamble::extract_set_indices` (`> 64` optional fields).
-4. **Loop-Body Small Struct Auto-Unroll (`SeqOfLoopBody`, APER & UPER)**: Fallback after P1–P3 for `SEQUENCE OF` / APER `FlatSingleIeList` elements (`<= 8` root fields by default, bounded inline child propagation `depth <= 2`), paired with direct `TableVm -> Unrolled` slice loops (`SeqOfUnrolledNominalSlice`) and `#[inline(never)]` deduplication on heavy `AUTO` structs.
+4. **Loop-Body Small Struct Auto-Unroll (`SeqOfLoopBody`, APER & UPER)**: Fallback after P1–P3 for `SEQUENCE OF` / APER `FlatSingleIeList` elements (`<= 12` root fields by default, bounded inline child propagation `depth <= 2`), paired with direct `TableVm -> Unrolled` slice loops (`SeqOfUnrolledNominalSlice`) and `#[inline(never)]` deduplication on heavy `AUTO` structs.
 
 ---
 

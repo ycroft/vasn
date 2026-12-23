@@ -186,6 +186,28 @@ impl<'buf> BumpArena<'buf> {
         }
     }
 
+    /// Allocates `len` uninitialized bytes aligned to `align` without zero-filling.
+    ///
+    /// Callers must initialize every byte before converting to `&[u8]` or `&mut [u8]`.
+    #[inline]
+    pub fn alloc_uninit_bytes(
+        &mut self,
+        len: usize,
+        align: usize,
+    ) -> Result<&'buf mut [MaybeUninit<u8>], CodecError> {
+        if !align.is_power_of_two() {
+            return Err(CodecError::InvalidLayout);
+        }
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        let ptr = self.alloc_raw(len, align)?.cast::<MaybeUninit<u8>>();
+        // SAFETY: `alloc_raw` returned a non-null, properly aligned, disjoint region of `len`
+        // writable bytes within the `'buf` backing slice. `MaybeUninit<u8>` requires no
+        // initialization and has identical size and alignment to `u8`.
+        Ok(unsafe { slice::from_raw_parts_mut(ptr, len) })
+    }
+
     /// Allocates properly aligned uninitialized storage for a single `T` in the arena and returns
     /// a raw mutable pointer to it (handling zero-sized types via `NonNull::dangling()`).
     #[inline]

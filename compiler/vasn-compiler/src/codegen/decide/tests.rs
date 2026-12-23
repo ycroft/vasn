@@ -695,9 +695,12 @@ fn seq_of_loop_body_promotes_small_optional_elem_and_bounded_children() {
             TooLargeElem ::= SEQUENCE {
                 f1 INTEGER (0..7) OPTIONAL, f2 INTEGER (0..7) OPTIONAL,
                 f3 INTEGER (0..7) OPTIONAL, f4 INTEGER (0..7) OPTIONAL,
-                sep OCTET STRING,
+                sep1 OCTET STRING,
                 f5 INTEGER (0..7) OPTIONAL, f6 INTEGER (0..7) OPTIONAL,
-                f7 INTEGER (0..7) OPTIONAL, f8 INTEGER (0..7) OPTIONAL
+                f7 INTEGER (0..7) OPTIONAL, f8 INTEGER (0..7) OPTIONAL,
+                sep2 OCTET STRING,
+                f9 INTEGER (0..7) OPTIONAL, f10 INTEGER (0..7) OPTIONAL,
+                f11 INTEGER (0..7) OPTIONAL
             }
             SingletonElem ::= SEQUENCE {
                 s1 INTEGER (0..7) OPTIONAL
@@ -715,7 +718,7 @@ fn seq_of_loop_body_promotes_small_optional_elem_and_bounded_children() {
     "#;
 
     // 1. Both UPER and APER promote SmallLoopElem + MidChild + DeepLeaf (depth 2) in Auto,
-    //    while keeping TooLargeElem (> 8 root fields), SingletonElem (SIZE(1)), and Root in TableVm.
+    //    while keeping TooLargeElem (> 12 root fields), SingletonElem (SIZE(1)), and Root in TableVm.
     for rule in [CodegenRule::Uper, CodegenRule::Aper] {
         let (compiled, model, decs) = compile_and_decide(
             asn,
@@ -738,7 +741,7 @@ fn seq_of_loop_body_promotes_small_optional_elem_and_bounded_children() {
         assert_eq!(decs.tier_of(small_tid), ExecTier::Unrolled, "{rule:?}: SmallLoopElem");
         assert_eq!(decs.tier_of(mid_tid), ExecTier::Unrolled, "{rule:?}: MidChild (depth 1)");
         assert_eq!(decs.tier_of(deep_tid), ExecTier::Unrolled, "{rule:?}: DeepLeaf (depth 2)");
-        assert_eq!(decs.tier_of(large_tid), ExecTier::TableVm, "{rule:?}: TooLargeElem (>8 fields)");
+        assert_eq!(decs.tier_of(large_tid), ExecTier::TableVm, "{rule:?}: TooLargeElem (>12 fields)");
         assert_eq!(decs.tier_of(single_tid), ExecTier::TableVm, "{rule:?}: SingletonElem (SIZE(1))");
 
         assert!(

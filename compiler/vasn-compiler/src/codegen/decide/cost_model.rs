@@ -44,7 +44,7 @@ pub struct CostModel {
     pub max_sroa_wrapper_depth: usize,
     /// Maximum root field count for automatic P4 `SEQUENCE OF` / `FlatSingleIeList` loop-body
     /// struct unrolling (`0` disables P4 loop-body auto-unrolling; total fields including
-    /// extensions are capped at `2 * max_auto_seq_of_elem_fields`). Default: `8`.
+    /// extensions are capped at `2 * max_auto_seq_of_elem_fields`). Default: `12`.
     pub max_auto_seq_of_elem_fields: usize,
     /// Maximum inline child `SEQUENCE`/`SET` propagation depth inside a P4 loop-body struct
     /// (`0` promotes only the direct list element). Default: `2`.
@@ -65,7 +65,7 @@ impl Default for CostModel {
             max_cross_layer_fuse_depth: 4,
             max_sroa_analysis_depth: 8,
             max_sroa_wrapper_depth: 4,
-            max_auto_seq_of_elem_fields: 8,
+            max_auto_seq_of_elem_fields: 12,
             max_auto_seq_of_child_depth: 2,
         }
     }

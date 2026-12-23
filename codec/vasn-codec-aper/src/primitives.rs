@@ -642,6 +642,23 @@ pub fn encode_normally_small_length(
 // ENUMERATED (X.691 §14)
 // ---------------------------------------------------------------------------
 
+/// Cold extension-addition decoder for APER `ENUMERATED` (`ext == 1`, `X.691 §14.3`).
+#[cold]
+#[inline(never)]
+fn decode_enumerated_ext_cold(reader: &mut BitReader<'_>) -> Result<EnumIndex, CodecError> {
+    let ext = decode_normally_small_nonneg_int(reader)?;
+    let ext_u32 = u32::try_from(ext).map_err(|_| CodecError::InvalidEnumIndex)?;
+    Ok(EnumIndex::Extension(ext_u32))
+}
+
+/// Cold extension-addition encoder for APER `ENUMERATED` (`ext == 1`, `X.691 §14.3`).
+#[cold]
+#[inline(never)]
+fn encode_enumerated_ext_cold(writer: &mut BitWriter<'_>, ext_idx: u32) -> Result<(), CodecError> {
+    writer.write_bit(true)?;
+    encode_normally_small_nonneg_int(writer, ext_idx as u64)
+}
+
 /// Decodes an APER `ENUMERATED` canonical wire index (`X.691 §14`).
 #[inline]
 pub fn decode_enumerated(
@@ -653,13 +670,10 @@ pub fn decode_enumerated(
         return Err(CodecError::InvalidConstraint);
     }
     if extensible && reader.read_bit()? {
-        let ext = decode_normally_small_nonneg_int(reader)?;
-        let ext_u32 = u32::try_from(ext).map_err(|_| CodecError::InvalidEnumIndex)?;
-        Ok(EnumIndex::Extension(ext_u32))
-    } else {
-        let idx = decode_constrained_int(reader, 0, root_count as u64)?;
-        Ok(EnumIndex::Root(idx as u32))
+        return decode_enumerated_ext_cold(reader);
     }
+    let idx = decode_constrained_int(reader, 0, root_count as u64)?;
+    Ok(EnumIndex::Root(idx as u32))
 }
 
 /// Encodes an APER `ENUMERATED` canonical wire index (`X.691 §14`).
@@ -687,8 +701,7 @@ pub fn encode_enumerated(
             if !extensible {
                 return Err(CodecError::InvalidEnumIndex);
             }
-            writer.write_bit(true)?;
-            encode_normally_small_nonneg_int(writer, ext_idx as u64)
+            encode_enumerated_ext_cold(writer, ext_idx)
         }
     }
 }
@@ -778,7 +791,7 @@ pub fn encode_bit_string_fixed_u128(
 
 /// Helper: reads `bit_len` bits starting on an octet boundary.
 /// Zero-copy borrows `&'a [u8]` when `bit_len % 8 == 0`; allocates canonical zero-padded tail in
-/// `arena` when `bit_len % 8 != 0`.
+/// `arena` without prior `memset(0)` when `bit_len % 8 != 0`.
 fn read_aligned_bit_payload<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
@@ -796,10 +809,16 @@ fn read_aligned_bit_payload<'a>(
     } else {
         let head = reader.read_aligned_bytes(full_bytes)?;
         let tail = (reader.read_bits(rem_bits)? as u8) << (8 - rem_bits);
-        let dst = arena.alloc_bytes(full_bytes + 1, 1)?;
-        dst[..full_bytes].copy_from_slice(head);
-        dst[full_bytes] = tail;
-        Ok(BitSlice::from_bytes(dst, bit_len_u32))
+        let total = full_bytes + 1;
+        let dst = arena.alloc_uninit_bytes(total, 1)?;
+        // SAFETY: `head.len() == full_bytes` and `dst.len() == full_bytes + 1`, so copying `head`
+        // into `dst[..full_bytes]` and writing `tail` at `dst[full_bytes]` initializes all bytes.
+        let init = unsafe {
+            core::ptr::copy_nonoverlapping(head.as_ptr(), dst.as_mut_ptr().cast::<u8>(), full_bytes);
+            dst[full_bytes].write(tail);
+            core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), total)
+        };
+        Ok(BitSlice::from_bytes(init, bit_len_u32))
     }
 }
 
@@ -812,6 +831,9 @@ fn write_bit_payload(
 ) -> Result<(), CodecError> {
     if bit_len == 0 {
         return Ok(());
+    }
+    if bit_len <= 64 {
+        return writer.write_short_bits_be(bytes, bit_len as u32);
     }
     let full_bytes = bit_len >> 3;
     let rem_bits = (bit_len & 7) as u32;
@@ -865,8 +887,7 @@ pub fn decode_bit_string_slice<'a>(
                     let byte_len = (u as usize).div_ceil(8);
                     let shifted = (val << (16 - u)) as u16;
                     let be = shifted.to_be_bytes();
-                    let dst = arena.alloc_bytes(byte_len, 1)?;
-                    dst.copy_from_slice(&be[..byte_len]);
+                    let dst = arena.alloc_slice_copy(&be[..byte_len])?;
                     return Ok(BitSlice::from_bytes(dst, u));
                 }
                 // Fixed 17..=65535: octet-aligned before bits (§16.10).
@@ -910,14 +931,18 @@ pub fn decode_bit_string_slice<'a>(
             }
             let total_bits_u32 =
                 u32::try_from(total_bits).map_err(|_| CodecError::CapacityExceeded)?;
-            let dst = arena.alloc_bytes(total_bits.div_ceil(8), 1)?;
+            let total_bytes = total_bits.div_ceil(8);
+            let dst = arena.alloc_uninit_bytes(total_bytes, 1)?;
 
             // Pass 2: copy fragments directly into `dst`. Every fragment is an exact multiple of
             // 16384 bits (2048 bytes) and starts octet-aligned.
             let mut byte_off = 0usize;
             let first_bytes = first_bits >> 3;
             let s = reader.read_aligned_bytes(first_bytes)?;
-            dst[..first_bytes].copy_from_slice(s);
+            // SAFETY: `first_bytes <= total_bytes` (validated by pass 1) and `dst` is disjoint.
+            unsafe {
+                core::ptr::copy_nonoverlapping(s.as_ptr(), dst.as_mut_ptr().cast::<u8>(), first_bytes);
+            }
             byte_off += first_bytes;
 
             loop {
@@ -925,7 +950,14 @@ pub fn decode_bit_string_slice<'a>(
                     UnconstrainedLen::Fragment(chunk_bits) => {
                         let chunk_bytes = chunk_bits >> 3;
                         let s = reader.read_aligned_bytes(chunk_bytes)?;
-                        dst[byte_off..byte_off + chunk_bytes].copy_from_slice(s);
+                        // SAFETY: `byte_off + chunk_bytes <= total_bytes` (pass 1) and disjoint.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                s.as_ptr(),
+                                dst.as_mut_ptr().add(byte_off).cast::<u8>(),
+                                chunk_bytes,
+                            );
+                        }
                         byte_off += chunk_bytes;
                     }
                     UnconstrainedLen::Complete(last_bits) => {
@@ -933,18 +965,32 @@ pub fn decode_bit_string_slice<'a>(
                         let rem = (last_bits & 7) as u32;
                         if full > 0 {
                             let s = reader.read_aligned_bytes(full)?;
-                            dst[byte_off..byte_off + full].copy_from_slice(s);
+                            // SAFETY: `byte_off + full <= total_bytes` (pass 1) and disjoint.
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    s.as_ptr(),
+                                    dst.as_mut_ptr().add(byte_off).cast::<u8>(),
+                                    full,
+                                );
+                            }
                             byte_off += full;
                         }
                         if rem > 0 {
                             let tail = (reader.read_bits(rem)? as u8) << (8 - rem);
-                            dst[byte_off] = tail;
+                            dst[byte_off].write(tail);
+                            byte_off += 1;
                         }
                         break;
                     }
                 }
             }
-            Ok(BitSlice::from_bytes(dst, total_bits_u32))
+            if byte_off != total_bytes {
+                return Err(CodecError::InvalidLayout);
+            }
+            // SAFETY: `byte_off == total_bytes` proves every byte of `dst` was initialized.
+            let init =
+                unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), total_bytes) };
+            Ok(BitSlice::from_bytes(init, total_bits_u32))
         }
     }
 }
@@ -1119,9 +1165,9 @@ pub fn decode_octet_string_slice<'a>(
                     if reader.is_octet_aligned() {
                         return reader.read_aligned_bytes(n);
                     }
-                    let dst = arena.alloc_bytes(n, 1)?;
-                    reader.read_unaligned_bytes(dst)?;
-                    return Ok(dst);
+                    let dst = arena.alloc_uninit_bytes(n, 1)?;
+                    let init = reader.read_unaligned_bytes_uninit(dst)?;
+                    return Ok(init);
                 }
                 reader.align_to_octet()?;
                 return reader.read_aligned_bytes(u as usize);
@@ -1175,29 +1221,51 @@ fn decode_fragmented_octets<'a>(
             }
         }
     }
-    let dst = arena.alloc_bytes(total, 1)?;
+    let dst = arena.alloc_uninit_bytes(total, 1)?;
 
-    // Pass 2: assemble all chunks directly into `dst`.
+    // Pass 2: assemble all chunks directly into `dst` without prior `memset(0)`.
     let s = reader.read_aligned_bytes(first_chunk)?;
-    dst[..first_chunk].copy_from_slice(s);
+    // SAFETY: `first_chunk <= total` (validated by pass 1) and `dst` is disjoint writable memory.
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), dst.as_mut_ptr().cast::<u8>(), first_chunk);
+    }
     let mut off = first_chunk;
     loop {
         match decode_length_unconstrained(reader)? {
             UnconstrainedLen::Fragment(chunk) => {
                 let s = reader.read_aligned_bytes(chunk)?;
-                dst[off..off + chunk].copy_from_slice(s);
+                // SAFETY: `off + chunk <= total` (validated by pass 1) and `dst` is disjoint.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        s.as_ptr(),
+                        dst.as_mut_ptr().add(off).cast::<u8>(),
+                        chunk,
+                    );
+                }
                 off += chunk;
             }
             UnconstrainedLen::Complete(last) => {
                 if last > 0 {
                     let s = reader.read_aligned_bytes(last)?;
-                    dst[off..off + last].copy_from_slice(s);
+                    // SAFETY: `off + last <= total` (validated by pass 1) and `dst` is disjoint.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            s.as_ptr(),
+                            dst.as_mut_ptr().add(off).cast::<u8>(),
+                            last,
+                        );
+                    }
+                    off += last;
                 }
                 break;
             }
         }
     }
-    Ok(dst)
+    if off != total {
+        return Err(CodecError::InvalidLayout);
+    }
+    // SAFETY: `off == total` proves every byte of `dst[..total]` was initialized.
+    Ok(unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), total) })
 }
 
 /// Encodes a general APER `OCTET STRING` (`X.691 §17.3–§17.8`, constrained, unconstrained,

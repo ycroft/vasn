@@ -1083,5 +1083,81 @@ mod tests {
         let out = w.finish_bytes_fast().unwrap();
         assert_eq!(out, &[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0x00, 0xA0, 0x42]);
     }
+
+    #[test]
+    fn bitstream_short_unaligned_and_uninit_all_lengths_and_offsets() {
+        let mut arena_mem = [0xAAu8; 4096];
+        let payload: [u8; 40] = core::array::from_fn(|i| ((i as u8).wrapping_mul(37)) ^ 0x5A);
+
+        // 1. `write_unaligned_bytes` + `read_unaligned_bytes` + `read_unaligned_bytes_uninit`
+        // across every length `0..=35` (covering 0, 1..=7, 8, 9..=35) and bit offset `0..=7`.
+        for lead_bits in 0u32..8 {
+            for len in 0usize..=35 {
+                let mut wire = [0u8; 64];
+                let mut w = BitWriter::new(&mut wire);
+                let lead_val = (0x55u64) & ((1u64 << lead_bits) - 1);
+                w.write_bits(lead_val, lead_bits).unwrap();
+                w.write_unaligned_bytes(&payload[..len]).unwrap();
+                w.write_bits(0b10110, 5).unwrap();
+                let (encoded, total_bits) = w.finish_bit_len().unwrap();
+                assert_eq!(total_bits, (lead_bits as usize) + len * 8 + 5);
+
+                // Verify both unpadded and padded readers, and both init & uninit read paths.
+                let mut padded_wire = [0xFFu8; 80];
+                padded_wire[..encoded.len()].copy_from_slice(encoded);
+                let padded = PaddedSlice::from_padded(&padded_wire, encoded.len()).unwrap();
+
+                for use_padded in [false, true] {
+                    let mut r = if use_padded {
+                        BitReader::from_padded(padded)
+                    } else {
+                        BitReader::new(encoded)
+                    };
+                    assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                    let mut got = [0xEEu8; 40];
+                    r.read_unaligned_bytes(&mut got[..len]).unwrap();
+                    assert_eq!(&got[..len], &payload[..len], "read_unaligned_bytes mismatch lead={lead_bits} len={len}");
+                    assert_eq!(r.read_bits(5).unwrap(), 0b10110);
+
+                    let mut r2 = if use_padded {
+                        BitReader::from_padded(padded)
+                    } else {
+                        BitReader::new(encoded)
+                    };
+                    assert_eq!(r2.read_bits(lead_bits).unwrap(), lead_val);
+                    let mut arena = BumpArena::new(&mut arena_mem);
+                    let dst_uninit = arena.alloc_uninit_bytes(len, 1).unwrap();
+                    let got_uninit = r2.read_unaligned_bytes_uninit(dst_uninit).unwrap();
+                    assert_eq!(got_uninit, &payload[..len], "read_unaligned_bytes_uninit mismatch lead={lead_bits} len={len}");
+                    assert_eq!(r2.read_bits(5).unwrap(), 0b10110);
+                }
+            }
+        }
+
+        // 2. `write_short_bits_be` across every bit length `0..=64` and every lead offset `0..=7`.
+        for lead_bits in 0u32..8 {
+            for bit_len in 0u32..=64 {
+                let mut wire = [0u8; 32];
+                let mut w = BitWriter::new(&mut wire);
+                let lead_val = (0x3Au64) & ((1u64 << lead_bits) - 1);
+                w.write_bits(lead_val, lead_bits).unwrap();
+                w.write_short_bits_be(&payload[..8], bit_len).unwrap();
+                w.write_bits(0b1101, 4).unwrap();
+                let (encoded, total_bits) = w.finish_bit_len().unwrap();
+                assert_eq!(total_bits, (lead_bits + bit_len + 4) as usize);
+
+                let mut r = BitReader::new(encoded);
+                assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                let got_val = r.read_bits(bit_len).unwrap();
+                let expected = if bit_len == 0 {
+                    0
+                } else {
+                    u64::from_be_bytes(payload[..8].try_into().unwrap()) >> (64 - bit_len)
+                };
+                assert_eq!(got_val, expected, "write_short_bits_be mismatch lead={lead_bits} bit_len={bit_len}");
+                assert_eq!(r.read_bits(4).unwrap(), 0b1101);
+            }
+        }
+    }
 }
 

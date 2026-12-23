@@ -574,6 +574,23 @@ pub fn encode_normally_small_length(
 // 4. ENUMERATED (X.691 §14)
 // ===========================================================================
 
+/// Cold extension-addition decoder for UPER `ENUMERATED` (`ext == 1`, X.691 §14.3).
+#[cold]
+#[inline(never)]
+fn decode_enumerated_ext_cold(reader: &mut BitReader<'_>) -> Result<EnumIndex, CodecError> {
+    let ext = decode_normally_small_nonneg_int(reader)?;
+    let ext_u32 = u32::try_from(ext).map_err(|_| CodecError::InvalidEnumIndex)?;
+    Ok(EnumIndex::Extension(ext_u32))
+}
+
+/// Cold extension-addition encoder for UPER `ENUMERATED` (`ext == 1`, X.691 §14.3).
+#[cold]
+#[inline(never)]
+fn encode_enumerated_ext_cold(writer: &mut BitWriter<'_>, idx: u32) -> Result<(), CodecError> {
+    writer.write_bit(true)?;
+    encode_normally_small_nonneg_int(writer, idx as u64)
+}
+
 /// Decodes a UPER `ENUMERATED` index (X.691 §14: extensible marker + canonical root index or
 /// normally small extension index).
 #[inline]
@@ -585,16 +602,21 @@ pub fn decode_enumerated(
     if root_count == 0 {
         return Err(CodecError::InvalidConstraint);
     }
-    if extensible && reader.read_bit()? {
-        let ext = decode_normally_small_nonneg_int(reader)?;
-        let ext_u32 = u32::try_from(ext).map_err(|_| CodecError::InvalidEnumIndex)?;
-        return Ok(EnumIndex::Extension(ext_u32));
-    }
     if root_count == 1 {
+        if extensible && reader.read_bit()? {
+            return decode_enumerated_ext_cold(reader);
+        }
         return Ok(EnumIndex::Root(0));
     }
     let bits = uper_bit_width(root_count as u64);
-    let idx = reader.read_bits(bits)? as u32;
+    let idx = if extensible {
+        match reader.read_ext_zero_then_bits(bits)? {
+            Some(v) => v as u32,
+            None => return decode_enumerated_ext_cold(reader),
+        }
+    } else {
+        reader.read_bits(bits)? as u32
+    };
     if idx >= root_count {
         return Err(CodecError::InvalidEnumIndex);
     }
@@ -617,21 +639,25 @@ pub fn encode_enumerated(
             if idx >= root_count {
                 return Err(CodecError::InvalidEnumIndex);
             }
+            if root_count == 1 {
+                if extensible {
+                    return writer.write_bit(false);
+                }
+                return Ok(());
+            }
+            let bits = uper_bit_width(root_count as u64);
             if extensible {
-                writer.write_bit(false)?;
+                // `idx < root_count <= (1 << bits)`, so bit `bits` is strictly `0` (`ext = 0`).
+                writer.write_bits(idx as u64, bits + 1)
+            } else {
+                writer.write_bits(idx as u64, bits)
             }
-            if root_count > 1 {
-                let bits = uper_bit_width(root_count as u64);
-                writer.write_bits(idx as u64, bits)?;
-            }
-            Ok(())
         }
         EnumIndex::Extension(idx) => {
             if !extensible {
                 return Err(CodecError::InvalidEnumIndex);
             }
-            writer.write_bit(true)?;
-            encode_normally_small_nonneg_int(writer, idx as u64)
+            encode_enumerated_ext_cold(writer, idx)
         }
     }
 }
@@ -695,7 +721,8 @@ pub fn encode_bit_string_fixed_u128(
 }
 
 /// Internal helper: reads `bit_len` unaligned bits into a `BitSlice<'a>` (zero-copy when
-/// octet-aligned and `bit_len` is a multiple of 8; otherwise uses SIMD `bit_copy` into `arena`).
+/// octet-aligned and `bit_len` is a multiple of 8; register-accumulator fast path for `<= 64`
+/// bits; otherwise zero-memset SIMD `bit_copy` into `arena`).
 fn read_bit_slice_exact<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
@@ -712,18 +739,29 @@ fn read_bit_slice_exact<'a>(
         let bytes = reader.read_aligned_bytes(bit_len >> 3)?;
         return Ok(BitSlice::from_bytes(bytes, bit_len_u32));
     }
+    if bit_len <= 64 {
+        let bits = bit_len as u32;
+        let val = reader.read_bits(bits)?;
+        let byte_len = bit_len.div_ceil(8);
+        let be = (val << (64 - bits)).to_be_bytes();
+        let dst = arena.alloc_slice_copy(&be[..byte_len])?;
+        return Ok(BitSlice::from_bytes(dst, bit_len_u32));
+    }
     let byte_len = bit_len.div_ceil(8);
-    let dst = arena.alloc_bytes(byte_len, 1)?;
+    let dst = arena.alloc_uninit_bytes(byte_len, 1)?;
     let full_bytes = bit_len >> 3;
     let rem_bits = (bit_len & 7) as u32;
     if full_bytes > 0 {
-        reader.read_unaligned_bytes(&mut dst[..full_bytes])?;
+        reader.read_unaligned_bytes_uninit(&mut dst[..full_bytes])?;
     }
     if rem_bits > 0 {
         let tail = reader.read_bits(rem_bits)? as u8;
-        dst[full_bytes] = tail << (8 - rem_bits);
+        dst[full_bytes].write(tail << (8 - rem_bits));
     }
-    Ok(BitSlice::from_bytes(dst, bit_len_u32))
+    // SAFETY: `full_bytes + usize::from(rem_bits > 0) == byte_len`, and both branches above
+    // initialized every byte in `dst[..byte_len]`.
+    let init = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), byte_len) };
+    Ok(BitSlice::from_bytes(init, bit_len_u32))
 }
 
 /// Internal helper: decodes an unconstrained (possibly fragmented) UPER `BIT STRING`.
@@ -771,35 +809,41 @@ fn decode_bit_string_fragmented_cold<'a>(
     }
     let total_bits_u32 = u32::try_from(total_bits).map_err(|_| CodecError::CapacityExceeded)?;
     let total_bytes = total_bits.div_ceil(8);
-    let dst = arena.alloc_bytes(total_bytes, 1)?;
+    let dst = arena.alloc_uninit_bytes(total_bytes, 1)?;
 
-    // Pass 2: stream fragments directly into `dst` via SIMD `bit_copy`.
+    // Pass 2: stream fragments directly into `dst` via zero-memset SIMD `bit_copy`.
     // Every fragment chunk `m * 16384` bits is an exact multiple of 8 bits (`m * 2048` bytes).
     let mut byte_off = first_chunk >> 3;
-    reader.read_unaligned_bytes(&mut dst[..byte_off])?;
+    reader.read_unaligned_bytes_uninit(&mut dst[..byte_off])?;
     loop {
         match decode_length_unconstrained(reader)? {
             LengthDeterminant::Complete(tail) => {
                 let full_bytes = tail >> 3;
                 let rem_bits = (tail & 7) as u32;
                 if full_bytes > 0 {
-                    reader.read_unaligned_bytes(&mut dst[byte_off..byte_off + full_bytes])?;
+                    reader.read_unaligned_bytes_uninit(&mut dst[byte_off..byte_off + full_bytes])?;
                     byte_off += full_bytes;
                 }
                 if rem_bits > 0 {
                     let rem = reader.read_bits(rem_bits)? as u8;
-                    dst[byte_off] = rem << (8 - rem_bits);
+                    dst[byte_off].write(rem << (8 - rem_bits));
+                    byte_off += 1;
                 }
                 break;
             }
             LengthDeterminant::Fragment(chunk) => {
                 let chunk_bytes = chunk >> 3;
-                reader.read_unaligned_bytes(&mut dst[byte_off..byte_off + chunk_bytes])?;
+                reader.read_unaligned_bytes_uninit(&mut dst[byte_off..byte_off + chunk_bytes])?;
                 byte_off += chunk_bytes;
             }
         }
     }
-    Ok(BitSlice::from_bytes(dst, total_bits_u32))
+    if byte_off != total_bytes {
+        return Err(CodecError::InvalidLayout);
+    }
+    // SAFETY: `byte_off == total_bytes` proves every byte of `dst[..total_bytes]` was initialized.
+    let init = unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), total_bytes) };
+    Ok(BitSlice::from_bytes(init, total_bits_u32))
 }
 
 /// Decodes a general UPER `BIT STRING` into a [`BitSlice<'a>`] (X.691 §16).
@@ -840,6 +884,12 @@ fn write_raw_bits_from_bytes(
     bytes: &[u8],
     bit_len: usize,
 ) -> Result<(), CodecError> {
+    if bit_len == 0 {
+        return Ok(());
+    }
+    if bit_len <= 64 {
+        return writer.write_short_bits_be(bytes, bit_len as u32);
+    }
     let full_bytes = bit_len >> 3;
     let rem_bits = (bit_len & 7) as u32;
     if full_bytes > 0 {
@@ -1032,7 +1082,8 @@ pub fn encode_octet_string_fixed<const N: usize>(
     writer.write_unaligned_bytes(bytes)
 }
 
-/// Internal helper: reads `len` octets (zero-copy if octet-aligned, else SIMD `bit_copy` into `arena`).
+/// Internal helper: reads `len` octets (zero-copy if octet-aligned, else zero-memset SIMD
+/// `bit_copy` or short register fast path into `arena`).
 #[inline]
 fn read_octet_slice_exact<'a>(
     reader: &mut BitReader<'a>,
@@ -1049,9 +1100,9 @@ fn read_octet_slice_exact<'a>(
     if reader.is_octet_aligned() {
         return reader.read_aligned_bytes(len);
     }
-    let dst = arena.alloc_bytes(len, 1)?;
-    reader.read_unaligned_bytes(dst)?;
-    Ok(dst)
+    let dst = arena.alloc_uninit_bytes(len, 1)?;
+    let init = reader.read_unaligned_bytes_uninit(dst)?;
+    Ok(init)
 }
 
 /// Internal helper: decodes an unconstrained (possibly fragmented) UPER `OCTET STRING`.
@@ -1095,24 +1146,29 @@ fn decode_octet_string_fragmented_cold<'a>(
             }
         }
     }
-    let dst = arena.alloc_bytes(total_bytes, 1)?;
+    let dst = arena.alloc_uninit_bytes(total_bytes, 1)?;
     let mut off = first_chunk;
-    reader.read_unaligned_bytes(&mut dst[..off])?;
+    reader.read_unaligned_bytes_uninit(&mut dst[..off])?;
     loop {
         match decode_length_unconstrained(reader)? {
             LengthDeterminant::Complete(tail) => {
                 if tail > 0 {
-                    reader.read_unaligned_bytes(&mut dst[off..off + tail])?;
+                    reader.read_unaligned_bytes_uninit(&mut dst[off..off + tail])?;
+                    off += tail;
                 }
                 break;
             }
             LengthDeterminant::Fragment(chunk) => {
-                reader.read_unaligned_bytes(&mut dst[off..off + chunk])?;
+                reader.read_unaligned_bytes_uninit(&mut dst[off..off + chunk])?;
                 off += chunk;
             }
         }
     }
-    Ok(dst)
+    if off != total_bytes {
+        return Err(CodecError::InvalidLayout);
+    }
+    // SAFETY: `off == total_bytes` proves every byte of `dst[..total_bytes]` was initialized.
+    Ok(unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), total_bytes) })
 }
 
 /// Decodes a general UPER `OCTET STRING` into a borrowed or arena byte slice (X.691 §17).

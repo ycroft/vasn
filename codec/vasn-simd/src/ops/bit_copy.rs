@@ -35,9 +35,13 @@ pub mod swar {
     }
 
     /// Shifts `full_bytes` bytes from `src[..full_bytes + 1]` left by `sh` (`1..=7`) bits into
-    /// `dst[..full_bytes]` using 64-bit big-endian SWAR words.
+    /// `dst[..full_bytes]` using 64-bit big-endian SWAR words (write-only on `dst`).
     #[inline]
-    pub(super) fn shift_copy_bytes_swar(src: &[u8], dst: &mut [u8], sh: u32) {
+    pub(super) fn shift_copy_bytes_swar(
+        src: &[u8],
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        sh: u32,
+    ) {
         debug_assert!((1..=7).contains(&sh));
         let len = dst.len();
         debug_assert!(src.len() > len);
@@ -52,12 +56,16 @@ pub mod swar {
             });
             let next = src[i + 8] as u64;
             let shifted = (word << sh) | (next >> rsh);
-            dst[i..i + 8].copy_from_slice(&shifted.to_be_bytes());
+            let be = shifted.to_be_bytes();
+            // SAFETY: `i + 8 <= len` guarantees `dst[i..i + 8]` is in-bounds writable storage.
+            unsafe {
+                core::ptr::copy_nonoverlapping(be.as_ptr(), dst.as_mut_ptr().add(i).cast::<u8>(), 8);
+            }
             i += 8;
         }
 
         while i < len {
-            dst[i] = (src[i] << sh) | (src[i + 1] >> rsh);
+            dst[i].write((src[i] << sh) | (src[i + 1] >> rsh));
             i += 1;
         }
     }
@@ -114,11 +122,15 @@ pub mod swar {
                 dst[d_byte..d_byte + full_bytes]
                     .copy_from_slice(&src[s_byte..s_byte + full_bytes]);
             } else {
-                shift_copy_bytes_swar(
-                    &src[s_byte..s_byte + full_bytes + 1],
-                    &mut dst[d_byte..d_byte + full_bytes],
-                    sh,
-                );
+                // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and
+                // `shift_copy_bytes_swar` only writes initialized `u8` values into every byte.
+                let dst_uninit = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        dst.as_mut_ptr().add(d_byte).cast::<core::mem::MaybeUninit<u8>>(),
+                        full_bytes,
+                    )
+                };
+                shift_copy_bytes_swar(&src[s_byte..s_byte + full_bytes + 1], dst_uninit, sh);
             }
             s_off += full_bytes * 8;
             d_off += full_bytes * 8;
@@ -135,7 +147,7 @@ pub mod swar {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
 #[inline]
-fn shift_copy_bytes_sve(src: &[u8], dst: &mut [u8], sh: u32) {
+fn shift_copy_bytes_sve(src: &[u8], dst: &mut [core::mem::MaybeUninit<u8>], sh: u32) {
     let len = dst.len();
     debug_assert!(src.len() > len);
     debug_assert!((1..=7).contains(&sh));
@@ -143,7 +155,7 @@ fn shift_copy_bytes_sve(src: &[u8], dst: &mut [u8], sh: u32) {
     let src_ptr = src.as_ptr();
     // SAFETY: `src.len() >= len + 1`, so `src_ptr.add(1)` is within the same slice allocation.
     let src1_ptr = unsafe { src_ptr.add(1) };
-    let dst_ptr = dst.as_mut_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
     let mut idx = 0usize;
 
     // SAFETY: `target_feature = "sve"` is statically guaranteed. `whilelt p0.b, idx, len`
@@ -189,7 +201,7 @@ fn shift_copy_bytes_sve(src: &[u8], dst: &mut [u8], sh: u32) {
     target_feature = "neon"
 ))]
 #[inline]
-fn shift_copy_bytes_neon(src: &[u8], dst: &mut [u8], sh: u32) {
+fn shift_copy_bytes_neon(src: &[u8], dst: &mut [core::mem::MaybeUninit<u8>], sh: u32) {
     use core::arch::aarch64::{vdupq_n_s8, vld1q_u8, vorrq_u8, vshlq_u8, vst1q_u8};
 
     let len = dst.len();
@@ -203,12 +215,13 @@ fn shift_copy_bytes_neon(src: &[u8], dst: &mut [u8], sh: u32) {
     unsafe {
         let vsh_l = vdupq_n_s8(sh as i8);
         let vsh_r = vdupq_n_s8(-((8 - sh) as i8));
+        let dst_ptr = dst.as_mut_ptr().cast::<u8>();
         while i + 16 <= len {
             let v0 = vld1q_u8(src.as_ptr().add(i));
             let v1 = vld1q_u8(src.as_ptr().add(i + 1));
             let hi = vshlq_u8(v0, vsh_l);
             let lo = vshlq_u8(v1, vsh_r);
-            vst1q_u8(dst.as_mut_ptr().add(i), vorrq_u8(hi, lo));
+            vst1q_u8(dst_ptr.add(i), vorrq_u8(hi, lo));
             i += 16;
         }
     }
@@ -226,7 +239,7 @@ fn shift_copy_bytes_neon(src: &[u8], dst: &mut [u8], sh: u32) {
 ))]
 #[allow(clippy::incompatible_msrv)]
 #[inline]
-fn shift_copy_bytes_avx512(src: &[u8], dst: &mut [u8], sh: u32) {
+fn shift_copy_bytes_avx512(src: &[u8], dst: &mut [core::mem::MaybeUninit<u8>], sh: u32) {
     use core::arch::x86_64::{
         _mm_cvtsi32_si128, _mm512_and_si512, _mm512_loadu_si512, _mm512_or_si512,
         _mm512_set1_epi8, _mm512_sll_epi16, _mm512_srl_epi16, _mm512_storeu_si512,
@@ -244,13 +257,14 @@ fn shift_copy_bytes_avx512(src: &[u8], dst: &mut [u8], sh: u32) {
         let rsh_v = _mm_cvtsi32_si128((8 - sh) as i32);
         let hi_mask = _mm512_set1_epi8((0xFFu8 << sh) as i8);
         let lo_mask = _mm512_set1_epi8(((1u8 << sh) - 1) as i8);
+        let dst_ptr = dst.as_mut_ptr().cast::<u8>();
 
         while i + 64 <= len {
             let v0 = _mm512_loadu_si512(src.as_ptr().add(i).cast());
             let v1 = _mm512_loadu_si512(src.as_ptr().add(i + 1).cast());
             let hi = _mm512_and_si512(_mm512_sll_epi16(v0, sh_v), hi_mask);
             let lo = _mm512_and_si512(_mm512_srl_epi16(v1, rsh_v), lo_mask);
-            _mm512_storeu_si512(dst.as_mut_ptr().add(i).cast(), _mm512_or_si512(hi, lo));
+            _mm512_storeu_si512(dst_ptr.add(i).cast(), _mm512_or_si512(hi, lo));
             i += 64;
         }
     }
@@ -270,7 +284,7 @@ fn shift_copy_bytes_avx512(src: &[u8], dst: &mut [u8], sh: u32) {
     target_feature = "avx2"
 ))]
 #[inline]
-fn shift_copy_bytes_avx2(src: &[u8], dst: &mut [u8], sh: u32) {
+fn shift_copy_bytes_avx2(src: &[u8], dst: &mut [core::mem::MaybeUninit<u8>], sh: u32) {
     use core::arch::x86_64::{
         _mm_cvtsi32_si128, _mm256_and_si256, _mm256_loadu_si256, _mm256_or_si256,
         _mm256_set1_epi8, _mm256_sll_epi16, _mm256_srl_epi16, _mm256_storeu_si256,
@@ -288,13 +302,14 @@ fn shift_copy_bytes_avx2(src: &[u8], dst: &mut [u8], sh: u32) {
         let rsh_v = _mm_cvtsi32_si128((8 - sh) as i32);
         let hi_mask = _mm256_set1_epi8((0xFFu8 << sh) as i8);
         let lo_mask = _mm256_set1_epi8(((1u8 << sh) - 1) as i8);
+        let dst_ptr = dst.as_mut_ptr().cast::<u8>();
 
         while i + 32 <= len {
             let v0 = _mm256_loadu_si256(src.as_ptr().add(i).cast());
             let v1 = _mm256_loadu_si256(src.as_ptr().add(i + 1).cast());
             let hi = _mm256_and_si256(_mm256_sll_epi16(v0, sh_v), hi_mask);
             let lo = _mm256_and_si256(_mm256_srl_epi16(v1, rsh_v), lo_mask);
-            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), _mm256_or_si256(hi, lo));
+            _mm256_storeu_si256(dst_ptr.add(i).cast(), _mm256_or_si256(hi, lo));
             i += 32;
         }
     }
@@ -315,7 +330,7 @@ fn shift_copy_bytes_avx2(src: &[u8], dst: &mut [u8], sh: u32) {
     target_feature = "sse4.2"
 ))]
 #[inline]
-fn shift_copy_bytes_sse42(src: &[u8], dst: &mut [u8], sh: u32) {
+fn shift_copy_bytes_sse42(src: &[u8], dst: &mut [core::mem::MaybeUninit<u8>], sh: u32) {
     use core::arch::x86_64::{
         _mm_and_si128, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_or_si128, _mm_set1_epi8,
         _mm_sll_epi16, _mm_srl_epi16, _mm_storeu_si128,
@@ -333,13 +348,14 @@ fn shift_copy_bytes_sse42(src: &[u8], dst: &mut [u8], sh: u32) {
         let rsh_v = _mm_cvtsi32_si128((8 - sh) as i32);
         let hi_mask = _mm_set1_epi8((0xFFu8 << sh) as i8);
         let lo_mask = _mm_set1_epi8(((1u8 << sh) - 1) as i8);
+        let dst_ptr = dst.as_mut_ptr().cast::<u8>();
 
         while i + 16 <= len {
             let v0 = _mm_loadu_si128(src.as_ptr().add(i).cast());
             let v1 = _mm_loadu_si128(src.as_ptr().add(i + 1).cast());
             let hi = _mm_and_si128(_mm_sll_epi16(v0, sh_v), hi_mask);
             let lo = _mm_and_si128(_mm_srl_epi16(v1, rsh_v), lo_mask);
-            _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), _mm_or_si128(hi, lo));
+            _mm_storeu_si128(dst_ptr.add(i).cast(), _mm_or_si128(hi, lo));
             i += 16;
         }
     }
@@ -350,7 +366,7 @@ fn shift_copy_bytes_sse42(src: &[u8], dst: &mut [u8], sh: u32) {
 }
 
 #[inline]
-fn shift_copy_bytes(src: &[u8], dst: &mut [u8], sh: u32) {
+fn shift_copy_bytes(src: &[u8], dst: &mut [core::mem::MaybeUninit<u8>], sh: u32) {
     #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
     {
         shift_copy_bytes_sve(src, dst, sh);
@@ -414,6 +430,46 @@ fn shift_copy_bytes(src: &[u8], dst: &mut [u8], sh: u32) {
     }
 }
 
+/// Copies `dst.len() * 8` MSB-first bits from `(src, src_bit_offset)` into uninitialized `dst`
+/// (starting at bit 0 of `dst`) and returns the fully initialized byte slice.
+///
+/// # Panics
+/// Panics if the source bit range exceeds `src.len() * 8`.
+pub fn copy_unaligned_bytes_uninit<'d>(
+    src: &[u8],
+    src_bit_offset: usize,
+    dst: &'d mut [core::mem::MaybeUninit<u8>],
+) -> &'d mut [u8] {
+    let full_bytes = dst.len();
+    if full_bytes == 0 {
+        return &mut [];
+    }
+    let bit_len = full_bytes
+        .checked_mul(8)
+        .expect("copy_unaligned_bytes_uninit: bit length overflow");
+    assert!(
+        src_bit_offset.checked_add(bit_len) <= Some(src.len().saturating_mul(8)),
+        "copy_unaligned_bytes_uninit: source bit range out of bounds"
+    );
+    let s_byte = src_bit_offset >> 3;
+    let sh = (src_bit_offset & 7) as u32;
+    if sh == 0 {
+        // SAFETY: `s_byte + full_bytes <= src.len()` and `dst` is `full_bytes` disjoint writable
+        // bytes; copying initializes every byte of `dst`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src.as_ptr().add(s_byte),
+                dst.as_mut_ptr().cast::<u8>(),
+                full_bytes,
+            );
+        }
+    } else {
+        shift_copy_bytes(&src[s_byte..s_byte + full_bytes + 1], dst, sh);
+    }
+    // SAFETY: Both branches above unconditionally initialized all `full_bytes` elements of `dst`.
+    unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), full_bytes) }
+}
+
 /// Copies `bit_len` MSB-first bits from `(src, src_bit_offset)` into `(dst, dst_bit_offset)`.
 ///
 /// Dispatches statically to the widest compile-time SIMD backend (`SVE` / `NEON` / `AVX-512` /
@@ -466,11 +522,15 @@ pub fn copy_bits_unaligned(
         if sh == 0 {
             dst[d_byte..d_byte + full_bytes].copy_from_slice(&src[s_byte..s_byte + full_bytes]);
         } else {
-            shift_copy_bytes(
-                &src[s_byte..s_byte + full_bytes + 1],
-                &mut dst[d_byte..d_byte + full_bytes],
-                sh,
-            );
+            // SAFETY: `MaybeUninit<u8>` has identical layout to `u8`, and `shift_copy_bytes`
+            // writes initialized `u8` values to every element of the slice.
+            let dst_uninit = unsafe {
+                core::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr().add(d_byte).cast::<core::mem::MaybeUninit<u8>>(),
+                    full_bytes,
+                )
+            };
+            shift_copy_bytes(&src[s_byte..s_byte + full_bytes + 1], dst_uninit, sh);
         }
         s_off += full_bytes * 8;
         d_off += full_bytes * 8;

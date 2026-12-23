@@ -193,37 +193,45 @@ impl<'a> BitReader<'a> {
         self.depth
     }
 
-    /// Refills `bit_buf` so it holds at least 57 bits whenever enough unread bytes remain.
-    #[inline]
-    pub fn refill(&mut self) {
+    /// Inline 8-byte fast refill core: loads up to 8 big-endian bytes when `has_tail_pad || avail >= 8`
+    /// with zero function calls, outlining only the `< 8`-byte end-of-buffer tail to `load_refill_tail_cold`.
+    #[inline(always)]
+    fn refill_inline_fast(&mut self) {
         if self.bits_left > 56 || self.byte_pos >= self.data_len {
             return;
         }
         let avail = self.data_len - self.byte_pos;
         let free_bytes = ((64 - self.bits_left) >> 3) as usize;
         // SAFETY: `self.byte_pos < self.data_len <= self.buf.len()`, `avail = data_len - byte_pos >= 1`,
-        // `free_bytes = (64 - bits_left) / 8 >= 1`, and `has_tail_pad` guarantees
-        // `self.buf.len() >= self.data_len + 8`.
-        let (word, take_bytes) = unsafe {
-            load_refill_word(
-                self.buf.as_ptr().add(self.byte_pos),
-                avail,
-                self.has_tail_pad,
-                free_bytes,
-            )
+        // `free_bytes = (64 - bits_left) / 8 in 1..=8`.
+        let ptr = unsafe { self.buf.as_ptr().add(self.byte_pos) };
+        let (word, take_bytes) = if self.has_tail_pad || avail >= 8 {
+            let n = free_bytes.min(avail);
+            // SAFETY: `has_tail_pad || avail >= 8` guarantees 8 readable bytes at `ptr`.
+            let raw = u64::from_be(unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) });
+            let shift = 64 - (n as u32) * 8;
+            ((raw >> shift) << shift, n)
+        } else {
+            // SAFETY: `1 <= avail < 8`, `free_bytes in 1..=8`, and `ptr` is valid for `avail` bytes.
+            unsafe { load_refill_tail_cold(ptr, avail, free_bytes) }
         };
         self.bit_buf |= word >> self.bits_left;
         self.bits_left += (take_bytes as u32) * 8;
         self.byte_pos += take_bytes;
     }
 
+    /// Refills `bit_buf` so it holds at least 57 bits whenever enough unread bytes remain.
+    #[inline]
+    pub fn refill(&mut self) {
+        self.refill_inline_fast();
+    }
+
     /// Out-of-line cold wrapper around [`Self::refill`] so inline fast paths (`read_aligned_u8`,
-    /// `read_aligned_u16_be`, `peek_bits`) never pull `load_refill_word` register pressure into
-    /// their callers.
+    /// `read_aligned_u16_be`, `peek_bits`) never pull refill register pressure into their callers.
     #[cold]
     #[inline(never)]
     fn refill_cold(&mut self) {
-        self.refill();
+        self.refill_inline_fast();
     }
 
     /// Reads a single bit (`true` for `1`, `false` for `0`).
@@ -245,7 +253,33 @@ impl<'a> BitReader<'a> {
         if self.remaining_bits() == 0 {
             return Err(CodecError::UnexpectedEof);
         }
-        self.refill();
+        if self.bits_left == 0 {
+            let avail = self.data_len - self.byte_pos;
+            if !self.has_tail_pad && avail < 8 {
+                return self.read_bit_tail_cold();
+            }
+            let take = 8usize.min(avail);
+            // SAFETY: `self.byte_pos < self.data_len <= self.buf.len()`, `take in 1..=8`, and
+            // `has_tail_pad || avail >= 8` guarantees 8 readable bytes at `ptr`.
+            let raw = u64::from_be(unsafe {
+                core::ptr::read_unaligned(self.buf.as_ptr().add(self.byte_pos).cast::<u64>())
+            });
+            let shift = 64 - (take as u32) * 8;
+            self.bit_buf = (raw >> shift) << shift;
+            self.bits_left = (take as u32) * 8;
+            self.byte_pos += take;
+        }
+        let bit = (self.bit_buf >> 63) != 0;
+        self.bit_buf <<= 1;
+        self.bits_left -= 1;
+        self.bits_read += 1;
+        Ok(bit)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_bit_tail_cold(&mut self) -> Result<bool, CodecError> {
+        self.refill_inline_fast();
         let bit = (self.bit_buf >> 63) != 0;
         self.bit_buf <<= 1;
         self.bits_left -= 1;
@@ -280,9 +314,94 @@ impl<'a> BitReader<'a> {
         self.read_bits_slow(n)
     }
 
+    /// Fast one-shot reader for extensible UPER root fields (`ext_bit (1)` followed by `bits`
+    /// (`1..=56`) when `ext == 0`).
+    ///
+    /// Returns `Ok(Some(val))` when `ext == 0` (consuming `1 + bits` in a single accumulator
+    /// shift/advance), or `Ok(None)` when `ext == 1` (consuming only the 1 extension bit).
+    #[inline(always)]
+    pub fn read_ext_zero_then_bits(&mut self, bits: u32) -> Result<Option<u64>, CodecError> {
+        let total = bits + 1;
+        if bits.wrapping_sub(1) < 56
+            && total <= self.bits_left
+            && (total as usize) <= self.remaining_bits()
+        {
+            let top = self.bit_buf;
+            if (top as i64) >= 0 {
+                let val = (top << 1) >> (64 - bits);
+                self.bit_buf = top << total;
+                self.bits_left -= total;
+                self.bits_read += total as usize;
+                return Ok(Some(val));
+            }
+            self.bit_buf = top << 1;
+            self.bits_left -= 1;
+            self.bits_read += 1;
+            return Ok(None);
+        }
+        self.read_ext_zero_then_bits_slow(bits)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_ext_zero_then_bits_slow(&mut self, bits: u32) -> Result<Option<u64>, CodecError> {
+        if self.read_bit()? {
+            Ok(None)
+        } else {
+            Ok(Some(self.read_bits(bits)?))
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn read_bits_slow(&mut self, n: u32) -> Result<u64, CodecError> {
+        if n.wrapping_sub(1) >= 56 {
+            return self.read_bits_wide_or_zero_cold(n);
+        }
+        if (n as usize) > self.remaining_bits() {
+            return Err(CodecError::UnexpectedEof);
+        }
+        if self.bits_left < n {
+            let avail = self.data_len - self.byte_pos;
+            if !self.has_tail_pad && avail < 8 {
+                return self.read_bits_tail_cold(n);
+            }
+            let free_bytes = ((64 - self.bits_left) >> 3) as usize;
+            let take = free_bytes.min(avail);
+            // SAFETY: `remaining_bits() >= n > bits_left` guarantees `byte_pos < data_len`,
+            // `take in 1..=8`, and `has_tail_pad || avail >= 8` guarantees 8 readable bytes at `ptr`.
+            let raw = u64::from_be(unsafe {
+                core::ptr::read_unaligned(self.buf.as_ptr().add(self.byte_pos).cast::<u64>())
+            });
+            let shift = 64 - (take as u32) * 8;
+            let word = (raw >> shift) << shift;
+            self.bit_buf |= word >> self.bits_left;
+            self.bits_left += (take as u32) * 8;
+            self.byte_pos += take;
+        }
+        let val = self.bit_buf >> (64 - n);
+        self.bit_buf <<= n;
+        self.bits_left -= n;
+        self.bits_read += n as usize;
+        Ok(val)
+    }
+
+    /// Cold sibling tail handler for `read_bits_slow` on unpadded `< 8`-byte buffer tails.
+    #[cold]
+    #[inline(never)]
+    fn read_bits_tail_cold(&mut self, n: u32) -> Result<u64, CodecError> {
+        self.refill_inline_fast();
+        let val = self.bit_buf >> (64 - n);
+        self.bit_buf <<= n;
+        self.bits_left -= n;
+        self.bits_read += n as usize;
+        Ok(val)
+    }
+
+    /// Cold edge handler for `read_bits` when `n == 0` or `n >= 57` (`57..=64` or invalid `> 64`).
+    #[cold]
+    #[inline(never)]
+    fn read_bits_wide_or_zero_cold(&mut self, n: u32) -> Result<u64, CodecError> {
         if n == 0 {
             return Ok(0);
         }
@@ -292,18 +411,8 @@ impl<'a> BitReader<'a> {
         if (n as usize) > self.remaining_bits() {
             return Err(CodecError::UnexpectedEof);
         }
-        if n <= 56 {
-            if self.bits_left < n {
-                self.refill();
-            }
-            let val = self.bit_buf >> (64 - n);
-            self.bit_buf <<= n;
-            self.bits_left -= n;
-            self.bits_read += n as usize;
-            return Ok(val);
-        }
         if self.bits_left < 32 {
-            self.refill();
+            self.refill_inline_fast();
         }
         let hi = self.bit_buf >> 32;
         self.bit_buf <<= 32;
@@ -311,7 +420,7 @@ impl<'a> BitReader<'a> {
         self.bits_read += 32;
         let lo_bits = n - 32;
         if self.bits_left < lo_bits {
-            self.refill();
+            self.refill_inline_fast();
         }
         let lo = self.bit_buf >> (64 - lo_bits);
         self.bit_buf <<= lo_bits;
@@ -529,24 +638,105 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    /// Copies `dst.len()` potentially non-octet-aligned bytes into `dst` using SIMD `ops::bit_copy`.
+    /// Copies `dst.len()` potentially non-octet-aligned bytes into `dst`.
+    ///
+    /// Uses the 64-bit register accumulator for short (`<= 8 B`) slices (keeping `bit_buf` hot
+    /// without invoking `copy_bits_unaligned` or `seek_bit_pos`), and SIMD `ops::bit_copy` for
+    /// larger unaligned buffers.
     #[inline]
     pub fn read_unaligned_bytes(&mut self, dst: &mut [u8]) -> Result<(), CodecError> {
-        let bit_len = dst.len().checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
-        if bit_len > self.remaining_bits() {
-            return Err(CodecError::UnexpectedEof);
+        let len = dst.len();
+        if len == 0 {
+            return Ok(());
         }
-        if dst.is_empty() {
+        if len <= 7 {
+            let val = self.read_bits((len as u32) * 8)?;
+            let be = val.to_be_bytes();
+            dst.copy_from_slice(&be[8 - len..]);
             return Ok(());
         }
         if self.is_octet_aligned() {
-            let slice = self.read_aligned_bytes(dst.len())?;
+            let slice = self.read_aligned_bytes(len)?;
             dst.copy_from_slice(slice);
             return Ok(());
+        }
+        if len == 8 {
+            let val = self.read_bits(64)?;
+            dst.copy_from_slice(&val.to_be_bytes());
+            return Ok(());
+        }
+        let bit_len = len.checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
+        if bit_len > self.remaining_bits() {
+            return Err(CodecError::UnexpectedEof);
         }
         bit_copy::copy_bits_unaligned(&self.buf[..self.data_len], self.bits_read, dst, 0, bit_len);
         self.seek_bit_pos(self.bits_read + bit_len);
         Ok(())
+    }
+
+    /// Reads `dst.len()` potentially non-octet-aligned bytes directly into uninitialized storage,
+    /// returning the fully initialized byte slice without prior zero-filling.
+    #[inline]
+    pub fn read_unaligned_bytes_uninit<'d>(
+        &mut self,
+        dst: &'d mut [core::mem::MaybeUninit<u8>],
+    ) -> Result<&'d mut [u8], CodecError> {
+        let len = dst.len();
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        if len <= 7 {
+            let val = self.read_bits((len as u32) * 8)?;
+            let be = val.to_be_bytes();
+            // SAFETY: `len <= 7`, `be[8 - len..8]` has `len` initialized bytes, and `dst` has
+            // `len` disjoint writable bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    be.as_ptr().add(8 - len),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    len,
+                );
+                return Ok(core::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr().cast::<u8>(),
+                    len,
+                ));
+            }
+        }
+        if self.is_octet_aligned() {
+            let slice = self.read_aligned_bytes(len)?;
+            // SAFETY: `slice.len() == len == dst.len()` and `dst` is disjoint writable storage.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    slice.as_ptr(),
+                    dst.as_mut_ptr().cast::<u8>(),
+                    len,
+                );
+                return Ok(core::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr().cast::<u8>(),
+                    len,
+                ));
+            }
+        }
+        if len == 8 {
+            let val = self.read_bits(64)?;
+            let be = val.to_be_bytes();
+            // SAFETY: `dst.len() == 8` and `be` has 8 initialized bytes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(be.as_ptr(), dst.as_mut_ptr().cast::<u8>(), 8);
+                return Ok(core::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr().cast::<u8>(),
+                    8,
+                ));
+            }
+        }
+        let bit_len = len.checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
+        if bit_len > self.remaining_bits() {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let init =
+            bit_copy::copy_unaligned_bytes_uninit(&self.buf[..self.data_len], self.bits_read, dst);
+        self.seek_bit_pos(self.bits_read + bit_len);
+        Ok(init)
     }
 
     /// Skips `n` bits in O(1) time.
@@ -810,11 +1000,35 @@ impl<'a> BitWriter<'a> {
         Ok(())
     }
 
-    /// Writes `src` at the current (possibly non-octet-aligned) bit offset using SIMD `ops::bit_copy`.
+    /// Writes `bit_len` (`0..=64`) MSB-first bits packed in big-endian order from `bytes` directly
+    /// into the 64-bit bit accumulator without flushing or calling `ops::bit_copy`.
+    ///
+    /// Callers must ensure `bytes.len() >= bit_len.div_ceil(8)`.
+    #[inline]
+    pub fn write_short_bits_be(&mut self, bytes: &[u8], bit_len: u32) -> Result<(), CodecError> {
+        debug_assert!(bit_len <= 64);
+        if bit_len == 0 {
+            return Ok(());
+        }
+        let byte_len = (bit_len as usize).div_ceil(8);
+        let word = pack_short_be_u64(&bytes[..byte_len]);
+        let pad = ((byte_len as u32) * 8) - bit_len;
+        self.write_bits(word >> pad, bit_len)
+    }
+
+    /// Writes `src` at the current (possibly non-octet-aligned) bit offset.
+    ///
+    /// Uses the 64-bit register accumulator for short (`<= 8 B`) slices (avoiding flushes and
+    /// `copy_bits_unaligned`), and SIMD `ops::bit_copy` for larger unaligned buffers.
     #[inline]
     pub fn write_unaligned_bytes(&mut self, src: &[u8]) -> Result<(), CodecError> {
-        if src.is_empty() {
+        let len = src.len();
+        if len == 0 {
             return Ok(());
+        }
+        if len <= 8 {
+            let word = pack_short_be_u64(src);
+            return self.write_bits(word, (len as u32) * 8);
         }
         if self.is_octet_aligned() {
             return self.write_aligned_bytes(src);
@@ -822,7 +1036,7 @@ impl<'a> BitWriter<'a> {
         self.flush_full_bytes()?;
         debug_assert!((1..8).contains(&self.bits_used));
         let cur_bit = self.byte_pos * 8 + (self.bits_used as usize);
-        let bit_len = src.len().checked_mul(8).ok_or(CodecError::BufferTooSmall)?;
+        let bit_len = len.checked_mul(8).ok_or(CodecError::BufferTooSmall)?;
         let end_bit = cur_bit.checked_add(bit_len).ok_or(CodecError::BufferTooSmall)?;
         let end_bytes = end_bit.div_ceil(8);
         if end_bytes > self.buf.len() {
@@ -1325,47 +1539,57 @@ fn shift_left_copy_in_place(
     }
 }
 
-/// Loads `n = free_bytes.min(avail)` (`1..=8`) big-endian bytes from `ptr` into an MSB-aligned
-/// `u64` (with the lower `64 - n * 8` bits strictly zero) and returns `(word, n)` in registers.
+/// Packs `1..=8` big-endian bytes from `src` into the low `src.len() * 8` bits of a `u64`
+/// without calling `memcpy` or using `unsafe`.
+#[inline]
+fn pack_short_be_u64(src: &[u8]) -> u64 {
+    let n = src.len();
+    debug_assert!((1..=8).contains(&n));
+    match n {
+        1 => src[0] as u64,
+        2 => u16::from_be_bytes([src[0], src[1]]) as u64,
+        3 => ((src[0] as u64) << 16) | ((src[1] as u64) << 8) | (src[2] as u64),
+        4 => u32::from_be_bytes([src[0], src[1], src[2], src[3]]) as u64,
+        5..=7 => {
+            let hi = u32::from_be_bytes([src[0], src[1], src[2], src[3]]) as u64;
+            let lo = u32::from_be_bytes([src[n - 4], src[n - 3], src[n - 2], src[n - 1]]) as u64;
+            let rem_bits = ((n - 4) as u32) * 8;
+            (hi << rem_bits) | (lo & ((1u64 << rem_bits) - 1))
+        }
+        8 => u64::from_be_bytes([
+            src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
+        ]),
+        _ => unreachable!(),
+    }
+}
+
+/// Cold tail loader for unpadded buffers with fewer than 8 unread bytes (`1 <= avail < 8`).
 ///
-/// Outlined (`#[inline(never)]`) so `BitReader::refill` call sites stay tiny without ever letting
-/// `&mut BitReader` escape to the stack (preserving full SROA in hot codecs).
+/// Loads `n = free_bytes.min(avail)` (`1..=7`) big-endian bytes from `ptr` into an MSB-aligned
+/// `u64` (with lower `64 - n * 8` bits strictly zero) and returns `(word, n)` in registers.
 ///
 /// # Safety
-/// - `avail >= 1` and `free_bytes` in `1..=8`.
-/// - `ptr` must be valid for reads of `avail` bytes, and if `has_tail_pad` is `true`, `ptr` must
-///   be valid for an unaligned 8-byte read.
+/// - `1 <= avail < 8` and `free_bytes` in `1..=8`.
+/// - `ptr` must be valid for reads of `avail` bytes.
+#[cold]
 #[inline(never)]
-unsafe fn load_refill_word(
-    ptr: *const u8,
-    avail: usize,
-    has_tail_pad: bool,
-    free_bytes: usize,
-) -> (u64, usize) {
+unsafe fn load_refill_tail_cold(ptr: *const u8, avail: usize, free_bytes: usize) -> (u64, usize) {
     let n = free_bytes.min(avail);
-    debug_assert!((1..=8).contains(&n));
-    if has_tail_pad || avail >= 8 {
-        // SAFETY: Caller guarantees 8 readable bytes at `ptr` when `has_tail_pad || avail >= 8`.
-        let raw = u64::from_be(unsafe { core::ptr::read_unaligned(ptr.cast::<u64>()) });
-        let shift = 64 - (n as u32) * 8;
-        ((raw >> shift) << shift, n)
-    } else {
-        // SAFETY: `1 <= n < 8` and `n <= avail`, so all overlapping loads stay within `[0..n)`.
-        let word: u64 = unsafe {
-            if n >= 4 {
-                let hi = u32::from_be(core::ptr::read_unaligned(ptr.cast::<u32>())) as u64;
-                let lo =
-                    u32::from_be(core::ptr::read_unaligned(ptr.add(n - 4).cast::<u32>())) as u64;
-                (hi << 32) | (lo << (64 - (n as u32) * 8))
-            } else if n >= 2 {
-                let hi = u16::from_be(core::ptr::read_unaligned(ptr.cast::<u16>())) as u64;
-                let lo = (*ptr.add(n - 1)) as u64;
-                (hi << 48) | (lo << (64 - (n as u32) * 8))
-            } else {
-                (*ptr as u64) << 56
-            }
-        };
-        (word, n)
-    }
+    debug_assert!((1..=7).contains(&n));
+    // SAFETY: `1 <= n < 8` and `n <= avail`, so all overlapping loads stay within `[0..n)`.
+    let word: u64 = unsafe {
+        if n >= 4 {
+            let hi = u32::from_be(core::ptr::read_unaligned(ptr.cast::<u32>())) as u64;
+            let lo = u32::from_be(core::ptr::read_unaligned(ptr.add(n - 4).cast::<u32>())) as u64;
+            (hi << 32) | (lo << (64 - (n as u32) * 8))
+        } else if n >= 2 {
+            let hi = u16::from_be(core::ptr::read_unaligned(ptr.cast::<u16>())) as u64;
+            let lo = (*ptr.add(n - 1)) as u64;
+            (hi << 48) | (lo << (64 - (n as u32) * 8))
+        } else {
+            (*ptr as u64) << 56
+        }
+    };
+    (word, n)
 }
 
