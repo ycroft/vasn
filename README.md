@@ -37,9 +37,9 @@ VASN is organized into a zero-dependency shared core and four subsystems:
   - Node.js `>= 20` and `npm`
   - **Linux** (native Tauri v2 window): `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `patchelf`, `libssl-dev`
   - **macOS / Windows**: Uses native system WebView (Xcode Command Line Tools / WebView2)
-- **Cross-Arch & Conformance Testing (optional)**:
-  - `rustup target add aarch64-unknown-linux-gnu`, `gcc-aarch64-linux-gnu`, `qemu-user` (`qemu-aarch64`)
-  - `tshark` (Wireshark CLI dissector) + Python 3 for adversarial conformance verification
+- **Cross-Arch, Conformance & Performance Toolchain (optional, Linux / WSL2)**:
+  - One-command setup on Ubuntu/Debian Linux & Windows WSL2 (also auto-run in cloud sandboxes via `.agents/environment.json`): `bash scripts/setup-dev-env.sh` (pass `--with-desktop` to include Linux Tauri v2 dependencies)
+  - Installs `rustup` target `aarch64-unknown-linux-gnu` + `llvm-tools`, `gcc-aarch64-linux-gnu`, `binutils-aarch64-linux-gnu`, `qemu-user` (`qemu-aarch64` NEON/SVE), `tshark` (Wireshark CLI dissector), `llvm` (`llvm-mca` / `llvm-objdump`), and `valgrind`
 
 ---
 
