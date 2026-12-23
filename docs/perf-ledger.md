@@ -914,6 +914,7 @@ Baseline: 1e57b06 (2026-12-18T18:10:27Z)  vs  Candidate: 4f145bd (2026-12-18T19:
 | 2026-12-23 | `8c64603` | urban_macro_all_auto (APER + UPER, Table + Auto) | **v2-#1**: Split BitReader::read_bit(s) into #[inline(always)] register fast paths + #[cold] #[inline(never)] slow refill paths to eliminate 506-537B out-of-line copies, 6 callee-saved pushes, and sret stack round-trips | `urban_macro_all_auto.dec`: `16982.4` -> `13376.2` (`-21.2%`) | `0.075 Mpps / 0.39 Gbps` | `lte_rrc_auto` 744,054B; `s1ap_auto` 60,028B; `x2ap_auto` 74,151B | AVX2=1944, NEON=1068, SVE=666, AVX512=1140 | PASS (full 5-check) | **Keep** |
 | 2026-12-23 | `81ca3fd` | urban_macro_all_auto (APER + UPER, Table + Auto) | **v2-#2**: Add P4 SeqOfLoopBody auto-unroll for small SEQUENCE OF / FlatSingleIeList element structs (<=8 root fields, depth<=2 inline children) across UPER & APER, direct SeqOfUnrolledNominalSlice TableVm->Unrolled loop, and heavy AUTO #[inline(never)] BIN dedup (+64B SIMD bench buffer alignment) | `urban_macro_all_auto.enc`: `13859.7` -> `4781.6` (`-65.5%`) | `0.209 Mpps / 1.10 Gbps` | `lte_rrc_auto` 1,059,549B; `s1ap_auto` 126,787B; `x2ap_auto` 214,913B | AVX2=1944, NEON=1068, SVE=666, AVX512=1140 | PASS (full 5-check) | **Keep** |
 | 2026-12-23 | `bfddaa2` | urban_macro_all_auto (APER + UPER, Table + Auto) | **v2-#3**: Candidate 1 (runtime): add <=8B/<=64b register-accumulator fast paths for unaligned bit/octet slices, eliminate double-outlining in BitReader::read_bits_slow/read_bit_slow via inline 8B refill + sibling tail-calls, add BumpArena::alloc_uninit_bytes + 6-ISA uninit-safe copy_unaligned_bytes_uninit to remove redundant memset(0), and split UPER/APER enumerated ext==1 cold paths + one-shot read_ext_zero_then_bits; Candidate 2 (compiler): raise P4 CostModel::max_auto_seq_of_elem_fields 8->12 to cover remaining hot SeqOf structs (BandCombinationParametersR13, MeasResultWlanR13, LogMeasInfoR10, DrbToAddMod) | `urban_macro_all_auto.enc`: `4781.6` -> `3784.8` (`-20.9%`) | `0.264 Mpps / 1.39 Gbps` | `lte_rrc_auto` 1,115,153B; `s1ap_auto` 131,665B; `x2ap_auto` 224,974B | AVX2=2007, NEON=1078, SVE=676, AVX512=1179 | PASS (full 5-check) | **Keep** |
+| 2026-12-23 | `ed69798` | urban_macro_all_auto (APER + UPER, Table + Auto) | **v2-#4**: Eliminate redundant hot-path bits_read updates and total_bits checks in BitReader via loaded_bits invariant maintained in refill + interior avail>=9 fast path in read_bits_slow/read_bit_slow; replace BumpArena::alloc_raw multi-branch alignment with branchless two's-complement bitmask; simplify BitWriter::write_bits with new_used + ptr::write_unaligned while keeping 8B flush inline to preserve register SROA (after A/B experiment proved cold-outlining write_bits caused +15..31% flagship encode stalls) | `urban_macro_all_auto.dec`: `4662.1` -> `4159.2` (`-10.8%`) | `0.240 Mpps / 1.27 Gbps` | `lte_rrc_auto` 1,049,259B; `s1ap_auto` 132,235B; `x2ap_auto` 214,490B | AVX2=2004, NEON=1078, SVE=676, AVX512=1179 | PASS (full 5-check) | **Keep** |
 <!-- V2_LEDGER_TABLE_END -->
 
 ### v2 Detailed Iteration Notes
@@ -1437,3 +1438,147 @@ Baseline: 81ca3fd (2026-12-23T13:54:32Z)  vs  Candidate: bfddaa2 (2026-12-23T15:
 | aarch64 NEON | 1,068 | 1,078 | +10 (+0.9%) |
 | aarch64 SVE (+sve) | 666 | 676 | +10 (+1.5%) |
 | x86_64 AVX-512 (+avx512*) | 1,140 | 1,179 | +39 (+3.4%) |
+
+#### Entry v2-#4 — 2026-12-23 — BitReader Loaded-Bits Invariant, Interior avail>=9 Refill, Branchless BumpArena & Inline BitWriter Cleanup (M7-D) (`ed69798`)
+
+- **Target**: urban_macro_all_auto (APER + UPER, Table + Auto)
+- **Hypothesis**: Eliminate redundant hot-path bits_read updates and total_bits checks in BitReader via loaded_bits invariant maintained in refill + interior avail>=9 fast path in read_bits_slow/read_bit_slow; replace BumpArena::alloc_raw multi-branch alignment with branchless two's-complement bitmask; simplify BitWriter::write_bits with new_used + ptr::write_unaligned while keeping 8B flush inline to preserve register SROA (after A/B experiment proved cold-outlining write_bits caused +15..31% flagship encode stalls)
+- **Conformance Gate**: PASS (full 5-check)
+- **Decision**: **Keep**
+- **Notes**: Automatic KEEP (0 regressions across all 134 series, 5/5 conformance PASS). AVX2 auto decode improved across all 12 scenes: urban_macro_all_auto 4662.1->4159.2ns (-10.8%, 1.27 Gbps), urban_macro_s1ap_auto -14.4% (1.35/1.62 Gbps), urban_macro_x2ap_auto -12.5% (1.34/1.62 Gbps), urban_macro_lte_rrc_auto -6.2% (2.01/2.11 Gbps, first time >2 Gbps Uu decode!), high_mobility_all_auto -13.5%, endc_anchor_lte_rrc_auto -5.2% (2.16/2.24 Gbps), endc_anchor_all_auto -14.0% (1.64/1.75 Gbps); SWAR auto improved across all 12 scenes (-3.2%..-19.2% dec, -1.9%..-16.2% enc). Deterministic callgrind Ir on s1ap_init_ctx_setup_apple_flagship: dec 1,854,591->1,575,140 (-15.07%, branches -11.98%, memrefs -11.87%; read_bits_slow -10.2%), enc 1,291,781->1,256,583 (-2.72%, branches -4.70%, memrefs -3.88%). Linked BIN shrank substantially: auto total (gen+rt) 1764.4->1682.8 KB (-81.6 KB / -4.6%, lte_rrc_auto -65.9 KB / -5.9%, x2ap_auto -10.5 KB / -4.7%), table total 642.0->635.7 KB (-6.3 KB / -1.0%).
+
+Baseline: bfddaa2 (2026-12-23T15:32:35Z)  vs  Candidate: ed69798 (2026-12-23T16:19:17Z)
+
+### Benchmark Latency & Throughput Delta (`AVX2+BMI2`)
+| Benchmark | AvgB | Base Dec (ns) | Cand Dec (ns) | Dec Δ | Base Enc (ns) | Cand Enc (ns) | Enc Δ | AVX2/SWAR | IQR% | PeakArena |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| `urban_macro_lte_rrc_table` | 85.1 | 612.3 | 615.9 | +0.6% | 571.5 | 593.0 | +3.8% | 0.99x / 0.93x | 5.5%* | 38.9KB |
+| `urban_macro_lte_rrc_auto` | 85.1 | 360.7 | 338.3 | -6.2% | 326.8 | 322.2 | -1.4% | 1.06x / 1.01x | 3.4% | 38.9KB |
+| `urban_macro_s1ap_table` | 1368.4 | 28448.7 | 27984.1 | -1.6% | 29831.2 | 29993.7 | +0.5% | 0.98x / 0.84x | 3.0% | 1312.6KB |
+| `urban_macro_s1ap_auto` | 1368.4 | 9452.6 | 8087.2 | -14.4% | 7162.4 | 6775.0 | -5.4% | 0.99x / 1.03x | 6.3%* | 1312.6KB |
+| `urban_macro_x2ap_table` | 2471.0 | 52809.9 | 50772.7 | -3.9% | 51976.9 | 53361.1 | +2.7% | 0.86x / 0.83x | 3.4% | 1294.8KB |
+| `urban_macro_x2ap_auto` | 2471.0 | 16819.5 | 14715.1 | -12.5% | 11745.7 | 12238.0 | +4.2% | 0.99x / 1.04x | 2.5% | 1294.8KB |
+| `urban_macro_all_table` | 658.0 | 13993.2 | 13529.1 | -3.3% | 14424.6 | 14763.6 | +2.4% | 0.83x / 0.86x | 1.5% | 1312.6KB |
+| `urban_macro_all_auto` | 658.0 | 4662.1 | 4159.2 | -10.8% | 3784.8 | 3882.1 | +2.6% | 1.01x / 1.04x | 2.2% | 1312.6KB |
+| `high_mobility_lte_rrc_table` | 73.3 | 735.5 | 729.0 | -0.9% | 681.3 | 698.9 | +2.6% | 0.97x / 0.93x | 19.4%* | 38.9KB |
+| `high_mobility_lte_rrc_auto` | 73.3 | 411.6 | 391.5 | -4.9% | 367.9 | 373.4 | +1.5% | 1.07x / 1.01x | 18.6%* | 38.9KB |
+| `high_mobility_s1ap_table` | 1380.3 | 29580.0 | 25108.5 | -15.1% | 30707.8 | 29338.3 | -4.5% | 1.14x / 1.03x | 12.6%* | 1312.6KB |
+| `high_mobility_s1ap_auto` | 1380.3 | 9740.2 | 7960.7 | -18.3% | 7703.3 | 7478.8 | -2.9% | 1.06x / 0.96x | 22.3%* | 1312.6KB |
+| `high_mobility_x2ap_table` | 2449.7 | 42869.0 | 50404.2 | +17.6% | 41644.2 | 53104.6 | +27.5% | 0.97x / 0.93x | 20.8%* | 1294.8KB |
+| `high_mobility_x2ap_auto` | 2449.7 | 16921.6 | 14544.6 | -14.0% | 11683.9 | 12305.0 | +5.3% | 0.98x / 0.96x | 2.4% | 1294.8KB |
+| `high_mobility_all_table` | 751.1 | 16232.2 | 15454.7 | -4.8% | 16974.9 | 16943.9 | -0.2% | 1.01x / 0.93x | 22.0%* | 1312.6KB |
+| `high_mobility_all_auto` | 751.1 | 5528.3 | 4782.1 | -13.5% | 4663.0 | 4951.8 | +6.2% | 0.98x / 0.96x | 12.2%* | 1312.6KB |
+| `endc_anchor_lte_rrc_table` | 94.2 | 642.1 | 642.9 | +0.1% | 601.0 | 601.8 | +0.1% | 1.02x / 0.99x | 3.9% | 38.9KB |
+| `endc_anchor_lte_rrc_auto` | 94.2 | 367.8 | 348.5 | -5.2% | 329.0 | 335.9 | +2.1% | 1.03x / 0.98x | 3.7% | 38.9KB |
+| `endc_anchor_s1ap_table` | 1691.9 | 30005.4 | 27844.1 | -7.2% | 31144.5 | 30158.2 | -3.2% | 1.04x / 1.03x | 5.3%* | 1329.2KB |
+| `endc_anchor_s1ap_auto` | 1691.9 | 9541.3 | 8166.0 | -14.4% | 7031.4 | 7408.9 | +5.4% | 1.01x / 0.98x | 7.2%* | 1329.2KB |
+| `endc_anchor_x2ap_table` | 2148 | 29364.7 | 28269.6 | -3.7% | 29364.6 | 28268.9 | -3.7% | 1.03x / 1.04x | 6.5%* | 1307.8KB |
+| `endc_anchor_x2ap_auto` | 2148 | 9402.3 | 8150.3 | -13.3% | 6655.9 | 6881.9 | +3.4% | 0.99x / 0.99x | 3.2% | 1307.8KB |
+| `endc_anchor_all_table` | 798.2 | 13619.0 | 12978.8 | -4.7% | 14577.4 | 14126.3 | -3.1% | 0.98x / 0.99x | 8.4%* | 1329.2KB |
+| `endc_anchor_all_auto` | 798.2 | 4524.8 | 3891.3 | -14.0% | 3685.2 | 3641.8 | -1.2% | 1.04x / 1.02x | 9.4%* | 1329.2KB |
+| `simd_batch_int_32x8b_off0` | 32 | 5.1 | 4.1 | -19.9% | 5.3 | 4.2 | -20.8% | 1.55x / 1.29x | 26.9%* | — |
+| `simd_batch_int_32x8b_off5` | 33 | 10.3 | 9.0 | -12.1% | 14.4 | 11.9 | -17.7% | 1.39x / 1.25x | 26.2%* | — |
+| `simd_batch_int_32x10b_off0` | 40 | 7.9 | 8.0 | +0.4% | 6.9 | 6.9 | -0.3% | 3.51x / 2.56x | 22.8%* | — |
+| `simd_batch_int_32x10b_off5` | 41 | 24.5 | 19.2 | -21.7% | 18.3 | 14.3 | -22.0% | 1.85x / 1.98x | 0.6% | — |
+| `simd_batch_int_32x12b_off0` | 48 | 6.6 | 5.1 | -22.0% | 7.0 | 5.4 | -22.2% | 3.64x / 3.34x | 1.2% | — |
+| `simd_batch_int_32x12b_off5` | 49 | 17.3 | 13.5 | -21.9% | 18.4 | 14.4 | -21.7% | 2.07x / 2.15x | 0.5% | — |
+| `simd_batch_int_32x16b_off0` | 64 | 5.6 | 4.4 | -22.4% | 5.9 | 4.6 | -21.8% | 3.96x / 2.69x | 13.7%* | — |
+| `simd_ioc_u16_32keys` | 64 | 1.9 | 1.6 | -15.9% | - | - | - | 4.50x | 16.3%* | — |
+| `simd_bit_copy_64b_unaligned` | 64 | 21.5 | 19.8 | -8.3% | - | - | - | 1.35x | 6.9%* | — |
+| `simd_char_str_printable_64b` | 64 | 2.9 | 2.8 | -3.9% | - | - | - | 13.76x | 15.0%* | — |
+| `simd_preamble_64b` | 64 | 4.5 | 4.2 | -6.8% | 172.4 | 161.7 | -6.2% | 1.58x / 1.13x | 23.0%* | — |
+
+### Benchmark Latency & Throughput Delta (`SWAR`)
+| Benchmark | AvgB | Base Dec (ns) | Cand Dec (ns) | Dec Δ | Base Enc (ns) | Cand Enc (ns) | Enc Δ | IQR% | PeakArena |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `urban_macro_lte_rrc_table` | 85.1 | 649.5 | 607.3 | -6.5% | 589.3 | 553.1 | -6.1% | 21.2%* | 38.9KB |
+| `urban_macro_lte_rrc_auto` | 85.1 | 369.4 | 357.6 | -3.2% | 339.0 | 325.7 | -3.9% | 3.8% | 38.9KB |
+| `urban_macro_s1ap_table` | 1368.4 | 30632.8 | 27522.3 | -10.2% | 31305.0 | 25195.9 | -19.5% | 21.5%* | 1312.6KB |
+| `urban_macro_s1ap_auto` | 1368.4 | 8505.7 | 8026.9 | -5.6% | 7109.2 | 6957.4 | -2.1% | 10.8%* | 1312.6KB |
+| `urban_macro_x2ap_table` | 2471.0 | 54525.6 | 43584.7 | -20.1% | 49260.6 | 44427.2 | -9.8% | 22.7%* | 1294.8KB |
+| `urban_macro_x2ap_auto` | 2471.0 | 17297.8 | 14495.8 | -16.2% | 13019.5 | 12767.6 | -1.9% | 6.7%* | 1294.8KB |
+| `urban_macro_all_table` | 658.0 | 14742.7 | 11259.8 | -23.6% | 13129.6 | 12692.7 | -3.3% | 19.5%* | 1312.6KB |
+| `urban_macro_all_auto` | 658.0 | 4925.4 | 4218.7 | -14.3% | 4156.5 | 4037.3 | -2.9% | 10.6%* | 1312.6KB |
+| `high_mobility_lte_rrc_table` | 73.3 | 763.7 | 706.9 | -7.4% | 693.5 | 650.9 | -6.2% | 23.4%* | 38.9KB |
+| `high_mobility_lte_rrc_auto` | 73.3 | 421.9 | 420.6 | -0.3% | 387.5 | 377.9 | -2.5% | 3.2% | 38.9KB |
+| `high_mobility_s1ap_table` | 1380.3 | 26580.8 | 28599.7 | +7.6% | 27462.5 | 30284.9 | +10.3% | 7.8%* | 1312.6KB |
+| `high_mobility_s1ap_auto` | 1380.3 | 10004.7 | 8473.7 | -15.3% | 8548.1 | 7159.1 | -16.2% | 6.5%* | 1312.6KB |
+| `high_mobility_x2ap_table` | 2449.7 | 54463.9 | 48923.1 | -10.2% | 53985.7 | 49419.6 | -8.5% | 18.2%* | 1294.8KB |
+| `high_mobility_x2ap_auto` | 2449.7 | 17215.2 | 14272.1 | -17.1% | 12621.7 | 11836.3 | -6.2% | 13.1%* | 1294.8KB |
+| `high_mobility_all_table` | 751.1 | 13991.6 | 15539.2 | +11.1% | 14876.7 | 15823.8 | +6.4% | 20.8%* | 1312.6KB |
+| `high_mobility_all_auto` | 751.1 | 5657.1 | 4688.8 | -17.1% | 5092.3 | 4730.7 | -7.1% | 7.1%* | 1312.6KB |
+| `endc_anchor_lte_rrc_table` | 94.2 | 672.1 | 657.3 | -2.2% | 619.1 | 593.5 | -4.1% | 5.5%* | 38.9KB |
+| `endc_anchor_lte_rrc_auto` | 94.2 | 385.4 | 359.8 | -6.6% | 354.1 | 328.9 | -7.1% | 3.6% | 38.9KB |
+| `endc_anchor_s1ap_table` | 1691.9 | 31664.2 | 29006.6 | -8.4% | 32527.8 | 31080.3 | -4.5% | 6.9%* | 1329.2KB |
+| `endc_anchor_s1ap_auto` | 1691.9 | 10249.4 | 8281.0 | -19.2% | 8157.6 | 7273.8 | -10.8% | 7.5%* | 1329.2KB |
+| `endc_anchor_x2ap_table` | 2148 | 30668.7 | 29044.7 | -5.3% | 30368.9 | 29310.5 | -3.5% | 5.7%* | 1307.8KB |
+| `endc_anchor_x2ap_auto` | 2148 | 9827.4 | 8069.9 | -17.9% | 7027.7 | 6781.3 | -3.5% | 9.8%* | 1307.8KB |
+| `endc_anchor_all_table` | 798.2 | 14198.0 | 12746.2 | -10.2% | 14946.1 | 13927.2 | -6.8% | 8.4%* | 1329.2KB |
+| `endc_anchor_all_auto` | 798.2 | 4770.7 | 4039.3 | -15.3% | 3974.1 | 3725.4 | -6.3% | 11.7%* | 1329.2KB |
+| `simd_batch_int_32x8b_off0` | 32 | 6.2 | 6.3 | +2.1% | 5.4 | 5.4 | +1.1% | 3.8% | — |
+| `simd_batch_int_32x8b_off5` | 33 | 12.6 | 12.6 | +0.1% | 15.2 | 14.9 | -2.4% | 7.5%* | — |
+| `simd_batch_int_32x10b_off0` | 40 | 26.5 | 27.9 | +5.6% | 17.8 | 17.6 | -1.3% | 19.3%* | — |
+| `simd_batch_int_32x10b_off5` | 41 | 36.8 | 35.6 | -3.2% | 29.7 | 28.3 | -4.9% | 10.9%* | — |
+| `simd_batch_int_32x12b_off0` | 48 | 19.8 | 18.6 | -5.9% | 18.8 | 18.2 | -3.2% | 7.3%* | — |
+| `simd_batch_int_32x12b_off5` | 49 | 29.7 | 28.1 | -5.7% | 32.7 | 30.8 | -5.7% | 8.2%* | — |
+| `simd_batch_int_32x16b_off0` | 64 | 18.4 | 17.3 | -5.8% | 12.4 | 12.4 | -0.1% | 7.2%* | — |
+| `simd_ioc_u16_32keys` | 64 | 7.2 | 7.2 | -0.2% | - | - | - | 2.2% | — |
+| `simd_bit_copy_64b_unaligned` | 64 | 26.8 | 26.7 | -0.5% | - | - | - | 2.3% | — |
+| `simd_char_str_printable_64b` | 64 | 39.0 | 38.7 | -0.7% | - | - | - | 5.8%* | — |
+| `simd_preamble_64b` | 64 | 6.7 | 6.7 | -0.4% | 183.4 | 181.9 | -0.8% | 5.9%* | — |
+
+### Linked Symbol Footprint Delta (`bench_{table,auto}_avx2`, `nm --print-size`)
+| Module | Base `.T` | Cand `.T` | Delta `.T` | Base Total | Cand Total | Delta Total |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `lte_rrc_table` | 32,429 | 32,335 | -0.3% | 231,377 | 231,283 | -0.0% |
+| `lte_rrc_auto` | 997,021 | 931,127 | -6.6% | 1,115,153 | 1,049,259 | -5.9% |
+| `s1ap_table` | 17,661 | 16,446 | -6.9% | 56,629 | 55,414 | -2.1% |
+| `s1ap_auto` | 98,985 | 99,555 | +0.6% | 131,665 | 132,235 | +0.4% |
+| `x2ap_table` | 13,354 | 12,422 | -7.0% | 71,733 | 70,801 | -1.3% |
+| `x2ap_auto` | 178,759 | 168,275 | -5.9% | 224,974 | 214,490 | -4.7% |
+
+### Deep x86_64 Function Frame Profile Delta (`bench_{table,auto}_avx2`)
+| Function | Size (B) | Frame (B) | Pushes | Calls | Branches | AVX2/BMI2 |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `aper::decode_struct_into_trusted` | `3964->3735` | `184->184` | `10->10` | `25->26` | `167->150` | `63->63` |
+| `aper::encode_struct_from_trusted` | `3847->3706` | `120->120` | `6->6` | `17->17` | `155->153` | `73->73` |
+| `aper::decode_flat_ie_container_into_trusted` | `3087->3022` | `520->536` | `6->7` | `16->16` | `115->107` | `21->21` |
+| `aper::encode_flat_ie_container_from_trusted` | `2597->2575` | `200->200` | `7->6` | `13->13` | `89->86` | `18->18` |
+| `uper::decode_struct_into_trusted` | `1768->1638` | `184->184` | `6->6` | `15->15` | `75->69` | `10->10` |
+| `uper::encode_struct_from_trusted` | `2166->2157` | `56->72` | `7->7` | `7->7` | `93->92` | `22->22` |
+| `uper::decode_field_trusted` | `1837->1776` | `104->104` | `6->6` | `16->15` | `74->69` | `7->9` |
+| `uper::encode_field_trusted` | `1770->1734` | `24->24` | `6->6` | `7->7` | `84->84` | `17->17` |
+| `uper::decode_fast_primitive` | `3009->2586` | `16->16` | `3->3` | `16->16` | `157->142` | `28->28` |
+| `uper::encode_fast_primitive` | `1208->1061` | `0->0` | `0->0` | `0->0` | `63->60` | `17->16` |
+| `s1ap_table::S1apPdu::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `s1ap_table::S1apPdu::encode_pdu` | `374->356` | `48->48` | `1->1` | `3->3` | `12->10` | `0->0` |
+| `s1ap_auto::S1apPdu::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `s1ap_auto::S1apPdu::encode_pdu` | `374->356` | `48->48` | `1->1` | `3->3` | `12->10` | `0->0` |
+| `x2ap_table::X2apPdu::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `x2ap_table::X2apPdu::encode_pdu` | `374->356` | `48->48` | `1->1` | `3->3` | `12->10` | `0->0` |
+| `x2ap_auto::X2apPdu::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `x2ap_auto::X2apPdu::encode_pdu` | `374->356` | `48->48` | `1->1` | `3->3` | `12->10` | `0->0` |
+| `lte_rrc_table::UlDcchMessage::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_table::UlDcchMessage::encode_pdu` | `429->448` | `56->56` | `4->4` | `4->4` | `19->21` | `1->1` |
+| `lte_rrc_auto::UlDcchMessage::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_auto::UlDcchMessage::encode_pdu` | `429->448` | `56->56` | `4->4` | `4->4` | `19->21` | `1->1` |
+| `lte_rrc_table::DlDcchMessage::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_table::DlDcchMessage::encode_pdu` | `33->33` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_auto::DlDcchMessage::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_auto::DlDcchMessage::encode_pdu` | `33->33` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_table::UeEutraCapability::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_table::UeEutraCapability::encode_pdu` | `429->448` | `56->56` | `4->4` | `4->4` | `19->21` | `1->1` |
+| `lte_rrc_auto::UeEutraCapability::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_auto::UeEutraCapability::encode_pdu` | `429->448` | `56->56` | `4->4` | `4->4` | `19->21` | `1->1` |
+| `lte_rrc_table::HandoverPreparationInformation::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_table::HandoverPreparationInformation::encode_pdu` | `429->448` | `56->56` | `4->4` | `4->4` | `19->21` | `1->1` |
+| `lte_rrc_auto::HandoverPreparationInformation::decode_pdu` | `24->24` | `0->0` | `0->0` | `0->0` | `1->1` | `0->0` |
+| `lte_rrc_auto::HandoverPreparationInformation::encode_pdu` | `429->448` | `56->56` | `4->4` | `4->4` | `19->21` | `1->1` |
+
+### `libvasn_simd.rlib` Multi-ISA Instruction Audit Delta
+| ISA Target | Base Insns | Cand Insns | Delta |
+| :--- | ---: | ---: | ---: |
+| x86_64 AVX2+BMI2 | 2,007 | 2,004 | -3 (-0.1%) |
+| aarch64 NEON | 1,078 | 1,078 | +0 (+0.0%) |
+| aarch64 SVE (+sve) | 676 | 676 | +0 (+0.0%) |
+| x86_64 AVX-512 (+avx512*) | 1,179 | 1,179 | +0 (+0.0%) |

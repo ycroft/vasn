@@ -151,20 +151,22 @@ impl<'buf> BumpArena<'buf> {
         if size == 0 {
             return Ok(ptr::without_provenance_mut(align));
         }
-        let base_addr = self.base as usize;
-        let cur_addr = base_addr.checked_add(self.offset).ok_or(CodecError::ArenaOom)?;
-        let align_mask = align - 1;
-        let rem = cur_addr & align_mask;
-        let pad = if rem == 0 { 0 } else { align - rem };
-        let start = self.offset.checked_add(pad).ok_or(CodecError::ArenaOom)?;
-        let end = start.checked_add(size).ok_or(CodecError::ArenaOom)?;
-        if end > self.cap {
+        // Invariant: `self.offset <= self.cap` within one valid allocation (`<= isize::MAX`),
+        // so `base_addr + offset` cannot wrap the address space.
+        let cur_addr = (self.base as usize).wrapping_add(self.offset);
+        let pad = cur_addr.wrapping_neg() & (align - 1);
+        let avail = self.cap - self.offset;
+        let need = size.checked_add(pad).ok_or(CodecError::ArenaOom)?;
+        if need > avail {
             return Err(CodecError::ArenaOom);
         }
-        self.offset = end;
-        // SAFETY: `start <= end <= self.cap`, and `self.base` points to a single valid allocation
-        // of `self.cap` bytes derived from `&'buf mut [u8]`. Therefore `self.base.add(start)` is
-        // in-bounds, properly aligned to `align`, and disjoint from all prior allocations.
+        let start = self.offset + pad;
+        self.offset += need;
+        // SAFETY: `pad <= need <= avail = self.cap - self.offset`, so
+        // `start = old_offset + pad <= old_offset + need <= self.cap` with zero overflow, and
+        // `self.base` points to a single valid allocation of `self.cap` bytes derived from
+        // `&'buf mut [u8]`. Therefore `self.base.add(start)` is in-bounds, aligned to `align`,
+        // and disjoint from all prior allocations.
         Ok(unsafe { self.base.add(start) })
     }
 

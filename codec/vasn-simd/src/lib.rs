@@ -1159,5 +1159,122 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn bitreader_loaded_bits_invariant_non_byte_multiple_bit_slice() {
+        let mut backing = [0u8; 32];
+        for (i, b) in backing.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(73)).wrapping_add(0xA5);
+        }
+        // Exhaustively test total_bits in 1..=140 across both unpadded and padded backing slices.
+        for total_bits in 1usize..=140 {
+            let min_bytes = total_bits.div_ceil(8);
+            for extra_bytes in [0usize, 8usize] {
+                let slice_bytes = &backing[..min_bytes + extra_bytes];
+                let bs = BitSlice::from_bytes(slice_bytes, total_bits as u32);
+
+                // 1. Read 1 bit at a time and assert exact bit_pos/remaining_bits + EOF at +1.
+                let mut r = BitReader::from_bit_slice(bs);
+                for pos in 0..total_bits {
+                    assert_eq!(r.bit_pos(), pos);
+                    assert_eq!(r.remaining_bits(), total_bits - pos);
+                    let expected = ((backing[pos >> 3] >> (7 - (pos & 7))) & 1) != 0;
+                    assert_eq!(r.read_bit().unwrap(), expected);
+                }
+                assert_eq!(r.remaining_bits(), 0);
+                assert_eq!(r.read_bit(), Err(CodecError::UnexpectedEof));
+                assert_eq!(r.read_bits(1), Err(CodecError::UnexpectedEof));
+
+                // 2. Variable chunk reads + skip_bits + read_ext_zero_then_bits + EOF guard.
+                let mut r2 = BitReader::from_bit_slice(bs);
+                let mut pos = 0usize;
+                let chunks = [3u32, 5, 11, 1, 64, 7, 13, 2, 19, 4];
+                for &c in &chunks {
+                    let rem = total_bits - pos;
+                    if rem == 0 {
+                        break;
+                    }
+                    let take = (c as usize).min(rem) as u32;
+                    let got = r2.read_bits(take).unwrap();
+                    let mut exp = 0u64;
+                    for k in 0..take as usize {
+                        let bit = ((backing[(pos + k) >> 3] >> (7 - ((pos + k) & 7))) & 1) as u64;
+                        exp = (exp << 1) | bit;
+                    }
+                    assert_eq!(got, exp, "total_bits={total_bits} extra={extra_bytes} pos={pos} take={take}");
+                    pos += take as usize;
+                    assert_eq!(r2.bit_pos(), pos);
+                    assert_eq!(r2.remaining_bits(), total_bits - pos);
+                }
+                if total_bits > pos {
+                    // Test skip_bits to near-end (exercises seek_bit_pos on partial final byte).
+                    let skip = (total_bits - pos).saturating_sub(2);
+                    r2.skip_bits(skip).unwrap();
+                    pos += skip;
+                    assert_eq!(r2.bit_pos(), pos);
+                    assert_eq!(r2.remaining_bits(), total_bits - pos);
+                    while pos < total_bits {
+                        let exp = ((backing[pos >> 3] >> (7 - (pos & 7))) & 1) != 0;
+                        assert_eq!(r2.read_bit().unwrap(), exp);
+                        pos += 1;
+                    }
+                }
+                assert_eq!(r2.read_bit(), Err(CodecError::UnexpectedEof));
+            }
+        }
+    }
+
+    #[test]
+    fn bitwriter_write_bits_cold_flush_all_widths_and_offsets() {
+        for lead in 0u32..64 {
+            for n in 0u32..=64 {
+                let mut buf = [0xEEu8; 24];
+                let mut w = BitWriter::new(&mut buf);
+                let lead_val = if lead == 0 {
+                    0
+                } else {
+                    0xA5A5_5A5A_F0F0_0F0Fu64 & ((1u64 << lead) - 1)
+                };
+                let val = if n == 64 {
+                    0x0123_4567_89AB_CDEFu64
+                } else if n == 0 {
+                    0xDEAD_BEEF
+                } else {
+                    0xFEDC_BA98_7654_3210u64 & ((1u64 << n) - 1)
+                };
+                w.write_bits(lead_val, lead).unwrap();
+                w.write_bits(val, n).unwrap();
+                w.write_bits(0b101, 3).unwrap();
+                let (out, bits) = w.finish_bit_len().unwrap();
+                assert_eq!(bits, (lead + n + 3) as usize);
+
+                let mut r = BitReader::new(out);
+                assert_eq!(r.read_bits(lead).unwrap(), lead_val);
+                assert_eq!(r.read_bits(n).unwrap(), if n == 0 { 0 } else { val });
+                assert_eq!(r.read_bits(3).unwrap(), 0b101);
+            }
+        }
+        // Tight buffer overflow detection on 64-bit flush.
+        let mut tiny = [0u8; 7];
+        let mut w = BitWriter::new(&mut tiny);
+        w.write_bits(0xFFFF_FFFF, 32).unwrap();
+        assert_eq!(w.write_bits(0xFFFF_FFFF, 32), Err(CodecError::BufferTooSmall));
+        assert_eq!(w.write_bits(0, 65), Err(CodecError::InvalidConstraint));
+    }
+
+    #[test]
+    fn bump_arena_branchless_alignment_and_overflow() {
+        let mut storage = [0u8; 256];
+        let mut arena = BumpArena::new(&mut storage);
+        for align in [1usize, 2, 4, 8, 16, 32, 64] {
+            let p1 = arena.alloc_raw(1, 1).unwrap();
+            assert!(!p1.is_null());
+            let p2 = arena.alloc_raw(align, align).unwrap();
+            assert_eq!((p2 as usize) & (align - 1), 0, "misaligned ptr for align={align}");
+        }
+        assert_eq!(arena.alloc_raw(usize::MAX, 8), Err(CodecError::ArenaOom));
+        assert_eq!(arena.alloc_raw(1, 3), Err(CodecError::InvalidLayout));
+        assert_eq!(arena.alloc_raw(1024, 8), Err(CodecError::ArenaOom));
+    }
 }
 
