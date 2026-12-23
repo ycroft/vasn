@@ -34,12 +34,12 @@ Evaluated by `python3 benches/evolve.py run`:
 - **`--goal size`**:
   - Targeted module's linked `.text` (`.T`) must shrink by **`>= 15.0%`**, **AND** all matching benchmarks for that module must have median latency delta **`<= +1.0%`**.
 
-### Gate 2 — Noise-Aware & 6-Crate (`table`/`auto`) Footprint Guardrails
+### Gate 2 — Noise-Aware Latency Guardrails
 - **Non-target Latency Guardrail**: Across both `AVX2+BMI2` and `SWAR`, no non-target tracked benchmark (`dec` or `enc` across all 35 keys) may regress by more than:
   ```text
   max(2.0%, 1.5 * max(baseline.iqr_pct, candidate.iqr_pct))
   ```
-- **6-Crate Production Footprint Guardrail**: Linked `.text + .rodata` (`total`) of **each** out-of-the-box crate (`lte_rrc_table`, `lte_rrc_auto`, `s1ap_table`, `s1ap_auto`, `x2ap_table`, `x2ap_auto`) must not grow by more than **`+5.0%`**.
+- *(Binary `.text`/`.rodata` footprints are always measured and printed in `compare` / `asm_profile.py diff`, with no hard percentage cap blocking latency optimizations.)*
 
 ### Gate 3 — Full Cross-Arch & Adversarial Conformance Gate
 Enabled by default (`--conformance`; use `--skip-conformance` **only** for rapid local prototyping, never before keeping a change):

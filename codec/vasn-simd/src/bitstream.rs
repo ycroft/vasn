@@ -217,15 +217,35 @@ impl<'a> BitReader<'a> {
         self.byte_pos += take_bytes;
     }
 
+    /// Out-of-line cold wrapper around [`Self::refill`] so inline fast paths (`read_aligned_u8`,
+    /// `read_aligned_u16_be`, `peek_bits`) never pull `load_refill_word` register pressure into
+    /// their callers.
+    #[cold]
+    #[inline(never)]
+    fn refill_cold(&mut self) {
+        self.refill();
+    }
+
     /// Reads a single bit (`true` for `1`, `false` for `0`).
-    #[inline]
+    #[inline(always)]
     pub fn read_bit(&mut self) -> Result<bool, CodecError> {
+        if self.bits_left != 0 && self.bits_read < self.total_bits {
+            let bit = (self.bit_buf >> 63) != 0;
+            self.bit_buf <<= 1;
+            self.bits_left -= 1;
+            self.bits_read += 1;
+            return Ok(bit);
+        }
+        self.read_bit_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_bit_slow(&mut self) -> Result<bool, CodecError> {
         if self.remaining_bits() == 0 {
             return Err(CodecError::UnexpectedEof);
         }
-        if self.bits_left == 0 {
-            self.refill();
-        }
+        self.refill();
         let bit = (self.bit_buf >> 63) != 0;
         self.bit_buf <<= 1;
         self.bits_left -= 1;
@@ -238,7 +258,7 @@ impl<'a> BitReader<'a> {
     fn read_bits_le56_checked(&mut self, n: u32) -> u64 {
         debug_assert!((1..=56).contains(&n));
         if self.bits_left < n {
-            self.refill();
+            self.refill_cold();
         }
         let val = self.bit_buf >> (64 - n);
         self.bit_buf <<= n;
@@ -248,8 +268,21 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads `n` (`0..=64`) MSB-first unsigned bits into a `u64`.
-    #[inline]
+    #[inline(always)]
     pub fn read_bits(&mut self, n: u32) -> Result<u64, CodecError> {
+        if n.wrapping_sub(1) < 63 && n <= self.bits_left && (n as usize) <= self.remaining_bits() {
+            let val = self.bit_buf >> (64 - n);
+            self.bit_buf <<= n;
+            self.bits_left -= n;
+            self.bits_read += n as usize;
+            return Ok(val);
+        }
+        self.read_bits_slow(n)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_bits_slow(&mut self, n: u32) -> Result<u64, CodecError> {
         if n == 0 {
             return Ok(0);
         }
@@ -260,11 +293,30 @@ impl<'a> BitReader<'a> {
             return Err(CodecError::UnexpectedEof);
         }
         if n <= 56 {
-            return Ok(self.read_bits_le56_checked(n));
+            if self.bits_left < n {
+                self.refill();
+            }
+            let val = self.bit_buf >> (64 - n);
+            self.bit_buf <<= n;
+            self.bits_left -= n;
+            self.bits_read += n as usize;
+            return Ok(val);
         }
-        let hi = self.read_bits_le56_checked(32);
+        if self.bits_left < 32 {
+            self.refill();
+        }
+        let hi = self.bit_buf >> 32;
+        self.bit_buf <<= 32;
+        self.bits_left -= 32;
+        self.bits_read += 32;
         let lo_bits = n - 32;
-        let lo = self.read_bits_le56_checked(lo_bits);
+        if self.bits_left < lo_bits {
+            self.refill();
+        }
+        let lo = self.bit_buf >> (64 - lo_bits);
+        self.bit_buf <<= lo_bits;
+        self.bits_left -= lo_bits;
+        self.bits_read += lo_bits as usize;
         Ok((hi << lo_bits) | lo)
     }
 

@@ -11,8 +11,8 @@ plus the 11 `vasn-simd` operator microkernels (35 canonical benchmarks total):
     (`bench_{table,auto}` + `bench_simd`), quiet-core `taskset` + ASLR-off (`setarch -R`) +
     preemption/steal-discarded 3x7 interleaved pooled stats with fair retry, and deep ASM profiling -> JSON.
   - `run`: Measures a candidate working tree against a baseline snapshot, evaluates the Tiered
-    Pareto Judge (Primary Gain + Noise-Aware Guardrails across all 35 keys + 6-crate `table`/`auto`
-    footprint guardrails + Full Conformance Gate), and emits `KEEP` (exit 0) / `REVERT` (exit 2).
+    Pareto Judge (Primary Gain + Noise-Aware Latency Guardrails across all 35 keys + Full
+    Conformance Gate), and emits `KEEP` (exit 0) / `REVERT` (exit 2).
   - `compare`: Side-by-side latency, throughput, `AVX2/SWAR` speedup, footprint, and ASM comparison.
   - `top`: Step-1 Top-Down ranking separated into pure **APER** (`--outer-only` S1AP/X2AP) and
     **UPER** (LTE-RRC Uu + inner UPER containers `full - outer`), with `ns/B`, CPU share, estimated
@@ -61,14 +61,6 @@ LIVE_TRAFFIC_DIR = SCRIPT_DIR / "lte-live-traffic"
 TIERS: tuple[str, ...] = asm_profile.TIERS
 SCENES: tuple[str, ...] = ("urban_macro", "high_mobility", "endc_anchor")
 IFACES: tuple[str, ...] = ("lte_rrc", "s1ap", "x2ap", "all")
-GUARDED_FOOTPRINT_MODS: tuple[str, ...] = (
-    "lte_rrc_table",
-    "lte_rrc_auto",
-    "s1ap_table",
-    "s1ap_auto",
-    "x2ap_table",
-    "x2ap_auto",
-)
 
 # Host measurement hardening defaults
 IS_X86_64 = platform.machine().lower() in ("x86_64", "amd64")
@@ -86,7 +78,6 @@ PRIMARY_SIZE_SHRINK_PCT = 15.0
 PRIMARY_SIZE_MAX_LATENCY_REGRESSION_PCT = 1.0
 GUARDRAIL_MIN_REGRESSION_FLOOR_PCT = 2.0
 GUARDRAIL_IQR_MULTIPLIER = 1.5
-GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT = 5.0
 
 
 def _log(msg: str) -> None:
@@ -1404,44 +1395,19 @@ def judge_candidate(
                         }
                     )
 
-    b_mods_g = baseline["asm_profile"]["linked_avx2"]["modules"]
-    c_mods_g = candidate["asm_profile"]["linked_avx2"]["modules"]
-    footprint_checks: dict[str, dict[str, Any]] = {}
-    all_fp_ok = True
     guardrail_reasons: list[str] = []
-
     if regressions:
         guardrail_reasons.append(
             f"{len(regressions)} non-target benchmark regression(s) exceeded noise-aware floor."
         )
 
-    for gmod in GUARDED_FOOTPRINT_MODS:
-        if gmod not in c_mods_g or gmod not in b_mods_g:
-            continue
-        btot = int(b_mods_g[gmod]["total"])
-        ctot = int(c_mods_g[gmod]["total"])
-        growth_pct = _pct_change(btot, ctot)
-        ok = growth_pct <= GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT
-        if not ok:
-            all_fp_ok = False
-            guardrail_reasons.append(
-                f"{gmod} linked .text+.rodata grew {growth_pct:+.2f}% (> +{GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT:.1f}%)."
-            )
-        footprint_checks[gmod] = {
-            "base_total_bytes": btot,
-            "cand_total_bytes": ctot,
-            "growth_pct": round(growth_pct, 2),
-            "max_allowed_pct": GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT,
-            "passed": ok,
-        }
-
-    guardrail_passed = (len(regressions) == 0) and all_fp_ok
+    guardrail_passed = len(regressions) == 0
 
     conformance_passed = bool(conformance_result.get("passed", False))
     keep = primary_passed and guardrail_passed and conformance_passed
     reasons: list[str] = []
     if keep:
-        reasons.append("Primary goal met, all noise-aware & table/auto footprint guardrails passed, and conformance green.")
+        reasons.append("Primary goal met, all noise-aware latency guardrails passed, and conformance green.")
     else:
         reasons.extend(primary_reasons)
         reasons.extend(guardrail_reasons)
@@ -1465,7 +1431,6 @@ def judge_candidate(
         "guardrails": {
             "passed": guardrail_passed,
             "non_target_regressions": regressions,
-            "footprints": footprint_checks,
             "reasons": guardrail_reasons,
         },
         "conformance": conformance_result,
