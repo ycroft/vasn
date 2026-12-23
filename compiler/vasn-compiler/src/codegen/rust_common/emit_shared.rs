@@ -68,6 +68,31 @@ pub trait SharedEmitHooks {
         writer_expr: &str,
         pred_expr: &str,
     ) -> String;
+
+    /// Emits an in-place decode statement for a `SEQUENCE OF` body whose length determinant has
+    /// already been decoded into `len_expr: usize` (UPER header+prefix bit-fusion helper).
+    fn emit_decode_seq_of_body_with_len_into_stmt(
+        &self,
+        _concrete_tid: TypeId,
+        _len_expr: &str,
+        _dst_ptr: &str,
+        _reader_expr: &str,
+        _arena_expr: &str,
+    ) -> String {
+        String::new()
+    }
+
+    /// Emits an encode statement for the elements of a `SEQUENCE OF` slice `slice_expr` whose
+    /// length determinant has already been validated and emitted (UPER bit-accumulator helper).
+    fn emit_encode_seq_of_body_slice_stmt(
+        &self,
+        _concrete_tid: TypeId,
+        _slice_expr: &str,
+        _writer_expr: &str,
+        _pred_expr: &str,
+    ) -> String {
+        String::new()
+    }
 }
 
 /// Formats `SeqOfTableFlags` bitfield literal for generated APER/UPER Table `.rodata` descriptors.
@@ -153,32 +178,62 @@ pub fn emit_enum_codec(
         out,
         "    {vis}fn decode<'a>(reader: &mut BitReader<'a>, _arena: &mut BumpArena<'a>) -> Result<Self, CodecError> {{"
     );
-    let _ = writeln!(
-        out,
-        "        match decode_enumerated(reader, {root_cnt}, {extensible})? {{"
-    );
-    for (i, vname) in variants.iter().take(root_cnt_usize).enumerate() {
-        let _ = writeln!(out, "            EnumIndex::Root({i}) => Ok(Self::{vname}),");
-    }
-    if extensible {
-        for (idx, vname) in variants
-            .iter()
-            .skip(root_cnt_usize)
-            .take(ext_cnt_usize)
-            .enumerate()
-        {
-            let _ = writeln!(
-                out,
-                "            EnumIndex::Extension({idx}) => Ok(Self::{vname}),"
-            );
-        }
+    if e.fast_ext_enum {
+        let _ = writeln!(
+            out,
+            "        match decode_enumerated(reader, {root_cnt}, true)? {{"
+        );
+        let _ = writeln!(out, "            EnumIndex::Root(__r) if __r < {root_cnt} => {{");
+        let _ = writeln!(
+            out,
+            "                let mut __tmp = core::mem::MaybeUninit::<Self>::uninit();"
+        );
+        let _ = writeln!(
+            out,
+            "                // SAFETY: `Self` is `#[repr(C, u16)]` with unit root variants `0..{root_cnt}` at offset 0 (RFC 2195)."
+        );
+        let _ = writeln!(out, "                unsafe {{");
+        let _ = writeln!(
+            out,
+            "                    __tmp.as_mut_ptr().cast::<u16>().write(__r as u16);"
+        );
+        let _ = writeln!(out, "                    Ok(__tmp.assume_init())");
+        let _ = writeln!(out, "                }}");
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(
             out,
             "            EnumIndex::Extension(idx) => Ok(Self::UnknownExt(idx)),"
         );
+        let _ = writeln!(out, "            _ => Err(CodecError::InvalidEnumIndex),");
+        let _ = writeln!(out, "        }}");
+    } else {
+        let _ = writeln!(
+            out,
+            "        match decode_enumerated(reader, {root_cnt}, {extensible})? {{"
+        );
+        for (i, vname) in variants.iter().take(root_cnt_usize).enumerate() {
+            let _ = writeln!(out, "            EnumIndex::Root({i}) => Ok(Self::{vname}),");
+        }
+        if extensible {
+            for (idx, vname) in variants
+                .iter()
+                .skip(root_cnt_usize)
+                .take(ext_cnt_usize)
+                .enumerate()
+            {
+                let _ = writeln!(
+                    out,
+                    "            EnumIndex::Extension({idx}) => Ok(Self::{vname}),"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "            EnumIndex::Extension(idx) => Ok(Self::UnknownExt(idx)),"
+            );
+        }
+        let _ = writeln!(out, "            _ => Err(CodecError::InvalidEnumIndex),");
+        let _ = writeln!(out, "        }}");
     }
-    let _ = writeln!(out, "            _ => Err(CodecError::InvalidEnumIndex),");
-    let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}\n");
 
     let _ = writeln!(out, "    {enc_inline_attr}");
@@ -186,11 +241,28 @@ pub fn emit_enum_codec(
         out,
         "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, _predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
     );
-    let _ = writeln!(out, "        let idx = match *self {{");
-    for (i, vname) in variants.iter().take(root_cnt_usize).enumerate() {
-        let _ = writeln!(out, "            Self::{vname} => EnumIndex::Root({i}),");
-    }
-    if extensible {
+    if !extensible {
+        let _ = writeln!(out, "        let idx = EnumIndex::Root(*self as u32);");
+    } else if e.fast_ext_enum {
+        let _ = writeln!(out, "        let idx = match *self {{");
+        let _ = writeln!(out, "            Self::UnknownExt(e) => EnumIndex::Extension(e),");
+        let _ = writeln!(out, "            _ => {{");
+        let _ = writeln!(
+            out,
+            "                // SAFETY: `Self` is `#[repr(C, u16)]` with unit root variants `0..{root_cnt}` at offset 0."
+        );
+        let _ = writeln!(
+            out,
+            "                let __tag = unsafe {{ *(self as *const Self as *const u16) }};"
+        );
+        let _ = writeln!(out, "                EnumIndex::Root(__tag as u32)");
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        }};");
+    } else {
+        let _ = writeln!(out, "        let idx = match *self {{");
+        for (i, vname) in variants.iter().take(root_cnt_usize).enumerate() {
+            let _ = writeln!(out, "            Self::{vname} => EnumIndex::Root({i}),");
+        }
         for (idx, vname) in variants
             .iter()
             .skip(root_cnt_usize)
@@ -206,8 +278,8 @@ pub fn emit_enum_codec(
             out,
             "            Self::UnknownExt(e) => EnumIndex::Extension(e),"
         );
+        let _ = writeln!(out, "        }};");
     }
-    let _ = writeln!(out, "        }};");
     match rule {
         CodegenRule::Aper => {
             let _ = writeln!(
@@ -223,6 +295,63 @@ pub fn emit_enum_codec(
         }
     }
     let _ = writeln!(out, "    }}");
+    if extensible && rule == CodegenRule::Uper {
+        let _ = writeln!(out, "\n    #[allow(dead_code)]");
+        let _ = writeln!(out, "    #[inline(always)]");
+        if e.fast_ext_enum {
+            let _ = writeln!(out, "    fn __root_index(self) -> Option<u32> {{");
+            let _ = writeln!(
+                out,
+                "        // SAFETY: `Self` is `#[repr(C, u16)]` with unit root variants `0..{root_cnt}` and `UnknownExt(u32) = {root_cnt}` at offset 0."
+            );
+            let _ = writeln!(
+                out,
+                "        let __tag = unsafe {{ *(&self as *const Self as *const u16) }};"
+            );
+            let _ = writeln!(
+                out,
+                "        if __tag < {root_cnt}u16 {{ Some(__tag as u32) }} else {{ None }}"
+            );
+            let _ = writeln!(out, "    }}");
+        } else {
+            let _ = writeln!(out, "    const fn __root_index(self) -> Option<u32> {{");
+            let _ = writeln!(out, "        match self {{");
+            for (i, vname) in variants.iter().take(root_cnt_usize).enumerate() {
+                let _ = writeln!(out, "            Self::{vname} => Some({i}),");
+            }
+            let _ = writeln!(out, "            _ => None,");
+            let _ = writeln!(out, "        }}");
+            let _ = writeln!(out, "    }}");
+        }
+
+        let _ = writeln!(out, "\n    #[allow(dead_code)]");
+        let _ = writeln!(out, "    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(
+            out,
+            "    fn __decode_ext_cold(reader: &mut BitReader<'_>) -> Result<Self, CodecError> {{"
+        );
+        let _ = writeln!(
+            out,
+            "        let idx = u32::try_from(decode_normally_small_nonneg_int(reader)?).map_err(|_| CodecError::InvalidEnumIndex)?;"
+        );
+        if ext_cnt_usize == 0 {
+            let _ = writeln!(out, "        Ok(Self::UnknownExt(idx))");
+        } else {
+            let _ = writeln!(out, "        Ok(match idx {{");
+            for (idx, vname) in variants
+                .iter()
+                .skip(root_cnt_usize)
+                .take(ext_cnt_usize)
+                .enumerate()
+            {
+                let _ = writeln!(out, "            {idx} => Self::{vname},");
+            }
+            let _ = writeln!(out, "            idx => Self::UnknownExt(idx),");
+            let _ = writeln!(out, "        }})");
+        }
+        let _ = writeln!(out, "    }}");
+    }
     if export_pub {
         emit_pdu_convenience_methods(out, false, false, rule);
     }

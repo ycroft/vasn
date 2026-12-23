@@ -90,6 +90,32 @@ impl SharedEmitHooks for UperEmitter<'_> {
     ) -> String {
         expr::emit_encode_value_stmt(self, tid, boxed, val_expr, writer_expr, pred_expr)
     }
+    fn emit_decode_seq_of_body_with_len_into_stmt(
+        &self,
+        concrete_tid: TypeId,
+        len_expr: &str,
+        dst_ptr: &str,
+        reader_expr: &str,
+        arena_expr: &str,
+    ) -> String {
+        expr::emit_decode_uper_seq_of_body_with_len_into(
+            self,
+            concrete_tid,
+            len_expr,
+            dst_ptr,
+            reader_expr,
+            arena_expr,
+        )
+    }
+    fn emit_encode_seq_of_body_slice_stmt(
+        &self,
+        concrete_tid: TypeId,
+        slice_expr: &str,
+        writer_expr: &str,
+        pred_expr: &str,
+    ) -> String {
+        expr::emit_encode_uper_seq_of_body_slice(self, concrete_tid, slice_expr, writer_expr, pred_expr)
+    }
 }
 
 /// Emits a complete `#![no_std]` UPER Rust codec module from verified Phases 1–3 outputs.

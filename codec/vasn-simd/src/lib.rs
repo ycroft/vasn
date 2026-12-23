@@ -1276,5 +1276,103 @@ mod tests {
         assert_eq!(arena.alloc_raw(1, 3), Err(CodecError::InvalidLayout));
         assert_eq!(arena.alloc_raw(1024, 8), Err(CodecError::ArenaOom));
     }
+
+    #[test]
+    fn asn_opt_write_flag_at_unit_enum_and_zst() {
+        #[repr(u8)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        enum SupportedFlag {
+            Supported = 0,
+        }
+
+        // Non-ZST `#[repr(u8)]` unit enum (both `false` and `true`).
+        let mut slot = core::mem::MaybeUninit::<AsnOpt<SupportedFlag>>::new(AsnOpt::None);
+        // SAFETY: `slot` is aligned and writable for `AsnOpt<SupportedFlag>` with `Copy` payload.
+        unsafe {
+            // Fill with non-zero garbage first to ensure `write_flag_at` initializes both bytes.
+            core::ptr::write_bytes(
+                slot.as_mut_ptr().cast::<u8>(),
+                0xAA,
+                core::mem::size_of::<AsnOpt<SupportedFlag>>(),
+            );
+            AsnOpt::write_flag_at(slot.as_mut_ptr(), false, SupportedFlag::Supported);
+            assert_eq!(slot.assume_init(), AsnOpt::None);
+
+            core::ptr::write_bytes(
+                slot.as_mut_ptr().cast::<u8>(),
+                0xBB,
+                core::mem::size_of::<AsnOpt<SupportedFlag>>(),
+            );
+            AsnOpt::write_flag_at(slot.as_mut_ptr(), true, SupportedFlag::Supported);
+            assert_eq!(slot.assume_init(), AsnOpt::Some(SupportedFlag::Supported));
+        }
+
+        // ZST `()` (`OPTIONAL NULL`).
+        let mut zslot = core::mem::MaybeUninit::<AsnOpt<()>>::uninit();
+        // SAFETY: `zslot` is aligned and writable for `AsnOpt<()>`.
+        unsafe {
+            AsnOpt::write_flag_at(zslot.as_mut_ptr(), false, ());
+            assert_eq!(zslot.assume_init(), AsnOpt::None);
+            AsnOpt::write_flag_at(zslot.as_mut_ptr(), true, ());
+            assert_eq!(zslot.assume_init(), AsnOpt::Some(()));
+        }
+    }
+
+    #[test]
+    fn bitreader_read_prefix_and_ext_zero_bits_fast_slow_and_eof() {
+        // Test across lead bit offsets 0..63 so both inline fast path and slow refill path run.
+        for lead in 0u32..64 {
+            for &(pbits, rbits, ext_bit) in &[
+                (1u32, 3u32, false),
+                (1, 3, true),
+                (2, 3, false),
+                (2, 3, true),
+                (11, 5, false),
+                (11, 5, true),
+                (40, 15, false),
+                (40, 15, true),
+            ] {
+                let mut buf = [0u8; 32];
+                let mut w = BitWriter::new(&mut buf);
+                w.write_bits(0xAAAA_AAAA_AAAA_AAAAu64, lead).unwrap();
+                let exp_prefix = 0x1555_5555_5555_5555u64 & ((1u64 << pbits) - 1);
+                let exp_root = 0x2AAA_AAAA_AAAA_AAAAu64 & ((1u64 << rbits) - 1);
+                w.write_bits(exp_prefix, pbits).unwrap();
+                w.write_bit(ext_bit).unwrap();
+                if !ext_bit {
+                    w.write_bits(exp_root, rbits).unwrap();
+                }
+                w.write_bits(0b110101, 6).unwrap();
+                let (out, total_bits) = w.finish_bit_len().unwrap();
+
+                let mut r = BitReader::from_bit_slice(BitSlice::from_bytes(out, total_bits as u32));
+                if lead > 0 {
+                    r.read_bits(lead).unwrap();
+                }
+                let (got_p, got_r) = r.read_prefix_and_ext_zero_bits(pbits, rbits).unwrap();
+                assert_eq!(got_p, exp_prefix);
+                if ext_bit {
+                    assert_eq!(got_r, None);
+                } else {
+                    assert_eq!(got_r, Some(exp_root));
+                }
+                assert_eq!(r.read_bits(6).unwrap(), 0b110101);
+                assert_eq!(r.remaining_bits(), 0);
+            }
+        }
+
+        // Exact-tail ext == 1 with only `prefix + 1` bits available (no room for `root_bits`):
+        // must succeed with `Ok((prefix, None))` rather than spurious EOF!
+        let bytes = [0b1010_0000_u8]; // 2-bit prefix `0b10`, ext_bit `1`
+        let mut r = BitReader::from_bit_slice(BitSlice::from_bytes(&bytes, 3));
+        assert_eq!(r.read_prefix_and_ext_zero_bits(2, 3), Ok((0b10, None)));
+        assert_eq!(r.remaining_bits(), 0);
+
+        // Truncated ext == 0 with insufficient `root_bits` must return `UnexpectedEof`.
+        let bytes0 = [0b1001_0000_u8]; // only 5 bits total, needs 2 + 1 + 3 = 6 bits
+        let mut r0 = BitReader::from_bit_slice(BitSlice::from_bytes(&bytes0, 5));
+        assert_eq!(r0.read_prefix_and_ext_zero_bits(2, 3), Err(CodecError::UnexpectedEof));
+    }
 }
+
 

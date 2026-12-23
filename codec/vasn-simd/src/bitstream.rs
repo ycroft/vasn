@@ -356,6 +356,53 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    /// Fast one-shot reader fusing a `prefix_bits` (`1..=55`) fixed prefix with an immediately
+    /// following extensible UPER root field (`ext_bit (1)` + `root_bits` (`1..=55`) when
+    /// `ext == 0`, with `prefix_bits + 1 + root_bits <= 56`).
+    ///
+    /// Returns `Ok((prefix, Some(root_val)))` when `ext == 0` (consuming `prefix_bits + 1 + root_bits`
+    /// in a single accumulator check/shift), or `Ok((prefix, None))` when `ext == 1` (consuming
+    /// strictly `prefix_bits + 1` bits so the caller can decode the cold extension value).
+    #[inline(always)]
+    pub fn read_prefix_and_ext_zero_bits(
+        &mut self,
+        prefix_bits: u32,
+        root_bits: u32,
+    ) -> Result<(u64, Option<u64>), CodecError> {
+        let total = prefix_bits + 1 + root_bits;
+        if prefix_bits.wrapping_sub(1) < 55
+            && root_bits.wrapping_sub(1) < 55
+            && total <= 56
+            && total <= self.bits_left
+        {
+            let top = self.bit_buf;
+            let prefix = top >> (64 - prefix_bits);
+            let after_prefix = top << prefix_bits;
+            if (after_prefix as i64) >= 0 {
+                let root = (after_prefix << 1) >> (64 - root_bits);
+                self.bit_buf = top << total;
+                self.bits_left -= total;
+                return Ok((prefix, Some(root)));
+            }
+            self.bit_buf = after_prefix << 1;
+            self.bits_left -= prefix_bits + 1;
+            return Ok((prefix, None));
+        }
+        self.read_prefix_and_ext_zero_bits_slow(prefix_bits, root_bits)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_prefix_and_ext_zero_bits_slow(
+        &mut self,
+        prefix_bits: u32,
+        root_bits: u32,
+    ) -> Result<(u64, Option<u64>), CodecError> {
+        let prefix = self.read_bits(prefix_bits)?;
+        let root = self.read_ext_zero_then_bits(root_bits)?;
+        Ok((prefix, root))
+    }
+
     #[cold]
     #[inline(never)]
     fn read_bits_slow(&mut self, n: u32) -> Result<u64, CodecError> {

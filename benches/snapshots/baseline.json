@@ -2,8 +2,8 @@
   "schema_version": 2,
   "metadata": {
     "schema_version": 2,
-    "timestamp_utc": "2026-12-23T16:19:17Z",
-    "git_commit": "ed69798",
+    "timestamp_utc": "2026-12-23T17:02:24Z",
+    "git_commit": "b67beb9",
     "git_dirty": true,
     "rustc_version": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "cargo_version": "cargo 1.100.0 (3acc79c0c 2026-11-05)",
@@ -22,27 +22,20 @@
       "aarch64_sve": "ok",
       "x86_64_avx512": "ok"
     },
-    "codegen_stats": {
-      "s1ap_table": "OK: generated `/tmp/vasn_evolve_build_r1b/gen/s1ap_table.rs` (rule=aper, types=833, structs=303, choices=35, table=470, unrolled=0 [auto=0, hot=0], bytes=1012345)",
-      "s1ap_auto": "OK: generated `/tmp/vasn_evolve_build_r1b/gen/s1ap_auto.rs` (rule=aper, types=833, structs=303, choices=35, table=394, unrolled=76 [auto=76, hot=0], bytes=1185184)",
-      "x2ap_auto": "OK: generated `/tmp/vasn_evolve_build_r1b/gen/x2ap_auto.rs` (rule=aper, types=1241, structs=495, choices=68, table=582, unrolled=139 [auto=139, hot=0], bytes=1857732)",
-      "x2ap_table": "OK: generated `/tmp/vasn_evolve_build_r1b/gen/x2ap_table.rs` (rule=aper, types=1241, structs=495, choices=68, table=721, unrolled=0 [auto=0, hot=0], bytes=1509976)",
-      "lte_rrc_table": "OK: generated `/tmp/vasn_evolve_build_r1b/gen/lte_rrc_table.rs` (rule=uper, types=4839, structs=2073, choices=531, table=4245, unrolled=0 [auto=0, hot=0], bytes=5463434)",
-      "lte_rrc_auto": "OK: generated `/tmp/vasn_evolve_build_r1b/gen/lte_rrc_auto.rs` (rule=uper, types=4839, structs=2073, choices=531, table=3505, unrolled=740 [auto=740, hot=0], bytes=8684639)"
-    },
+    "codegen_stats": {},
     "tiers": [
       "table",
       "auto"
     ],
     "isolation": {
-      "pin_cpu": 3,
+      "pin_cpu": 2,
       "aslr_disabled": true,
       "code_alignment_bytes": 64,
       "interleaved_passes": 3,
       "rounds_per_pass": 7,
       "preempt_discard_enabled": true
     },
-    "wall_seconds": 387.74
+    "wall_seconds": 327.55
   },
   "benchmarks": {
     "swar": {
@@ -64,42 +57,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 607.3389,
-            "min_ns": 498.2037,
-            "max_ns": 633.0625,
-            "p5_ns": 498.2679,
-            "p95_ns": 632.5166,
-            "iqr_pct": 21.1756,
-            "mpps": 1.6465,
-            "gbps": 1.1208,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 0,
-            "pass_medians_ns": [
-              607.8912,
-              498.7774,
-              629.3595
-            ],
-            "pass_spread_pct": 21.5007
-          },
-          "enc": {
-            "median_ns": 553.0909,
-            "min_ns": 455.4914,
-            "max_ns": 587.2039,
-            "p5_ns": 455.5238,
-            "p95_ns": 585.3847,
-            "iqr_pct": 20.3366,
-            "mpps": 1.808,
-            "gbps": 1.2308,
-            "noisy": true,
+            "median_ns": 601.2659,
+            "min_ns": 577.6488,
+            "max_ns": 690.376,
+            "p5_ns": 590.1025,
+            "p95_ns": 643.3424,
+            "iqr_pct": 3.2868,
+            "mpps": 1.6632,
+            "gbps": 1.1321,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              553.0909,
-              456.7571,
-              572.1842
+              598.1043,
+              613.2022,
+              600.8696
             ],
-            "pass_spread_pct": 20.8695
+            "pass_spread_pct": 2.511
+          },
+          "enc": {
+            "median_ns": 584.8701,
+            "min_ns": 549.9181,
+            "max_ns": 637.5537,
+            "p5_ns": 550.3422,
+            "p95_ns": 628.4582,
+            "iqr_pct": 6.4802,
+            "mpps": 1.7098,
+            "gbps": 1.1639,
+            "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 3,
+            "pass_medians_ns": [
+              584.8701,
+              612.1979,
+              564.2164
+            ],
+            "pass_spread_pct": 8.2038
           }
         },
         "urban_macro_lte_rrc_auto": {
@@ -114,42 +107,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 357.6208,
-            "min_ns": 344.7483,
-            "max_ns": 375.3762,
-            "p5_ns": 345.3022,
-            "p95_ns": 372.7379,
-            "iqr_pct": 3.7804,
-            "mpps": 2.7963,
-            "gbps": 1.9035,
+            "median_ns": 364.3034,
+            "min_ns": 349.9486,
+            "max_ns": 394.1063,
+            "p5_ns": 359.548,
+            "p95_ns": 388.9457,
+            "iqr_pct": 4.5127,
+            "mpps": 2.745,
+            "gbps": 1.8686,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 4,
+            "pass_medians_ns": [
+              381.9992,
+              361.8338,
+              367.2259
+            ],
+            "pass_spread_pct": 5.5353
+          },
+          "enc": {
+            "median_ns": 327.6523,
+            "min_ns": 322.1718,
+            "max_ns": 346.8276,
+            "p5_ns": 322.2706,
+            "p95_ns": 340.3714,
+            "iqr_pct": 2.1575,
+            "mpps": 3.052,
+            "gbps": 2.0776,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              368.3426,
-              351.2008,
-              349.4687
+              328.2595,
+              329.2436,
+              325.9953
             ],
-            "pass_spread_pct": 5.2776
-          },
-          "enc": {
-            "median_ns": 325.6663,
-            "min_ns": 310.8481,
-            "max_ns": 333.1478,
-            "p5_ns": 311.9018,
-            "p95_ns": 330.8468,
-            "iqr_pct": 3.0135,
-            "mpps": 3.0706,
-            "gbps": 2.0902,
-            "noisy": false,
-            "samples_count": 21,
-            "preempted_rounds": 0,
-            "pass_medians_ns": [
-              323.1005,
-              325.9956,
-              325.9443
-            ],
-            "pass_spread_pct": 0.889
+            "pass_spread_pct": 0.9914
           }
         },
         "urban_macro_s1ap_table": {
@@ -164,42 +157,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 27522.297,
-            "min_ns": 22835.064,
-            "max_ns": 29466.871,
-            "p5_ns": 22875.1307,
-            "p95_ns": 29219.904,
-            "iqr_pct": 18.4776,
-            "mpps": 0.0363,
-            "gbps": 0.3978,
+            "median_ns": 29480.9775,
+            "min_ns": 24397.182,
+            "max_ns": 31838.905,
+            "p5_ns": 26682.5765,
+            "p95_ns": 31441.329,
+            "iqr_pct": 7.9715,
+            "mpps": 0.0339,
+            "gbps": 0.3713,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 3,
             "pass_medians_ns": [
-              27522.297,
-              22912.769,
-              29187.985
+              30041.618,
+              30383.413,
+              27858.5005
             ],
-            "pass_spread_pct": 22.8005
+            "pass_spread_pct": 8.5645
           },
           "enc": {
-            "median_ns": 25195.924,
-            "min_ns": 24056.803,
-            "max_ns": 30241.879,
-            "p5_ns": 24066.02,
-            "p95_ns": 30187.46,
-            "iqr_pct": 21.458,
-            "mpps": 0.0397,
-            "gbps": 0.4345,
+            "median_ns": 28012.69,
+            "min_ns": 24562.8255,
+            "max_ns": 31485.528,
+            "p5_ns": 24595.3175,
+            "p95_ns": 30887.502,
+            "iqr_pct": 18.3204,
+            "mpps": 0.0357,
+            "gbps": 0.3908,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              29668.0815,
-              24301.1675,
-              24359.0445
+              30432.219,
+              24788.656,
+              28012.69
             ],
-            "pass_spread_pct": 21.3007
+            "pass_spread_pct": 20.1465
           }
         },
         "urban_macro_s1ap_auto": {
@@ -214,42 +207,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8026.9229,
-            "min_ns": 7719.1424,
-            "max_ns": 8400.649,
-            "p5_ns": 7735.7576,
-            "p95_ns": 8392.4317,
-            "iqr_pct": 5.3489,
-            "mpps": 0.1246,
-            "gbps": 1.3638,
+            "median_ns": 7965.632,
+            "min_ns": 6308.8307,
+            "max_ns": 8262.992,
+            "p5_ns": 6986.1093,
+            "p95_ns": 8165.4207,
+            "iqr_pct": 6.9851,
+            "mpps": 0.1255,
+            "gbps": 1.3743,
+            "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 4,
+            "pass_medians_ns": [
+              7988.277,
+              7431.8703,
+              7859.8101
+            ],
+            "pass_spread_pct": 6.9851
+          },
+          "enc": {
+            "median_ns": 6380.6308,
+            "min_ns": 5603.5988,
+            "max_ns": 6946.7871,
+            "p5_ns": 5614.6565,
+            "p95_ns": 6934.0993,
+            "iqr_pct": 17.4025,
+            "mpps": 0.1567,
+            "gbps": 1.7157,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              8111.2229,
-              7752.578,
-              8278.6021
+              6897.8723,
+              6380.6308,
+              5671.1859
             ],
-            "pass_spread_pct": 6.5532
-          },
-          "enc": {
-            "median_ns": 6957.396,
-            "min_ns": 6621.7586,
-            "max_ns": 7678.7179,
-            "p5_ns": 6678.652,
-            "p95_ns": 7648.5746,
-            "iqr_pct": 10.8287,
-            "mpps": 0.1437,
-            "gbps": 1.5734,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 1,
-            "pass_medians_ns": [
-              6735.3066,
-              6919.0449,
-              7546.1696
-            ],
-            "pass_spread_pct": 11.6547
+            "pass_spread_pct": 19.2252
           }
         },
         "urban_macro_x2ap_table": {
@@ -264,42 +257,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 43584.7495,
-            "min_ns": 41217.514,
-            "max_ns": 51744.546,
-            "p5_ns": 41238.372,
-            "p95_ns": 51522.8725,
-            "iqr_pct": 22.7128,
-            "mpps": 0.0229,
-            "gbps": 0.4536,
-            "noisy": true,
+            "median_ns": 53585.892,
+            "min_ns": 46043.4655,
+            "max_ns": 57515.354,
+            "p5_ns": 51260.293,
+            "p95_ns": 55274.6665,
+            "iqr_pct": 2.7709,
+            "mpps": 0.0187,
+            "gbps": 0.3689,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 10,
             "pass_medians_ns": [
-              51379.0985,
-              41405.725,
-              43584.7495
+              53585.892,
+              53849.9755,
+              52894.6315
             ],
-            "pass_spread_pct": 22.8827
+            "pass_spread_pct": 1.7828
           },
           "enc": {
-            "median_ns": 44427.1585,
-            "min_ns": 42466.6535,
-            "max_ns": 51308.8675,
-            "p5_ns": 42468.487,
-            "p95_ns": 50585.723,
-            "iqr_pct": 14.0887,
-            "mpps": 0.0225,
-            "gbps": 0.445,
+            "median_ns": 53485.4755,
+            "min_ns": 42453.327,
+            "max_ns": 57142.547,
+            "p5_ns": 42594.4995,
+            "p95_ns": 56988.819,
+            "iqr_pct": 23.3297,
+            "mpps": 0.0187,
+            "gbps": 0.3696,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 3,
+            "preempted_rounds": 9,
             "pass_medians_ns": [
-              49648.4585,
-              42520.853,
-              44427.1585
+              54366.2505,
+              55619.3205,
+              42970.2565
             ],
-            "pass_spread_pct": 16.0434
+            "pass_spread_pct": 23.6495
           }
         },
         "urban_macro_x2ap_auto": {
@@ -314,42 +307,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 14495.8415,
-            "min_ns": 13650.2887,
-            "max_ns": 15673.386,
-            "p5_ns": 13702.663,
-            "p95_ns": 15322.81,
-            "iqr_pct": 1.0595,
-            "mpps": 0.069,
-            "gbps": 1.3637,
-            "noisy": false,
+            "median_ns": 13081.257,
+            "min_ns": 10822.2446,
+            "max_ns": 14031.0927,
+            "p5_ns": 10924.6188,
+            "p95_ns": 14011.5705,
+            "iqr_pct": 12.2927,
+            "mpps": 0.0764,
+            "gbps": 1.5112,
+            "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              14545.2435,
-              14074.7575,
-              14548.8852
+              13849.4327,
+              13081.257,
+              12105.3092
             ],
-            "pass_spread_pct": 3.2708
+            "pass_spread_pct": 13.333
           },
           "enc": {
-            "median_ns": 12767.64,
-            "min_ns": 11738.5494,
-            "max_ns": 13696.9227,
-            "p5_ns": 11847.0834,
-            "p95_ns": 13672.8278,
-            "iqr_pct": 6.7404,
-            "mpps": 0.0783,
-            "gbps": 1.5483,
+            "median_ns": 10980.0376,
+            "min_ns": 9917.1924,
+            "max_ns": 11950.0048,
+            "p5_ns": 9923.8936,
+            "p95_ns": 11417.03,
+            "iqr_pct": 8.3929,
+            "mpps": 0.0911,
+            "gbps": 1.8004,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              12791.8,
-              12161.4988,
-              13120.4112
+              10980.0376,
+              10038.938,
+              11185.7008
             ],
-            "pass_spread_pct": 7.5105
+            "pass_spread_pct": 10.4441
           }
         },
         "urban_macro_all_table": {
@@ -364,42 +357,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 11259.8108,
-            "min_ns": 11054.7678,
-            "max_ns": 14297.2768,
-            "p5_ns": 11058.8134,
-            "p95_ns": 13904.9985,
-            "iqr_pct": 19.5381,
-            "mpps": 0.0888,
-            "gbps": 0.4675,
-            "noisy": true,
+            "median_ns": 14418.2512,
+            "min_ns": 11139.155,
+            "max_ns": 16489.2952,
+            "p5_ns": 11499.3466,
+            "p95_ns": 15412.9695,
+            "iqr_pct": 4.0208,
+            "mpps": 0.0694,
+            "gbps": 0.3651,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 6,
             "pass_medians_ns": [
-              13653.4008,
-              11148.4782,
-              11088.677
+              14285.7473,
+              15143.3957,
+              14242.6596
             ],
-            "pass_spread_pct": 22.7777
+            "pass_spread_pct": 6.2472
           },
           "enc": {
-            "median_ns": 12692.7213,
-            "min_ns": 11979.734,
-            "max_ns": 14658.1028,
-            "p5_ns": 12034.0415,
-            "p95_ns": 14568.7717,
-            "iqr_pct": 14.1808,
-            "mpps": 0.0788,
-            "gbps": 0.4147,
+            "median_ns": 14969.4908,
+            "min_ns": 11923.1173,
+            "max_ns": 16445.6508,
+            "p5_ns": 12234.7507,
+            "p95_ns": 16155.3278,
+            "iqr_pct": 9.0169,
+            "mpps": 0.0668,
+            "gbps": 0.3516,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              14054.7097,
-              12496.4073,
-              12206.6478
+              14969.4908,
+              12755.8207,
+              15477.9045
             ],
-            "pass_spread_pct": 14.56
+            "pass_spread_pct": 18.1842
           }
         },
         "urban_macro_all_auto": {
@@ -414,42 +407,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 4218.6773,
-            "min_ns": 3739.9479,
-            "max_ns": 4611.0288,
-            "p5_ns": 3799.0237,
-            "p95_ns": 4419.2082,
-            "iqr_pct": 7.5455,
-            "mpps": 0.237,
-            "gbps": 1.2477,
+            "median_ns": 3949.4199,
+            "min_ns": 3745.9493,
+            "max_ns": 4272.6611,
+            "p5_ns": 3767.9072,
+            "p95_ns": 4194.9492,
+            "iqr_pct": 5.9681,
+            "mpps": 0.2532,
+            "gbps": 1.3328,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              4223.6816,
-              3874.3358,
-              4294.1252
+              4077.4398,
+              3822.5222,
+              3949.4199
             ],
-            "pass_spread_pct": 9.9507
+            "pass_spread_pct": 6.4546
           },
           "enc": {
-            "median_ns": 4037.2822,
-            "min_ns": 3608.9301,
-            "max_ns": 4318.2542,
-            "p5_ns": 3612.1887,
-            "p95_ns": 4130.2391,
-            "iqr_pct": 10.5689,
-            "mpps": 0.2477,
-            "gbps": 1.3037,
+            "median_ns": 3711.231,
+            "min_ns": 3384.1755,
+            "max_ns": 3995.3347,
+            "p5_ns": 3388.0902,
+            "p95_ns": 3977.7307,
+            "iqr_pct": 9.0565,
+            "mpps": 0.2695,
+            "gbps": 1.4183,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              4049.9384,
-              3635.7914,
-              4041.4155
+              3747.6319,
+              3957.5396,
+              3438.4648
             ],
-            "pass_spread_pct": 10.2581
+            "pass_spread_pct": 13.9866
           }
         },
         "high_mobility_lte_rrc_table": {
@@ -464,42 +457,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 706.8656,
-            "min_ns": 590.6049,
-            "max_ns": 752.6391,
-            "p5_ns": 591.6014,
-            "p95_ns": 747.6641,
-            "iqr_pct": 19.4294,
-            "mpps": 1.4147,
-            "gbps": 0.8296,
+            "median_ns": 727.2622,
+            "min_ns": 580.0661,
+            "max_ns": 781.7047,
+            "p5_ns": 581.0448,
+            "p95_ns": 749.7221,
+            "iqr_pct": 21.9719,
+            "mpps": 1.375,
+            "gbps": 0.8063,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              706.8656,
-              593.6329,
-              730.2195
+              746.8401,
+              582.556,
+              722.1854
             ],
-            "pass_spread_pct": 19.3229
+            "pass_spread_pct": 22.5894
           },
           "enc": {
-            "median_ns": 650.8692,
-            "min_ns": 537.0265,
-            "max_ns": 692.0338,
-            "p5_ns": 537.2954,
-            "p95_ns": 691.7318,
-            "iqr_pct": 23.4015,
-            "mpps": 1.5364,
-            "gbps": 0.9009,
-            "noisy": true,
+            "median_ns": 693.2358,
+            "min_ns": 660.0883,
+            "max_ns": 704.0892,
+            "p5_ns": 666.4053,
+            "p95_ns": 702.6498,
+            "iqr_pct": 2.5885,
+            "mpps": 1.4425,
+            "gbps": 0.8459,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 0,
             "pass_medians_ns": [
-              650.8692,
-              537.3445,
-              690.644
+              692.0515,
+              698.3409,
+              675.0815
             ],
-            "pass_spread_pct": 23.553
+            "pass_spread_pct": 3.3552
           }
         },
         "high_mobility_lte_rrc_auto": {
@@ -514,42 +507,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 420.5933,
-            "min_ns": 371.8596,
-            "max_ns": 491.1908,
-            "p5_ns": 371.9551,
-            "p95_ns": 440.102,
-            "iqr_pct": 2.699,
-            "mpps": 2.3776,
-            "gbps": 1.3942,
+            "median_ns": 408.7186,
+            "min_ns": 385.2582,
+            "max_ns": 426.1625,
+            "p5_ns": 389.71,
+            "p95_ns": 423.0147,
+            "iqr_pct": 3.2031,
+            "mpps": 2.4467,
+            "gbps": 1.4347,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              427.3902,
-              388.7311,
-              420.5933
+              408.1437,
+              392.0986,
+              413.952
             ],
-            "pass_spread_pct": 9.1916
+            "pass_spread_pct": 5.3468
           },
           "enc": {
-            "median_ns": 377.9445,
-            "min_ns": 334.1053,
-            "max_ns": 384.8091,
-            "p5_ns": 334.1863,
-            "p95_ns": 384.2435,
-            "iqr_pct": 3.1693,
-            "mpps": 2.6459,
-            "gbps": 1.5516,
+            "median_ns": 371.1399,
+            "min_ns": 350.2342,
+            "max_ns": 396.8654,
+            "p5_ns": 368.5962,
+            "p95_ns": 383.5963,
+            "iqr_pct": 1.4903,
+            "mpps": 2.6944,
+            "gbps": 1.58,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 3,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              378.1222,
-              351.4129,
-              378.6503
+              371.5097,
+              370.4814,
+              379.0279
             ],
-            "pass_spread_pct": 7.2067
+            "pass_spread_pct": 2.3028
           }
         },
         "high_mobility_s1ap_table": {
@@ -564,42 +557,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 28599.727,
-            "min_ns": 23247.0195,
-            "max_ns": 29779.5505,
-            "p5_ns": 23527.6845,
-            "p95_ns": 29716.847,
-            "iqr_pct": 6.6715,
-            "mpps": 0.035,
-            "gbps": 0.3861,
+            "median_ns": 29510.1895,
+            "min_ns": 27032.542,
+            "max_ns": 31893.312,
+            "p5_ns": 27095.9275,
+            "p95_ns": 30150.7125,
+            "iqr_pct": 6.0489,
+            "mpps": 0.0339,
+            "gbps": 0.3742,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              29668.5155,
-              28464.566,
-              28064.5285
+              29510.1895,
+              29773.91,
+              27881.956
             ],
-            "pass_spread_pct": 5.6084
+            "pass_spread_pct": 6.4112
           },
           "enc": {
-            "median_ns": 30284.9335,
-            "min_ns": 25023.196,
-            "max_ns": 31807.0565,
-            "p5_ns": 25025.647,
-            "p95_ns": 31707.288,
-            "iqr_pct": 7.8035,
-            "mpps": 0.033,
-            "gbps": 0.3646,
-            "noisy": true,
+            "median_ns": 31103.667,
+            "min_ns": 28683.4815,
+            "max_ns": 32730.227,
+            "p5_ns": 29138.295,
+            "p95_ns": 31947.8375,
+            "iqr_pct": 3.9793,
+            "mpps": 0.0322,
+            "gbps": 0.355,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              31522.2475,
-              29744.377,
-              25327.2115
+              31474.7965,
+              31103.667,
+              29300.1915
             ],
-            "pass_spread_pct": 20.4558
+            "pass_spread_pct": 6.9915
           }
         },
         "high_mobility_s1ap_auto": {
@@ -614,42 +607,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8473.717,
-            "min_ns": 7403.7461,
-            "max_ns": 8782.882,
-            "p5_ns": 7625.4619,
-            "p95_ns": 8776.2793,
-            "iqr_pct": 6.5349,
-            "mpps": 0.118,
-            "gbps": 1.3032,
+            "median_ns": 7722.8667,
+            "min_ns": 7371.5896,
+            "max_ns": 8751.9816,
+            "p5_ns": 7535.4883,
+            "p95_ns": 8744.5358,
+            "iqr_pct": 6.7633,
+            "mpps": 0.1295,
+            "gbps": 1.4299,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 7,
             "pass_medians_ns": [
-              8484.2232,
-              7769.1221,
-              8507.0959
+              7709.7223,
+              7565.4197,
+              8126.7466
             ],
-            "pass_spread_pct": 8.709
+            "pass_spread_pct": 7.2684
           },
           "enc": {
-            "median_ns": 7159.0585,
-            "min_ns": 6823.7935,
-            "max_ns": 8506.2098,
-            "p5_ns": 6844.6483,
-            "p95_ns": 7867.226,
-            "iqr_pct": 5.8252,
-            "mpps": 0.1397,
-            "gbps": 1.5425,
-            "noisy": true,
+            "median_ns": 7132.1941,
+            "min_ns": 6717.0044,
+            "max_ns": 7653.65,
+            "p5_ns": 6735.001,
+            "p95_ns": 7507.5229,
+            "iqr_pct": 3.8212,
+            "mpps": 0.1402,
+            "gbps": 1.5483,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 3,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              7126.984,
-              7770.7288,
-              7045.4527
+              7129.3934,
+              7038.2466,
+              7465.5197
             ],
-            "pass_spread_pct": 10.1309
+            "pass_spread_pct": 5.9908
           }
         },
         "high_mobility_x2ap_table": {
@@ -664,42 +657,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 48923.1235,
-            "min_ns": 40900.5985,
-            "max_ns": 51828.8025,
-            "p5_ns": 40918.085,
-            "p95_ns": 50438.8415,
-            "iqr_pct": 18.1653,
-            "mpps": 0.0204,
-            "gbps": 0.4006,
-            "noisy": true,
+            "median_ns": 52699.697,
+            "min_ns": 49273.9295,
+            "max_ns": 55333.305,
+            "p5_ns": 49580.419,
+            "p95_ns": 55015.4045,
+            "iqr_pct": 2.0216,
+            "mpps": 0.019,
+            "gbps": 0.3719,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 3,
+            "preempted_rounds": 6,
             "pass_medians_ns": [
-              48923.1235,
-              40981.154,
-              49932.5175
+              51308.0025,
+              53237.407,
+              52548.701
             ],
-            "pass_spread_pct": 18.2968
+            "pass_spread_pct": 3.6611
           },
           "enc": {
-            "median_ns": 49419.591,
-            "min_ns": 41948.1605,
-            "max_ns": 54799.262,
-            "p5_ns": 41984.2295,
-            "p95_ns": 52571.1955,
-            "iqr_pct": 11.6818,
-            "mpps": 0.0202,
-            "gbps": 0.3966,
+            "median_ns": 50552.8435,
+            "min_ns": 43977.2905,
+            "max_ns": 56417.4265,
+            "p5_ns": 46124.425,
+            "p95_ns": 55013.975,
+            "iqr_pct": 10.0014,
+            "mpps": 0.0198,
+            "gbps": 0.3877,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 3,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              49419.591,
-              42295.637,
-              50746.268
+              50210.773,
+              47019.4305,
+              54184.9005
             ],
-            "pass_spread_pct": 17.0998
+            "pass_spread_pct": 14.1742
           }
         },
         "high_mobility_x2ap_auto": {
@@ -714,42 +707,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 14272.085,
-            "min_ns": 13130.3298,
-            "max_ns": 15689.693,
-            "p5_ns": 13313.656,
-            "p95_ns": 14780.7285,
-            "iqr_pct": 6.9304,
-            "mpps": 0.0701,
-            "gbps": 1.3731,
-            "noisy": true,
+            "median_ns": 13482.72,
+            "min_ns": 12794.6365,
+            "max_ns": 13732.7687,
+            "p5_ns": 12808.7147,
+            "p95_ns": 13721.8813,
+            "iqr_pct": 4.0944,
+            "mpps": 0.0742,
+            "gbps": 1.4535,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              14272.085,
-              13368.086,
-              14558.8373
+              13573.2687,
+              12926.4893,
+              13468.5912
             ],
-            "pass_spread_pct": 8.3432
+            "pass_spread_pct": 4.7971
           },
           "enc": {
-            "median_ns": 11836.3075,
-            "min_ns": 10348.406,
-            "max_ns": 12757.409,
-            "p5_ns": 10358.8653,
-            "p95_ns": 12725.7906,
-            "iqr_pct": 13.0569,
-            "mpps": 0.0845,
-            "gbps": 1.6557,
-            "noisy": true,
+            "median_ns": 10384.6304,
+            "min_ns": 9979.704,
+            "max_ns": 11996.5664,
+            "p5_ns": 10131.9162,
+            "p95_ns": 10978.9154,
+            "iqr_pct": 1.769,
+            "mpps": 0.0963,
+            "gbps": 1.8872,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              12676.3656,
-              11633.8664,
-              10504.7705
+              10748.648,
+              10304.4038,
+              10301.9258
             ],
-            "pass_spread_pct": 18.3469
+            "pass_spread_pct": 4.3018
           }
         },
         "high_mobility_all_table": {
@@ -764,42 +757,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 15539.1737,
-            "min_ns": 12709.3363,
-            "max_ns": 16227.4292,
-            "p5_ns": 12721.753,
-            "p95_ns": 16152.8705,
-            "iqr_pct": 20.8294,
-            "mpps": 0.0644,
-            "gbps": 0.3867,
+            "median_ns": 16099.305,
+            "min_ns": 15246.3662,
+            "max_ns": 17744.6903,
+            "p5_ns": 15410.3955,
+            "p95_ns": 17293.2147,
+            "iqr_pct": 5.8643,
+            "mpps": 0.0621,
+            "gbps": 0.3732,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              16123.5333,
-              12738.1812,
-              15750.3093
+              15669.968,
+              16099.305,
+              16713.5137
             ],
-            "pass_spread_pct": 21.7859
+            "pass_spread_pct": 6.4819
           },
           "enc": {
-            "median_ns": 15823.754,
-            "min_ns": 13628.612,
-            "max_ns": 16914.2597,
-            "p5_ns": 13658.1498,
-            "p95_ns": 16912.4983,
-            "iqr_pct": 16.0849,
-            "mpps": 0.0632,
-            "gbps": 0.3797,
+            "median_ns": 16538.6303,
+            "min_ns": 15933.7097,
+            "max_ns": 18388.8537,
+            "p5_ns": 16012.4837,
+            "p95_ns": 18322.187,
+            "iqr_pct": 7.5059,
+            "mpps": 0.0605,
+            "gbps": 0.3633,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              15823.754,
-              13679.7622,
-              16322.3893
+              16349.598,
+              16174.812,
+              17716.4277
             ],
-            "pass_spread_pct": 16.7004
+            "pass_spread_pct": 9.3213
           }
         },
         "high_mobility_all_auto": {
@@ -814,42 +807,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 4688.8362,
-            "min_ns": 4336.1103,
-            "max_ns": 4820.7323,
-            "p5_ns": 4419.4047,
-            "p95_ns": 4815.9868,
-            "iqr_pct": 5.1719,
-            "mpps": 0.2133,
-            "gbps": 1.2816,
-            "noisy": true,
+            "median_ns": 4559.6683,
+            "min_ns": 4321.8298,
+            "max_ns": 4867.1513,
+            "p5_ns": 4343.5857,
+            "p95_ns": 4830.9037,
+            "iqr_pct": 4.5331,
+            "mpps": 0.2193,
+            "gbps": 1.3179,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              4803.6201,
-              4628.2603,
-              4559.3883
+              4656.8034,
+              4458.8472,
+              4457.4253
             ],
-            "pass_spread_pct": 5.2088
+            "pass_spread_pct": 4.3726
           },
           "enc": {
-            "median_ns": 4730.6997,
-            "min_ns": 4377.05,
-            "max_ns": 5161.4097,
-            "p5_ns": 4461.5159,
-            "p95_ns": 5092.7562,
-            "iqr_pct": 7.0674,
-            "mpps": 0.2114,
-            "gbps": 1.2702,
+            "median_ns": 4607.5317,
+            "min_ns": 4098.788,
+            "max_ns": 5292.2218,
+            "p5_ns": 4297.4098,
+            "p95_ns": 5191.6747,
+            "iqr_pct": 7.1774,
+            "mpps": 0.217,
+            "gbps": 1.3042,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 5,
             "pass_medians_ns": [
-              5004.6421,
-              4502.1888,
-              4711.5901
+              4713.947,
+              4331.9124,
+              5019.1378
             ],
-            "pass_spread_pct": 10.6211
+            "pass_spread_pct": 14.9153
           }
         },
         "endc_anchor_lte_rrc_table": {
@@ -864,42 +857,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 657.3143,
-            "min_ns": 616.9721,
-            "max_ns": 679.6438,
-            "p5_ns": 621.8109,
-            "p95_ns": 678.0823,
-            "iqr_pct": 4.6686,
-            "mpps": 1.5213,
-            "gbps": 1.1468,
+            "median_ns": 662.7335,
+            "min_ns": 646.5977,
+            "max_ns": 690.9671,
+            "p5_ns": 654.5252,
+            "p95_ns": 690.5145,
+            "iqr_pct": 1.2739,
+            "mpps": 1.5089,
+            "gbps": 1.1375,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              657.3143,
-              675.0866,
-              640.6248
+              660.1616,
+              661.3373,
+              668.5599
             ],
-            "pass_spread_pct": 5.2428
+            "pass_spread_pct": 1.2672
           },
           "enc": {
-            "median_ns": 593.5323,
-            "min_ns": 556.691,
-            "max_ns": 619.3015,
-            "p5_ns": 564.8045,
-            "p95_ns": 618.4633,
-            "iqr_pct": 5.5175,
-            "mpps": 1.6848,
-            "gbps": 1.2701,
-            "noisy": true,
+            "median_ns": 611.5558,
+            "min_ns": 578.9605,
+            "max_ns": 645.0894,
+            "p5_ns": 584.115,
+            "p95_ns": 628.2031,
+            "iqr_pct": 3.3375,
+            "mpps": 1.6352,
+            "gbps": 1.2327,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              578.0987,
-              593.5323,
-              614.0665
+              594.546,
+              618.131,
+              607.4886
             ],
-            "pass_spread_pct": 6.06
+            "pass_spread_pct": 3.8566
           }
         },
         "endc_anchor_lte_rrc_auto": {
@@ -914,42 +907,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 359.7629,
-            "min_ns": 345.8159,
-            "max_ns": 397.0894,
-            "p5_ns": 351.6635,
-            "p95_ns": 386.717,
-            "iqr_pct": 3.6084,
-            "mpps": 2.7796,
-            "gbps": 2.0954,
-            "noisy": false,
+            "median_ns": 371.6987,
+            "min_ns": 333.6383,
+            "max_ns": 411.43,
+            "p5_ns": 338.7754,
+            "p95_ns": 382.5453,
+            "iqr_pct": 5.8364,
+            "mpps": 2.6904,
+            "gbps": 2.0281,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              359.7629,
-              353.2151,
-              373.0588
+              350.3769,
+              371.7031,
+              373.8927
             ],
-            "pass_spread_pct": 5.5158
+            "pass_spread_pct": 6.3266
           },
           "enc": {
-            "median_ns": 328.8555,
-            "min_ns": 322.3743,
-            "max_ns": 346.9702,
-            "p5_ns": 323.1082,
-            "p95_ns": 344.2534,
-            "iqr_pct": 2.8953,
-            "mpps": 3.0408,
-            "gbps": 2.2923,
-            "noisy": false,
+            "median_ns": 336.3896,
+            "min_ns": 299.3388,
+            "max_ns": 363.3067,
+            "p5_ns": 303.8085,
+            "p95_ns": 353.8262,
+            "iqr_pct": 7.0782,
+            "mpps": 2.9727,
+            "gbps": 2.241,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              324.8895,
-              331.6571,
-              333.7416
+              318.7355,
+              336.3896,
+              352.1922
             ],
-            "pass_spread_pct": 2.6918
+            "pass_spread_pct": 9.9458
           }
         },
         "endc_anchor_s1ap_table": {
@@ -964,42 +957,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 29006.605,
-            "min_ns": 26873.769,
-            "max_ns": 33964.1685,
-            "p5_ns": 26873.8875,
-            "p95_ns": 30337.162,
-            "iqr_pct": 6.9278,
-            "mpps": 0.0345,
-            "gbps": 0.4666,
+            "median_ns": 30626.149,
+            "min_ns": 28174.264,
+            "max_ns": 31428.352,
+            "p5_ns": 28233.8805,
+            "p95_ns": 31131.49,
+            "iqr_pct": 7.3374,
+            "mpps": 0.0327,
+            "gbps": 0.4419,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 6,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              29452.672,
-              26968.094,
-              29076.9215
+              28492.372,
+              30626.149,
+              30774.3355
             ],
-            "pass_spread_pct": 8.5656
+            "pass_spread_pct": 7.451
           },
           "enc": {
-            "median_ns": 31080.271,
-            "min_ns": 29166.806,
-            "max_ns": 32330.822,
-            "p5_ns": 29647.78,
-            "p95_ns": 32003.5335,
-            "iqr_pct": 2.9543,
-            "mpps": 0.0322,
-            "gbps": 0.4355,
+            "median_ns": 31926.5865,
+            "min_ns": 31183.4375,
+            "max_ns": 32628.592,
+            "p5_ns": 31573.0465,
+            "p95_ns": 32297.153,
+            "iqr_pct": 1.2528,
+            "mpps": 0.0313,
+            "gbps": 0.4239,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              30642.4805,
-              29974.5575,
-              31560.1765
+              31708.352,
+              31735.8365,
+              32035.245
             ],
-            "pass_spread_pct": 5.1017
+            "pass_spread_pct": 1.0239
           }
         },
         "endc_anchor_s1ap_auto": {
@@ -1014,42 +1007,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8281.049,
-            "min_ns": 6754.0814,
-            "max_ns": 9075.422,
-            "p5_ns": 6805.7787,
-            "p95_ns": 8925.0446,
-            "iqr_pct": 7.5302,
-            "mpps": 0.1208,
-            "gbps": 1.6345,
+            "median_ns": 8406.5113,
+            "min_ns": 7573.2044,
+            "max_ns": 9188.6901,
+            "p5_ns": 7671.1959,
+            "p95_ns": 8900.3184,
+            "iqr_pct": 10.1796,
+            "mpps": 0.119,
+            "gbps": 1.6101,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              8128.9726,
-              8700.774,
-              6957.2564
+              7746.233,
+              8529.5731,
+              8742.2481
             ],
-            "pass_spread_pct": 21.0543
+            "pass_spread_pct": 11.8481
           },
           "enc": {
-            "median_ns": 7273.774,
-            "min_ns": 6659.0934,
-            "max_ns": 8486.4776,
-            "p5_ns": 6777.458,
-            "p95_ns": 7735.8567,
-            "iqr_pct": 6.9992,
-            "mpps": 0.1375,
-            "gbps": 1.8608,
+            "median_ns": 7463.2087,
+            "min_ns": 6782.1177,
+            "max_ns": 8436.0773,
+            "p5_ns": 6787.7273,
+            "p95_ns": 7960.59,
+            "iqr_pct": 9.6701,
+            "mpps": 0.134,
+            "gbps": 1.8136,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              7264.546,
-              7561.4273,
-              6866.2481
+              6881.4151,
+              7611.0515,
+              7734.6177
             ],
-            "pass_spread_pct": 9.5573
+            "pass_spread_pct": 11.4321
           }
         },
         "endc_anchor_x2ap_table": {
@@ -1064,42 +1057,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 29044.7215,
-            "min_ns": 27410.635,
-            "max_ns": 29663.1235,
-            "p5_ns": 27566.808,
-            "p95_ns": 29583.4825,
-            "iqr_pct": 4.2817,
-            "mpps": 0.0344,
-            "gbps": 0.5916,
+            "median_ns": 29350.451,
+            "min_ns": 23703.1945,
+            "max_ns": 33032.591,
+            "p5_ns": 24855.119,
+            "p95_ns": 31826.1695,
+            "iqr_pct": 4.5474,
+            "mpps": 0.0341,
+            "gbps": 0.5855,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 6,
             "pass_medians_ns": [
-              28103.776,
-              28775.1745,
-              29501.0335
+              29186.4855,
+              29379.341,
+              29708.6255
             ],
-            "pass_spread_pct": 4.8107
+            "pass_spread_pct": 1.779
           },
           "enc": {
-            "median_ns": 29310.529,
-            "min_ns": 27304.84,
-            "max_ns": 29850.2705,
-            "p5_ns": 27575.579,
-            "p95_ns": 29711.735,
-            "iqr_pct": 5.7216,
-            "mpps": 0.0341,
-            "gbps": 0.5863,
+            "median_ns": 29653.0655,
+            "min_ns": 23714.0805,
+            "max_ns": 35221.967,
+            "p5_ns": 26127.525,
+            "p95_ns": 33957.0195,
+            "iqr_pct": 8.9756,
+            "mpps": 0.0337,
+            "gbps": 0.5795,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              28108.254,
-              28318.3125,
-              29671.9285
+              29868.637,
+              29030.0515,
+              26994.8575
             ],
-            "pass_spread_pct": 5.3349
+            "pass_spread_pct": 9.6913
           }
         },
         "endc_anchor_x2ap_auto": {
@@ -1114,42 +1107,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8069.9381,
-            "min_ns": 7673.787,
-            "max_ns": 8731.2847,
-            "p5_ns": 7709.3731,
-            "p95_ns": 8730.4513,
-            "iqr_pct": 4.6616,
-            "mpps": 0.1239,
-            "gbps": 2.1294,
+            "median_ns": 7574.7529,
+            "min_ns": 6714.2983,
+            "max_ns": 8545.2497,
+            "p5_ns": 7091.5711,
+            "p95_ns": 7962.4519,
+            "iqr_pct": 4.5937,
+            "mpps": 0.132,
+            "gbps": 2.2686,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              7947.4667,
-              7767.5797,
-              8549.45
+              7547.61,
+              7725.5356,
+              7497.7727
             ],
-            "pass_spread_pct": 9.6887
+            "pass_spread_pct": 3.0069
           },
           "enc": {
-            "median_ns": 6781.3383,
-            "min_ns": 6216.8303,
-            "max_ns": 7662.87,
-            "p5_ns": 6323.1732,
-            "p95_ns": 7529.7539,
-            "iqr_pct": 9.789,
-            "mpps": 0.1475,
-            "gbps": 2.534,
-            "noisy": true,
+            "median_ns": 6023.4964,
+            "min_ns": 5790.8757,
+            "max_ns": 6838.6992,
+            "p5_ns": 5832.1051,
+            "p95_ns": 6420.4713,
+            "iqr_pct": 3.1915,
+            "mpps": 0.166,
+            "gbps": 2.8528,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              6364.7249,
-              6781.3383,
-              7088.4994
+              5980.2618,
+              6030.7118,
+              6023.4964
             ],
-            "pass_spread_pct": 10.673
+            "pass_spread_pct": 0.8376
           }
         },
         "endc_anchor_all_table": {
@@ -1164,42 +1157,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 12746.2214,
-            "min_ns": 12239.2167,
-            "max_ns": 13884.7155,
-            "p5_ns": 12361.4744,
-            "p95_ns": 13780.8885,
-            "iqr_pct": 8.4146,
-            "mpps": 0.0785,
-            "gbps": 0.501,
-            "noisy": true,
+            "median_ns": 13693.2702,
+            "min_ns": 13263.1985,
+            "max_ns": 18633.9127,
+            "p5_ns": 13324.8925,
+            "p95_ns": 14051.2295,
+            "iqr_pct": 1.5201,
+            "mpps": 0.073,
+            "gbps": 0.4663,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 3,
+            "pass_medians_ns": [
+              13688.6995,
+              13397.091,
+              13848.9555
+            ],
+            "pass_spread_pct": 3.2999
+          },
+          "enc": {
+            "median_ns": 14255.2177,
+            "min_ns": 12802.1315,
+            "max_ns": 14917.9565,
+            "p5_ns": 13380.9295,
+            "p95_ns": 14762.8548,
+            "iqr_pct": 4.8789,
+            "mpps": 0.0701,
+            "gbps": 0.4479,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              12586.8855,
-              12704.3232,
-              13721.1328
+              13689.046,
+              14254.2952,
+              14679.5192
             ],
-            "pass_spread_pct": 8.8987
-          },
-          "enc": {
-            "median_ns": 13927.1848,
-            "min_ns": 13244.7005,
-            "max_ns": 14902.1583,
-            "p5_ns": 13486.5122,
-            "p95_ns": 14861.8895,
-            "iqr_pct": 6.8174,
-            "mpps": 0.0718,
-            "gbps": 0.4585,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 2,
-            "pass_medians_ns": [
-              13598.4112,
-              13927.1848,
-              14783.054
-            ],
-            "pass_spread_pct": 8.506
+            "pass_spread_pct": 6.9481
           }
         },
         "endc_anchor_all_auto": {
@@ -1214,42 +1207,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 4039.3186,
-            "min_ns": 3729.6026,
-            "max_ns": 4194.8526,
-            "p5_ns": 3767.4374,
-            "p95_ns": 4077.8012,
-            "iqr_pct": 2.8287,
-            "mpps": 0.2476,
-            "gbps": 1.5808,
+            "median_ns": 3892.3202,
+            "min_ns": 3603.1379,
+            "max_ns": 4127.1084,
+            "p5_ns": 3618.0496,
+            "p95_ns": 4029.6883,
+            "iqr_pct": 4.9834,
+            "mpps": 0.2569,
+            "gbps": 1.6405,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              3808.7976,
-              4034.4084,
-              4063.6358
+              3719.3457,
+              3898.3388,
+              3928.0045
             ],
-            "pass_spread_pct": 6.3089
+            "pass_spread_pct": 5.3608
           },
           "enc": {
-            "median_ns": 3725.3944,
-            "min_ns": 3536.04,
-            "max_ns": 4459.487,
-            "p5_ns": 3557.554,
-            "p95_ns": 4310.7449,
-            "iqr_pct": 11.7307,
-            "mpps": 0.2684,
-            "gbps": 1.714,
-            "noisy": true,
+            "median_ns": 3526.7814,
+            "min_ns": 3417.012,
+            "max_ns": 3815.7373,
+            "p5_ns": 3418.3848,
+            "p95_ns": 3667.5428,
+            "iqr_pct": 3.4341,
+            "mpps": 0.2835,
+            "gbps": 1.8105,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              3598.7932,
-              3725.3944,
-              4157.8283
+              3509.8111,
+              3483.9798,
+              3571.3242
             ],
-            "pass_spread_pct": 15.0061
+            "pass_spread_pct": 2.4766
           }
         },
         "simd_batch_int_32x8b_off0": {
@@ -1259,42 +1252,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 6.2929,
-            "min_ns": 6.142,
-            "max_ns": 6.5668,
-            "p5_ns": 6.1622,
-            "p95_ns": 6.4592,
-            "iqr_pct": 1.5255,
-            "mpps": 158.9092,
-            "gbps": 40.6808,
-            "noisy": false,
+            "median_ns": 6.0004,
+            "min_ns": 5.8471,
+            "max_ns": 6.5708,
+            "p5_ns": 5.8775,
+            "p95_ns": 6.4145,
+            "iqr_pct": 6.7529,
+            "mpps": 166.6556,
+            "gbps": 42.6638,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              6.2514,
-              6.3141,
-              6.2872
+              5.9153,
+              5.9003,
+              6.3576
             ],
-            "pass_spread_pct": 0.9964
+            "pass_spread_pct": 7.6212
           },
           "enc": {
-            "median_ns": 5.4283,
-            "min_ns": 5.3518,
-            "max_ns": 6.2219,
-            "p5_ns": 5.3533,
-            "p95_ns": 5.767,
-            "iqr_pct": 3.7673,
-            "mpps": 184.2197,
-            "gbps": 47.1603,
+            "median_ns": 5.3906,
+            "min_ns": 5.2035,
+            "max_ns": 6.3758,
+            "p5_ns": 5.2059,
+            "p95_ns": 5.6421,
+            "iqr_pct": 2.5897,
+            "mpps": 185.5081,
+            "gbps": 47.4901,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              5.3779,
-              5.4088,
-              5.4698
+              5.3321,
+              5.4542,
+              5.4563
             ],
-            "pass_spread_pct": 1.693
+            "pass_spread_pct": 2.304
           }
         },
         "simd_batch_int_32x8b_off5": {
@@ -1304,42 +1297,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 12.5853,
-            "min_ns": 11.3744,
-            "max_ns": 12.8912,
-            "p5_ns": 11.5733,
-            "p95_ns": 12.8738,
-            "iqr_pct": 7.4754,
-            "mpps": 79.4578,
-            "gbps": 20.9769,
-            "noisy": true,
+            "median_ns": 12.8319,
+            "min_ns": 11.751,
+            "max_ns": 13.7594,
+            "p5_ns": 12.377,
+            "p95_ns": 13.7338,
+            "iqr_pct": 1.9833,
+            "mpps": 77.9308,
+            "gbps": 20.5737,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              12.6573,
-              12.7252,
-              11.7698
+              12.8723,
+              12.9426,
+              12.7336
             ],
-            "pass_spread_pct": 7.5914
+            "pass_spread_pct": 1.6288
           },
           "enc": {
-            "median_ns": 14.858,
-            "min_ns": 14.3784,
-            "max_ns": 15.4326,
-            "p5_ns": 14.4655,
-            "p95_ns": 15.4013,
-            "iqr_pct": 3.5052,
-            "mpps": 67.3038,
-            "gbps": 17.7682,
+            "median_ns": 15.1423,
+            "min_ns": 14.4581,
+            "max_ns": 16.2039,
+            "p5_ns": 14.7394,
+            "p95_ns": 15.7725,
+            "iqr_pct": 3.7049,
+            "mpps": 66.0402,
+            "gbps": 17.4346,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              14.7532,
-              14.8803,
-              14.8844
+              14.9448,
+              15.3788,
+              15.1709
             ],
-            "pass_spread_pct": 0.883
+            "pass_spread_pct": 2.8661
           }
         },
         "simd_batch_int_32x10b_off0": {
@@ -1349,42 +1342,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 27.9391,
-            "min_ns": 22.9884,
-            "max_ns": 29.4846,
-            "p5_ns": 23.0017,
-            "p95_ns": 29.1641,
-            "iqr_pct": 4.1122,
-            "mpps": 35.7921,
-            "gbps": 11.4535,
+            "median_ns": 28.0994,
+            "min_ns": 27.9081,
+            "max_ns": 29.0906,
+            "p5_ns": 27.9115,
+            "p95_ns": 28.9583,
+            "iqr_pct": 0.8495,
+            "mpps": 35.5879,
+            "gbps": 11.3881,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 0,
             "pass_medians_ns": [
-              26.9673,
-              28.1624,
-              28.2566
+              28.0528,
+              28.2973,
+              27.9296
             ],
-            "pass_spread_pct": 4.6147
+            "pass_spread_pct": 1.3086
           },
           "enc": {
-            "median_ns": 17.6075,
-            "min_ns": 14.3258,
-            "max_ns": 20.0343,
-            "p5_ns": 14.3915,
-            "p95_ns": 19.8401,
-            "iqr_pct": 19.2918,
-            "mpps": 56.794,
-            "gbps": 18.1741,
-            "noisy": true,
+            "median_ns": 18.3623,
+            "min_ns": 18.1865,
+            "max_ns": 19.3289,
+            "p5_ns": 18.2193,
+            "p95_ns": 18.9092,
+            "iqr_pct": 1.6272,
+            "mpps": 54.4594,
+            "gbps": 17.427,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              17.6075,
-              18.4125,
-              14.5855
+              18.3325,
+              18.6013,
+              18.2731
             ],
-            "pass_spread_pct": 21.7351
+            "pass_spread_pct": 1.7874
           }
         },
         "simd_batch_int_32x10b_off5": {
@@ -1394,42 +1387,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 35.5787,
-            "min_ns": 32.6782,
-            "max_ns": 37.0527,
-            "p5_ns": 32.68,
-            "p95_ns": 36.8344,
-            "iqr_pct": 10.9192,
-            "mpps": 28.1067,
-            "gbps": 9.219,
+            "median_ns": 35.7789,
+            "min_ns": 34.1065,
+            "max_ns": 44.3546,
+            "p5_ns": 34.5438,
+            "p95_ns": 40.507,
+            "iqr_pct": 5.0152,
+            "mpps": 27.9494,
+            "gbps": 9.1674,
             "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 1,
+            "pass_medians_ns": [
+              35.7579,
+              35.1457,
+              38.0635
+            ],
+            "pass_spread_pct": 8.1551
+          },
+          "enc": {
+            "median_ns": 29.0058,
+            "min_ns": 27.5389,
+            "max_ns": 30.5463,
+            "p5_ns": 27.8459,
+            "p95_ns": 30.4963,
+            "iqr_pct": 3.9389,
+            "mpps": 34.4759,
+            "gbps": 11.3081,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              32.7046,
-              36.6745,
-              36.6853
+              29.0058,
+              28.2331,
+              29.4488
             ],
-            "pass_spread_pct": 11.1884
-          },
-          "enc": {
-            "median_ns": 28.2693,
-            "min_ns": 26.5366,
-            "max_ns": 30.3372,
-            "p5_ns": 26.8234,
-            "p95_ns": 29.916,
-            "iqr_pct": 4.1957,
-            "mpps": 35.3741,
-            "gbps": 11.6027,
-            "noisy": false,
-            "samples_count": 21,
-            "preempted_rounds": 0,
-            "pass_medians_ns": [
-              27.0064,
-              29.6942,
-              28.4662
-            ],
-            "pass_spread_pct": 9.5078
+            "pass_spread_pct": 4.1912
           }
         },
         "simd_batch_int_32x12b_off0": {
@@ -1439,42 +1432,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 18.6177,
-            "min_ns": 17.5481,
-            "max_ns": 19.8493,
-            "p5_ns": 17.578,
-            "p95_ns": 19.7116,
-            "iqr_pct": 7.3092,
-            "mpps": 53.7123,
-            "gbps": 20.6255,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 0,
-            "pass_medians_ns": [
-              17.7121,
-              19.3853,
-              18.8566
-            ],
-            "pass_spread_pct": 8.9871
-          },
-          "enc": {
-            "median_ns": 18.1916,
-            "min_ns": 16.7121,
-            "max_ns": 19.1252,
-            "p5_ns": 16.7689,
-            "p95_ns": 18.7554,
-            "iqr_pct": 5.148,
-            "mpps": 54.9704,
-            "gbps": 21.1086,
-            "noisy": true,
+            "median_ns": 19.8165,
+            "min_ns": 19.6982,
+            "max_ns": 20.5255,
+            "p5_ns": 19.7044,
+            "p95_ns": 20.2339,
+            "iqr_pct": 0.6101,
+            "mpps": 50.463,
+            "gbps": 19.3778,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              17.7896,
-              18.0525,
-              18.7191
+              19.745,
+              19.8386,
+              19.8353
             ],
-            "pass_spread_pct": 5.1095
+            "pass_spread_pct": 0.4723
+          },
+          "enc": {
+            "median_ns": 18.8849,
+            "min_ns": 18.744,
+            "max_ns": 23.6415,
+            "p5_ns": 18.7556,
+            "p95_ns": 20.9267,
+            "iqr_pct": 2.9246,
+            "mpps": 52.9524,
+            "gbps": 20.3337,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 0,
+            "pass_medians_ns": [
+              18.839,
+              19.3445,
+              18.7922
+            ],
+            "pass_spread_pct": 2.9246
           }
         },
         "simd_batch_int_32x12b_off5": {
@@ -1484,42 +1477,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 28.0508,
-            "min_ns": 26.7433,
-            "max_ns": 29.7141,
-            "p5_ns": 26.9768,
-            "p95_ns": 29.7095,
-            "iqr_pct": 8.178,
-            "mpps": 35.6496,
-            "gbps": 13.9746,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 0,
-            "pass_medians_ns": [
-              27.3588,
-              28.0508,
-              29.6847
-            ],
-            "pass_spread_pct": 8.2917
-          },
-          "enc": {
-            "median_ns": 30.8219,
-            "min_ns": 29.8252,
-            "max_ns": 32.5715,
-            "p5_ns": 30.0459,
-            "p95_ns": 32.4115,
-            "iqr_pct": 4.8917,
-            "mpps": 32.4445,
-            "gbps": 12.7182,
+            "median_ns": 29.7564,
+            "min_ns": 29.5935,
+            "max_ns": 31.1915,
+            "p5_ns": 29.6111,
+            "p95_ns": 30.7843,
+            "iqr_pct": 2.0997,
+            "mpps": 33.6062,
+            "gbps": 13.1736,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              30.3351,
-              30.6596,
-              32.2664
+              29.7564,
+              29.6343,
+              30.6331
             ],
-            "pass_spread_pct": 6.266
+            "pass_spread_pct": 3.3566
+          },
+          "enc": {
+            "median_ns": 32.9244,
+            "min_ns": 32.017,
+            "max_ns": 33.8108,
+            "p5_ns": 32.1236,
+            "p95_ns": 33.7282,
+            "iqr_pct": 1.8351,
+            "mpps": 30.3726,
+            "gbps": 11.9061,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 2,
+            "pass_medians_ns": [
+              33.0004,
+              32.4155,
+              32.6447
+            ],
+            "pass_spread_pct": 1.7765
           }
         },
         "simd_batch_int_32x16b_off0": {
@@ -1529,42 +1522,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 17.3205,
-            "min_ns": 17.1877,
-            "max_ns": 18.3627,
-            "p5_ns": 17.2596,
-            "p95_ns": 18.3612,
-            "iqr_pct": 6.0962,
-            "mpps": 57.7351,
-            "gbps": 29.5603,
-            "noisy": true,
+            "median_ns": 18.3829,
+            "min_ns": 18.307,
+            "max_ns": 21.0451,
+            "p5_ns": 18.3192,
+            "p95_ns": 18.8247,
+            "iqr_pct": 0.8198,
+            "mpps": 54.3984,
+            "gbps": 27.852,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              17.2854,
-              17.2997,
-              18.3549
+              18.3636,
+              18.6984,
+              18.4008
             ],
-            "pass_spread_pct": 6.1748
+            "pass_spread_pct": 1.8213
           },
           "enc": {
-            "median_ns": 12.4259,
-            "min_ns": 11.356,
-            "max_ns": 13.3341,
-            "p5_ns": 11.3741,
-            "p95_ns": 12.5694,
-            "iqr_pct": 7.218,
-            "mpps": 80.4771,
-            "gbps": 41.2043,
-            "noisy": true,
+            "median_ns": 12.6155,
+            "min_ns": 12.4063,
+            "max_ns": 13.4964,
+            "p5_ns": 12.4109,
+            "p95_ns": 13.1535,
+            "iqr_pct": 2.6127,
+            "mpps": 79.2676,
+            "gbps": 40.585,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              11.4555,
-              12.4259,
-              12.4577
+              12.4864,
+              12.7566,
+              13.0508
             ],
-            "pass_spread_pct": 8.0654
+            "pass_spread_pct": 4.4739
           }
         },
         "simd_ioc_u16_32keys": {
@@ -1574,23 +1567,23 @@
           "dec_op": "find_u16_sorted",
           "enc_op": null,
           "dec": {
-            "median_ns": 7.1745,
-            "min_ns": 6.4084,
-            "max_ns": 7.3097,
-            "p5_ns": 6.6151,
-            "p95_ns": 7.2297,
-            "iqr_pct": 2.1967,
-            "mpps": 139.3825,
-            "gbps": 71.3639,
+            "median_ns": 7.1858,
+            "min_ns": 6.7861,
+            "max_ns": 7.5548,
+            "p5_ns": 6.8271,
+            "p95_ns": 7.5044,
+            "iqr_pct": 3.0644,
+            "mpps": 139.1633,
+            "gbps": 71.2516,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              6.7504,
-              7.1745,
-              7.1942
+              6.9283,
+              7.2038,
+              7.2633
             ],
-            "pass_spread_pct": 6.1858
+            "pass_spread_pct": 4.662
           },
           "enc": null
         },
@@ -1601,23 +1594,23 @@
           "dec_op": "copy_bits_unaligned",
           "enc_op": null,
           "dec": {
-            "median_ns": 26.6964,
-            "min_ns": 24.4833,
-            "max_ns": 26.8489,
-            "p5_ns": 24.5151,
-            "p95_ns": 26.7425,
-            "iqr_pct": 2.2767,
-            "mpps": 37.4582,
-            "gbps": 19.1786,
+            "median_ns": 26.7623,
+            "min_ns": 25.2371,
+            "max_ns": 28.2576,
+            "p5_ns": 25.5397,
+            "p95_ns": 27.8539,
+            "iqr_pct": 1.164,
+            "mpps": 37.366,
+            "gbps": 19.1314,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              25.9401,
-              26.5554,
-              26.7119
+              26.7623,
+              26.8295,
+              25.9924
             ],
-            "pass_spread_pct": 2.891
+            "pass_spread_pct": 3.1279
           },
           "enc": null
         },
@@ -1628,23 +1621,23 @@
           "dec_op": "validate_printable",
           "enc_op": null,
           "dec": {
-            "median_ns": 38.7078,
-            "min_ns": 34.9704,
-            "max_ns": 39.5614,
-            "p5_ns": 35.3261,
-            "p95_ns": 39.2114,
-            "iqr_pct": 5.796,
-            "mpps": 25.8346,
-            "gbps": 13.2273,
+            "median_ns": 39.021,
+            "min_ns": 36.3458,
+            "max_ns": 44.0582,
+            "p5_ns": 36.4969,
+            "p95_ns": 43.7542,
+            "iqr_pct": 5.0867,
+            "mpps": 25.6272,
+            "gbps": 13.1211,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              35.9792,
-              38.7078,
-              38.8575
+              39.1,
+              39.3852,
+              36.7109
             ],
-            "pass_spread_pct": 7.436
+            "pass_spread_pct": 6.8535
           },
           "enc": null
         },
@@ -1655,42 +1648,42 @@
           "dec_op": "popcount_bitmap",
           "enc_op": "extract_set_indices",
           "dec": {
-            "median_ns": 6.6857,
-            "min_ns": 6.2347,
-            "max_ns": 6.8407,
-            "p5_ns": 6.3076,
-            "p95_ns": 6.7938,
-            "iqr_pct": 4.0101,
-            "mpps": 149.573,
-            "gbps": 76.5814,
+            "median_ns": 6.743,
+            "min_ns": 6.4992,
+            "max_ns": 8.8186,
+            "p5_ns": 6.5363,
+            "p95_ns": 8.7984,
+            "iqr_pct": 2.1103,
+            "mpps": 148.3019,
+            "gbps": 75.9306,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 2,
+            "pass_medians_ns": [
+              6.6166,
+              6.743,
+              8.6648
+            ],
+            "pass_spread_pct": 30.3752
+          },
+          "enc": {
+            "median_ns": 183.3543,
+            "min_ns": 171.6875,
+            "max_ns": 213.2235,
+            "p5_ns": 173.0549,
+            "p95_ns": 187.764,
+            "iqr_pct": 4.8039,
+            "mpps": 5.4539,
+            "gbps": 2.7924,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 0,
             "pass_medians_ns": [
-              6.7207,
-              6.4526,
-              6.7042
+              173.6233,
+              183.3543,
+              186.0007
             ],
-            "pass_spread_pct": 4.0101
-          },
-          "enc": {
-            "median_ns": 181.8871,
-            "min_ns": 170.7491,
-            "max_ns": 192.9771,
-            "p5_ns": 171.2179,
-            "p95_ns": 192.2627,
-            "iqr_pct": 5.9448,
-            "mpps": 5.4979,
-            "gbps": 2.8149,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 1,
-            "pass_medians_ns": [
-              180.5441,
-              172.4457,
-              183.4066
-            ],
-            "pass_spread_pct": 6.0262
+            "pass_spread_pct": 6.7505
           }
         }
       }
@@ -1714,42 +1707,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 615.8978,
-            "min_ns": 547.2736,
-            "max_ns": 625.2707,
-            "p5_ns": 556.0298,
-            "p95_ns": 624.6519,
-            "iqr_pct": 5.4596,
-            "mpps": 1.6236,
-            "gbps": 1.1052,
+            "median_ns": 575.5105,
+            "min_ns": 482.3508,
+            "max_ns": 607.1325,
+            "p5_ns": 488.3823,
+            "p95_ns": 607.0917,
+            "iqr_pct": 15.8792,
+            "mpps": 1.7376,
+            "gbps": 1.1828,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              580.6424,
-              615.8978,
-              623.1597
+              575.5105,
+              597.0624,
+              500.6795
             ],
-            "pass_spread_pct": 6.9033
+            "pass_spread_pct": 16.7474
           },
           "enc": {
-            "median_ns": 592.9802,
-            "min_ns": 556.5828,
-            "max_ns": 608.7209,
-            "p5_ns": 568.4951,
-            "p95_ns": 606.7728,
-            "iqr_pct": 1.148,
-            "mpps": 1.6864,
-            "gbps": 1.148,
-            "noisy": false,
+            "median_ns": 555.5884,
+            "min_ns": 459.6697,
+            "max_ns": 602.0678,
+            "p5_ns": 466.0235,
+            "p95_ns": 599.2306,
+            "iqr_pct": 21.0237,
+            "mpps": 1.7999,
+            "gbps": 1.2252,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              591.9132,
-              593.6692,
-              589.5619
+              593.1833,
+              557.6206,
+              467.0897
             ],
-            "pass_spread_pct": 0.6927
+            "pass_spread_pct": 22.6955
           }
         },
         "urban_macro_lte_rrc_auto": {
@@ -1764,42 +1757,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 338.3335,
-            "min_ns": 315.1151,
-            "max_ns": 350.0641,
-            "p5_ns": 315.6384,
-            "p95_ns": 348.6588,
-            "iqr_pct": 3.408,
-            "mpps": 2.9557,
-            "gbps": 2.012,
+            "median_ns": 338.7254,
+            "min_ns": 323.8333,
+            "max_ns": 349.9489,
+            "p5_ns": 324.1901,
+            "p95_ns": 344.3034,
+            "iqr_pct": 3.5174,
+            "mpps": 2.9522,
+            "gbps": 2.0097,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              346.8245,
-              338.1157,
-              334.5981
+              338.92,
+              330.2259,
+              339.8978
             ],
-            "pass_spread_pct": 3.6137
+            "pass_spread_pct": 2.8554
           },
           "enc": {
-            "median_ns": 322.2383,
-            "min_ns": 304.543,
-            "max_ns": 338.9737,
-            "p5_ns": 306.5137,
-            "p95_ns": 330.3652,
-            "iqr_pct": 0.7638,
-            "mpps": 3.1033,
-            "gbps": 2.1125,
+            "median_ns": 317.8902,
+            "min_ns": 294.6086,
+            "max_ns": 323.0841,
+            "p5_ns": 298.2566,
+            "p95_ns": 320.4072,
+            "iqr_pct": 1.0268,
+            "mpps": 3.1457,
+            "gbps": 2.1414,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              326.6273,
-              322.0876,
-              321.4002
+              318.871,
+              303.1741,
+              317.8759
             ],
-            "pass_spread_pct": 1.6221
+            "pass_spread_pct": 4.9378
           }
         },
         "urban_macro_s1ap_table": {
@@ -1814,42 +1807,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 27984.0555,
-            "min_ns": 27415.3745,
-            "max_ns": 29200.9705,
-            "p5_ns": 27824.9695,
-            "p95_ns": 28638.3225,
-            "iqr_pct": 1.006,
+            "median_ns": 27985.7155,
+            "min_ns": 23727.8183,
+            "max_ns": 28980.508,
+            "p5_ns": 26134.9015,
+            "p95_ns": 28800.1825,
+            "iqr_pct": 5.7841,
             "mpps": 0.0357,
             "gbps": 0.3912,
-            "noisy": false,
-            "samples_count": 21,
-            "preempted_rounds": 1,
-            "pass_medians_ns": [
-              27974.4955,
-              28098.733,
-              27953.71
-            ],
-            "pass_spread_pct": 0.5182
-          },
-          "enc": {
-            "median_ns": 29993.676,
-            "min_ns": 27920.1745,
-            "max_ns": 30588.0075,
-            "p5_ns": 28594.663,
-            "p95_ns": 30243.728,
-            "iqr_pct": 2.9663,
-            "mpps": 0.0333,
-            "gbps": 0.365,
-            "noisy": false,
+            "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 0,
             "pass_medians_ns": [
-              29993.676,
-              30224.672,
-              29153.5955
+              28040.389,
+              26533.107,
+              28011.1723
             ],
-            "pass_spread_pct": 3.571
+            "pass_spread_pct": 5.3859
+          },
+          "enc": {
+            "median_ns": 29704.308,
+            "min_ns": 27874.349,
+            "max_ns": 30411.9615,
+            "p5_ns": 27944.8065,
+            "p95_ns": 30307.8215,
+            "iqr_pct": 3.3023,
+            "mpps": 0.0337,
+            "gbps": 0.3685,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 2,
+            "pass_medians_ns": [
+              29306.9345,
+              29077.275,
+              30069.4115
+            ],
+            "pass_spread_pct": 3.34
           }
         },
         "urban_macro_s1ap_auto": {
@@ -1864,42 +1857,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8087.1945,
-            "min_ns": 7624.1167,
-            "max_ns": 8342.0245,
-            "p5_ns": 7685.7633,
-            "p95_ns": 8285.6601,
-            "iqr_pct": 2.7633,
-            "mpps": 0.1237,
-            "gbps": 1.3536,
+            "median_ns": 7455.5451,
+            "min_ns": 7005.8098,
+            "max_ns": 7574.4313,
+            "p5_ns": 7017.8951,
+            "p95_ns": 7573.4767,
+            "iqr_pct": 0.9179,
+            "mpps": 0.1341,
+            "gbps": 1.4683,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              8087.1945,
-              8175.6386,
-              7879.9793
+              7497.5893,
+              7429.5656,
+              7436.98
             ],
-            "pass_spread_pct": 3.6559
+            "pass_spread_pct": 0.9124
           },
           "enc": {
-            "median_ns": 6775.0266,
-            "min_ns": 5988.2224,
-            "max_ns": 7077.733,
-            "p5_ns": 5997.5839,
-            "p95_ns": 7033.7933,
-            "iqr_pct": 6.3129,
-            "mpps": 0.1476,
-            "gbps": 1.6158,
+            "median_ns": 6361.0604,
+            "min_ns": 5766.2563,
+            "max_ns": 6580.5571,
+            "p5_ns": 5886.9626,
+            "p95_ns": 6562.2029,
+            "iqr_pct": 7.7651,
+            "mpps": 0.1572,
+            "gbps": 1.7209,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              6456.6293,
-              6775.0266,
-              6944.204
+              6489.368,
+              5937.8801,
+              6361.0604
             ],
-            "pass_spread_pct": 7.1966
+            "pass_spread_pct": 8.6697
           }
         },
         "urban_macro_x2ap_table": {
@@ -1914,42 +1907,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 50772.693,
-            "min_ns": 47980.3975,
-            "max_ns": 51670.02,
-            "p5_ns": 48240.632,
-            "p95_ns": 51320.4895,
-            "iqr_pct": 3.3865,
+            "median_ns": 50841.9185,
+            "min_ns": 47124.7915,
+            "max_ns": 52606.3595,
+            "p5_ns": 47180.6065,
+            "p95_ns": 52480.762,
+            "iqr_pct": 4.2747,
             "mpps": 0.0197,
-            "gbps": 0.3893,
+            "gbps": 0.3888,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 5,
             "pass_medians_ns": [
-              50877.5165,
-              50819.412,
-              48544.156
+              51083.599,
+              47866.49,
+              50841.9185
             ],
-            "pass_spread_pct": 4.5957
+            "pass_spread_pct": 6.3277
           },
           "enc": {
-            "median_ns": 53361.1175,
-            "min_ns": 52970.335,
-            "max_ns": 56676.7075,
-            "p5_ns": 53158.374,
-            "p95_ns": 54385.7345,
-            "iqr_pct": 0.7844,
-            "mpps": 0.0187,
-            "gbps": 0.3705,
+            "median_ns": 52809.569,
+            "min_ns": 47973.611,
+            "max_ns": 55073.6105,
+            "p5_ns": 48051.9175,
+            "p95_ns": 53794.093,
+            "iqr_pct": 1.6787,
+            "mpps": 0.0189,
+            "gbps": 0.3743,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 3,
+            "preempted_rounds": 6,
             "pass_medians_ns": [
-              53331.9945,
-              53256.2615,
-              53694.567
+              53212.6965,
+              51809.516,
+              52728.559
             ],
-            "pass_spread_pct": 0.8214
+            "pass_spread_pct": 2.6571
           }
         },
         "urban_macro_x2ap_auto": {
@@ -1964,42 +1957,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 14715.0562,
-            "min_ns": 14258.45,
-            "max_ns": 15451.8533,
-            "p5_ns": 14414.1778,
-            "p95_ns": 15271.143,
-            "iqr_pct": 2.3512,
-            "mpps": 0.068,
-            "gbps": 1.3434,
+            "median_ns": 13649.4105,
+            "min_ns": 12789.306,
+            "max_ns": 15032.1578,
+            "p5_ns": 12848.8752,
+            "p95_ns": 14063.152,
+            "iqr_pct": 1.7132,
+            "mpps": 0.0733,
+            "gbps": 1.4483,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              14698.7188,
-              15094.181,
-              14553.2635
+              13703.5377,
+              13072.1938,
+              13723.3042
             ],
-            "pass_spread_pct": 3.6759
+            "pass_spread_pct": 4.7702
           },
           "enc": {
-            "median_ns": 12237.951,
-            "min_ns": 11358.2544,
-            "max_ns": 12379.2152,
-            "p5_ns": 11360.3098,
-            "p95_ns": 12365.7236,
-            "iqr_pct": 2.5231,
-            "mpps": 0.0817,
-            "gbps": 1.6153,
+            "median_ns": 10559.3896,
+            "min_ns": 9695.8825,
+            "max_ns": 11651.8176,
+            "p5_ns": 9812.1185,
+            "p95_ns": 10957.0464,
+            "iqr_pct": 4.6782,
+            "mpps": 0.0947,
+            "gbps": 1.8721,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              11400.7776,
-              12273.1552,
-              12293.8122
+              10689.624,
+              10048.018,
+              10560.5654
             ],
-            "pass_spread_pct": 7.2973
+            "pass_spread_pct": 6.0762
           }
         },
         "urban_macro_all_table": {
@@ -2014,42 +2007,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 13529.084,
-            "min_ns": 12868.789,
-            "max_ns": 13744.923,
-            "p5_ns": 12933.6912,
-            "p95_ns": 13623.6575,
-            "iqr_pct": 1.1907,
-            "mpps": 0.0739,
-            "gbps": 0.3891,
+            "median_ns": 13542.5192,
+            "min_ns": 13357.866,
+            "max_ns": 14613.5197,
+            "p5_ns": 13384.3993,
+            "p95_ns": 14204.8635,
+            "iqr_pct": 2.7676,
+            "mpps": 0.0738,
+            "gbps": 0.3887,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              13533.2368,
-              13544.5698,
-              13229.3748
+              13453.4425,
+              13929.2515,
+              13414.2805
             ],
-            "pass_spread_pct": 2.3298
+            "pass_spread_pct": 3.8026
           },
           "enc": {
-            "median_ns": 14763.6345,
-            "min_ns": 13837.6607,
-            "max_ns": 14918.624,
-            "p5_ns": 14052.0058,
-            "p95_ns": 14891.9543,
-            "iqr_pct": 1.5065,
+            "median_ns": 14776.1525,
+            "min_ns": 13357.3757,
+            "max_ns": 15507.55,
+            "p5_ns": 13549.9338,
+            "p95_ns": 15394.918,
+            "iqr_pct": 7.4148,
             "mpps": 0.0677,
-            "gbps": 0.3565,
-            "noisy": false,
+            "gbps": 0.3562,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              14785.6308,
-              14810.4922,
-              14498.1
+              14933.4507,
+              13746.779,
+              14776.1525
             ],
-            "pass_spread_pct": 2.116
+            "pass_spread_pct": 8.031
           }
         },
         "urban_macro_all_auto": {
@@ -2064,42 +2057,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 4159.1648,
-            "min_ns": 4071.4075,
-            "max_ns": 4261.3898,
-            "p5_ns": 4090.6711,
-            "p95_ns": 4227.5793,
-            "iqr_pct": 0.8371,
-            "mpps": 0.2404,
-            "gbps": 1.2655,
-            "noisy": false,
-            "samples_count": 21,
-            "preempted_rounds": 0,
-            "pass_medians_ns": [
-              4159.1648,
-              4163.5974,
-              4126.1045
-            ],
-            "pass_spread_pct": 0.9015
-          },
-          "enc": {
-            "median_ns": 3882.1055,
-            "min_ns": 3503.7673,
-            "max_ns": 4163.9546,
-            "p5_ns": 3766.4253,
-            "p95_ns": 4024.5551,
-            "iqr_pct": 2.1774,
-            "mpps": 0.2576,
-            "gbps": 1.3559,
+            "median_ns": 3847.3349,
+            "min_ns": 3548.7519,
+            "max_ns": 4026.955,
+            "p5_ns": 3552.5532,
+            "p95_ns": 3982.7296,
+            "iqr_pct": 4.094,
+            "mpps": 0.2599,
+            "gbps": 1.3681,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              3914.3237,
-              3866.5449,
-              3844.6847
+              3886.1701,
+              3703.6271,
+              3819.6347
             ],
-            "pass_spread_pct": 1.7938
+            "pass_spread_pct": 4.7447
+          },
+          "enc": {
+            "median_ns": 3586.9296,
+            "min_ns": 3146.9577,
+            "max_ns": 3959.8695,
+            "p5_ns": 3232.0015,
+            "p95_ns": 3928.9755,
+            "iqr_pct": 13.9168,
+            "mpps": 0.2788,
+            "gbps": 1.4674,
+            "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 1,
+            "pass_medians_ns": [
+              3586.9296,
+              3276.8753,
+              3840.3528
+            ],
+            "pass_spread_pct": 15.7092
           }
         },
         "high_mobility_lte_rrc_table": {
@@ -2114,42 +2107,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 728.9546,
-            "min_ns": 597.4137,
-            "max_ns": 759.7523,
-            "p5_ns": 604.1325,
-            "p95_ns": 758.7632,
-            "iqr_pct": 1.0408,
-            "mpps": 1.3718,
-            "gbps": 0.8044,
-            "noisy": false,
-            "samples_count": 21,
-            "preempted_rounds": 5,
-            "pass_medians_ns": [
-              734.5522,
-              728.9546,
-              701.9307
-            ],
-            "pass_spread_pct": 4.4751
-          },
-          "enc": {
-            "median_ns": 698.9438,
-            "min_ns": 548.4269,
-            "max_ns": 725.5729,
-            "p5_ns": 553.8361,
-            "p95_ns": 707.2077,
-            "iqr_pct": 19.4417,
-            "mpps": 1.4307,
-            "gbps": 0.839,
+            "median_ns": 718.6883,
+            "min_ns": 569.7153,
+            "max_ns": 763.2939,
+            "p5_ns": 573.7743,
+            "p95_ns": 762.0815,
+            "iqr_pct": 20.7642,
+            "mpps": 1.3914,
+            "gbps": 0.8159,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              701.6121,
-              699.5724,
-              556.6921
+              728.2934,
+              584.8445,
+              744.5329
             ],
-            "pass_spread_pct": 20.7341
+            "pass_spread_pct": 22.2194
+          },
+          "enc": {
+            "median_ns": 578.5779,
+            "min_ns": 542.2178,
+            "max_ns": 721.2485,
+            "p5_ns": 542.3766,
+            "p95_ns": 706.1425,
+            "iqr_pct": 24.344,
+            "mpps": 1.7284,
+            "gbps": 1.0135,
+            "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 1,
+            "pass_medians_ns": [
+              571.1287,
+              578.5779,
+              702.9165
+            ],
+            "pass_spread_pct": 22.7779
           }
         },
         "high_mobility_lte_rrc_auto": {
@@ -2164,42 +2157,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 391.4864,
-            "min_ns": 320.7311,
-            "max_ns": 406.8027,
-            "p5_ns": 387.5293,
-            "p95_ns": 401.8506,
-            "iqr_pct": 1.6297,
-            "mpps": 2.5544,
-            "gbps": 1.4979,
+            "median_ns": 390.77,
+            "min_ns": 379.5694,
+            "max_ns": 408.9941,
+            "p5_ns": 384.7649,
+            "p95_ns": 408.1228,
+            "iqr_pct": 2.1333,
+            "mpps": 2.5591,
+            "gbps": 1.5006,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              400.1463,
-              389.3398,
-              392.2725
+              396.8484,
+              390.6111,
+              388.6691
             ],
-            "pass_spread_pct": 2.7604
+            "pass_spread_pct": 2.0931
           },
           "enc": {
-            "median_ns": 373.3566,
-            "min_ns": 291.033,
-            "max_ns": 387.0929,
-            "p5_ns": 291.2676,
-            "p95_ns": 374.9159,
-            "iqr_pct": 18.5882,
-            "mpps": 2.6784,
-            "gbps": 1.5706,
-            "noisy": true,
+            "median_ns": 369.3349,
+            "min_ns": 366.2219,
+            "max_ns": 391.3266,
+            "p5_ns": 366.6363,
+            "p95_ns": 383.8096,
+            "iqr_pct": 1.579,
+            "mpps": 2.7076,
+            "gbps": 1.5877,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              292.7607,
-              373.3566,
-              373.8333
+              371.026,
+              367.6116,
+              370.935
             ],
-            "pass_spread_pct": 21.7145
+            "pass_spread_pct": 0.9245
           }
         },
         "high_mobility_s1ap_table": {
@@ -2214,42 +2207,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 25108.52,
-            "min_ns": 22041.2203,
-            "max_ns": 28415.899,
-            "p5_ns": 22083.31,
-            "p95_ns": 28294.5877,
-            "iqr_pct": 12.6363,
-            "mpps": 0.0398,
-            "gbps": 0.4398,
+            "median_ns": 28051.7865,
+            "min_ns": 22008.3057,
+            "max_ns": 30680.5575,
+            "p5_ns": 22052.7497,
+            "p95_ns": 30362.118,
+            "iqr_pct": 18.6767,
+            "mpps": 0.0356,
+            "gbps": 0.3936,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 3,
             "pass_medians_ns": [
-              23311.356,
-              25236.7835,
-              23739.0747
+              23108.3097,
+              28076.107,
+              29561.787
             ],
-            "pass_spread_pct": 7.6684
+            "pass_spread_pct": 23.0056
           },
           "enc": {
-            "median_ns": 29338.2955,
-            "min_ns": 24737.8565,
-            "max_ns": 32132.8385,
-            "p5_ns": 24807.1725,
-            "p95_ns": 32032.1685,
-            "iqr_pct": 11.7975,
-            "mpps": 0.0341,
-            "gbps": 0.3764,
+            "median_ns": 26733.2745,
+            "min_ns": 24616.2675,
+            "max_ns": 31524.4215,
+            "p5_ns": 24634.778,
+            "p95_ns": 31209.5125,
+            "iqr_pct": 17.0768,
+            "mpps": 0.0374,
+            "gbps": 0.4131,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              29411.3325,
-              31294.9505,
-              24884.5965
+              24697.414,
+              26503.0415,
+              29479.4305
             ],
-            "pass_spread_pct": 21.8498
+            "pass_spread_pct": 17.8879
           }
         },
         "high_mobility_s1ap_auto": {
@@ -2264,42 +2257,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 7960.6609,
-            "min_ns": 6297.4489,
-            "max_ns": 8179.2009,
-            "p5_ns": 6298.7699,
-            "p95_ns": 8162.3027,
-            "iqr_pct": 22.2933,
-            "mpps": 0.1256,
-            "gbps": 1.3871,
+            "median_ns": 7637.7613,
+            "min_ns": 5990.9447,
+            "max_ns": 8120.9684,
+            "p5_ns": 6035.9444,
+            "p95_ns": 7875.7037,
+            "iqr_pct": 18.1466,
+            "mpps": 0.1309,
+            "gbps": 1.4458,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              7960.6609,
-              8116.2511,
-              6302.6374
+              6995.163,
+              7715.4506,
+              6329.4581
             ],
-            "pass_spread_pct": 22.7822
+            "pass_spread_pct": 18.1466
           },
           "enc": {
-            "median_ns": 7478.8234,
-            "min_ns": 6570.5297,
-            "max_ns": 7978.783,
-            "p5_ns": 6613.3421,
-            "p95_ns": 7869.044,
-            "iqr_pct": 13.9791,
-            "mpps": 0.1337,
-            "gbps": 1.4765,
+            "median_ns": 6536.866,
+            "min_ns": 6134.0573,
+            "max_ns": 7576.0022,
+            "p5_ns": 6173.7927,
+            "p95_ns": 7574.0938,
+            "iqr_pct": 17.0397,
+            "mpps": 0.153,
+            "gbps": 1.6893,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              7478.8234,
-              7756.361,
-              6660.5266
+              6427.2621,
+              7426.5812,
+              6298.2663
             ],
-            "pass_spread_pct": 14.6525
+            "pass_spread_pct": 17.2608
           }
         },
         "high_mobility_x2ap_table": {
@@ -2314,42 +2307,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 50404.2435,
-            "min_ns": 39412.886,
-            "max_ns": 52010.4355,
-            "p5_ns": 39509.075,
-            "p95_ns": 51680.6015,
-            "iqr_pct": 20.8091,
-            "mpps": 0.0198,
-            "gbps": 0.3888,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 2,
-            "pass_medians_ns": [
-              40002.9815,
-              50404.2435,
-              51424.0085
-            ],
-            "pass_spread_pct": 22.6589
-          },
-          "enc": {
-            "median_ns": 53104.6345,
-            "min_ns": 42509.5675,
-            "max_ns": 53749.231,
-            "p5_ns": 42543.205,
-            "p95_ns": 53638.7695,
-            "iqr_pct": 18.7857,
-            "mpps": 0.0188,
-            "gbps": 0.369,
+            "median_ns": 50279.158,
+            "min_ns": 39052.9565,
+            "max_ns": 55731.403,
+            "p5_ns": 39130.146,
+            "p95_ns": 54087.244,
+            "iqr_pct": 23.1805,
+            "mpps": 0.0199,
+            "gbps": 0.3898,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 4,
             "pass_medians_ns": [
-              42709.8305,
-              53130.578,
-              53149.125
+              39185.191,
+              50411.8555,
+              51729.11
             ],
-            "pass_spread_pct": 19.658
+            "pass_spread_pct": 24.9485
+          },
+          "enc": {
+            "median_ns": 52547.122,
+            "min_ns": 41102.5365,
+            "max_ns": 53973.3985,
+            "p5_ns": 41333.379,
+            "p95_ns": 53478.3235,
+            "iqr_pct": 3.3784,
+            "mpps": 0.019,
+            "gbps": 0.373,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 7,
+            "pass_medians_ns": [
+              42264.494,
+              52797.378,
+              51545.04
+            ],
+            "pass_spread_pct": 20.0446
           }
         },
         "high_mobility_x2ap_auto": {
@@ -2364,42 +2357,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 14544.5713,
-            "min_ns": 14281.6965,
-            "max_ns": 14766.8745,
-            "p5_ns": 14314.503,
-            "p95_ns": 14760.521,
-            "iqr_pct": 1.6594,
-            "mpps": 0.0688,
-            "gbps": 1.3474,
-            "noisy": false,
-            "samples_count": 21,
-            "preempted_rounds": 3,
-            "pass_medians_ns": [
-              14505.446,
-              14705.2792,
-              14361.5765
-            ],
-            "pass_spread_pct": 2.3631
-          },
-          "enc": {
-            "median_ns": 12304.9718,
-            "min_ns": 11068.4964,
-            "max_ns": 12541.592,
-            "p5_ns": 11161.5388,
-            "p95_ns": 12485.4824,
-            "iqr_pct": 2.409,
-            "mpps": 0.0813,
-            "gbps": 1.5927,
-            "noisy": false,
+            "median_ns": 13588.6953,
+            "min_ns": 10465.411,
+            "max_ns": 13908.1462,
+            "p5_ns": 10469.6504,
+            "p95_ns": 13904.7615,
+            "iqr_pct": 19.8749,
+            "mpps": 0.0736,
+            "gbps": 1.4422,
+            "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              12400.7022,
-              11898.2598,
-              12135.1036
+              13606.8672,
+              13652.9175,
+              10627.922
             ],
-            "pass_spread_pct": 4.0832
+            "pass_spread_pct": 22.2611
+          },
+          "enc": {
+            "median_ns": 10548.9952,
+            "min_ns": 8754.9263,
+            "max_ns": 11193.5896,
+            "p5_ns": 8799.7282,
+            "p95_ns": 10867.5952,
+            "iqr_pct": 16.2161,
+            "mpps": 0.0948,
+            "gbps": 1.8578,
+            "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 5,
+            "pass_medians_ns": [
+              10780.9588,
+              10591.3152,
+              8884.9623
+            ],
+            "pass_spread_pct": 17.9732
           }
         },
         "high_mobility_all_table": {
@@ -2414,42 +2407,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 15454.6885,
-            "min_ns": 12173.36,
-            "max_ns": 15887.9312,
-            "p5_ns": 12184.6582,
-            "p95_ns": 15875.3495,
-            "iqr_pct": 22.0458,
-            "mpps": 0.0647,
-            "gbps": 0.3888,
+            "median_ns": 15595.9492,
+            "min_ns": 14789.1892,
+            "max_ns": 16549.688,
+            "p5_ns": 15410.7632,
+            "p95_ns": 16073.3597,
+            "iqr_pct": 2.5678,
+            "mpps": 0.0641,
+            "gbps": 0.3853,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 3,
+            "pass_medians_ns": [
+              15896.13,
+              15458.161,
+              15748.333
+            ],
+            "pass_spread_pct": 2.8082
+          },
+          "enc": {
+            "median_ns": 16824.4347,
+            "min_ns": 15364.5075,
+            "max_ns": 18416.2307,
+            "p5_ns": 15419.105,
+            "p95_ns": 17480.6457,
+            "iqr_pct": 7.8003,
+            "mpps": 0.0594,
+            "gbps": 0.3572,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              12255.2198,
-              15709.8005,
-              15454.6885
+              16879.232,
+              15601.49,
+              17131.475
             ],
-            "pass_spread_pct": 22.353
-          },
-          "enc": {
-            "median_ns": 16943.8647,
-            "min_ns": 15367.5973,
-            "max_ns": 17566.232,
-            "p5_ns": 15430.6002,
-            "p95_ns": 17305.3173,
-            "iqr_pct": 5.6601,
-            "mpps": 0.059,
-            "gbps": 0.3546,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 0,
-            "pass_medians_ns": [
-              15699.839,
-              17203.1233,
-              16943.8647
-            ],
-            "pass_spread_pct": 8.8721
+            "pass_spread_pct": 9.0938
           }
         },
         "high_mobility_all_auto": {
@@ -2464,42 +2457,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 4782.1385,
-            "min_ns": 4355.4521,
-            "max_ns": 5318.2969,
-            "p5_ns": 4374.0004,
-            "p95_ns": 5223.8007,
-            "iqr_pct": 1.537,
-            "mpps": 0.2091,
-            "gbps": 1.2566,
-            "noisy": false,
+            "median_ns": 4380.261,
+            "min_ns": 3424.0022,
+            "max_ns": 4450.5763,
+            "p5_ns": 3437.8364,
+            "p95_ns": 4434.1514,
+            "iqr_pct": 21.6123,
+            "mpps": 0.2283,
+            "gbps": 1.3718,
+            "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              4799.1955,
-              4636.1745,
-              4782.1385
+              4400.0502,
+              4389.7925,
+              3454.6004
             ],
-            "pass_spread_pct": 3.409
+            "pass_spread_pct": 21.5843
           },
           "enc": {
-            "median_ns": 4951.8161,
-            "min_ns": 4295.6769,
-            "max_ns": 5742.0701,
-            "p5_ns": 4355.9089,
-            "p95_ns": 5733.7444,
-            "iqr_pct": 12.1767,
-            "mpps": 0.2019,
-            "gbps": 1.2135,
+            "median_ns": 3897.9361,
+            "min_ns": 3779.3569,
+            "max_ns": 4545.2178,
+            "p5_ns": 3813.2192,
+            "p95_ns": 4462.1019,
+            "iqr_pct": 9.0317,
+            "mpps": 0.2565,
+            "gbps": 1.5416,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 6,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              5282.0571,
-              4412.7471,
-              5003.764
+              4453.8088,
+              3886.4043,
+              3897.9361
             ],
-            "pass_spread_pct": 17.5554
+            "pass_spread_pct": 14.5565
           }
         },
         "endc_anchor_lte_rrc_table": {
@@ -2514,42 +2507,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 642.9058,
-            "min_ns": 607.4145,
-            "max_ns": 669.151,
-            "p5_ns": 608.664,
-            "p95_ns": 652.0884,
-            "iqr_pct": 3.8635,
-            "mpps": 1.5554,
-            "gbps": 1.1726,
-            "noisy": false,
+            "median_ns": 633.0792,
+            "min_ns": 600.1902,
+            "max_ns": 697.3563,
+            "p5_ns": 600.8496,
+            "p95_ns": 691.0803,
+            "iqr_pct": 8.8981,
+            "mpps": 1.5796,
+            "gbps": 1.1908,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              621.6745,
-              642.9058,
-              646.5133
+              612.4395,
+              621.9116,
+              684.1197
             ],
-            "pass_spread_pct": 3.8635
+            "pass_spread_pct": 11.3225
           },
           "enc": {
-            "median_ns": 601.7748,
-            "min_ns": 570.047,
-            "max_ns": 636.5613,
-            "p5_ns": 575.631,
-            "p95_ns": 633.9658,
-            "iqr_pct": 3.9394,
-            "mpps": 1.6618,
-            "gbps": 1.2527,
+            "median_ns": 617.7696,
+            "min_ns": 562.2429,
+            "max_ns": 636.0337,
+            "p5_ns": 563.0772,
+            "p95_ns": 632.7527,
+            "iqr_pct": 4.0659,
+            "mpps": 1.6187,
+            "gbps": 1.2203,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              590.9068,
-              601.7748,
-              627.4944
+              617.7696,
+              594.0327,
+              629.7086
             ],
-            "pass_spread_pct": 6.0799
+            "pass_spread_pct": 5.775
           }
         },
         "endc_anchor_lte_rrc_auto": {
@@ -2564,42 +2557,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 348.5369,
-            "min_ns": 328.1937,
-            "max_ns": 356.589,
-            "p5_ns": 329.8486,
-            "p95_ns": 353.6252,
-            "iqr_pct": 2.0564,
-            "mpps": 2.8691,
-            "gbps": 2.1629,
-            "noisy": false,
+            "median_ns": 335.2814,
+            "min_ns": 274.5246,
+            "max_ns": 355.3894,
+            "p5_ns": 275.6459,
+            "p95_ns": 355.1087,
+            "iqr_pct": 16.3755,
+            "mpps": 2.9826,
+            "gbps": 2.2484,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              331.6375,
-              349.8257,
-              344.5436
+              290.2113,
+              349.7869,
+              349.4776
             ],
-            "pass_spread_pct": 5.2184
+            "pass_spread_pct": 17.7688
           },
           "enc": {
-            "median_ns": 335.9116,
-            "min_ns": 302.9686,
-            "max_ns": 349.4146,
-            "p5_ns": 319.4575,
-            "p95_ns": 340.5425,
-            "iqr_pct": 3.6962,
-            "mpps": 2.977,
-            "gbps": 2.2442,
-            "noisy": false,
+            "median_ns": 312.691,
+            "min_ns": 257.6918,
+            "max_ns": 349.3761,
+            "p5_ns": 258.064,
+            "p95_ns": 343.3478,
+            "iqr_pct": 18.2505,
+            "mpps": 3.198,
+            "gbps": 2.4108,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              332.7248,
-              337.2182,
-              321.2504
+              258.2856,
+              312.8491,
+              317.3822
             ],
-            "pass_spread_pct": 4.7536
+            "pass_spread_pct": 18.8994
           }
         },
         "endc_anchor_s1ap_table": {
@@ -2614,42 +2607,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 27844.119,
-            "min_ns": 26328.7735,
-            "max_ns": 29630.186,
-            "p5_ns": 26852.6455,
-            "p95_ns": 29324.782,
-            "iqr_pct": 3.9664,
-            "mpps": 0.0359,
-            "gbps": 0.4861,
+            "median_ns": 29026.726,
+            "min_ns": 25733.815,
+            "max_ns": 29560.3125,
+            "p5_ns": 26236.7295,
+            "p95_ns": 29363.963,
+            "iqr_pct": 0.9354,
+            "mpps": 0.0345,
+            "gbps": 0.4663,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              27938.7965,
-              27027.5655,
-              28600.345
+              28878.453,
+              29036.13,
+              29045.2585
             ],
-            "pass_spread_pct": 5.6485
+            "pass_spread_pct": 0.5747
           },
           "enc": {
-            "median_ns": 30158.2415,
-            "min_ns": 28044.411,
-            "max_ns": 31874.3485,
-            "p5_ns": 28210.423,
-            "p95_ns": 31675.6515,
-            "iqr_pct": 5.2898,
-            "mpps": 0.0332,
-            "gbps": 0.4488,
+            "median_ns": 31099.494,
+            "min_ns": 27038.008,
+            "max_ns": 32204.239,
+            "p5_ns": 27803.038,
+            "p95_ns": 32077.822,
+            "iqr_pct": 8.5532,
+            "mpps": 0.0322,
+            "gbps": 0.4352,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              31263.584,
-              28941.8565,
-              30158.2415
+              27953.26,
+              31316.8415,
+              31105.9075
             ],
-            "pass_spread_pct": 7.6985
+            "pass_spread_pct": 10.8156
           }
         },
         "endc_anchor_s1ap_auto": {
@@ -2664,42 +2657,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8165.9603,
-            "min_ns": 7846.2571,
-            "max_ns": 8532.6354,
-            "p5_ns": 7913.889,
-            "p95_ns": 8389.741,
-            "iqr_pct": 2.373,
-            "mpps": 0.1225,
-            "gbps": 1.6575,
-            "noisy": false,
-            "samples_count": 21,
-            "preempted_rounds": 3,
-            "pass_medians_ns": [
-              8093.1673,
-              8273.9944,
-              8153.6237
-            ],
-            "pass_spread_pct": 2.2144
-          },
-          "enc": {
-            "median_ns": 7408.93,
-            "min_ns": 6812.037,
-            "max_ns": 7709.2377,
-            "p5_ns": 6835.0256,
-            "p95_ns": 7650.0425,
-            "iqr_pct": 7.2217,
-            "mpps": 0.135,
-            "gbps": 1.8269,
+            "median_ns": 6280.764,
+            "min_ns": 6043.9509,
+            "max_ns": 7890.5872,
+            "p5_ns": 6061.4259,
+            "p95_ns": 7771.9589,
+            "iqr_pct": 17.0811,
+            "mpps": 0.1592,
+            "gbps": 2.155,
             "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              6906.6491,
-              7586.9903,
-              7408.93
+              6200.8128,
+              7446.1038,
+              6211.5756
             ],
-            "pass_spread_pct": 9.1827
+            "pass_spread_pct": 19.8271
+          },
+          "enc": {
+            "median_ns": 6762.4841,
+            "min_ns": 5491.2563,
+            "max_ns": 6998.3684,
+            "p5_ns": 5522.565,
+            "p95_ns": 6950.7853,
+            "iqr_pct": 15.0297,
+            "mpps": 0.1479,
+            "gbps": 2.0015,
+            "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 0,
+            "pass_medians_ns": [
+              6804.7829,
+              6855.6259,
+              5839.2437
+            ],
+            "pass_spread_pct": 15.0297
           }
         },
         "endc_anchor_x2ap_table": {
@@ -2714,42 +2707,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 28269.561,
-            "min_ns": 25183.232,
-            "max_ns": 28737.9475,
-            "p5_ns": 25682.2115,
-            "p95_ns": 28536.5375,
-            "iqr_pct": 5.8476,
-            "mpps": 0.0354,
-            "gbps": 0.6079,
-            "noisy": true,
+            "median_ns": 28495.4485,
+            "min_ns": 28100.314,
+            "max_ns": 31790.198,
+            "p5_ns": 28234.3275,
+            "p95_ns": 31370.1965,
+            "iqr_pct": 2.0444,
+            "mpps": 0.0351,
+            "gbps": 0.603,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 2,
             "pass_medians_ns": [
-              28412.6365,
-              25755.185,
-              28269.561
+              28500.114,
+              28384.9665,
+              29595.6325
             ],
-            "pass_spread_pct": 9.4004
+            "pass_spread_pct": 4.2486
           },
           "enc": {
-            "median_ns": 28268.88,
-            "min_ns": 27375.1915,
-            "max_ns": 30157.8625,
-            "p5_ns": 27459.003,
-            "p95_ns": 29788.66,
-            "iqr_pct": 6.4815,
-            "mpps": 0.0354,
-            "gbps": 0.6079,
-            "noisy": true,
+            "median_ns": 29660.51,
+            "min_ns": 27480.7485,
+            "max_ns": 30691.986,
+            "p5_ns": 27712.71,
+            "p95_ns": 30094.441,
+            "iqr_pct": 1.1408,
+            "mpps": 0.0337,
+            "gbps": 0.5794,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              29514.3715,
-              27554.694,
-              28121.0425
+              29573.4615,
+              29715.103,
+              29660.51
             ],
-            "pass_spread_pct": 6.9323
+            "pass_spread_pct": 0.4775
           }
         },
         "endc_anchor_x2ap_auto": {
@@ -2764,42 +2757,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 8150.3066,
-            "min_ns": 7612.491,
-            "max_ns": 8386.242,
-            "p5_ns": 7637.8093,
-            "p95_ns": 8356.6607,
-            "iqr_pct": 2.9099,
-            "mpps": 0.1227,
-            "gbps": 2.1084,
+            "median_ns": 7762.3489,
+            "min_ns": 6062.4767,
+            "max_ns": 8029.9275,
+            "p5_ns": 6075.3739,
+            "p95_ns": 7915.1497,
+            "iqr_pct": 4.3533,
+            "mpps": 0.1288,
+            "gbps": 2.2138,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              7823.1426,
-              8184.598,
-              8213.1724
+              7815.4541,
+              7743.7851,
+              6185.3294
             ],
-            "pass_spread_pct": 4.7855
+            "pass_spread_pct": 21.0004
           },
           "enc": {
-            "median_ns": 6881.8621,
-            "min_ns": 6570.1777,
-            "max_ns": 7270.4192,
-            "p5_ns": 6574.0807,
-            "p95_ns": 7206.1848,
-            "iqr_pct": 3.225,
-            "mpps": 0.1453,
-            "gbps": 2.497,
-            "noisy": false,
+            "median_ns": 6030.3344,
+            "min_ns": 5438.206,
+            "max_ns": 6336.334,
+            "p5_ns": 5517.8333,
+            "p95_ns": 6289.9081,
+            "iqr_pct": 8.6479,
+            "mpps": 0.1658,
+            "gbps": 2.8496,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              6783.8438,
-              6900.3859,
-              6817.4634
+              6030.3344,
+              5556.1051,
+              6139.5051
             ],
-            "pass_spread_pct": 1.6935
+            "pass_spread_pct": 9.6744
           }
         },
         "endc_anchor_all_table": {
@@ -2814,42 +2807,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 12978.752,
-            "min_ns": 10651.8578,
-            "max_ns": 13291.0628,
-            "p5_ns": 10898.4396,
-            "p95_ns": 13126.7658,
-            "iqr_pct": 8.3708,
-            "mpps": 0.077,
-            "gbps": 0.492,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 2,
-            "pass_medians_ns": [
-              13013.138,
-              11755.295,
-              13012.7204
-            ],
-            "pass_spread_pct": 9.6916
-          },
-          "enc": {
-            "median_ns": 14126.318,
-            "min_ns": 13381.1953,
-            "max_ns": 15069.6048,
-            "p5_ns": 13632.1835,
-            "p95_ns": 14608.8293,
-            "iqr_pct": 4.993,
-            "mpps": 0.0708,
-            "gbps": 0.452,
+            "median_ns": 13048.8245,
+            "min_ns": 11914.2335,
+            "max_ns": 13455.2145,
+            "p5_ns": 12143.431,
+            "p95_ns": 13398.297,
+            "iqr_pct": 2.7211,
+            "mpps": 0.0766,
+            "gbps": 0.4893,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              14549.686,
-              14097.932,
-              13697.657
+              12237.3235,
+              13048.8245,
+              13237.2658
             ],
-            "pass_spread_pct": 6.0315
+            "pass_spread_pct": 7.6631
+          },
+          "enc": {
+            "median_ns": 14268.1095,
+            "min_ns": 12812.8438,
+            "max_ns": 14906.8298,
+            "p5_ns": 12865.5025,
+            "p95_ns": 14686.8697,
+            "iqr_pct": 7.4616,
+            "mpps": 0.0701,
+            "gbps": 0.4475,
+            "noisy": true,
+            "samples_count": 21,
+            "preempted_rounds": 3,
+            "pass_medians_ns": [
+              13159.0495,
+              14516.4595,
+              14268.1095
+            ],
+            "pass_spread_pct": 9.5136
           }
         },
         "endc_anchor_all_auto": {
@@ -2864,42 +2857,42 @@
           "dec_op": "decode",
           "enc_op": "encode",
           "dec": {
-            "median_ns": 3891.3138,
-            "min_ns": 3666.1895,
-            "max_ns": 4021.5506,
-            "p5_ns": 3677.7332,
-            "p95_ns": 3960.1267,
-            "iqr_pct": 2.9111,
-            "mpps": 0.257,
-            "gbps": 1.6409,
+            "median_ns": 3721.0561,
+            "min_ns": 3490.1801,
+            "max_ns": 4051.9272,
+            "p5_ns": 3528.8725,
+            "p95_ns": 3978.3724,
+            "iqr_pct": 1.3957,
+            "mpps": 0.2687,
+            "gbps": 1.716,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 4,
+            "preempted_rounds": 3,
             "pass_medians_ns": [
-              3898.3799,
-              3774.3359,
-              3900.2898
+              3730.4652,
+              3603.0156,
+              3726.5338
             ],
-            "pass_spread_pct": 3.2368
+            "pass_spread_pct": 3.4251
           },
           "enc": {
-            "median_ns": 3641.773,
-            "min_ns": 3244.3822,
-            "max_ns": 3902.6574,
-            "p5_ns": 3247.5488,
-            "p95_ns": 3889.4442,
-            "iqr_pct": 9.3845,
-            "mpps": 0.2746,
-            "gbps": 1.7534,
-            "noisy": true,
+            "median_ns": 3393.4186,
+            "min_ns": 3119.6739,
+            "max_ns": 3681.0558,
+            "p5_ns": 3177.229,
+            "p95_ns": 3637.23,
+            "iqr_pct": 4.5505,
+            "mpps": 0.2947,
+            "gbps": 1.8817,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              3852.6439,
-              3435.6807,
-              3619.0308
+              3508.2308,
+              3393.4186,
+              3272.2596
             ],
-            "pass_spread_pct": 11.4495
+            "pass_spread_pct": 6.9538
           }
         },
         "simd_batch_int_32x8b_off0": {
@@ -2909,42 +2902,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 4.0559,
-            "min_ns": 3.8875,
-            "max_ns": 5.1328,
-            "p5_ns": 3.9429,
-            "p95_ns": 5.0664,
-            "iqr_pct": 24.7541,
-            "mpps": 246.5544,
-            "gbps": 63.1179,
-            "noisy": true,
-            "samples_count": 21,
-            "preempted_rounds": 1,
-            "pass_medians_ns": [
-              4.0559,
-              5.0256,
-              3.9846
-            ],
-            "pass_spread_pct": 25.6663
-          },
-          "enc": {
-            "median_ns": 4.1936,
-            "min_ns": 4.1461,
-            "max_ns": 5.3209,
-            "p5_ns": 4.1483,
-            "p95_ns": 5.3051,
-            "iqr_pct": 26.9434,
-            "mpps": 238.4586,
-            "gbps": 61.0454,
-            "noisy": true,
+            "median_ns": 5.2387,
+            "min_ns": 5.044,
+            "max_ns": 5.6142,
+            "p5_ns": 5.0582,
+            "p95_ns": 5.4969,
+            "iqr_pct": 3.5123,
+            "mpps": 190.8871,
+            "gbps": 48.8671,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 0,
             "pass_medians_ns": [
-              4.1634,
-              5.2915,
-              4.176
+              5.1935,
+              5.2988,
+              5.2677
             ],
-            "pass_spread_pct": 26.9005
+            "pass_spread_pct": 2.01
+          },
+          "enc": {
+            "median_ns": 5.3416,
+            "min_ns": 5.1928,
+            "max_ns": 5.596,
+            "p5_ns": 5.2795,
+            "p95_ns": 5.5921,
+            "iqr_pct": 2.8662,
+            "mpps": 187.2098,
+            "gbps": 47.9257,
+            "noisy": false,
+            "samples_count": 21,
+            "preempted_rounds": 3,
+            "pass_medians_ns": [
+              5.3228,
+              5.3311,
+              5.3853
+            ],
+            "pass_spread_pct": 1.1701
           }
         },
         "simd_batch_int_32x8b_off5": {
@@ -2954,42 +2947,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 9.0445,
-            "min_ns": 8.013,
-            "max_ns": 10.7884,
-            "p5_ns": 8.0221,
-            "p95_ns": 10.6842,
-            "iqr_pct": 24.7277,
-            "mpps": 110.5644,
-            "gbps": 29.189,
-            "noisy": true,
+            "median_ns": 10.3728,
+            "min_ns": 10.238,
+            "max_ns": 10.729,
+            "p5_ns": 10.2452,
+            "p95_ns": 10.5613,
+            "iqr_pct": 2.574,
+            "mpps": 96.406,
+            "gbps": 25.4512,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              9.0445,
-              8.033,
-              10.2917
+              10.4661,
+              10.2467,
+              10.5261
             ],
-            "pass_spread_pct": 24.9732
+            "pass_spread_pct": 2.6936
           },
           "enc": {
-            "median_ns": 11.8639,
-            "min_ns": 11.2504,
-            "max_ns": 14.9595,
-            "p5_ns": 11.254,
-            "p95_ns": 14.5017,
-            "iqr_pct": 26.1904,
-            "mpps": 84.2893,
-            "gbps": 22.2524,
-            "noisy": true,
+            "median_ns": 14.5455,
+            "min_ns": 14.3948,
+            "max_ns": 16.4125,
+            "p5_ns": 14.3953,
+            "p95_ns": 16.0276,
+            "iqr_pct": 3.113,
+            "mpps": 68.7498,
+            "gbps": 18.1499,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              11.8639,
-              11.2663,
-              14.3931
+              14.5216,
+              14.4486,
+              15.0171
             ],
-            "pass_spread_pct": 26.3556
+            "pass_spread_pct": 3.9084
           }
         },
         "simd_batch_int_32x10b_off0": {
@@ -2999,42 +2992,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 7.9678,
-            "min_ns": 5.9314,
-            "max_ns": 8.7161,
-            "p5_ns": 5.9686,
-            "p95_ns": 8.3486,
-            "iqr_pct": 22.8068,
-            "mpps": 125.5052,
-            "gbps": 40.1617,
-            "noisy": true,
+            "median_ns": 7.9638,
+            "min_ns": 6.788,
+            "max_ns": 8.0923,
+            "p5_ns": 6.7881,
+            "p95_ns": 8.0827,
+            "iqr_pct": 1.7755,
+            "mpps": 125.5682,
+            "gbps": 40.1818,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              8.2202,
-              7.9877,
-              5.9802
+              7.969,
+              8.0187,
+              7.7203
             ],
-            "pass_spread_pct": 28.1132
+            "pass_spread_pct": 3.747
           },
           "enc": {
-            "median_ns": 6.8866,
-            "min_ns": 5.4051,
-            "max_ns": 7.1566,
-            "p5_ns": 5.449,
-            "p95_ns": 6.9656,
-            "iqr_pct": 20.0128,
-            "mpps": 145.2095,
-            "gbps": 46.4671,
-            "noisy": true,
+            "median_ns": 6.8791,
+            "min_ns": 6.1418,
+            "max_ns": 7.4805,
+            "p5_ns": 6.2832,
+            "p95_ns": 7.4597,
+            "iqr_pct": 2.0032,
+            "mpps": 145.3679,
+            "gbps": 46.5177,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              6.8874,
-              6.9161,
-              5.4764
+              6.909,
+              6.823,
+              6.8739
             ],
-            "pass_spread_pct": 20.9058
+            "pass_spread_pct": 1.2502
           }
         },
         "simd_batch_int_32x10b_off5": {
@@ -3044,42 +3037,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 19.1905,
-            "min_ns": 19.1474,
-            "max_ns": 20.7263,
-            "p5_ns": 19.1519,
-            "p95_ns": 20.176,
-            "iqr_pct": 0.6092,
-            "mpps": 52.1091,
-            "gbps": 17.0918,
+            "median_ns": 24.6777,
+            "min_ns": 24.5461,
+            "max_ns": 26.5522,
+            "p5_ns": 24.5495,
+            "p95_ns": 26.175,
+            "iqr_pct": 2.1432,
+            "mpps": 40.5224,
+            "gbps": 13.2914,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 0,
             "pass_medians_ns": [
-              19.2195,
-              19.1833,
-              19.1762
+              24.6186,
+              24.602,
+              25.0121
             ],
-            "pass_spread_pct": 0.2256
+            "pass_spread_pct": 1.6618
           },
           "enc": {
-            "median_ns": 14.3033,
-            "min_ns": 14.2872,
-            "max_ns": 14.96,
-            "p5_ns": 14.2887,
-            "p95_ns": 14.3582,
-            "iqr_pct": 0.3663,
-            "mpps": 69.9139,
-            "gbps": 22.9318,
+            "median_ns": 18.509,
+            "min_ns": 18.3023,
+            "max_ns": 20.5123,
+            "p5_ns": 18.335,
+            "p95_ns": 19.5613,
+            "iqr_pct": 2.3432,
+            "mpps": 54.0278,
+            "gbps": 17.7211,
             "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 0,
             "pass_medians_ns": [
-              14.3021,
-              14.2955,
-              14.3109
+              18.4528,
+              18.3514,
+              18.804
             ],
-            "pass_spread_pct": 0.1077
+            "pass_spread_pct": 2.4453
           }
         },
         "simd_batch_int_32x12b_off0": {
@@ -3089,42 +3082,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 5.1132,
-            "min_ns": 5.0422,
-            "max_ns": 5.4068,
-            "p5_ns": 5.0742,
-            "p95_ns": 5.2933,
-            "iqr_pct": 0.5985,
-            "mpps": 195.5722,
-            "gbps": 75.0997,
-            "noisy": false,
+            "median_ns": 6.6224,
+            "min_ns": 6.1481,
+            "max_ns": 7.5151,
+            "p5_ns": 6.1916,
+            "p95_ns": 7.0575,
+            "iqr_pct": 5.7049,
+            "mpps": 151.0027,
+            "gbps": 57.985,
+            "noisy": true,
             "samples_count": 21,
-            "preempted_rounds": 1,
+            "preempted_rounds": 4,
             "pass_medians_ns": [
-              5.1197,
-              5.0987,
-              5.1568
+              6.6589,
+              6.8832,
+              6.3576
             ],
-            "pass_spread_pct": 1.1363
+            "pass_spread_pct": 7.9367
           },
           "enc": {
-            "median_ns": 5.4412,
-            "min_ns": 5.3215,
-            "max_ns": 5.5154,
-            "p5_ns": 5.3929,
-            "p95_ns": 5.5105,
-            "iqr_pct": 1.1891,
-            "mpps": 183.783,
-            "gbps": 70.5727,
-            "noisy": false,
+            "median_ns": 6.9622,
+            "min_ns": 6.1159,
+            "max_ns": 7.3055,
+            "p5_ns": 6.1828,
+            "p95_ns": 7.1318,
+            "iqr_pct": 5.6304,
+            "mpps": 143.6328,
+            "gbps": 55.155,
+            "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              5.4658,
-              5.4412,
-              5.4052
+              6.9917,
+              7.0026,
+              6.3332
             ],
-            "pass_spread_pct": 1.1137
+            "pass_spread_pct": 9.6148
           }
         },
         "simd_batch_int_32x12b_off5": {
@@ -3134,42 +3127,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 13.5378,
-            "min_ns": 13.518,
-            "max_ns": 13.5654,
-            "p5_ns": 13.5203,
-            "p95_ns": 13.5588,
-            "iqr_pct": 0.1522,
-            "mpps": 73.8672,
-            "gbps": 28.956,
+            "median_ns": 16.8903,
+            "min_ns": 15.7968,
+            "max_ns": 17.6475,
+            "p5_ns": 16.7352,
+            "p95_ns": 17.384,
+            "iqr_pct": 3.0449,
+            "mpps": 59.2056,
+            "gbps": 23.2086,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              13.5475,
-              13.532,
-              13.5265
+              17.3198,
+              16.8292,
+              16.8181
             ],
-            "pass_spread_pct": 0.1551
+            "pass_spread_pct": 2.9703
           },
           "enc": {
-            "median_ns": 14.366,
-            "min_ns": 14.3012,
-            "max_ns": 14.7637,
-            "p5_ns": 14.3093,
-            "p95_ns": 14.6195,
-            "iqr_pct": 0.4511,
-            "mpps": 69.6088,
-            "gbps": 27.2866,
+            "median_ns": 18.356,
+            "min_ns": 17.341,
+            "max_ns": 19.9771,
+            "p5_ns": 17.7912,
+            "p95_ns": 19.9307,
+            "iqr_pct": 1.4878,
+            "mpps": 54.4781,
+            "gbps": 21.3554,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              14.3458,
-              14.3156,
-              14.4022
+              18.4346,
+              18.2,
+              18.365
             ],
-            "pass_spread_pct": 0.6028
+            "pass_spread_pct": 1.2781
           }
         },
         "simd_batch_int_32x16b_off0": {
@@ -3179,42 +3172,42 @@
           "dec_op": "unpack",
           "enc_op": "pack",
           "dec": {
-            "median_ns": 4.3719,
-            "min_ns": 4.2738,
-            "max_ns": 4.6718,
-            "p5_ns": 4.277,
-            "p95_ns": 4.6026,
-            "iqr_pct": 3.1497,
-            "mpps": 228.7335,
-            "gbps": 117.1116,
+            "median_ns": 5.5829,
+            "min_ns": 5.2811,
+            "max_ns": 5.9906,
+            "p5_ns": 5.4816,
+            "p95_ns": 5.85,
+            "iqr_pct": 2.6438,
+            "mpps": 179.1184,
+            "gbps": 91.7086,
             "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 0,
             "pass_medians_ns": [
-              4.3719,
-              4.4465,
-              4.3005
+              5.7055,
+              5.5324,
+              5.533
             ],
-            "pass_spread_pct": 3.3395
+            "pass_spread_pct": 3.1005
           },
           "enc": {
-            "median_ns": 4.6248,
-            "min_ns": 4.6074,
-            "max_ns": 5.5143,
-            "p5_ns": 4.6087,
-            "p95_ns": 5.3821,
-            "iqr_pct": 13.6633,
-            "mpps": 216.2256,
-            "gbps": 110.7075,
-            "noisy": true,
+            "median_ns": 5.788,
+            "min_ns": 5.0198,
+            "max_ns": 6.0037,
+            "p5_ns": 5.0661,
+            "p95_ns": 5.9529,
+            "iqr_pct": 3.4001,
+            "mpps": 172.7713,
+            "gbps": 88.4589,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 2,
             "pass_medians_ns": [
-              5.2885,
-              4.6103,
-              4.6171
+              5.9007,
+              5.5711,
+              5.7368
             ],
-            "pass_spread_pct": 14.6644
+            "pass_spread_pct": 5.6945
           }
         },
         "simd_ioc_u16_32keys": {
@@ -3224,23 +3217,23 @@
           "dec_op": "find_u16_sorted",
           "enc_op": null,
           "dec": {
-            "median_ns": 1.5944,
-            "min_ns": 1.3861,
-            "max_ns": 1.9098,
-            "p5_ns": 1.3895,
-            "p95_ns": 1.8599,
-            "iqr_pct": 16.2694,
-            "mpps": 627.1952,
-            "gbps": 321.1239,
-            "noisy": true,
+            "median_ns": 1.9083,
+            "min_ns": 1.7494,
+            "max_ns": 2.0113,
+            "p5_ns": 1.7704,
+            "p95_ns": 1.9969,
+            "iqr_pct": 3.9826,
+            "mpps": 524.0266,
+            "gbps": 268.3016,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 2,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              1.6405,
-              1.4055,
-              1.6938
+              1.9124,
+              1.854,
+              1.9517
             ],
-            "pass_spread_pct": 18.082
+            "pass_spread_pct": 5.1197
           },
           "enc": null
         },
@@ -3251,23 +3244,23 @@
           "dec_op": "copy_bits_unaligned",
           "enc_op": null,
           "dec": {
-            "median_ns": 19.7526,
-            "min_ns": 16.8373,
-            "max_ns": 21.6453,
-            "p5_ns": 17.9841,
-            "p95_ns": 21.5872,
-            "iqr_pct": 6.8659,
-            "mpps": 50.6262,
-            "gbps": 25.9206,
-            "noisy": true,
+            "median_ns": 21.5737,
+            "min_ns": 20.9593,
+            "max_ns": 24.0448,
+            "p5_ns": 21.3946,
+            "p95_ns": 22.3003,
+            "iqr_pct": 0.7175,
+            "mpps": 46.3527,
+            "gbps": 23.7326,
+            "noisy": false,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              19.1205,
-              21.5357,
-              20.2162
+              21.5051,
+              21.98,
+              21.5737
             ],
-            "pass_spread_pct": 12.2273
+            "pass_spread_pct": 2.2013
           },
           "enc": null
         },
@@ -3278,23 +3271,23 @@
           "dec_op": "validate_printable",
           "enc_op": null,
           "dec": {
-            "median_ns": 2.8129,
-            "min_ns": 2.3527,
-            "max_ns": 2.9257,
-            "p5_ns": 2.3556,
-            "p95_ns": 2.9203,
-            "iqr_pct": 15.013,
-            "mpps": 355.505,
-            "gbps": 182.0186,
-            "noisy": true,
+            "median_ns": 2.9214,
+            "min_ns": 2.8216,
+            "max_ns": 3.2425,
+            "p5_ns": 2.8533,
+            "p95_ns": 3.0046,
+            "iqr_pct": 1.246,
+            "mpps": 342.3016,
+            "gbps": 175.2584,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              2.4828,
-              2.9142,
-              2.8129
+              2.9221,
+              2.9322,
+              2.8743
             ],
-            "pass_spread_pct": 15.3365
+            "pass_spread_pct": 1.9819
           },
           "enc": null
         },
@@ -3305,42 +3298,42 @@
           "dec_op": "popcount_bitmap",
           "enc_op": "extract_set_indices",
           "dec": {
-            "median_ns": 4.2241,
-            "min_ns": 3.3554,
-            "max_ns": 4.6517,
-            "p5_ns": 3.5517,
-            "p95_ns": 4.5708,
-            "iqr_pct": 20.6221,
-            "mpps": 236.7368,
-            "gbps": 121.2093,
+            "median_ns": 4.5471,
+            "min_ns": 4.2259,
+            "max_ns": 5.3085,
+            "p5_ns": 4.2805,
+            "p95_ns": 4.7357,
+            "iqr_pct": 6.5778,
+            "mpps": 219.9204,
+            "gbps": 112.5992,
             "noisy": true,
             "samples_count": 21,
             "preempted_rounds": 1,
             "pass_medians_ns": [
-              3.6149,
-              4.5464,
-              4.2241
+              4.6852,
+              4.4003,
+              4.3718
             ],
-            "pass_spread_pct": 22.052
+            "pass_spread_pct": 6.8923
           },
           "enc": {
-            "median_ns": 161.6605,
-            "min_ns": 133.9077,
-            "max_ns": 174.8898,
-            "p5_ns": 133.9678,
-            "p95_ns": 172.7188,
-            "iqr_pct": 22.9631,
-            "mpps": 6.1858,
-            "gbps": 3.1671,
-            "noisy": true,
+            "median_ns": 172.4739,
+            "min_ns": 160.6144,
+            "max_ns": 177.7204,
+            "p5_ns": 161.5903,
+            "p95_ns": 177.5564,
+            "iqr_pct": 1.9026,
+            "mpps": 5.798,
+            "gbps": 2.9686,
+            "noisy": false,
             "samples_count": 21,
-            "preempted_rounds": 0,
+            "preempted_rounds": 1,
             "pass_medians_ns": [
-              134.121,
-              172.049,
-              161.6605
+              173.9306,
+              172.4739,
+              172.2651
             ],
-            "pass_spread_pct": 23.4615
+            "pass_spread_pct": 0.9657
           }
         }
       }
@@ -3351,37 +3344,37 @@
       "lte_rrc_table": {
         "rule": "uper",
         "tier": "table",
-        "gen_rs_bytes": 5463434,
+        "gen_rs_bytes": 5467758,
         "swar": {
-          "text": 30901,
-          "rodata": 200552,
-          "total": 231453
+          "text": 29694,
+          "rodata": 200008,
+          "total": 229702
         },
         "avx2": {
-          "text": 31341,
-          "rodata": 200552,
-          "total": 231893
+          "text": 28956,
+          "rodata": 200008,
+          "total": 228964
         }
       },
       "lte_rrc_auto": {
         "rule": "uper",
         "tier": "auto",
-        "gen_rs_bytes": 8684639,
+        "gen_rs_bytes": 8591277,
         "swar": {
-          "text": 935529,
-          "rodata": 131216,
-          "total": 1066745
+          "text": 891771,
+          "rodata": 130316,
+          "total": 1022087
         },
         "avx2": {
-          "text": 936918,
-          "rodata": 132119,
-          "total": 1069037
+          "text": 892611,
+          "rodata": 131523,
+          "total": 1024134
         }
       },
       "s1ap_table": {
         "rule": "aper",
         "tier": "table",
-        "gen_rs_bytes": 1012345,
+        "gen_rs_bytes": 1012207,
         "swar": {
           "text": 15794,
           "rodata": 39444,
@@ -3396,46 +3389,46 @@
       "s1ap_auto": {
         "rule": "aper",
         "tier": "auto",
-        "gen_rs_bytes": 1185184,
+        "gen_rs_bytes": 1185510,
         "swar": {
-          "text": 99296,
-          "rodata": 33852,
-          "total": 133148
+          "text": 99269,
+          "rodata": 33796,
+          "total": 133065
         },
         "avx2": {
-          "text": 99255,
-          "rodata": 33852,
-          "total": 133107
+          "text": 99223,
+          "rodata": 33796,
+          "total": 133019
         }
       },
       "x2ap_table": {
         "rule": "aper",
         "tier": "table",
-        "gen_rs_bytes": 1509976,
+        "gen_rs_bytes": 1510164,
         "swar": {
-          "text": 12616,
-          "rodata": 58891,
-          "total": 71507
+          "text": 12261,
+          "rodata": 58839,
+          "total": 71100
         },
         "avx2": {
-          "text": 12638,
-          "rodata": 58891,
-          "total": 71529
+          "text": 12281,
+          "rodata": 58839,
+          "total": 71120
         }
       },
       "x2ap_auto": {
         "rule": "aper",
         "tier": "auto",
-        "gen_rs_bytes": 1857732,
+        "gen_rs_bytes": 1863711,
         "swar": {
-          "text": 169717,
-          "rodata": 47927,
-          "total": 217644
+          "text": 168705,
+          "rodata": 47539,
+          "total": 216244
         },
         "avx2": {
-          "text": 169694,
-          "rodata": 47927,
-          "total": 217621
+          "text": 168700,
+          "rodata": 47539,
+          "total": 216239
         }
       }
     },
@@ -3454,14 +3447,14 @@
       },
       "libvasn_simd.rlib": {
         "swar": {
-          "text": 48460,
+          "text": 48769,
           "rodata": 2378,
-          "total": 50838
+          "total": 51147
         },
         "avx2": {
-          "text": 58914,
+          "text": 59243,
           "rodata": 5102,
-          "total": 64016
+          "total": 64345
         }
       },
       "libvasn_codec_aper.rlib": {
@@ -3492,9 +3485,9 @@
     "linked_swar": {
       "modules": {
         "lte_rrc_table": {
-          "text": 31883,
+          "text": 30676,
           "rodata": 198948,
-          "total": 230831,
+          "total": 229624,
           "symbol_count": 62
         },
         "s1ap_table": {
@@ -3504,27 +3497,27 @@
           "symbol_count": 42
         },
         "x2ap_table": {
-          "text": 12407,
+          "text": 12052,
           "rodata": 58379,
-          "total": 70786,
+          "total": 70431,
           "symbol_count": 22
         },
         "lte_rrc_auto": {
-          "text": 930383,
+          "text": 886153,
           "rodata": 118132,
-          "total": 1048515,
-          "symbol_count": 1729
+          "total": 1004285,
+          "symbol_count": 1721
         },
         "s1ap_auto": {
-          "text": 99553,
+          "text": 99526,
           "rodata": 32680,
-          "total": 132233,
+          "total": 132206,
           "symbol_count": 178
         },
         "x2ap_auto": {
-          "text": 168269,
+          "text": 167257,
           "rodata": 46215,
-          "total": 214484,
+          "total": 213472,
           "symbol_count": 286
         }
       },
@@ -3557,16 +3550,16 @@
             "symbol_count": 152
           },
           "vasn_codec_uper": {
-            "text": 94436,
+            "text": 94922,
             "rodata": 0,
-            "total": 94436,
-            "symbol_count": 139
+            "total": 94922,
+            "symbol_count": 140
           },
           "vasn_simd": {
-            "text": 54623,
+            "text": 54918,
             "rodata": 0,
-            "total": 54623,
-            "symbol_count": 105
+            "total": 54918,
+            "symbol_count": 106
           }
         }
       },
@@ -3574,244 +3567,244 @@
         "lte_rrc_table": [
           {
             "name": "lte_rrc_table::__uper_tbl_custom_encode",
-            "size_bytes": 18381,
-            "addr_hex": "0x95700"
+            "size_bytes": 17216,
+            "addr_hex": "0x95300"
           },
           {
             "name": "lte_rrc_table::__uper_tbl_custom_decode",
             "size_bytes": 7020,
-            "addr_hex": "0x93b80"
+            "addr_hex": "0x93780"
           },
           {
             "name": "<lte_rrc_table::UlDcchMessage>::encode_pdu",
             "size_bytes": 445,
-            "addr_hex": "0x88a80"
+            "addr_hex": "0x887c0"
           },
           {
             "name": "<lte_rrc_table::HandoverPreparationInformation>::encode_pdu",
             "size_bytes": 445,
-            "addr_hex": "0x88e00"
+            "addr_hex": "0x88b40"
           },
           {
             "name": "<lte_rrc_table::UeEutraCapability>::encode_pdu",
             "size_bytes": 445,
-            "addr_hex": "0x88c40"
+            "addr_hex": "0x88980"
           }
         ],
         "s1ap_table": [
           {
             "name": "s1ap_table::__aper_tbl_custom_decode",
             "size_bytes": 7126,
-            "addr_hex": "0x8fc40"
+            "addr_hex": "0x8f840"
           },
           {
             "name": "s1ap_table::__aper_tbl_custom_encode",
             "size_bytes": 5869,
-            "addr_hex": "0x91840"
+            "addr_hex": "0x91440"
           },
           {
             "name": "<s1ap_table::ProtocolIeFieldMdtModeExtensionIe>::encode",
             "size_bytes": 358,
-            "addr_hex": "0x93300"
+            "addr_hex": "0x92f00"
           },
           {
             "name": "<s1ap_table::ProtocolIeFieldSonInformationExtensionIe>::encode",
             "size_bytes": 358,
-            "addr_hex": "0x936c0"
+            "addr_hex": "0x932c0"
           },
           {
             "name": "<s1ap_table::SourceeNbToTargeteNbTransparentContainer>::encode_pdu",
             "size_bytes": 352,
-            "addr_hex": "0x87300"
+            "addr_hex": "0x87040"
           }
         ],
         "x2ap_table": [
           {
             "name": "x2ap_table::__aper_tbl_custom_decode",
-            "size_bytes": 6567,
-            "addr_hex": "0x8c940"
+            "size_bytes": 6531,
+            "addr_hex": "0x8c680"
           },
           {
             "name": "x2ap_table::__aper_tbl_custom_encode",
-            "size_bytes": 5214,
-            "addr_hex": "0x8e300"
+            "size_bytes": 4895,
+            "addr_hex": "0x8e040"
           },
           {
             "name": "<x2ap_table::X2apPdu>::encode_pdu",
             "size_bytes": 352,
-            "addr_hex": "0x870c0"
+            "addr_hex": "0x86e00"
           },
           {
             "name": "x2ap_table::__aper_tbl_decode_custom_slice_raw",
             "size_bytes": 217,
-            "addr_hex": "0x8f780"
+            "addr_hex": "0x8f380"
           },
           {
             "name": "<x2ap_table::X2apPdu>::encode",
             "size_bytes": 33,
-            "addr_hex": "0x8f8c0"
+            "addr_hex": "0x8f4c0"
           }
         ],
         "vasn_codec_aper": [
           {
             "name": "vasn_codec_aper::primitives::decode_known_multiplier_string",
             "size_bytes": 5287,
-            "addr_hex": "0x200a00"
+            "addr_hex": "0x1f49c0"
           },
           {
             "name": "vasn_codec_aper::primitives::encode_known_multiplier_string",
             "size_bytes": 4168,
-            "addr_hex": "0x201ec0"
+            "addr_hex": "0x1f5e80"
           },
           {
             "name": "vasn_codec_aper::table::sequence::decode_struct_into_trusted",
             "size_bytes": 3362,
-            "addr_hex": "0x2049c0"
+            "addr_hex": "0x1f8980"
           },
           {
             "name": "vasn_codec_aper::table::sequence::encode_struct_from_trusted",
             "size_bytes": 3243,
-            "addr_hex": "0x205700"
+            "addr_hex": "0x1f96c0"
           },
           {
             "name": "vasn_codec_aper::table::flat_ie::decode_flat_ie_container_into_trusted",
             "size_bytes": 3142,
-            "addr_hex": "0x1f7e80"
+            "addr_hex": "0x1ebe40"
           }
         ],
         "vasn_codec_uper": [
           {
             "name": "vasn_codec_uper::table::fields_ir::decode_field_ir",
             "size_bytes": 3377,
-            "addr_hex": "0x1e6080"
+            "addr_hex": "0x1da040"
           },
           {
             "name": "vasn_codec_uper::table::fields_ir::encode_field_ir",
             "size_bytes": 2775,
-            "addr_hex": "0x1e6dc0"
+            "addr_hex": "0x1dad80"
           },
           {
             "name": "vasn_codec_uper::table::fields_fast::decode_fast_primitive",
             "size_bytes": 2636,
-            "addr_hex": "0x1eb300"
+            "addr_hex": "0x1df2c0"
           },
           {
             "name": "vasn_codec_uper::primitives::skip_unknown_extensions",
             "size_bytes": 2515,
-            "addr_hex": "0x1da940"
+            "addr_hex": "0x1ce900"
           },
           {
             "name": "vasn_codec_uper::table::extensions::decode_struct_extensions_checked",
             "size_bytes": 2506,
-            "addr_hex": "0x1f0c00"
+            "addr_hex": "0x1e4bc0"
           }
         ],
         "vasn_simd": [
           {
             "name": "vasn_simd::ops::batch_int::unpack_unaligned_u16_hot",
             "size_bytes": 3851,
-            "addr_hex": "0x215cc0"
+            "addr_hex": "0x209c80"
           },
           {
             "name": "vasn_simd::ops::batch_int::pack_unaligned_u16_hot",
             "size_bytes": 2694,
-            "addr_hex": "0x214fc0"
+            "addr_hex": "0x208f80"
           },
           {
             "name": "<vasn_simd::bitstream::BitWriter>::encode_open_type_uper_dyn",
             "size_bytes": 2115,
-            "addr_hex": "0x218d40"
+            "addr_hex": "0x20cd00"
           },
           {
             "name": "vasn_simd::ops::batch_int::pack_4_u8_unaligned",
             "size_bytes": 2017,
-            "addr_hex": "0x213e00"
+            "addr_hex": "0x207dc0"
           },
           {
             "name": "vasn_simd::ops::batch_int::swar::unpack_10_swar",
             "size_bytes": 1783,
-            "addr_hex": "0x2178c0"
+            "addr_hex": "0x20b880"
           }
         ],
         "lte_rrc_auto": [
           {
             "name": "lte_rrc_auto::__uper_tbl_custom_encode",
             "size_bytes": 38529,
-            "addr_hex": "0x12fb00"
+            "addr_hex": "0x12e5c0"
           },
           {
             "name": "lte_rrc_auto::__uper_tbl_custom_decode",
             "size_bytes": 27687,
-            "addr_hex": "0x128ec0"
+            "addr_hex": "0x127980"
           },
           {
             "name": "<lte_rrc_auto::PhysicalConfigDedicated>::__decode_into",
-            "size_bytes": 10706,
-            "addr_hex": "0x1ac080"
+            "size_bytes": 10647,
+            "addr_hex": "0x1a3380"
           },
           {
             "name": "<lte_rrc_auto::MeasObjectEutra>::__decode_into",
-            "size_bytes": 7920,
-            "addr_hex": "0x1c2f80"
+            "size_bytes": 8171,
+            "addr_hex": "0x1b88c0"
           },
           {
             "name": "<lte_rrc_auto::MeasConfig>::__decode_into",
             "size_bytes": 7082,
-            "addr_hex": "0x1c8e80"
+            "addr_hex": "0x1bdd40"
           }
         ],
         "s1ap_auto": [
           {
             "name": "s1ap_auto::__aper_tbl_custom_encode",
-            "size_bytes": 12576,
-            "addr_hex": "0xd3380"
+            "size_bytes": 12504,
+            "addr_hex": "0xd22c0"
           },
           {
             "name": "s1ap_auto::__aper_tbl_custom_decode",
             "size_bytes": 3932,
-            "addr_hex": "0xd2400"
+            "addr_hex": "0xd1340"
           },
           {
             "name": "s1ap_auto::__vasn_decode_slice_into::<s1ap_auto::InterSystemMeasurementItem, s1ap_auto::__aper_tbl_custom_decode::{closure#4}>",
             "size_bytes": 1946,
-            "addr_hex": "0xd0500"
+            "addr_hex": "0xcf440"
           },
           {
             "name": "<s1ap_auto::MdtModeExtensionValue>::__decode_with_key_into",
             "size_bytes": 1935,
-            "addr_hex": "0xe6a80"
+            "addr_hex": "0xe5980"
           },
           {
             "name": "s1ap_auto::__vasn_decode_slice_into::<s1ap_auto::Pc5QoSFlowItem, s1ap_auto::__aper_tbl_custom_decode::{closure#5}>",
-            "size_bytes": 1704,
-            "addr_hex": "0xce7c0"
+            "size_bytes": 1660,
+            "addr_hex": "0xcd740"
           }
         ],
         "x2ap_auto": [
           {
             "name": "x2ap_auto::__aper_tbl_custom_encode",
-            "size_bytes": 17526,
-            "addr_hex": "0xaa3c0"
+            "size_bytes": 17273,
+            "addr_hex": "0xa9840"
           },
           {
             "name": "x2ap_auto::__aper_tbl_custom_decode",
             "size_bytes": 6637,
-            "addr_hex": "0xa89c0"
+            "addr_hex": "0xa7e40"
           },
           {
             "name": "<x2ap_auto::CellInformationItem>::__decode_into",
-            "size_bytes": 1956,
-            "addr_hex": "0xbea40"
+            "size_bytes": 1909,
+            "addr_hex": "0xbdb00"
           },
           {
             "name": "<x2ap_auto::CsiReportPerCsiProcessItemItem>::__decode_into",
-            "size_bytes": 1772,
-            "addr_hex": "0xcba40"
+            "size_bytes": 1758,
+            "addr_hex": "0xcaa00"
           },
           {
-            "name": "x2ap_auto::__vasn_decode_slice_into::<x2ap_auto::Pc5QoSFlowItem, x2ap_auto::__aper_tbl_custom_decode::{closure#12}>",
-            "size_bytes": 1704,
-            "addr_hex": "0xa3140"
+            "name": "x2ap_auto::__vasn_decode_slice_into::<x2ap_auto::NrCarrierItem, x2ap_auto::__aper_tbl_custom_decode::{closure#40}>",
+            "size_bytes": 1665,
+            "addr_hex": "0xa1c40"
           }
         ]
       }
@@ -3819,9 +3812,9 @@
     "linked_avx2": {
       "modules": {
         "lte_rrc_table": {
-          "text": 32335,
+          "text": 29950,
           "rodata": 198948,
-          "total": 231283,
+          "total": 228898,
           "symbol_count": 62
         },
         "s1ap_table": {
@@ -3831,27 +3824,27 @@
           "symbol_count": 42
         },
         "x2ap_table": {
-          "text": 12422,
+          "text": 12065,
           "rodata": 58379,
-          "total": 70801,
+          "total": 70444,
           "symbol_count": 22
         },
         "lte_rrc_auto": {
-          "text": 931127,
+          "text": 886347,
           "rodata": 118132,
-          "total": 1049259,
-          "symbol_count": 1729
+          "total": 1004479,
+          "symbol_count": 1721
         },
         "s1ap_auto": {
-          "text": 99555,
+          "text": 99523,
           "rodata": 32680,
-          "total": 132235,
+          "total": 132203,
           "symbol_count": 178
         },
         "x2ap_auto": {
-          "text": 168275,
+          "text": 167281,
           "rodata": 46215,
-          "total": 214490,
+          "total": 213496,
           "symbol_count": 286
         }
       },
@@ -3884,16 +3877,16 @@
             "symbol_count": 152
           },
           "vasn_codec_uper": {
-            "text": 96473,
+            "text": 96960,
             "rodata": 0,
-            "total": 96473,
-            "symbol_count": 139
+            "total": 96960,
+            "symbol_count": 140
           },
           "vasn_simd": {
-            "text": 61877,
+            "text": 62192,
             "rodata": 0,
-            "total": 61877,
-            "symbol_count": 102
+            "total": 62192,
+            "symbol_count": 103
           }
         }
       },
@@ -3901,244 +3894,244 @@
         "lte_rrc_table": [
           {
             "name": "lte_rrc_table::__uper_tbl_custom_encode",
-            "size_bytes": 18832,
-            "addr_hex": "0x95c40"
+            "size_bytes": 16489,
+            "addr_hex": "0x95880"
           },
           {
             "name": "lte_rrc_table::__uper_tbl_custom_decode",
             "size_bytes": 7020,
-            "addr_hex": "0x940c0"
+            "addr_hex": "0x93d00"
           },
           {
             "name": "<lte_rrc_table::UlDcchMessage>::encode_pdu",
             "size_bytes": 448,
-            "addr_hex": "0x88fc0"
+            "addr_hex": "0x88d40"
           },
           {
             "name": "<lte_rrc_table::HandoverPreparationInformation>::encode_pdu",
             "size_bytes": 448,
-            "addr_hex": "0x89340"
+            "addr_hex": "0x890c0"
           },
           {
             "name": "<lte_rrc_table::UeEutraCapability>::encode_pdu",
             "size_bytes": 448,
-            "addr_hex": "0x89180"
+            "addr_hex": "0x88f00"
           }
         ],
         "s1ap_table": [
           {
             "name": "s1ap_table::__aper_tbl_custom_decode",
             "size_bytes": 7126,
-            "addr_hex": "0x90240"
+            "addr_hex": "0x8fe80"
           },
           {
             "name": "s1ap_table::__aper_tbl_custom_encode",
             "size_bytes": 5650,
-            "addr_hex": "0x91e40"
+            "addr_hex": "0x91a80"
           },
           {
             "name": "<s1ap_table::ProtocolIeFieldMdtModeExtensionIe>::encode",
             "size_bytes": 357,
-            "addr_hex": "0x93840"
+            "addr_hex": "0x93480"
           },
           {
             "name": "<s1ap_table::ProtocolIeFieldSonInformationExtensionIe>::encode",
             "size_bytes": 357,
-            "addr_hex": "0x93c00"
+            "addr_hex": "0x93840"
           },
           {
             "name": "<s1ap_table::SourceeNbToTargeteNbTransparentContainer>::encode_pdu",
             "size_bytes": 356,
-            "addr_hex": "0x87780"
+            "addr_hex": "0x87500"
           }
         ],
         "x2ap_table": [
           {
             "name": "x2ap_table::__aper_tbl_custom_decode",
-            "size_bytes": 6567,
-            "addr_hex": "0x8cf40"
+            "size_bytes": 6531,
+            "addr_hex": "0x8ccc0"
           },
           {
             "name": "x2ap_table::__aper_tbl_custom_encode",
-            "size_bytes": 5225,
-            "addr_hex": "0x8e900"
+            "size_bytes": 4904,
+            "addr_hex": "0x8e680"
           },
           {
             "name": "<x2ap_table::X2apPdu>::encode_pdu",
             "size_bytes": 356,
-            "addr_hex": "0x87500"
+            "addr_hex": "0x87280"
           },
           {
             "name": "x2ap_table::__aper_tbl_decode_custom_slice_raw",
             "size_bytes": 217,
-            "addr_hex": "0x8fd80"
+            "addr_hex": "0x8f9c0"
           },
           {
             "name": "<x2ap_table::X2apPdu>::encode",
             "size_bytes": 33,
-            "addr_hex": "0x8fec0"
+            "addr_hex": "0x8fb00"
           }
         ],
         "vasn_codec_aper": [
           {
             "name": "vasn_codec_aper::primitives::decode_known_multiplier_string",
             "size_bytes": 5229,
-            "addr_hex": "0x201c80"
+            "addr_hex": "0x1f6080"
           },
           {
             "name": "vasn_codec_aper::primitives::encode_known_multiplier_string",
             "size_bytes": 4744,
-            "addr_hex": "0x203100"
+            "addr_hex": "0x1f7500"
           },
           {
             "name": "vasn_codec_aper::table::sequence::decode_struct_into_trusted",
             "size_bytes": 3735,
-            "addr_hex": "0x206140"
+            "addr_hex": "0x1fa540"
           },
           {
             "name": "vasn_codec_aper::table::sequence::encode_struct_from_trusted",
             "size_bytes": 3706,
-            "addr_hex": "0x207000"
+            "addr_hex": "0x1fb400"
           },
           {
             "name": "vasn_codec_aper::table::fields_ir::decode_field_value",
             "size_bytes": 3136,
-            "addr_hex": "0x20b680"
+            "addr_hex": "0x1ffa80"
           }
         ],
         "vasn_codec_uper": [
           {
             "name": "vasn_codec_uper::table::fields_ir::decode_field_ir",
             "size_bytes": 3309,
-            "addr_hex": "0x1e7240"
+            "addr_hex": "0x1db640"
           },
           {
             "name": "vasn_codec_uper::table::fields_ir::encode_field_ir",
             "size_bytes": 2750,
-            "addr_hex": "0x1e7f40"
+            "addr_hex": "0x1dc340"
           },
           {
             "name": "vasn_codec_uper::table::fields_fast::decode_fast_primitive",
             "size_bytes": 2586,
-            "addr_hex": "0x1ec680"
+            "addr_hex": "0x1e0a80"
           },
           {
             "name": "vasn_codec_uper::primitives::skip_unknown_extensions",
             "size_bytes": 2533,
-            "addr_hex": "0x1db8c0"
+            "addr_hex": "0x1cfcc0"
           },
           {
             "name": "vasn_codec_uper::table::extensions::decode_struct_extensions_checked",
             "size_bytes": 2492,
-            "addr_hex": "0x1f1e00"
+            "addr_hex": "0x1e6200"
           }
         ],
         "vasn_simd": [
           {
             "name": "vasn_simd::ops::batch_int::unpack_unaligned_u16_hot",
             "size_bytes": 5012,
-            "addr_hex": "0x217f80"
+            "addr_hex": "0x20c380"
           },
           {
             "name": "vasn_simd::ops::batch_int::pack_unaligned_u16_hot",
             "size_bytes": 4965,
-            "addr_hex": "0x216a40"
+            "addr_hex": "0x20ae40"
           },
           {
             "name": "vasn_simd::ops::batch_int::unpack_4_u8_unaligned",
             "size_bytes": 2500,
-            "addr_hex": "0x216040"
+            "addr_hex": "0x20a440"
           },
           {
             "name": "vasn_simd::ops::batch_int::pack_4_u8_unaligned",
             "size_bytes": 2441,
-            "addr_hex": "0x215300"
+            "addr_hex": "0x209700"
           },
           {
             "name": "<vasn_simd::bitstream::BitWriter>::encode_open_type_uper_dyn",
             "size_bytes": 2130,
-            "addr_hex": "0x21e440"
+            "addr_hex": "0x212840"
           }
         ],
         "lte_rrc_auto": [
           {
             "name": "lte_rrc_auto::__uper_tbl_custom_encode",
             "size_bytes": 38529,
-            "addr_hex": "0x130b00"
+            "addr_hex": "0x12f580"
           },
           {
             "name": "lte_rrc_auto::__uper_tbl_custom_decode",
             "size_bytes": 27687,
-            "addr_hex": "0x129ec0"
+            "addr_hex": "0x128940"
           },
           {
             "name": "<lte_rrc_auto::PhysicalConfigDedicated>::__decode_into",
-            "size_bytes": 10736,
-            "addr_hex": "0x1acc80"
+            "size_bytes": 10677,
+            "addr_hex": "0x1a4300"
           },
           {
             "name": "<lte_rrc_auto::MeasObjectEutra>::__decode_into",
-            "size_bytes": 7942,
-            "addr_hex": "0x1c3c40"
+            "size_bytes": 8212,
+            "addr_hex": "0x1b9880"
           },
           {
             "name": "<lte_rrc_auto::MeasConfig>::__decode_into",
             "size_bytes": 7194,
-            "addr_hex": "0x1c9b80"
+            "addr_hex": "0x1bed80"
           }
         ],
         "s1ap_auto": [
           {
             "name": "s1ap_auto::__aper_tbl_custom_encode",
-            "size_bytes": 12612,
-            "addr_hex": "0xd4140"
+            "size_bytes": 12540,
+            "addr_hex": "0xd3180"
           },
           {
             "name": "s1ap_auto::__aper_tbl_custom_decode",
             "size_bytes": 3932,
-            "addr_hex": "0xd31c0"
+            "addr_hex": "0xd2200"
           },
           {
             "name": "<s1ap_auto::MdtModeExtensionValue>::__decode_with_key_into",
             "size_bytes": 1958,
-            "addr_hex": "0xe7840"
+            "addr_hex": "0xe6840"
           },
           {
             "name": "s1ap_auto::__vasn_decode_slice_into::<s1ap_auto::InterSystemMeasurementItem, s1ap_auto::__aper_tbl_custom_decode::{closure#4}>",
             "size_bytes": 1946,
-            "addr_hex": "0xd1280"
+            "addr_hex": "0xd02c0"
           },
           {
             "name": "s1ap_auto::__vasn_decode_slice_into::<s1ap_auto::Pc5QoSFlowItem, s1ap_auto::__aper_tbl_custom_decode::{closure#5}>",
-            "size_bytes": 1704,
-            "addr_hex": "0xcf540"
+            "size_bytes": 1660,
+            "addr_hex": "0xce5c0"
           }
         ],
         "x2ap_auto": [
           {
             "name": "x2ap_auto::__aper_tbl_custom_encode",
-            "size_bytes": 17600,
-            "addr_hex": "0xab040"
+            "size_bytes": 17347,
+            "addr_hex": "0xaa580"
           },
           {
             "name": "x2ap_auto::__aper_tbl_custom_decode",
             "size_bytes": 6637,
-            "addr_hex": "0xa9640"
+            "addr_hex": "0xa8b80"
           },
           {
             "name": "<x2ap_auto::CellInformationItem>::__decode_into",
-            "size_bytes": 1956,
-            "addr_hex": "0xbf700"
+            "size_bytes": 1909,
+            "addr_hex": "0xbe900"
           },
           {
             "name": "<x2ap_auto::CsiReportPerCsiProcessItemItem>::__decode_into",
-            "size_bytes": 1772,
-            "addr_hex": "0xcc800"
+            "size_bytes": 1758,
+            "addr_hex": "0xcb8c0"
           },
           {
-            "name": "x2ap_auto::__vasn_decode_slice_into::<x2ap_auto::Pc5QoSFlowItem, x2ap_auto::__aper_tbl_custom_decode::{closure#12}>",
-            "size_bytes": 1704,
-            "addr_hex": "0xa3e00"
+            "name": "x2ap_auto::__vasn_decode_slice_into::<x2ap_auto::NrCarrierItem, x2ap_auto::__aper_tbl_custom_decode::{closure#40}>",
+            "size_bytes": 1665,
+            "addr_hex": "0xa29c0"
           }
         ]
       }
@@ -4628,12 +4621,12 @@
       },
       "lte_rrc_auto::#top3": {
         "inlined_into_caller": false,
-        "size_bytes": 10736,
-        "insn_count": 2167,
+        "size_bytes": 10677,
+        "insn_count": 2150,
         "stack_frame_bytes": 120,
         "callee_saved_pushes": 6,
-        "call_count": 142,
-        "branch_count": 347,
+        "call_count": 141,
+        "branch_count": 340,
         "avx2_bmi2_insns": 1,
         "addr_mod32": 0,
         "addr_mod64": 0,
@@ -4641,12 +4634,12 @@
       },
       "s1ap_auto::#top1": {
         "inlined_into_caller": false,
-        "size_bytes": 12612,
-        "insn_count": 3437,
+        "size_bytes": 12540,
+        "insn_count": 3417,
         "stack_frame_bytes": 200,
         "callee_saved_pushes": 6,
         "call_count": 105,
-        "branch_count": 545,
+        "branch_count": 537,
         "avx2_bmi2_insns": 116,
         "addr_mod32": 0,
         "addr_mod64": 0,
@@ -4680,13 +4673,13 @@
       },
       "x2ap_auto::#top1": {
         "inlined_into_caller": false,
-        "size_bytes": 17600,
-        "insn_count": 4847,
+        "size_bytes": 17347,
+        "insn_count": 4774,
         "stack_frame_bytes": 40,
         "callee_saved_pushes": 6,
-        "call_count": 185,
-        "branch_count": 785,
-        "avx2_bmi2_insns": 147,
+        "call_count": 186,
+        "branch_count": 766,
+        "avx2_bmi2_insns": 144,
         "addr_mod32": 0,
         "addr_mod64": 0,
         "symbol": "x2ap_auto::__aper_tbl_custom_encode"
@@ -4706,12 +4699,12 @@
       },
       "x2ap_auto::#top3": {
         "inlined_into_caller": false,
-        "size_bytes": 1956,
-        "insn_count": 484,
+        "size_bytes": 1909,
+        "insn_count": 476,
         "stack_frame_bytes": 104,
         "callee_saved_pushes": 6,
         "call_count": 15,
-        "branch_count": 83,
+        "branch_count": 78,
         "avx2_bmi2_insns": 0,
         "addr_mod32": 0,
         "addr_mod64": 0,
@@ -5203,12 +5196,12 @@
       },
       "lte_rrc_auto::#top3": {
         "inlined_into_caller": false,
-        "size_bytes": 10706,
-        "insn_count": 2168,
+        "size_bytes": 10647,
+        "insn_count": 2151,
         "stack_frame_bytes": 120,
         "callee_saved_pushes": 6,
-        "call_count": 142,
-        "branch_count": 347,
+        "call_count": 141,
+        "branch_count": 340,
         "avx2_bmi2_insns": 0,
         "addr_mod32": 0,
         "addr_mod64": 0,
@@ -5216,12 +5209,12 @@
       },
       "s1ap_auto::#top1": {
         "inlined_into_caller": false,
-        "size_bytes": 12576,
-        "insn_count": 3526,
+        "size_bytes": 12504,
+        "insn_count": 3506,
         "stack_frame_bytes": 200,
         "callee_saved_pushes": 6,
         "call_count": 105,
-        "branch_count": 545,
+        "branch_count": 537,
         "avx2_bmi2_insns": 0,
         "addr_mod32": 0,
         "addr_mod64": 0,
@@ -5255,12 +5248,12 @@
       },
       "x2ap_auto::#top1": {
         "inlined_into_caller": false,
-        "size_bytes": 17526,
-        "insn_count": 4950,
+        "size_bytes": 17273,
+        "insn_count": 4875,
         "stack_frame_bytes": 40,
         "callee_saved_pushes": 6,
-        "call_count": 185,
-        "branch_count": 785,
+        "call_count": 186,
+        "branch_count": 766,
         "avx2_bmi2_insns": 0,
         "addr_mod32": 0,
         "addr_mod64": 0,
@@ -5281,12 +5274,12 @@
       },
       "x2ap_auto::#top3": {
         "inlined_into_caller": false,
-        "size_bytes": 1956,
-        "insn_count": 484,
+        "size_bytes": 1909,
+        "insn_count": 476,
         "stack_frame_bytes": 104,
         "callee_saved_pushes": 6,
         "call_count": 15,
-        "branch_count": 83,
+        "branch_count": 78,
         "avx2_bmi2_insns": 0,
         "addr_mod32": 0,
         "addr_mod64": 0,
@@ -5296,7 +5289,7 @@
     "simd_isa_audit": {
       "x86_64_avx2_bmi2": {
         "available": true,
-        "total": 2004,
+        "total": 2008,
         "top_mnemonics": {
           "vmovdqu": 385,
           "vzeroupper": 265,
@@ -5306,14 +5299,14 @@
           "vpor": 103,
           "vpsrlw": 85,
           "vpaddq": 71,
-          "shlx": 59,
+          "shlx": 61,
           "vpsllw": 57,
           "vpermq": 53,
           "vpbroadcastb": 49,
           "vpxor": 40,
           "vpackuswb": 37,
           "vpunpcklbw": 37,
-          "shrx": 32,
+          "shrx": 34,
           "vpbroadcastq": 32,
           "vpaddb": 22,
           "vpunpckhbw": 22,
@@ -5404,7 +5397,7 @@
       },
       "x86_64_avx512": {
         "available": true,
-        "total": 2290,
+        "total": 2294,
         "top_mnemonics": {
           "vmovdqu64": 276,
           "vzeroupper": 268,
@@ -5418,14 +5411,14 @@
           "vpmovzxbw": 72,
           "vpandq": 66,
           "vpsllw": 62,
-          "shlx": 59,
+          "shlx": 61,
           "vpmovwb": 56,
           "vpor": 46,
           "vpermt2w": 42,
           "vpunpckhbw": 40,
           "vpunpcklbw": 40,
           "vpxor": 39,
-          "shrx": 32,
+          "shrx": 34,
           "vpternlogq": 32,
           "vporq": 26,
           "vpmovqb": 24,
@@ -5474,12 +5467,12 @@
     }
   },
   "verdict": {
-    "decision": "KEEP",
+    "decision": "REVERT",
     "target": "urban_macro_all_auto",
     "goal": "latency",
     "profile": "avx2",
-    "op": "dec",
-    "hypothesis": "Rank #1 primitives (refined): eliminate BitReader hot-path bits_read/total_bits check via loaded_bits invariant + interior avail>=9 fast read_bits_slow/read_bit_slow, branchless BumpArena::alloc_raw alignment, and inline new_used + write_unaligned in BitWriter::write_bits (keeping register SROA after cold-flush experiment proved +17..31% encode stall)",
+    "op": "both",
+    "hypothesis": "M8-opt (Rank #2): 2A branchless 0-bit optional unit-enum/NULL (AsnOpt::write_flag_at + 0-code encode) + 2B all-optional preamble&payload_mask==0 fast-skip + 2C UPER local register bit-accumulator encode + 2D UPER fused header+prefix decode (incl. read_prefix_and_ext_zero_bits) + fast_ext_enum zero-jump-table tag read/write",
     "target_keys": [
       "urban_macro_all_auto"
     ],
@@ -5490,9 +5483,19 @@
           "profile": "avx2",
           "key": "urban_macro_all_auto",
           "op": "dec",
-          "base_ns": 4662.0939,
-          "cand_ns": 4159.1648,
-          "improvement_pct": 10.79,
+          "base_ns": 4159.1648,
+          "cand_ns": 3847.3349,
+          "improvement_pct": 7.5,
+          "met_threshold": true,
+          "regressed": false
+        },
+        {
+          "profile": "avx2",
+          "key": "urban_macro_all_auto",
+          "op": "enc",
+          "base_ns": 3882.1055,
+          "cand_ns": 3586.9296,
+          "improvement_pct": 7.6,
           "met_threshold": true,
           "regressed": false
         }
@@ -5500,9 +5503,92 @@
       "reasons": []
     },
     "guardrails": {
-      "passed": true,
-      "non_target_regressions": [],
-      "reasons": []
+      "passed": false,
+      "non_target_regressions": [
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x10b_off5",
+          "op": "dec",
+          "base_ns": 19.1905,
+          "cand_ns": 24.6777,
+          "regression_pct": 28.59,
+          "allowed_pct": 3.21,
+          "max_iqr_pct": 2.14
+        },
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x10b_off5",
+          "op": "enc",
+          "base_ns": 14.3033,
+          "cand_ns": 18.509,
+          "regression_pct": 29.4,
+          "allowed_pct": 3.51,
+          "max_iqr_pct": 2.34
+        },
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x12b_off0",
+          "op": "dec",
+          "base_ns": 5.1132,
+          "cand_ns": 6.6224,
+          "regression_pct": 29.52,
+          "allowed_pct": 8.56,
+          "max_iqr_pct": 5.7
+        },
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x12b_off0",
+          "op": "enc",
+          "base_ns": 5.4412,
+          "cand_ns": 6.9622,
+          "regression_pct": 27.95,
+          "allowed_pct": 8.45,
+          "max_iqr_pct": 5.63
+        },
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x12b_off5",
+          "op": "dec",
+          "base_ns": 13.5378,
+          "cand_ns": 16.8903,
+          "regression_pct": 24.76,
+          "allowed_pct": 4.57,
+          "max_iqr_pct": 3.04
+        },
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x12b_off5",
+          "op": "enc",
+          "base_ns": 14.366,
+          "cand_ns": 18.356,
+          "regression_pct": 27.77,
+          "allowed_pct": 2.23,
+          "max_iqr_pct": 1.49
+        },
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x16b_off0",
+          "op": "dec",
+          "base_ns": 4.3719,
+          "cand_ns": 5.5829,
+          "regression_pct": 27.7,
+          "allowed_pct": 4.72,
+          "max_iqr_pct": 3.15
+        },
+        {
+          "profile": "avx2",
+          "key": "simd_batch_int_32x16b_off0",
+          "op": "enc",
+          "base_ns": 4.6248,
+          "cand_ns": 5.788,
+          "regression_pct": 25.15,
+          "allowed_pct": 20.49,
+          "max_iqr_pct": 13.66
+        }
+      ],
+      "reasons": [
+        "8 non-target benchmark regression(s) exceeded noise-aware floor."
+      ]
     },
     "conformance": {
       "skipped": false,
@@ -5514,7 +5600,7 @@
           "cmd": "cargo test --workspace",
           "passed": true,
           "returncode": 0,
-          "elapsed_s": 6.07,
+          "elapsed_s": 4.47,
           "error_tail": ""
         },
         {
@@ -5522,7 +5608,7 @@
           "cmd": "cargo clippy --workspace --all-targets -- -D warnings",
           "passed": true,
           "returncode": 0,
-          "elapsed_s": 0.92,
+          "elapsed_s": 0.11,
           "error_tail": ""
         },
         {
@@ -5530,7 +5616,7 @@
           "cmd": "cargo test -p vasn-simd -p vasn-codec-aper -p vasn-codec-uper --target aarch64-unknown-linux-gnu",
           "passed": true,
           "returncode": 0,
-          "elapsed_s": 4.25,
+          "elapsed_s": 1.95,
           "error_tail": ""
         },
         {
@@ -5538,7 +5624,7 @@
           "cmd": "cargo test -p vasn-simd --target aarch64-unknown-linux-gnu",
           "passed": true,
           "returncode": 0,
-          "elapsed_s": 1.83,
+          "elapsed_s": 0.53,
           "error_tail": ""
         },
         {
@@ -5546,13 +5632,13 @@
           "cmd": "/opt/pyenv/versions/3.12.16/bin/python3 /home/antigravity/ycroft/vasn/tests/tshark_harness/verify_tshark.py",
           "passed": true,
           "returncode": 0,
-          "elapsed_s": 0.65,
+          "elapsed_s": 0.67,
           "error_tail": ""
         }
       ]
     },
     "reasons": [
-      "Primary goal met, all noise-aware latency guardrails passed, and conformance green."
+      "8 non-target benchmark regression(s) exceeded noise-aware floor."
     ]
   }
 }

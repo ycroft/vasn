@@ -3,6 +3,7 @@
 //! renderers, arena slice helpers, and sparse preamble helpers).
 
 pub mod emit_seq;
+mod emit_seq_opt;
 pub mod emit_shared;
 pub mod naming;
 pub mod runtime_ir;

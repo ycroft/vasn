@@ -339,6 +339,84 @@ pub(super) fn uper_seq_of_len_decode_expr(
     }
 }
 
+pub(super) fn emit_decode_uper_seq_of_body_with_len_into(
+    ctx: &UperEmitter<'_>,
+    tid: TypeId,
+    len_expr: &str,
+    dst_ptr: &str,
+    reader: &str,
+    arena: &str,
+) -> String {
+    let Some(LogicalType::SeqOf(so)) = ctx.model.logical_type(tid) else {
+        return format!("unsafe {{ ({dst_ptr}).write(&[]); }}");
+    };
+    let elem_tid = so.elem_tid;
+    let elem_boxed = so.elem_storage == EdgeStorage::BoxedRef;
+    let is_static_cap = so.static_cap > 0;
+    let cap = so.static_cap;
+    let elem_ty = rust_type_expr(ctx.ir, ctx.model, ctx.names, elem_tid, elem_boxed, "'a");
+    let seq_dec = ctx.decisions.seq_of_decision(ctx.ir, tid);
+
+    let batch_expr = match seq_dec {
+        SeqOfDecision::BatchBool(bb) => Some(if bb.direct_bool {
+            format!("decode_batch_bool({reader}, {arena}, {len_expr})?")
+        } else {
+            format!(
+                "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); unsafe {{ decode_batch_bool_transparent::<{elem_ty}>({reader}, {arena}, {len_expr})? }} }}"
+            )
+        }),
+        SeqOfDecision::BatchInt(bi) => {
+            let e_range = bi.range_u32();
+            Some(match bi.scalar {
+                IntScalar::U8 => format!(
+                    "decode_batch_constrained_u8({reader}, {arena}, {len_expr}, {}u8, {}u16)?",
+                    bi.lb as u8, e_range as u16
+                ),
+                IntScalar::U16 => format!(
+                    "decode_batch_constrained_u16({reader}, {arena}, {len_expr}, {}u16, {e_range}u32)?",
+                    bi.lb as u16
+                ),
+                IntScalar::I8 => format!(
+                    "decode_batch_constrained_i8({reader}, {arena}, {len_expr}, {}i8, {}u16)?",
+                    bi.lb as i8, e_range as u16
+                ),
+                IntScalar::I16 => format!(
+                    "decode_batch_constrained_i16({reader}, {arena}, {len_expr}, {}i16, {e_range}u32)?",
+                    bi.lb as i16
+                ),
+                _ => unreachable!(),
+            })
+        }
+        SeqOfDecision::BatchStruct(bs) => {
+            let elem_name = ctx.names.type_name(bs.elem_tid);
+            let stride = bs.stride_bits;
+            Some(format!(
+                "decode_batch_fixed_struct::<{elem_name}, {stride}, _>({reader}, {arena}, {len_expr}, {elem_name}::__from_bit_window)?"
+            ))
+        }
+        _ => None,
+    };
+    if let Some(expr) = batch_expr {
+        return format!(
+            "{{ let __v = {expr}; /* SAFETY: `{dst_ptr}` is aligned and writable. */ unsafe {{ ({dst_ptr}).write(__v); }} }}"
+        );
+    }
+
+    if is_static_cap {
+        let elem_stmt =
+            emit_decode_into_stmt(ctx, elem_tid, elem_boxed, "__elem_slot", reader, arena);
+        format!(
+            "{{ let __cnt_in = {len_expr}; if __cnt_in > {cap} {{ return Err(CodecError::CapacityExceeded); }} let __fv_dst = {dst_ptr}; /* SAFETY: `__fv_dst` is aligned and writable for `FixedVec`. */ unsafe {{ FixedVec::write_empty_at(__fv_dst); }} for __i in 0..__cnt_in {{ /* SAFETY: `__i < __cnt_in <= {cap}`. */ let __elem_slot = unsafe {{ FixedVec::elem_ptr_at(__fv_dst, __i) }}; {elem_stmt} /* SAFETY: Elements `0..=__i` are initialized. */ unsafe {{ FixedVec::set_len_at(__fv_dst, (__i + 1) as u16); }} }} }}"
+        )
+    } else {
+        let elem_stmt =
+            emit_decode_into_stmt(ctx, elem_tid, elem_boxed, "__slot", reader, "__arena");
+        format!(
+            "{{ let __v = __vasn_decode_slice_into({arena}, {len_expr}, |__arena, __slot: *mut {elem_ty}| {{ {elem_stmt} Ok(()) }})?; /* SAFETY: `{dst_ptr}` is aligned and writable. */ unsafe {{ ({dst_ptr}).write(__v); }} }}"
+        )
+    }
+}
+
 pub(super) fn emit_decode_uper_seq_of(
     ctx: &UperEmitter<'_>,
     tid: TypeId,
@@ -622,6 +700,67 @@ pub(super) fn emit_encode_uper_int(
     }
 }
 
+pub(super) fn emit_encode_uper_seq_of_body_slice(
+    ctx: &UperEmitter<'_>,
+    tid: TypeId,
+    sub_slice: &str,
+    writer: &str,
+    predictor: &str,
+) -> String {
+    let Some(LogicalType::SeqOf(so)) = ctx.model.logical_type(tid) else {
+        return String::new();
+    };
+    let elem_tid = so.elem_tid;
+    let elem_boxed = so.elem_storage == EdgeStorage::BoxedRef;
+    match ctx.decisions.seq_of_decision(ctx.ir, tid) {
+        SeqOfDecision::BatchBool(bb) => {
+            if bb.direct_bool {
+                format!("encode_batch_bool({writer}, {sub_slice})?;")
+            } else {
+                let elem_ty =
+                    rust_type_expr(ctx.ir, ctx.model, ctx.names, elem_tid, elem_boxed, "'_");
+                format!(
+                    "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); unsafe {{ encode_batch_bool_transparent({writer}, {sub_slice})?; }} }}"
+                )
+            }
+        }
+        SeqOfDecision::BatchInt(bi) => {
+            let e_range = bi.range_u32();
+            match bi.scalar {
+                IntScalar::U8 => format!(
+                    "encode_batch_constrained_u8({writer}, {sub_slice}, {}u8, {}u16)?;",
+                    bi.lb as u8, e_range as u16
+                ),
+                IntScalar::U16 => format!(
+                    "encode_batch_constrained_u16({writer}, {sub_slice}, {}u16, {e_range}u32)?;",
+                    bi.lb as u16
+                ),
+                IntScalar::I8 => format!(
+                    "encode_batch_constrained_i8({writer}, {sub_slice}, {}i8, {}u16)?;",
+                    bi.lb as i8, e_range as u16
+                ),
+                IntScalar::I16 => format!(
+                    "encode_batch_constrained_i16({writer}, {sub_slice}, {}i16, {e_range}u32)?;",
+                    bi.lb as i16
+                ),
+                _ => unreachable!(),
+            }
+        }
+        SeqOfDecision::BatchStruct(bs) => {
+            let elem_name = ctx.names.type_name(bs.elem_tid);
+            let stride = bs.stride_bits;
+            format!(
+                "encode_batch_fixed_struct::<{elem_name}, {stride}, _>({writer}, {sub_slice}, {elem_name}::__to_bit_window)?;"
+            )
+        }
+        _ => {
+            let elem_stmt =
+                emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
+            format!("for __item in {sub_slice} {{ {elem_stmt} }}")
+        }
+    }
+}
+
 pub(super) fn emit_encode_uper_seq_of(
     ctx: &UperEmitter<'_>,
     tid: TypeId,
@@ -632,8 +771,6 @@ pub(super) fn emit_encode_uper_seq_of(
     let Some(LogicalType::SeqOf(so)) = ctx.model.logical_type(tid) else {
         return String::new();
     };
-    let elem_tid = so.elem_tid;
-    let elem_boxed = so.elem_storage == EdgeStorage::BoxedRef;
     let (lb, ub, ext) = (so.size_lb, so.size_ub, so.size_extensible);
     let is_static_cap = so.static_cap > 0;
     let slice_expr = if is_static_cap {
@@ -642,60 +779,21 @@ pub(super) fn emit_encode_uper_seq_of(
         format!("*{val_ref}")
     };
 
-    let seq_of_decision = ctx.decisions.seq_of_decision(ctx.ir, tid);
-    let encode_chunk = |sub_slice: &str| -> String {
-        match seq_of_decision {
-            SeqOfDecision::BatchBool(bb) => {
-                if bb.direct_bool {
-                    format!("encode_batch_bool({writer}, {sub_slice})?;")
-                } else {
-                    let elem_ty =
-                        rust_type_expr(ctx.ir, ctx.model, ctx.names, elem_tid, elem_boxed, "'_");
-                    format!(
-                        "{{ const _: () = assert!(core::mem::size_of::<{elem_ty}>() == 1 && core::mem::align_of::<{elem_ty}>() == 1); unsafe {{ encode_batch_bool_transparent({writer}, {sub_slice})?; }} }}"
-                    )
-                }
-            }
-            SeqOfDecision::BatchInt(bi) => {
-                let e_range = bi.range_u32();
-                match bi.scalar {
-                    IntScalar::U8 => format!(
-                        "encode_batch_constrained_u8({writer}, {sub_slice}, {}u8, {}u16)?;",
-                        bi.lb as u8, e_range as u16
-                    ),
-                    IntScalar::U16 => format!(
-                        "encode_batch_constrained_u16({writer}, {sub_slice}, {}u16, {e_range}u32)?;",
-                        bi.lb as u16
-                    ),
-                    IntScalar::I8 => format!(
-                        "encode_batch_constrained_i8({writer}, {sub_slice}, {}i8, {}u16)?;",
-                        bi.lb as i8, e_range as u16
-                    ),
-                    IntScalar::I16 => format!(
-                        "encode_batch_constrained_i16({writer}, {sub_slice}, {}i16, {e_range}u32)?;",
-                        bi.lb as i16
-                    ),
-                    _ => unreachable!(),
-                }
-            }
-            SeqOfDecision::BatchStruct(bs) => {
-                let elem_name = ctx.names.type_name(bs.elem_tid);
-                let stride = bs.stride_bits;
-                format!(
-                    "encode_batch_fixed_struct::<{elem_name}, {stride}, _>({writer}, {sub_slice}, {elem_name}::__to_bit_window)?;"
-                )
-            }
-            _ => {
-                let elem_stmt =
-                    emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
-                format!("for __item in {sub_slice} {{ {elem_stmt} }}")
-            }
-        }
-    };
-
-    let frag_body = encode_chunk("&__sl[__off..__off + __chunk]");
-    let last_body = encode_chunk("&__sl[__off..__off + __last]");
-    let full_body = encode_chunk("__sl");
+    let frag_body = emit_encode_uper_seq_of_body_slice(
+        ctx,
+        tid,
+        "&__sl[__off..__off + __chunk]",
+        writer,
+        predictor,
+    );
+    let last_body = emit_encode_uper_seq_of_body_slice(
+        ctx,
+        tid,
+        "&__sl[__off..__off + __last]",
+        writer,
+        predictor,
+    );
+    let full_body = emit_encode_uper_seq_of_body_slice(ctx, tid, "__sl", writer, predictor);
 
     let unconstrained_loop = format!(
         "{{ let mut __off = 0usize; loop {{ match encode_length_unconstrained({writer}, __sl.len() - __off)? {{ LengthDeterminant::Fragment(__chunk) => {{ {frag_body} __off += __chunk; }} LengthDeterminant::Complete(__last) => {{ {last_body} break; }} }} }} }}"

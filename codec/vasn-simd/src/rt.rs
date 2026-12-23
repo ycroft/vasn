@@ -692,6 +692,37 @@ impl<T> AsnOpt<T> {
             Self::mark_some_at(slot);
         }
     }
+
+    /// Initializes an uninitialized `AsnOpt<T>` slot branchlessly by writing `val` at
+    /// `VALUE_OFFSET` (for non-ZST `T`) and `present as u8` at `PRESENT_OFFSET`.
+    ///
+    /// Intended for zero-wire-bit optional fields (`OPTIONAL NULL`, single-variant
+    /// `OPTIONAL ENUMERATED { supported }`) where `val` is a trivial constant `Copy` value,
+    /// collapsing `if present { write_some_at } else { write_none_at }` into a single branchless
+    /// store (16-bit for `#[repr(u8)]` unit enums, 8-bit for `()`).
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `AsnOpt<T>`, and must not
+    /// currently hold an initialized `AsnOpt::Some(_)` whose payload needs dropping.
+    #[inline(always)]
+    pub unsafe fn write_flag_at(slot: *mut Self, present: bool, val: T)
+    where
+        T: Copy,
+    {
+        // SAFETY: `AsnOpt<T>` is `#[repr(C, u8)]` (RFC 2195): when `size_of::<T>() > 0`,
+        // `VALUE_OFFSET == align_of::<T>()` lies strictly within `size_of::<Self>()`, and
+        // `T: Copy` has zero drop glue when `present == false` (inactive payload bytes).
+        // Writing `present as u8` (`0` or `1`) at `PRESENT_OFFSET == 0` commits a valid
+        // `AsnOpt::None` or `AsnOpt::Some(val)`.
+        unsafe {
+            if mem::size_of::<T>() > 0 {
+                Self::some_payload_ptr(slot).write(val);
+            }
+            slot.cast::<u8>()
+                .add(Self::PRESENT_OFFSET)
+                .write(present as u8);
+        }
+    }
 }
 
 impl<T: Copy> Copy for AsnOpt<T> {}

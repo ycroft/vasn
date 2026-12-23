@@ -796,12 +796,16 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
         );
 
         let p2_impl = extract_impl_block(&gen_simd.source, "Parent2");
+        let expected_p2_read = match rule {
+            CodegenRule::Aper => "reader.read_bits(8)?",
+            CodegenRule::Uper => "reader.read_bits(9)?",
+        };
         assert!(
-            p2_impl.contains("reader.read_bits(8)?")
+            p2_impl.contains(expected_p2_read)
                 && p2_impl.contains("InnerSeq {")
                 && !p2_impl.contains("InnerSeq::decode")
                 && !p2_impl.contains("InnerSeq::encode"),
-            "Parent2 ({rule:?}) must construct InnerSeq directly from 1 read_bits(8):\n{p2_impl}"
+            "Parent2 ({rule:?}) must construct InnerSeq directly from 1 `{expected_p2_read}`:\n{p2_impl}"
         );
 
         // 2. Also generate Table baseline and forced Unrolled for 3-way equivalence!
@@ -1694,3 +1698,329 @@ fn open_type_enum_inline_policy_respects_hot_vs_auto() {
         );
     }
 }
+
+#[test]
+fn e2e_unrolled_seq_structural_opt_2a_2b_2c_2d_bit_exact() {
+    let asn = r#"
+        Rank2-Seq-Opt-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+
+        FlagSupported ::= ENUMERATED { supported }
+        MimoCap ::= ENUMERATED { twoLayers, fourLayers, eightLayers }
+        CsiProc ::= ENUMERATED { n1, n3, n4 }
+        CaBwClass ::= ENUMERATED { a, b, c, d, e, f, ..., g }
+        CaBwClassFast ::= ENUMERATED { a, b, c, d, e, f, ... }
+
+        FeatureSetLike ::= SEQUENCE {
+            fourLayer FlagSupported OPTIONAL,
+            mimo      MimoCap       OPTIONAL,
+            csi       CsiProc       OPTIONAL
+        }
+
+        SparseExtLike ::= SEQUENCE {
+            flagA     FlagSupported OPTIONAL,
+            nullFlag  NULL          OPTIONAL,
+            valA      INTEGER (0..15) OPTIONAL,
+            valB      MimoCap       OPTIONAL,
+            ...,
+            extVal    INTEGER (0..7) OPTIONAL
+        }
+
+        CaMimoLike ::= SEQUENCE {
+            bwClass   CaBwClass,
+            mimo      MimoCap       OPTIONAL,
+            fourLayer FlagSupported OPTIONAL,
+            ccList    SEQUENCE (SIZE (1..32)) OF FeatureSetLike
+        }
+
+        CaMimoFastLike ::= SEQUENCE {
+            bwClass   CaBwClassFast,
+            mimo      MimoCap       OPTIONAL
+        }
+
+        BandCombLike ::= SEQUENCE {
+            fallback  FlagSupported OPTIONAL,
+            items     SEQUENCE (SIZE (1..64)) OF INTEGER (1..256),
+            tag       BIT STRING (SIZE (5)) OPTIONAL
+        }
+
+        END
+    "#;
+
+    let schema = compile_sources(&[("rank2_opt.asn", asn)], &CompilerConfig::default())
+        .expect("compile rank2_opt schema");
+    let view = schema.tables.as_view();
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("rank2_seq_opt");
+
+    let roots = vec![
+        "FeatureSetLike".to_owned(),
+        "SparseExtLike".to_owned(),
+        "CaMimoLike".to_owned(),
+        "CaMimoFastLike".to_owned(),
+        "BandCombLike".to_owned(),
+    ];
+
+    for rule in [CodegenRule::Aper, CodegenRule::Uper] {
+        let prefix = rule.as_str();
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile::pure_table(),
+            no_std_header: true,
+        };
+        let unr_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile::full_unroll(),
+            no_std_header: true,
+        };
+        let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
+        let gen_unr = generate_rust(&view, &unr_cfg).expect("generate unrolled");
+
+        // Verify 2A & 2B fire on both APER and UPER.
+        let fs_impl = extract_impl_block(&gen_unr.source, "FeatureSetLike");
+        assert!(
+            fs_impl.contains("AsnOpt::write_flag_at")
+                && fs_impl.contains("if (preamble & 0x3u64) == 0"),
+            "FeatureSetLike ({rule:?}) must use 2A write_flag_at + 2B fast-skip:\n{fs_impl}"
+        );
+        let sp_impl = extract_impl_block(&gen_unr.source, "SparseExtLike");
+        assert!(
+            sp_impl.contains("AsnOpt::write_flag_at")
+                && sp_impl.contains("if (preamble & 0x3u64) == 0"),
+            "SparseExtLike ({rule:?}) must use 2A write_flag_at (enum + NULL) + 2B fast-skip masking off ext bit:\n{sp_impl}"
+        );
+
+        // Verify 2C & 2D fire specifically on UPER.
+        if rule == CodegenRule::Uper {
+            assert!(
+                fs_impl.contains("if (preamble & 0x3u64) != 0")
+                    && fs_impl.contains("writer.write_bits(__w, __n)?"),
+                "FeatureSetLike (Uper) must fuse 2B+2C into 1 write_bits(__w, __n):\n{fs_impl}"
+            );
+            let cm_impl = extract_impl_block(&gen_unr.source, "CaMimoLike");
+            assert!(
+                cm_impl.contains("reader.read_prefix_and_ext_zero_bits(2, 3)?")
+                    && cm_impl.contains(".__root_index()")
+                    && cm_impl.contains("writer.write_bits(__w, __n)?"),
+                "CaMimoLike (Uper) must use 2D read_prefix_and_ext_zero_bits + 2C packed ext-enum & SeqOf len:\n{cm_impl}"
+            );
+            let cmf_impl = extract_impl_block(&gen_unr.source, "CaMimoFastLike");
+            assert!(
+                cmf_impl.contains("reader.read_prefix_and_ext_zero_bits(1, 3)?")
+                    && cmf_impl.contains(".cast::<u16>().write(__r as u16)")
+                    && cmf_impl.contains(".__root_index()"),
+                "CaMimoFastLike (Uper) must use zero-jump-table fast_ext_enum u16 discriminant write:\n{cmf_impl}"
+            );
+            let bc_impl = extract_impl_block(&gen_unr.source, "BandCombLike");
+            assert!(
+                bc_impl.contains("reader.read_bits(8)?")
+                    && bc_impl.contains("writer.write_bits(__w, 8)?"),
+                "BandCombLike (Uper) must fuse 2-bit preamble + 6-bit SeqOf len across 2A field into 8 bits:\n{bc_impl}"
+            );
+        }
+
+        let c_tbl = format!("r2_tbl_{prefix}");
+        let c_unr = format!("r2_unr_{prefix}");
+        let lib_tbl = compile_generated_lib(&tmp.path, &c_tbl, &gen_tbl.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &c_unr, &gen_unr.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let harness = format!(
+            r#"
+use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor}};
+
+fn main() {{
+    let mut pred = OpenTypeLenPredictor::new();
+
+    // 1. FeatureSetLike: all 8 presence combinations (including all-None and only-2A-present).
+    for f0 in [false, true] {{
+        for f1 in [None, Some({c_unr}::MimoCap::TwoLayers), Some({c_unr}::MimoCap::EightLayers)] {{
+            for f2 in [None, Some({c_unr}::CsiProc::N1), Some({c_unr}::CsiProc::N4)] {{
+                let msg_u = {c_unr}::FeatureSetLike {{
+                    four_layer: if f0 {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+                    mimo: match f1 {{ Some(v) => AsnOpt::Some(v), None => AsnOpt::None }},
+                    csi: match f2 {{ Some(v) => AsnOpt::Some(v), None => AsnOpt::None }},
+                }};
+                let mut b_u = [0u8; 64];
+                let enc_u = msg_u.encode_pdu(&mut b_u, &mut pred).unwrap();
+
+                let mut mem_t = [0u8; 256];
+                let mut a_t = BumpArena::new(&mut mem_t);
+                let dec_t = {c_tbl}::FeatureSetLike::decode_pdu(enc_u, &mut a_t).unwrap();
+                let mut b_t = [0u8; 64];
+                let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+                assert_eq!(enc_u, enc_t, "FeatureSetLike table/unrolled wire mismatch");
+
+                let mut mem_u = [0u8; 256];
+                let mut a_u = BumpArena::new(&mut mem_u);
+                let dec_u = {c_unr}::FeatureSetLike::decode_pdu(enc_t, &mut a_u).unwrap();
+                assert_eq!(*dec_u, msg_u, "FeatureSetLike roundtrip mismatch");
+            }}
+        }}
+    }}
+
+    // 2. SparseExtLike: all-None, only 2A flags + extension present, full present.
+    for &(fa, nf, va, vb, ev) in &[
+        (false, false, None, None, None),
+        (true, false, None, None, None),
+        (false, true, None, None, Some(5u8)),
+        (true, true, None, None, Some(7u8)),
+        (true, true, Some(15u8), Some(2u8), Some(0u8)),
+        (false, false, Some(3u8), None, None),
+    ] {{
+        let msg_u = {c_unr}::SparseExtLike {{
+            flag_a: if fa {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+            null_flag: if nf {{ AsnOpt::Some(()) }} else {{ AsnOpt::None }},
+            val_a: match va {{ Some(v) => AsnOpt::Some(v), None => AsnOpt::None }},
+            val_b: match vb {{
+                Some(0) => AsnOpt::Some({c_unr}::MimoCap::TwoLayers),
+                Some(1) => AsnOpt::Some({c_unr}::MimoCap::FourLayers),
+                Some(_) => AsnOpt::Some({c_unr}::MimoCap::EightLayers),
+                None => AsnOpt::None,
+            }},
+            ext_val: match ev {{ Some(v) => AsnOpt::Some(v), None => AsnOpt::None }},
+        }};
+        let mut b_u = [0u8; 64];
+        let enc_u = msg_u.encode_pdu(&mut b_u, &mut pred).unwrap();
+
+        let mut mem_t = [0u8; 256];
+        let mut a_t = BumpArena::new(&mut mem_t);
+        let dec_t = {c_tbl}::SparseExtLike::decode_pdu(enc_u, &mut a_t).unwrap();
+        let mut b_t = [0u8; 64];
+        let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+        assert_eq!(enc_u, enc_t, "SparseExtLike table/unrolled wire mismatch");
+
+        let mut mem_u = [0u8; 256];
+        let mut a_u = BumpArena::new(&mut mem_u);
+        let dec_u = {c_unr}::SparseExtLike::decode_pdu(enc_t, &mut a_u).unwrap();
+        assert_eq!(*dec_u, msg_u, "SparseExtLike roundtrip mismatch");
+    }}
+
+    // 3. CaMimoLike: root enum variants, known extension variant G, unknown extension variant UnknownExt(9).
+    let cc_items = [
+        {c_unr}::FeatureSetLike {{
+            four_layer: AsnOpt::None,
+            mimo: AsnOpt::None,
+            csi: AsnOpt::None,
+        }},
+        {c_unr}::FeatureSetLike {{
+            four_layer: AsnOpt::Some({c_unr}::FlagSupported::Supported),
+            mimo: AsnOpt::Some({c_unr}::MimoCap::FourLayers),
+            csi: AsnOpt::Some({c_unr}::CsiProc::N3),
+        }},
+    ];
+    for bw in [
+        {c_unr}::CaBwClass::A,
+        {c_unr}::CaBwClass::F,
+        {c_unr}::CaBwClass::G,
+        {c_unr}::CaBwClass::UnknownExt(9),
+    ] {{
+        for mimo_present in [false, true] {{
+            for fl_present in [false, true] {{
+                let msg_u = {c_unr}::CaMimoLike {{
+                    bw_class: bw,
+                    mimo: if mimo_present {{ AsnOpt::Some({c_unr}::MimoCap::FourLayers) }} else {{ AsnOpt::None }},
+                    four_layer: if fl_present {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+                    cc_list: &cc_items,
+                }};
+                let mut b_u = [0u8; 128];
+                let enc_u = msg_u.encode_pdu(&mut b_u, &mut pred).unwrap();
+
+                let mut mem_t = [0u8; 512];
+                let mut a_t = BumpArena::new(&mut mem_t);
+                let dec_t = {c_tbl}::CaMimoLike::decode_pdu(enc_u, &mut a_t).unwrap();
+                let mut b_t = [0u8; 128];
+                let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+                assert_eq!(enc_u, enc_t, "CaMimoLike table/unrolled wire mismatch for {{bw:?}}");
+
+                let mut mem_u = [0u8; 512];
+                let mut a_u = BumpArena::new(&mut mem_u);
+                let dec_u = {c_unr}::CaMimoLike::decode_pdu(enc_t, &mut a_u).unwrap();
+                assert_eq!(*dec_u, msg_u, "CaMimoLike roundtrip mismatch for {{bw:?}}");
+            }}
+        }}
+    }}
+
+    // 3b. CaMimoFastLike: fast_ext_enum (`#[repr(C, u16)]`, zero known ext variants) root + UnknownExt.
+    for bw in [
+        {c_unr}::CaBwClassFast::A,
+        {c_unr}::CaBwClassFast::D,
+        {c_unr}::CaBwClassFast::F,
+        {c_unr}::CaBwClassFast::UnknownExt(0),
+        {c_unr}::CaBwClassFast::UnknownExt(77),
+    ] {{
+        for mimo in [AsnOpt::None, AsnOpt::Some({c_unr}::MimoCap::EightLayers)] {{
+            let msg_u = {c_unr}::CaMimoFastLike {{ bw_class: bw, mimo }};
+            let mut b_u = [0u8; 64];
+            let enc_u = msg_u.encode_pdu(&mut b_u, &mut pred).unwrap();
+
+            let mut mem_t = [0u8; 256];
+            let mut a_t = BumpArena::new(&mut mem_t);
+            let dec_t = {c_tbl}::CaMimoFastLike::decode_pdu(enc_u, &mut a_t).unwrap();
+            let mut b_t = [0u8; 64];
+            let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+            assert_eq!(enc_u, enc_t, "CaMimoFastLike table/unrolled wire mismatch for {{bw:?}}");
+
+            let mut mem_u = [0u8; 256];
+            let mut a_u = BumpArena::new(&mut mem_u);
+            let dec_u = {c_unr}::CaMimoFastLike::decode_pdu(enc_t, &mut a_u).unwrap();
+            assert_eq!(*dec_u, msg_u, "CaMimoFastLike roundtrip mismatch for {{bw:?}}");
+        }}
+    }}
+
+    // 4. BandCombLike: fused 2-bit preamble + 6-bit SeqOf length across 2A field, plus fixed bitstring masking.
+    let items_slice = [1u16, 42, 256];
+    for fb in [false, true] {{
+        for tag in [AsnOpt::None, AsnOpt::Some(0b10101u8)] {{
+            let msg_u = {c_unr}::BandCombLike {{
+                fallback: if fb {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+                items: &items_slice,
+                tag,
+            }};
+            let mut b_u = [0u8; 128];
+            let enc_u = msg_u.encode_pdu(&mut b_u, &mut pred).unwrap();
+
+            let mut mem_t = [0u8; 512];
+            let mut a_t = BumpArena::new(&mut mem_t);
+            let dec_t = {c_tbl}::BandCombLike::decode_pdu(enc_u, &mut a_t).unwrap();
+            let mut b_t = [0u8; 128];
+            let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+            assert_eq!(enc_u, enc_t, "BandCombLike table/unrolled wire mismatch");
+
+            let mut mem_u = [0u8; 512];
+            let mut a_u = BumpArena::new(&mut mem_u);
+            let dec_u = {c_unr}::BandCombLike::decode_pdu(enc_t, &mut a_u).unwrap();
+            assert_eq!(*dec_u, msg_u, "BandCombLike roundtrip mismatch");
+        }}
+    }}
+
+    // 5. Out-of-range constraint check on empty SeqOf must return InvalidConstraint.
+    let bad_bc = {c_unr}::BandCombLike {{
+        fallback: AsnOpt::None,
+        items: &[],
+        tag: AsnOpt::None,
+    }};
+    let mut bad_buf = [0u8; 32];
+    assert_eq!(bad_bc.encode_pdu(&mut bad_buf, &mut pred), Err(CodecError::InvalidConstraint));
+}}
+"#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("r2_harness_{prefix}"),
+            &harness,
+            rule,
+            &rlib_dir,
+            &[
+                (c_tbl.as_str(), lib_tbl.as_path()),
+                (c_unr.as_str(), lib_unr.as_path()),
+            ],
+        );
+    }
+}
+
