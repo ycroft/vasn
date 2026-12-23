@@ -113,7 +113,6 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
         .ext_items
         .get(items_start..items_end)
         .ok_or(CodecError::InvalidLayout)?;
-    let use_custom_meta = schema.custom_decode_dispatch.is_some();
 
     if !has_extensions {
         for item in items {
@@ -126,8 +125,7 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                 .get(fstart..fend)
                 .ok_or(CodecError::InvalidLayout)?;
             for field in item_fields {
-                let (present_off, _) =
-                    validate_field_offsets(layout, field, schema, use_custom_meta)?;
+                let (present_off, _) = validate_field_offsets(layout, field, schema)?;
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
@@ -158,8 +156,7 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
         let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
         if !is_present {
             for field in item_fields {
-                let (present_off, _) =
-                    validate_field_offsets(layout, field, schema, use_custom_meta)?;
+                let (present_off, _) = validate_field_offsets(layout, field, schema)?;
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
@@ -180,8 +177,7 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
             if !field.is_asn_opt_wrapped() {
                 return Err(CodecError::InvalidLayout);
             }
-            let (present_off, val_off) =
-                validate_field_offsets(layout, field, schema, use_custom_meta)?;
+            let (present_off, val_off) = validate_field_offsets(layout, field, schema)?;
             // SAFETY: `validate_field_offsets` proved `val_off` and `present_off` are valid.
             unsafe {
                 decode_field_raw(
@@ -206,8 +202,7 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
-                let (present_off, val_off) =
-                    validate_field_offsets(layout, field, schema, use_custom_meta)?;
+                let (present_off, val_off) = validate_field_offsets(layout, field, schema)?;
                 if field.has_preamble_bit() {
                     if g_opt >= pb {
                         return Err(CodecError::InvalidLayout);
@@ -404,7 +399,6 @@ pub(super) unsafe fn scan_struct_extensions_checked(
         .ext_items
         .get(items_start..items_end)
         .ok_or(CodecError::InvalidLayout)?;
-    let use_custom_meta = schema.custom_encode_dispatch.is_some();
 
     let mut any = false;
     for item in items {
@@ -420,7 +414,7 @@ pub(super) unsafe fn scan_struct_extensions_checked(
             if !field.is_asn_opt_wrapped() {
                 return Err(CodecError::InvalidLayout);
             }
-            let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
+            let (present_off, _) = validate_field_offsets(layout, field, schema)?;
             // SAFETY: `present_off < struct_size` and `base` points to an initialized struct.
             if unsafe { *base.add(present_off) != 0 } {
                 any = true;

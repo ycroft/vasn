@@ -1,11 +1,12 @@
 //! Mandatory Phase 2 invariant verifier (`verify_decisions`).
 //!
 //! Runs automatically at the exit of [`crate::codegen::decide::decide_codegen`] to mechanically
-//! prove every orthogonality, exclusivity, and mirroring contract before Phase 3 lowers anything.
+//! prove every orthogonality, kind/tier alignment, canonical `SeqRootSegment` coverage, alias
+//! mirroring, and `BatchStruct` pairing contract before Phase 3 lowers anything.
 
-use std::collections::BTreeSet;
-
-use crate::codegen::decide::{CodecDecisions, ExecTier, SeqOfDecision, UnrollReason};
+use crate::codegen::decide::{
+    ChoicePlan, CodecDecisions, ExecTier, SeqOfDecision, StructBodyPlan, TypePlanKind, UnrollReason,
+};
 use crate::codegen::model::{DataModel, LogicalType};
 use crate::codegen::profile::CodegenError;
 
@@ -22,69 +23,19 @@ pub fn verify_decisions(
             )));
         };
 
-        // 1. Execution tier exclusivity checks.
+        // 1. Execution tier vs `UnrollReason` consistency.
         match dec.tier {
-            ExecTier::TableVm => {
+            ExecTier::TableVm | ExecTier::ColdGen => {
                 if dec.reasons != UnrollReason::NONE {
                     return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: TableVm TypeId({}) carries non-empty UnrollReason {:?}",
+                        "Phase 2 invariant violated: {:?} TypeId({}) carries non-empty UnrollReason {:?}",
+                        dec.tier,
                         tid.as_u32(),
                         dec.reasons
-                    )));
-                }
-                if !dec.fused_bit_windows.is_empty() || !dec.sparse_preambles.is_empty() {
-                    return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: TableVm TypeId({}) has unrolled bit_window/sparse_preamble ops",
-                        tid.as_u32()
-                    )));
-                }
-                if dec.sroa_split_arms.is_some() || dec.sroa_delegate_field.is_some() {
-                    return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: TableVm TypeId({}) has SROA split/delegate ops",
-                        tid.as_u32()
-                    )));
-                }
-            }
-            ExecTier::FlatTable => {
-                if !ltype.is_flat_nominal() && !matches!(ltype, LogicalType::Alias { .. }) {
-                    return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: non-flat TypeId({}) assigned ExecTier::FlatTable",
-                        tid.as_u32()
-                    )));
-                }
-                if dec.reasons != UnrollReason::NONE
-                    || !dec.fused_bit_windows.is_empty()
-                    || !dec.sparse_preambles.is_empty()
-                    || !dec.table_bit_windows.is_empty()
-                {
-                    return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: FlatTable TypeId({}) carries stale unroll/window state",
-                        tid.as_u32()
-                    )));
-                }
-            }
-            ExecTier::ColdGen => {
-                if dec.reasons != UnrollReason::NONE {
-                    return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: ColdGen TypeId({}) carries non-empty UnrollReason {:?}",
-                        tid.as_u32(),
-                        dec.reasons
-                    )));
-                }
-                if !dec.table_bit_windows.is_empty() {
-                    return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: ColdGen TypeId({}) has table_bit_windows",
-                        tid.as_u32()
                     )));
                 }
             }
             ExecTier::Unrolled => {
-                if !dec.table_bit_windows.is_empty() {
-                    return Err(CodegenError::InvalidIr(format!(
-                        "Phase 2 invariant violated: Unrolled TypeId({}) has table_bit_windows",
-                        tid.as_u32()
-                    )));
-                }
                 if dec.reasons.is_empty() {
                     return Err(CodegenError::InvalidIr(format!(
                         "Phase 2 invariant violated: Unrolled TypeId({}) has empty UnrollReason",
@@ -94,23 +45,84 @@ pub fn verify_decisions(
             }
         }
 
-        // 2. Member-range disjointness between FixedBitWindow and SparsePreamble on the same struct.
-        if !dec.fused_bit_windows.is_empty() && !dec.sparse_preambles.is_empty() {
-            let mut fused_members = BTreeSet::new();
-            for run in &dec.fused_bit_windows {
-                for off in run.member_start..run.member_start + run.member_count() {
-                    fused_members.insert(off);
-                }
-            }
-            for srun in &dec.sparse_preambles {
-                for off in srun.member_start..srun.member_start + srun.member_count {
-                    if fused_members.contains(&off) {
+        // 2. Structural alignment between `LogicalType`, `ExecTier`, and `TypePlanKind`.
+        match (ltype, &dec.plan) {
+            (LogicalType::Struct(s), TypePlanKind::Struct(sp)) => match (&dec.tier, &sp.body) {
+                (ExecTier::TableVm, StructBodyPlan::TableVm { .. }) => {}
+                (
+                    ExecTier::ColdGen | ExecTier::Unrolled,
+                    StructBodyPlan::Codegen { segments, .. },
+                ) => {
+                    // Canonical segment stream must partition `0..s.root_fields.len()` with zero
+                    // gaps and zero overlaps.
+                    let mut cursor = 0usize;
+                    for seg in segments {
+                        let start = seg.member_start();
+                        let count = seg.member_count();
+                        if count == 0 || start != cursor {
+                            return Err(CodegenError::InvalidIr(format!(
+                                "Phase 2 invariant violated: non-contiguous SeqRootSegment (start={start}, count={count}, expected={cursor}) on TypeId({})",
+                                tid.as_u32()
+                            )));
+                        }
+                        cursor += count;
+                    }
+                    if cursor != s.root_fields.len() {
                         return Err(CodegenError::InvalidIr(format!(
-                            "Phase 2 invariant violated: overlapping FixedBitWindow and SparsePreamble at member {off} of TypeId({})",
+                            "Phase 2 invariant violated: SeqRootSegment coverage {cursor} != root_fields.len() {} on TypeId({})",
+                            s.root_fields.len(),
                             tid.as_u32()
                         )));
                     }
                 }
+                _ => {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 2 invariant violated: Struct TypeId({}) tier {:?} mismatches StructBodyPlan",
+                        tid.as_u32(),
+                        dec.tier
+                    )));
+                }
+            },
+            (LogicalType::Choice(_), TypePlanKind::Choice(cp)) => match (&dec.tier, cp) {
+                (ExecTier::TableVm, ChoicePlan::TableVm)
+                | (ExecTier::ColdGen | ExecTier::Unrolled, ChoicePlan::Codegen { .. }) => {}
+                _ => {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 2 invariant violated: Choice TypeId({}) tier {:?} mismatches ChoicePlan",
+                        tid.as_u32(),
+                        dec.tier
+                    )));
+                }
+            },
+            (LogicalType::Enum(_), TypePlanKind::Enum(_))
+            | (LogicalType::SeqOf(_), TypePlanKind::SeqOf(_))
+            | (LogicalType::KeyedOpenType(_), TypePlanKind::KeyedOpenType(_))
+            | (
+                LogicalType::Leaf(_)
+                | LogicalType::FlatSingleIeList(_)
+                | LogicalType::FlatEmptyExt
+                | LogicalType::Alias { .. },
+                TypePlanKind::Leaf,
+            ) => {}
+            (
+                LogicalType::FlatIeContainer(_)
+                | LogicalType::FlatChoiceExt(_)
+                | LogicalType::FlatPduEnvelope(_),
+                TypePlanKind::FlatTable,
+            ) => {
+                if dec.tier != ExecTier::TableVm {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 2 invariant violated: FlatTable TypeId({}) assigned non-TableVm tier {:?}",
+                        tid.as_u32(),
+                        dec.tier
+                    )));
+                }
+            }
+            _ => {
+                return Err(CodegenError::InvalidIr(format!(
+                    "Phase 2 invariant violated: TypeId({}) TypePlanKind mismatches LogicalType",
+                    tid.as_u32()
+                )));
             }
         }
 
@@ -131,12 +143,12 @@ pub fn verify_decisions(
     }
 
     // 4. Every activated BatchStruct must have paired `emit_bit_window_methods` on its element type.
-    for (&seq_of_tid, seq_dec) in &decisions.seq_ofs {
+    for (seq_of_tid, seq_dec) in decisions.seq_of_decisions() {
         if let SeqOfDecision::BatchStruct(bs) = seq_dec {
             let elem_has_methods = decisions
                 .types
                 .get(&bs.elem_tid)
-                .and_then(|d| d.emit_bit_window_methods.as_ref())
+                .and_then(crate::codegen::decide::TypeDecision::emit_bit_window_methods)
                 .is_some();
             if !elem_has_methods {
                 return Err(CodegenError::InvalidIr(format!(

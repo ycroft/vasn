@@ -1,6 +1,8 @@
 //! Mutually exclusive `SEQUENCE OF` / `SET OF` optimization priority tree (`BatchBool` >
 //! `BatchConstrainedInt` > `BatchStruct` > `Standard`), orthogonal to parent `ExecTier`.
 
+use std::collections::BTreeSet;
+
 use vasn_ir::{TypeId, TypeKind};
 
 use crate::codegen::decide::bit_window::{FusedBitField, analyze_fixed_width_seq};
@@ -39,8 +41,6 @@ pub struct BatchIntPlan {
     pub elem_bits: u8,
     /// `true` if the `SIZE` constraint has an extension marker (`...`).
     pub size_extensible: bool,
-    /// `true` when Unrolled codegen emits a direct `decode/encode_batch_constrained_*` call.
-    pub unrolled_supported: bool,
 }
 
 impl BatchIntPlan {
@@ -75,6 +75,24 @@ pub struct BatchStructPlan {
     pub fields: Vec<FusedBitField>,
     /// `true` when `ub` is unbounded or `>= 2` (passes cold auto-unroll gain gate).
     pub passes_cold_gain_gate: bool,
+}
+
+impl BatchStructPlan {
+    /// Collects all types that must atomically promote to `Unrolled` alongside `anchor`.
+    pub(crate) fn required_unroll(&self, anchor: TypeId) -> Vec<TypeId> {
+        let mut required = vec![anchor, self.elem_tid];
+        let mut seen = BTreeSet::from([anchor, self.elem_tid]);
+        let mut nested = Vec::new();
+        for f in &self.fields {
+            f.collect_nested_seqs(&mut nested);
+        }
+        for child_tid in nested {
+            if seen.insert(child_tid) {
+                required.push(child_tid);
+            }
+        }
+        required
+    }
 }
 
 /// Recognized `SEQUENCE OF`/`SET OF` optimization candidate before Phase 2 tier gating.
@@ -165,7 +183,6 @@ pub(crate) fn analyze_seq_of_candidate(
             size_ub,
             elem_bits,
             size_extensible: so.size_extensible,
-            unrolled_supported: ir.supports_unrolled_batch_int_scalar(scalar),
         }));
     }
 

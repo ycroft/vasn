@@ -446,7 +446,6 @@ fn stage3b_uper_seq_exts_choice_ioc_and_fast_ext_enum() {
         },
         structs: &structs,
         fields: &fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,

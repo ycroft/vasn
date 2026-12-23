@@ -22,11 +22,13 @@ pub use ast::{
     ValueOrObjectAssignment, ValueOrRawObject,
 };
 pub use codegen::{
-    ApiExportPolicy, CodecDecisions, CodegenConfig, CodegenError, CodegenPlan, CodegenProfile,
-    CodegenRule, CodegenStats, CostModel, DataModel, DecisionConfig, EdgeStorage, EmitOptions,
-    ExecTier, GeneratedCode, InlineHint, LogicalType, LoweredCodec, ModelConfig, OptDelivery,
-    OptDiagnostic, OptDiagnosticKind, RuleIrView, SeqOfDecision, TypeDecision, UnrollPolicy,
-    UnrollReason, build_data_model, decide_codegen, generate_rust, lower_codec, plan_codegen,
+    ApiExportPolicy, ChoicePlan, CodecDecisions, CodegenConfig, CodegenError, CodegenPlan,
+    CodegenProfile, CodegenRule, CodegenStats, CostModel, DataModel, DecisionConfig, EdgeStorage,
+    EmitOptions, EnumPlan, ExecTier, GeneratedCode, InlineHint, LogicalType, LoweredCodec,
+    ModelConfig, OpenTypePlan, OptDelivery, OptDiagnostic, OptDiagnosticKind, RuleIrView,
+    SeqOfDecision, SeqRootSegment, StructBodyPlan, StructPlan, TypeDecision, TypePlanKind,
+    UnrollPolicy, UnrollReason, build_data_model, decide_codegen, generate_rust, lower_codec,
+    plan_codegen,
 };
 pub use lexer::{Keyword, LexError, LexErrorKind, Token, TokenKind, lex, line_col};
 pub use parser::{ParseError, ParseErrorKind, parse_module, parse_module_named, parse_modules};

@@ -43,8 +43,8 @@ use super::schema::*;
 ///
 /// # Safety
 /// The caller MUST guarantee that `schema.structs[struct_idx]` and all transitively referenced
-/// [`FieldLayoutEntry`] and [`CustomCodecEntry`] descriptors faithfully describe the exact
-/// `#[repr(C)]` Rust layout of `T`:
+/// [`FieldLayoutEntry`] and [`CustomCodecMeta`] descriptors (plus `custom_decode_dispatch`)
+/// faithfully describe the exact `#[repr(C)]` Rust layout of `T`:
 /// 1. `T` is `#[repr(C)]` with `size_of::<T>() == layout.struct_size` and
 ///    `align_of::<T>() == layout.struct_align`.
 /// 2. Every field of `T` is covered by a matching `FieldLayoutEntry` with the exact
@@ -90,10 +90,10 @@ pub unsafe fn decode_struct<'a, T>(
 ///
 /// # Safety
 /// The caller MUST guarantee that `schema.structs[struct_idx]` and all transitively referenced
-/// [`FieldLayoutEntry`] and [`CustomCodecEntry`] descriptors faithfully describe the exact
-/// `#[repr(C)]` Rust layout of `T` (every offset, field type, `AsnOpt<F>` optionality, and
-/// custom callback type matches `T` exactly, so no typed pointer read can cause type confusion
-/// or read uninitialized bytes).
+/// [`FieldLayoutEntry`] and [`CustomCodecMeta`] descriptors (plus `custom_encode_dispatch`)
+/// faithfully describe the exact `#[repr(C)]` Rust layout of `T` (every offset, field type,
+/// `AsnOpt<F>` optionality, and custom callback type matches `T` exactly, so no typed pointer
+/// read can cause type confusion or read uninitialized bytes).
 pub unsafe fn encode_struct<T>(
     writer: &mut BitWriter<'_>,
     predictor: &mut OpenTypeLenPredictor,
@@ -246,11 +246,9 @@ pub unsafe fn decode_struct_into<'a>(
         has_ext
     };
 
-    let use_custom_meta = schema.custom_decode_dispatch.is_some();
     let mut opt_idx = 0usize;
     for field in fields {
-        let (present_off, val_off) =
-            validate_field_offsets(layout, field, schema, use_custom_meta)?;
+        let (present_off, val_off) = validate_field_offsets(layout, field, schema)?;
         if field.has_preamble_bit() {
             if opt_idx >= preamble_bits {
                 return Err(CodecError::InvalidLayout);
@@ -374,7 +372,6 @@ pub unsafe fn encode_struct_from(
         false
     };
     let preamble_bits = layout.preamble_bits as usize;
-    let use_custom_meta = schema.custom_encode_dispatch.is_some();
 
     // Pass 1: Validate root fields and emit extension marker + OPTIONAL/DEFAULT preamble bitmap
     // (branchless single `write_bits` for `1..=63` optionals).
@@ -382,7 +379,7 @@ pub unsafe fn encode_struct_from(
         let mut hdr = u64::from(any_ext);
         let mut opt_count = 0usize;
         for field in fields {
-            let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
+            let (present_off, _) = validate_field_offsets(layout, field, schema)?;
             if field.has_preamble_bit() {
                 // SAFETY: `validate_field_offsets` proved `present_off < struct_size` and `base`
                 // points to an initialized struct where `AsnOpt`'s `#[repr(C, u8)]` tag is `0u8`/`1u8`.
@@ -401,7 +398,7 @@ pub unsafe fn encode_struct_from(
         }
         let mut opt_count = 0usize;
         for field in fields {
-            let (present_off, _) = validate_field_offsets(layout, field, schema, use_custom_meta)?;
+            let (present_off, _) = validate_field_offsets(layout, field, schema)?;
             if field.has_preamble_bit() {
                 // SAFETY: `validate_field_offsets` proved `present_off < struct_size` and `base`
                 // points to an initialized struct where `AsnOpt`'s `#[repr(C, u8)]` tag is `0u8`/`1u8`.
@@ -417,8 +414,7 @@ pub unsafe fn encode_struct_from(
 
     // Pass 2: Encode every mandatory root field and every present optional root field.
     for field in fields {
-        let (present_off, val_off) =
-            validate_field_offsets(layout, field, schema, use_custom_meta)?;
+        let (present_off, val_off) = validate_field_offsets(layout, field, schema)?;
         if field.has_preamble_bit() {
             // SAFETY: `present_off < struct_size` and `base` points to an initialized struct.
             let present = unsafe { *base.add(present_off) != 0 };

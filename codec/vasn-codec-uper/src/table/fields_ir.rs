@@ -132,17 +132,13 @@ pub(super) unsafe fn decode_field_raw<'a>(
             };
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_decode_dispatch {
-                // SAFETY: `dst` was validated against `schema.custom_meta[field.aux_idx]`
-                // `field_size` and `field_align` by `validate_field_offsets`.
-                return unsafe { dispatch_fn(field.aux_idx, reader, arena, dst) };
+            let dispatch_fn = schema.custom_decode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            if (field.aux_idx as usize) >= schema.custom_meta.len() {
+                return Err(CodecError::InvalidLayout);
             }
-            let custom = schema
-                .custom_codecs
-                .get(field.aux_idx as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            // SAFETY: `dst` was validated against `custom.field_size` and `custom.field_align`.
-            return unsafe { (custom.decode)(reader, arena, dst) };
+            // SAFETY: `dst` was validated against `schema.custom_meta[field.aux_idx]`
+            // `field_size` and `field_align` by `validate_field_offsets`.
+            return unsafe { dispatch_fn(field.aux_idx, reader, arena, dst) };
         }
         _ => {}
     }
@@ -193,11 +189,6 @@ pub(super) unsafe fn decode_field_ir<'a>(
             let root_count = desc.payload_count as u32;
             let idx = decode_enumerated(reader, root_count, desc.is_extensible())?;
             match kind {
-                FieldStorageKind::EnumIndex => {
-                    // SAFETY: `dst` is validated for `EnumIndex`.
-                    unsafe { dst.cast::<EnumIndex>().write(idx) };
-                    Ok(())
-                }
                 FieldStorageKind::U8 | FieldStorageKind::U16 | FieldStorageKind::U32 => {
                     let EnumIndex::Root(root) = idx else {
                         return Err(CodecError::InvalidEnumIndex);
@@ -427,17 +418,13 @@ pub(super) unsafe fn encode_field_raw(
             };
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_encode_dispatch {
-                // SAFETY: `src` was validated against `schema.custom_meta[field.aux_idx]`
-                // `field_size` and `field_align` by `validate_field_offsets`.
-                return unsafe { dispatch_fn(field.aux_idx, writer, predictor, src) };
+            let dispatch_fn = schema.custom_encode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            if (field.aux_idx as usize) >= schema.custom_meta.len() {
+                return Err(CodecError::InvalidLayout);
             }
-            let custom = schema
-                .custom_codecs
-                .get(field.aux_idx as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            // SAFETY: `src` was validated against `custom.field_size` and `custom.field_align`.
-            return unsafe { (custom.encode)(writer, predictor, src) };
+            // SAFETY: `src` was validated against `schema.custom_meta[field.aux_idx]`
+            // `field_size` and `field_align` by `validate_field_offsets`.
+            return unsafe { dispatch_fn(field.aux_idx, writer, predictor, src) };
         }
         _ => {}
     }
@@ -485,10 +472,6 @@ pub(super) unsafe fn encode_field_ir(
         TypeKind::Enumerated => {
             let root_count = desc.payload_count as u32;
             let idx = match kind {
-                FieldStorageKind::EnumIndex => {
-                    // SAFETY: `src` is validated for `EnumIndex`.
-                    unsafe { src.cast::<EnumIndex>().read() }
-                }
                 FieldStorageKind::U8 | FieldStorageKind::U16 | FieldStorageKind::U32 => {
                     // SAFETY: `src` is validated for `kind`.
                     let raw = unsafe { read_int_from_storage(src, kind)? };

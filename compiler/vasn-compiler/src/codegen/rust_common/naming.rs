@@ -49,7 +49,6 @@ const RESERVED_TYPE_NAMES: &[&str] = &[
     "StructLayout",
     "FieldLayoutEntry",
     "FieldStorageKind",
-    "CustomCodecEntry",
     "CustomCodecMeta",
     "CustomDecodeDispatchFn",
     "CustomEncodeDispatchFn",

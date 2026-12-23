@@ -1,131 +1,23 @@
-//! Coarse-grained lowered codec plans for every nominal `impl` block (`lower/unrolled_plan.rs`).
+//! Dependency-closed `EmittedImpl` schedule for Phase 4 (`lower/unrolled_plan.rs`).
 //!
-//! Computes:
-//! - Partitioned root segment streams (`SeqRootSegment::{FusedBitWindow, SparsePreamble, SingleMember}`)
-//!   so Phase 4 never re-parses or re-indexes `fused_runs` / `sparse_preambles`;
-//! - Internal codec dependency closure (`collect_internal_codec_deps`) so Phase 4 simply iterates
-//!   `lowered.emitted_impls` in order with zero scheduling or visibility logic.
+//! Computes only what genuinely belongs to Phase 3:
+//! - Internal codec dependency closure (`collect_internal_codec_deps`) so Phase 4 iterates
+//!   `lowered.emitted_impls` in order with zero scheduling or visibility logic;
+//! - Lightweight [`EmittedImplKind`] table-index tags pointing into [`TableImage`] for Table VM
+//!   and APER Flat-IE wrappers. All optimization plans (`SeqRootSegment`, header fusion, SROA,
+//!   inline hints, etc.) remain exclusively in Phase 2 [`CodecDecisions`] without mirroring.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use vasn_ir::TypeId;
 
-use crate::codegen::decide::{
-    CodecDecisions, ExecTier, FusedBitField, FusedBitRun, InlineHint, SparsePreambleRun,
-};
+use crate::codegen::decide::{CodecDecisions, ExecTier};
 use crate::codegen::ir_view::RuleIrView;
 use crate::codegen::lower::custom_ops::mark_internal_codec_dep;
 use crate::codegen::lower::table_image::TableImage;
-use crate::codegen::model::{DataModel, LogicalType, StructModel};
+use crate::codegen::model::{DataModel, LogicalType};
 
-/// One contiguous segment of a `SEQUENCE`/`SET` root member loop for Phase 4 emission.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SeqRootSegment {
-    /// Fused mandatory `FixedBitWindow` run (`2..=64` bits, 1..4 layers).
-    FusedBitWindow(FusedBitRun),
-    /// Contiguous `>= 8` optional/default root member sparse preamble jump run.
-    SparsePreamble(SparsePreambleRun),
-    /// Ordinary single root member at `member_offset`.
-    SingleMember(usize),
-}
-
-/// Lowered plan for an Unrolled or ColdGen `SEQUENCE`/`SET` codec.
-#[derive(Clone, Debug)]
-pub struct UnrolledSeqPlan {
-    /// Pre-segmented root member emission schedule.
-    pub segments: Vec<SeqRootSegment>,
-    /// Root member offsets carrying a preamble presence bit (`has_preamble_bit`).
-    pub opt_root_offsets: Vec<usize>,
-    /// Fused `ext_bit + preamble` bit width (`2..=64`), if active.
-    pub header_fusion_bits: Option<u32>,
-    /// `true` if extension decode/encode is outlined into `#[cold] #[inline(never)]`.
-    pub outline_extensions: bool,
-    /// Decided decode inline attribute.
-    pub decode_inline: InlineHint,
-    /// Decided encode inline attribute.
-    pub encode_inline: InlineHint,
-    /// `true` if `tid` participates in a runtime recursion cycle.
-    pub is_recursive: bool,
-    /// UPER SROA wrapper delegation field offset (`Some(0)`), if active.
-    pub sroa_delegate_field: Option<usize>,
-    /// Orthogonal `BatchStruct` element window helper capability `(stride_bits, fields)`.
-    pub emit_bit_window_methods: Option<(u32, Vec<FusedBitField>)>,
-}
-
-/// Lowered codec dispatch plan for a `SEQUENCE`/`SET`.
-#[derive(Clone, Debug)]
-pub enum StructCodecPlan {
-    /// 1-line delegation to `{APER,UPER}_TABLE_SCHEMA.structs[struct_idx]`.
-    TableVm {
-        /// Index into `TableImage::structs`.
-        struct_idx: u32,
-        /// `true` if `tid` participates in a runtime recursion cycle.
-        is_recursive: bool,
-        /// Wrapper inline attribute (`Never` for roots/recursive, `Normal` otherwise).
-        wrapper_inline: InlineHint,
-        /// Orthogonal `BatchStruct` element window helper capability (if ever attached).
-        emit_bit_window_methods: Option<(u32, Vec<FusedBitField>)>,
-    },
-    /// Specialized per-type generated `SEQUENCE`/`SET` codec (Unrolled or ColdGen).
-    Unrolled(UnrolledSeqPlan),
-}
-
-/// Lowered plan for an Unrolled or ColdGen `CHOICE` codec.
-#[derive(Clone, Debug)]
-pub struct UnrolledChoicePlan {
-    /// Fused `ext_bit(0) + root_idx` encode bit width, if active.
-    pub header_fusion_bits: Option<u32>,
-    /// `true` if extension decode/encode is outlined into `#[cold] #[inline(never)]`.
-    pub outline_extensions: bool,
-    /// Decided decode inline attribute.
-    pub decode_inline: InlineHint,
-    /// Decided encode inline attribute.
-    pub encode_inline: InlineHint,
-    /// `true` if `tid` participates in a runtime recursion cycle.
-    pub is_recursive: bool,
-    /// UPER SROA pure-register root arm offsets triggering split `encode_pdu` / `__encode_pdu_slow`.
-    pub sroa_split_arms: Option<Vec<usize>>,
-}
-
-/// Lowered codec dispatch plan for a `CHOICE`.
-#[derive(Clone, Debug)]
-pub enum ChoiceCodecPlan {
-    /// 1-line delegation to `{APER,UPER}_TABLE_SCHEMA.choices[choice_idx]`.
-    TableVm {
-        /// Index into `TableImage::choices`.
-        choice_idx: u32,
-        /// Wrapper inline attribute.
-        wrapper_inline: InlineHint,
-    },
-    /// Specialized per-type generated `CHOICE` codec (Unrolled or ColdGen).
-    Unrolled(UnrolledChoicePlan),
-}
-
-/// Lowered codec plan for an `ENUMERATED` type.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct EnumCodecPlan {
-    /// `true` if non-extensible single-variant 0-bit constant shortcut applies.
-    pub is_unit_enum: bool,
-    /// Decided decode inline attribute.
-    pub decode_inline: InlineHint,
-    /// Decided encode inline attribute.
-    pub encode_inline: InlineHint,
-}
-
-/// Lowered codec plan for an unrolled keyed `OpenType` enum (`__decode_with_key_into`/`encode_with_key`).
-#[derive(Clone, Debug)]
-pub struct OpenTypeCodecPlan {
-    /// Decided decode inline attribute.
-    pub decode_inline: InlineHint,
-    /// Decided encode inline attribute.
-    pub encode_inline: InlineHint,
-    /// `true` if APER decode uses `decode_open_type_reader` instead of `_outlined` (HOT path).
-    pub use_inline_reader: bool,
-    /// IOC keys using `encode_open_type_predicted_in_place` instead of `_dyn`.
-    pub in_place_arms: BTreeSet<i64>,
-}
-
-/// Target APER Flat-IE engine pool for a [`FlatTableCodecPlan`].
+/// Target APER Flat-IE engine pool for an [`EmittedImplKind::FlatTable`] wrapper.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FlatTableKind {
     /// `APER_TABLE_SCHEMA.flat_ie.containers[idx]`
@@ -136,38 +28,42 @@ pub enum FlatTableKind {
     PduEnvelope(u32),
 }
 
-/// Lowered codec plan for an APER flattened ProtocolIE nominal struct/enum.
+/// Lightweight Phase 3 dispatch/index tag for each nominal `impl` block rendered by Phase 4.
+///
+/// Carries zero duplicated Phase 2 decision fields — Phase 4 reads optimization plans directly
+/// from [`CodecDecisions::decision`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct FlatTableCodecPlan {
-    /// Target flat-IE pool and descriptor index.
-    pub kind: FlatTableKind,
-    /// Wrapper inline attribute (`Never` for roots/recursive, `Normal` otherwise).
-    pub wrapper_inline: InlineHint,
-}
-
-/// Exhaustive lowered `impl` block kind rendered by Phase 4 in exact order.
-#[derive(Clone, Debug)]
 pub enum EmittedImplKind {
     /// `ENUMERATED` codec.
-    Enum(EnumCodecPlan),
-    /// `SEQUENCE` / `SET` codec (Table VM wrapper or Unrolled/ColdGen body).
-    Struct(StructCodecPlan),
-    /// `CHOICE` codec (Table VM wrapper or Unrolled/ColdGen body).
-    Choice(ChoiceCodecPlan),
+    Enum,
+    /// Table VM `SEQUENCE`/`SET` wrapper pointing to `TableImage::structs[struct_idx]`.
+    StructTableVm {
+        /// Index into `TableImage::structs`.
+        struct_idx: u32,
+    },
+    /// Specialized per-type generated `SEQUENCE`/`SET` codec (`ColdGen` or `Unrolled`).
+    StructCodegen,
+    /// Table VM `CHOICE` wrapper pointing to `TableImage::choices[choice_idx]`.
+    ChoiceTableVm {
+        /// Index into `TableImage::choices`.
+        choice_idx: u32,
+    },
+    /// Specialized per-type generated `CHOICE` codec (`ColdGen` or `Unrolled`).
+    ChoiceCodegen,
     /// Unrolled keyed `OpenType` codec (`__decode_with_key_into` / `encode_with_key`).
-    KeyedOpenType(OpenTypeCodecPlan),
+    KeyedOpenType,
     /// APER flattened ProtocolIE Table wrapper (`Container`, `ChoiceExt`, or `PduEnvelope`).
-    FlatTable(FlatTableCodecPlan),
+    FlatTable(FlatTableKind),
 }
 
 /// One nominal `impl` block to emit in Phase 4, already filtered by API export & dep closure.
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EmittedImpl {
     /// Nominal `TypeId`.
     pub tid: TypeId,
     /// `true` if `pub fn decode/encode/decode_pdu/encode_pdu` APIs are exported.
     pub export_pub: bool,
-    /// Lowered plan payload.
+    /// Dispatch kind and Table VM descriptor index (if any).
     pub kind: EmittedImplKind,
 }
 
@@ -187,169 +83,56 @@ pub(crate) fn build_emitted_impls(
 
     let mut impls = Vec::new();
     for (tid, ltype) in model.active_types() {
-        let Some(dec) = decisions.decision(tid) else {
+        if decisions.decision(tid).is_none() {
             continue;
-        };
+        }
         let export_pub = decisions.is_api_exported(tid);
         let emit_codec = export_pub || needed_internal.contains(&tid);
 
-        match ltype {
-            LogicalType::FlatIeContainer(_) if emit_codec => {
-                if let Some(&idx) = image.flat_container_indices.get(&tid) {
-                    impls.push(EmittedImpl {
-                        tid,
-                        export_pub,
-                        kind: EmittedImplKind::FlatTable(FlatTableCodecPlan {
-                            kind: FlatTableKind::Container(idx),
-                            wrapper_inline: dec.decode_inline,
-                        }),
-                    });
-                }
-            }
-            LogicalType::FlatChoiceExt(_) if emit_codec => {
-                if let Some(&idx) = image.flat_choice_ext_indices.get(&tid) {
-                    impls.push(EmittedImpl {
-                        tid,
-                        export_pub,
-                        kind: EmittedImplKind::FlatTable(FlatTableCodecPlan {
-                            kind: FlatTableKind::ChoiceExt(idx),
-                            wrapper_inline: dec.decode_inline,
-                        }),
-                    });
-                }
-            }
-            LogicalType::FlatPduEnvelope(_) if emit_codec => {
-                if let Some(&idx) = image.flat_pdu_env_indices.get(&tid) {
-                    impls.push(EmittedImpl {
-                        tid,
-                        export_pub,
-                        kind: EmittedImplKind::FlatTable(FlatTableCodecPlan {
-                            kind: FlatTableKind::PduEnvelope(idx),
-                            wrapper_inline: dec.decode_inline,
-                        }),
-                    });
-                }
-            }
-            LogicalType::Enum(_) if emit_codec => {
-                impls.push(EmittedImpl {
-                    tid,
-                    export_pub,
-                    kind: EmittedImplKind::Enum(EnumCodecPlan {
-                        is_unit_enum: dec.is_unit_enum,
-                        decode_inline: dec.decode_inline,
-                        encode_inline: dec.encode_inline,
-                    }),
-                });
-            }
-            LogicalType::Struct(s) if emit_codec => {
-                let plan = if let Some(&struct_idx) = image.struct_indices.get(&tid) {
-                    StructCodecPlan::TableVm {
-                        struct_idx,
-                        is_recursive: model.is_recursive(tid),
-                        wrapper_inline: dec.decode_inline,
-                        emit_bit_window_methods: dec.emit_bit_window_methods.clone(),
-                    }
+        let kind = match ltype {
+            LogicalType::FlatIeContainer(_) if emit_codec => image
+                .flat_container_indices
+                .get(&tid)
+                .map(|&idx| EmittedImplKind::FlatTable(FlatTableKind::Container(idx))),
+            LogicalType::FlatChoiceExt(_) if emit_codec => image
+                .flat_choice_ext_indices
+                .get(&tid)
+                .map(|&idx| EmittedImplKind::FlatTable(FlatTableKind::ChoiceExt(idx))),
+            LogicalType::FlatPduEnvelope(_) if emit_codec => image
+                .flat_pdu_env_indices
+                .get(&tid)
+                .map(|&idx| EmittedImplKind::FlatTable(FlatTableKind::PduEnvelope(idx))),
+            LogicalType::Enum(_) if emit_codec => Some(EmittedImplKind::Enum),
+            LogicalType::Struct(_) if emit_codec => {
+                if let Some(&struct_idx) = image.struct_indices.get(&tid) {
+                    Some(EmittedImplKind::StructTableVm { struct_idx })
                 } else {
-                    StructCodecPlan::Unrolled(build_unrolled_seq_plan(model, tid, s, dec))
-                };
-                impls.push(EmittedImpl {
-                    tid,
-                    export_pub,
-                    kind: EmittedImplKind::Struct(plan),
-                });
+                    Some(EmittedImplKind::StructCodegen)
+                }
             }
             LogicalType::Choice(_) if emit_codec => {
-                let plan = if let Some(&choice_idx) = image.choice_indices.get(&tid) {
-                    ChoiceCodecPlan::TableVm {
-                        choice_idx,
-                        wrapper_inline: dec.decode_inline,
-                    }
+                if let Some(&choice_idx) = image.choice_indices.get(&tid) {
+                    Some(EmittedImplKind::ChoiceTableVm { choice_idx })
                 } else {
-                    ChoiceCodecPlan::Unrolled(UnrolledChoicePlan {
-                        header_fusion_bits: dec.header_fusion_bits,
-                        outline_extensions: dec.outline_extensions,
-                        decode_inline: dec.decode_inline,
-                        encode_inline: dec.encode_inline,
-                        is_recursive: model.is_recursive(tid),
-                        sroa_split_arms: dec.sroa_split_arms.clone(),
-                    })
-                };
-                impls.push(EmittedImpl {
-                    tid,
-                    export_pub,
-                    kind: EmittedImplKind::Choice(plan),
-                });
+                    Some(EmittedImplKind::ChoiceCodegen)
+                }
             }
             LogicalType::KeyedOpenType(_) if decisions.needs_unrolled_open_type_codec(tid) => {
-                impls.push(EmittedImpl {
-                    tid,
-                    export_pub,
-                    kind: EmittedImplKind::KeyedOpenType(OpenTypeCodecPlan {
-                        decode_inline: dec.decode_inline,
-                        encode_inline: dec.encode_inline,
-                        use_inline_reader: dec.reasons.is_hot(),
-                        in_place_arms: dec.open_type_in_place_arms.clone(),
-                    }),
-                });
+                Some(EmittedImplKind::KeyedOpenType)
             }
-            _ => {}
+            _ => None,
+        };
+
+        if let Some(kind) = kind {
+            impls.push(EmittedImpl {
+                tid,
+                export_pub,
+                kind,
+            });
         }
     }
 
     impls
-}
-
-fn build_unrolled_seq_plan(
-    model: &DataModel,
-    tid: TypeId,
-    s: &StructModel,
-    dec: &crate::codegen::decide::TypeDecision,
-) -> UnrolledSeqPlan {
-    let fused_by_start: BTreeMap<usize, &FusedBitRun> = dec
-        .fused_bit_windows
-        .iter()
-        .map(|r| (r.member_start, r))
-        .collect();
-    let sparse_by_start: BTreeMap<usize, &SparsePreambleRun> = dec
-        .sparse_preambles
-        .iter()
-        .map(|r| (r.member_start, r))
-        .collect();
-
-    let root_cnt = s.root_fields.len();
-    let mut segments = Vec::with_capacity(root_cnt);
-    let mut offset = 0usize;
-    while offset < root_cnt {
-        if let Some(&run) = fused_by_start.get(&offset) {
-            segments.push(SeqRootSegment::FusedBitWindow(run.clone()));
-            offset += run.member_count();
-        } else if let Some(&srun) = sparse_by_start.get(&offset) {
-            segments.push(SeqRootSegment::SparsePreamble(srun.clone()));
-            offset += srun.member_count;
-        } else {
-            segments.push(SeqRootSegment::SingleMember(offset));
-            offset += 1;
-        }
-    }
-
-    let opt_root_offsets: Vec<usize> = s
-        .root_fields
-        .iter()
-        .filter(|f| f.has_preamble_bit)
-        .map(|f| f.member_offset)
-        .collect();
-
-    UnrolledSeqPlan {
-        segments,
-        opt_root_offsets,
-        header_fusion_bits: dec.header_fusion_bits,
-        outline_extensions: dec.outline_extensions,
-        decode_inline: dec.decode_inline,
-        encode_inline: dec.encode_inline,
-        is_recursive: model.is_recursive(tid),
-        sroa_delegate_field: dec.sroa_delegate_field,
-        emit_bit_window_methods: dec.emit_bit_window_methods.clone(),
-    }
 }
 
 /// Collects every nominal [`TypeId`] whose internal `decode`/`encode` codec methods are called by

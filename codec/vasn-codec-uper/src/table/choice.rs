@@ -145,14 +145,13 @@ pub(super) fn validate_choice_variant(
     layout: &ChoiceLayout,
     variant: &FieldLayoutEntry,
     schema: &UperTableSchema<'_>,
-    use_custom_meta: bool,
 ) -> Result<usize, CodecError> {
     let choice_size = layout.choice_size as usize;
     let choice_align = layout.choice_align as usize;
     if !choice_align.is_power_of_two() || choice_size < 2 {
         return Err(CodecError::InvalidLayout);
     }
-    let (inner_size, inner_align) = field_inner_size_align(variant, schema, use_custom_meta)?;
+    let (inner_size, inner_align) = field_inner_size_align(variant, schema)?;
     if inner_align > choice_align {
         return Err(CodecError::InvalidLayout);
     }
@@ -215,7 +214,6 @@ pub unsafe fn decode_choice_into<'a>(
         } else {
             false
         };
-        let use_custom_meta = schema.custom_decode_dispatch.is_some();
 
         if !is_ext {
             let root_count = layout.root_count as u64;
@@ -228,7 +226,7 @@ pub unsafe fn decode_choice_into<'a>(
                 decode_constrained_int(reader, 0, root_count)? as usize
             };
             let variant = &variants[idx];
-            let off = validate_choice_variant(layout, variant, schema, use_custom_meta)?;
+            let off = validate_choice_variant(layout, variant, schema)?;
             // SAFETY: `validate_choice_variant` proved `off` is aligned and in bounds of `dst`.
             unsafe {
                 decode_field_raw(
@@ -250,7 +248,7 @@ pub unsafe fn decode_choice_into<'a>(
             if ext_idx < layout.ext_count as u64 {
                 let var_idx = (layout.root_count as usize) + (ext_idx as usize);
                 let variant = &variants[var_idx];
-                let off = validate_choice_variant(layout, variant, schema, use_custom_meta)?;
+                let off = validate_choice_variant(layout, variant, schema)?;
                 if variant.kind() != Some(FieldStorageKind::Null) {
                     let mut sub = BitReader::new_with_depth(raw, reader.depth());
                     // SAFETY: `validate_choice_variant` proved `off` is aligned and in bounds.
@@ -443,7 +441,6 @@ pub unsafe fn encode_choice_from(
     // SAFETY: `src` points to an initialized `#[repr(C, u16)]` enum with tag at offset 0.
     let tag = unsafe { src.cast::<u16>().read() };
     let root_count = layout.root_count;
-    let use_custom_meta = schema.custom_encode_dispatch.is_some();
 
     if tag < root_count {
         if layout.is_extensible() {
@@ -453,7 +450,7 @@ pub unsafe fn encode_choice_from(
             encode_constrained_int(writer, 0, root_count as u64, tag as i64)?;
         }
         let variant = &variants[tag as usize];
-        let off = validate_choice_variant(layout, variant, schema, use_custom_meta)?;
+        let off = validate_choice_variant(layout, variant, schema)?;
         // SAFETY: `tag` identifies the active initialized variant at `src.add(off)`.
         unsafe {
             encode_field_raw(
@@ -472,7 +469,7 @@ pub unsafe fn encode_choice_from(
             encode_bool(writer, true)?;
             encode_normally_small_nonneg_int(writer, ext_rel as u64)?;
             let variant = &variants[tag as usize];
-            let off = validate_choice_variant(layout, variant, schema, use_custom_meta)?;
+            let off = validate_choice_variant(layout, variant, schema)?;
             if variant.kind() == Some(FieldStorageKind::Null) {
                 encode_open_type_empty(writer)
             } else {

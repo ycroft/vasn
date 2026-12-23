@@ -129,9 +129,8 @@ fn e2e_batch_struct_2_layer_simd_uper() {
     assert!(
         !tbl_plan
             .decisions
-            .seq_ofs
-            .values()
-            .any(|d| matches!(d, SeqOfDecision::BatchStruct(_)))
+            .seq_of_decisions()
+            .any(|(_, d)| matches!(d, SeqOfDecision::BatchStruct(_)))
     );
     assert!(
         tbl_plan
@@ -524,11 +523,11 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         assert!(plan.decisions.is_auto_unrolled(htid) && !plan.decisions.is_hot(htid));
         let hdec = plan.decisions.decision(htid).expect("HybridSparseConfig decision");
         assert_eq!(
-            hdec.fused_bit_windows.len(),
+            hdec.fused_bit_windows().count(),
             2,
             "HybridSparseConfig ({rule:?}) must fuse both mandatory scalar runs"
         );
-        let sruns = &hdec.sparse_preambles;
+        let sruns: Vec<_> = hdec.sparse_preambles().collect();
         assert_eq!(sruns.len(), 1);
         assert_eq!(sruns[0].member_start, 3);
         assert_eq!(sruns[0].member_count, 16);
@@ -686,7 +685,7 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         cold_plan
             .decisions
             .decision(wtid)
-            .is_some_and(|d| d.sparse_preambles.is_empty())
+            .is_some_and(|d| d.sparse_preambles().next().is_none())
     );
     assert!(
         cold_plan.decisions.diagnostics().iter().any(|m| {
@@ -713,8 +712,9 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
     assert_eq!(hot_plan.decisions.tier_of(wtid), ExecTier::Unrolled);
     assert!(hot_plan.decisions.is_hot(wtid) && hot_plan.decisions.is_auto_unrolled(wtid));
     let wdec = hot_plan.decisions.decision(wtid).expect("WideSparseConfig decision");
-    assert_eq!(wdec.sparse_preambles.len(), 1);
-    assert_eq!(wdec.sparse_preambles[0].member_count, 72);
+    let w_sparse: Vec<_> = wdec.sparse_preambles().collect();
+    assert_eq!(w_sparse.len(), 1);
+    assert_eq!(w_sparse[0].member_count, 72);
 
     let gen_wide_hot = generate_rust(&wview, &hot_cfg).expect("generate wide hot");
     let wimpl = extract_impl_block(&gen_wide_hot.source, "WideSparseConfig");

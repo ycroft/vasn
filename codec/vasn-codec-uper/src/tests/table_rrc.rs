@@ -89,11 +89,15 @@ fn real_tshark_lte_rrc_connection_request_direct_and_table_engine() {
         r8: RrcConnectionRequestR8,
     }
 
-    unsafe fn decode_lte_ue_id<'a>(
+    unsafe fn dispatch_lte_ue_id_decode<'a>(
+        idx: u16,
         reader: &mut BitReader<'a>,
         _arena: &mut BumpArena<'a>,
         dst: *mut u8,
     ) -> Result<(), CodecError> {
+        if idx != 0 {
+            return Err(CodecError::InvalidLayout);
+        }
         let tag = decode_constrained_int(reader, 0, 2)? as u8;
         let val = if tag == 0 {
             let mmec = decode_bit_string_fixed_u64(reader, 8)? as u8;
@@ -116,11 +120,15 @@ fn real_tshark_lte_rrc_connection_request_direct_and_table_engine() {
         Ok(())
     }
 
-    unsafe fn encode_lte_ue_id(
+    unsafe fn dispatch_lte_ue_id_encode(
+        idx: u16,
         writer: &mut BitWriter<'_>,
         _predictor: &mut OpenTypeLenPredictor,
         src: *const u8,
     ) -> Result<(), CodecError> {
+        if idx != 0 {
+            return Err(CodecError::InvalidLayout);
+        }
         // SAFETY: Table engine validated `src` points to an initialized `InitialUeIdentity`.
         let val: &InitialUeIdentity = unsafe { custom_read_ref(src) };
         encode_constrained_int(writer, 0, 2, val.tag as i64)?;
@@ -159,9 +167,7 @@ fn real_tshark_lte_rrc_connection_request_direct_and_table_engine() {
         ..IrTables::empty()
     };
 
-    let custom_codecs = [CustomCodecEntry {
-        decode: decode_lte_ue_id,
-        encode: encode_lte_ue_id,
+    let custom_meta = [CustomCodecMeta {
         field_size: size_of::<InitialUeIdentity>() as u16,
         field_align: align_of::<InitialUeIdentity>() as u16,
     }];
@@ -249,10 +255,9 @@ fn real_tshark_lte_rrc_connection_request_direct_and_table_engine() {
         ir,
         structs: &structs,
         fields: &fields,
-        custom_codecs: &custom_codecs,
-        custom_meta: &[],
-        custom_decode_dispatch: None,
-        custom_encode_dispatch: None,
+        custom_meta: &custom_meta,
+        custom_decode_dispatch: Some(dispatch_lte_ue_id_decode),
+        custom_encode_dispatch: Some(dispatch_lte_ue_id_encode),
         bit_window_runs: &[],
         bit_window_slots: &[],
         seq_of_tables: &[],
@@ -430,7 +435,6 @@ fn real_tshark_nr_rrc_setup_request_direct_and_table_engine() {
         ir,
         structs: &structs,
         fields: &fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,
@@ -506,11 +510,15 @@ fn table_engine_asn_opt_nested_and_skip_unknown_extensions() {
         ies: ReconfigCompleteIes<'a>,
     }
 
-    unsafe fn decode_u16_list<'a>(
+    unsafe fn dispatch_u16_list_decode<'a>(
+        idx: u16,
         reader: &mut BitReader<'a>,
         arena: &mut BumpArena<'a>,
         dst: *mut u8,
     ) -> Result<(), CodecError> {
+        if idx != 0 {
+            return Err(CodecError::InvalidLayout);
+        }
         let count = decode_length_constrained(reader, 1, 4)?;
         let slice = decode_batch_constrained_u16(reader, arena, count, 0, 3300)?;
         // SAFETY: Table engine validated `dst` for `&'a [u16]`.
@@ -518,11 +526,15 @@ fn table_engine_asn_opt_nested_and_skip_unknown_extensions() {
         Ok(())
     }
 
-    unsafe fn encode_u16_list(
+    unsafe fn dispatch_u16_list_encode(
+        idx: u16,
         writer: &mut BitWriter<'_>,
         _predictor: &mut OpenTypeLenPredictor,
         src: *const u8,
     ) -> Result<(), CodecError> {
+        if idx != 0 {
+            return Err(CodecError::InvalidLayout);
+        }
         // SAFETY: Table engine validated `src` points to an initialized `&[u16]`.
         let slice: &&[u16] = unsafe { custom_read_ref(src) };
         encode_length_constrained(writer, 1, 4, slice.len())?;
@@ -548,9 +560,7 @@ fn table_engine_asn_opt_nested_and_skip_unknown_extensions() {
         ..IrTables::empty()
     };
 
-    let custom_codecs = [CustomCodecEntry {
-        decode: decode_u16_list,
-        encode: encode_u16_list,
+    let custom_meta = [CustomCodecMeta {
         field_size: size_of::<&[u16]>() as u16,
         field_align: align_of::<&[u16]>() as u16,
     }];
@@ -646,10 +656,9 @@ fn table_engine_asn_opt_nested_and_skip_unknown_extensions() {
         ir,
         structs: &structs,
         fields: &fields,
-        custom_codecs: &custom_codecs,
-        custom_meta: &[],
-        custom_decode_dispatch: None,
-        custom_encode_dispatch: None,
+        custom_meta: &custom_meta,
+        custom_decode_dispatch: Some(dispatch_u16_list_decode),
+        custom_encode_dispatch: Some(dispatch_u16_list_encode),
         bit_window_runs: &[],
         bit_window_slots: &[],
         seq_of_tables: &[],

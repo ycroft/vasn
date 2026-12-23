@@ -10,8 +10,7 @@ use std::fmt::Write as _;
 
 use vasn_ir::TypeId;
 
-use crate::codegen::decide::FusedBitField;
-use crate::codegen::lower::{SeqRootSegment, StructCodecPlan};
+use crate::codegen::decide::{FusedBitField, SeqRootSegment, StructBodyPlan};
 use crate::codegen::model::{EdgeStorage, ExtItemModel, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::{
@@ -20,15 +19,15 @@ use crate::codegen::rust_common::{
     open_type_key_expr, rust_type_expr, sparse_preamble_u64_rem_expr,
 };
 
-/// Emits a `SEQUENCE` or `SET` `impl` block (either 1-line Table VM wrapper or specialized
-/// unrolled/cold-gen codec with `FixedBitWindow`, `SparsePreamble`, extension outlining,
-/// UPER SROA wrapper delegation, and `BatchStruct` bit-window methods).
+/// Emits a `SEQUENCE` or `SET` `impl` block (either 1-line Table VM wrapper when
+/// `table_struct_idx` is `Some`, or specialized unrolled/cold-gen codec directly from Phase 2
+/// [`StructPlan`](crate::codegen::decide::StructPlan) and [`SeqRootSegment`]).
 pub fn emit_seq_codec(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
     tid: TypeId,
     export_pub: bool,
-    plan: &StructCodecPlan,
+    table_struct_idx: Option<u32>,
 ) {
     let ir = ctx.ir();
     let model = ctx.model();
@@ -37,9 +36,16 @@ pub fn emit_seq_codec(
     let Some(LogicalType::Struct(s)) = model.logical_type(tid) else {
         return;
     };
+    let Some(dec) = ctx.decisions().decision(tid) else {
+        return;
+    };
+    let Some(sp) = dec.struct_plan() else {
+        return;
+    };
 
     let name = names.type_name(tid);
     let has_lt = model.has_lifetime(tid);
+    let is_recursive = model.is_recursive(tid);
     let vis = if export_pub { "pub " } else { "" };
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
@@ -53,18 +59,12 @@ pub fn emit_seq_codec(
     };
 
     // ── Table-mode 1-line delegation ──
-    if let StructCodecPlan::TableVm {
-        struct_idx,
-        is_recursive,
-        wrapper_inline,
-        emit_bit_window_methods,
-    } = plan
-    {
+    if let Some(struct_idx) = table_struct_idx {
         let schema_name = match rule {
             CodegenRule::Aper => "APER_TABLE_SCHEMA",
             CodegenRule::Uper => "UPER_TABLE_SCHEMA",
         };
-        let wrapper_inline_attr = wrapper_inline.as_rust_attr();
+        let wrapper_inline_attr = dec.decode_inline.as_rust_attr();
         if !export_pub {
             let _ = writeln!(out, "#[allow(dead_code)]");
         }
@@ -72,7 +72,7 @@ pub fn emit_seq_codec(
         let _ = writeln!(out, "    #[allow(dead_code)]");
         let _ = writeln!(out, "    {wrapper_inline_attr}");
         let _ = writeln!(out, "    {dec_into_sig} {{");
-        if *is_recursive {
+        if is_recursive {
             let _ = writeln!(out, "        reader.enter_depth()?;");
             let _ = writeln!(
                 out,
@@ -129,7 +129,7 @@ pub fn emit_seq_codec(
         if export_pub {
             emit_pdu_convenience_methods(out, has_lt, true, rule);
         }
-        if let Some((stride_bits, fields)) = emit_bit_window_methods {
+        if let Some((stride_bits, fields)) = &sp.emit_bit_window_methods {
             emit_batch_struct_window_methods(out, ctx, tid, *stride_bits, fields);
         }
         let _ = writeln!(out, "}}\n");
@@ -137,22 +137,32 @@ pub fn emit_seq_codec(
     }
 
     // ── Specialized Unrolled / ColdGen codec ──
-    let StructCodecPlan::Unrolled(uplan) = plan else {
-        unreachable!()
+    let StructBodyPlan::Codegen {
+        segments,
+        outline_extensions,
+        sroa_delegate_field,
+    } = &sp.body
+    else {
+        unreachable!("StructCodegen must carry StructBodyPlan::Codegen")
     };
     let root_cnt = s.root_fields.len();
     let total = s.total_field_count;
     let extensible = s.extensible;
     let field_names = &names.field_names[&tid];
-    let opt_count = uplan.opt_root_offsets.len();
-    let has_sparse = uplan
-        .segments
+    let opt_root_offsets: Vec<usize> = s
+        .root_fields
+        .iter()
+        .filter(|f| f.has_preamble_bit)
+        .map(|f| f.member_offset)
+        .collect();
+    let opt_count = opt_root_offsets.len();
+    let has_sparse = segments
         .iter()
         .any(|seg| matches!(seg, SeqRootSegment::SparsePreamble(_)));
-    let dec_inline_attr = uplan.decode_inline.as_rust_attr();
-    let enc_inline_attr = uplan.encode_inline.as_rust_attr();
-    let outline_ext = uplan.outline_extensions;
-    let is_recursive = uplan.is_recursive;
+    let dec_inline_attr = dec.decode_inline.as_rust_attr();
+    let enc_inline_attr = dec.encode_inline.as_rust_attr();
+    let outline_ext = *outline_extensions;
+    let header_fusion_bits = sp.header_fusion_bits;
 
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");
@@ -169,7 +179,7 @@ pub fn emit_seq_codec(
     }
     let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
 
-    if let Some(total_hdr_bits) = uplan.header_fusion_bits {
+    if let Some(total_hdr_bits) = header_fusion_bits {
         let _ = writeln!(
             out,
             "        let __hdr: u64 = reader.read_bits({total_hdr_bits})?;"
@@ -217,11 +227,11 @@ pub fn emit_seq_codec(
     }
 
     let mut opt_pos_map = BTreeMap::new();
-    for (p, &m_idx) in uplan.opt_root_offsets.iter().enumerate() {
+    for (p, &m_idx) in opt_root_offsets.iter().enumerate() {
         opt_pos_map.insert(m_idx, p);
     }
 
-    for seg in &uplan.segments {
+    for seg in segments {
         match seg {
             SeqRootSegment::FusedBitWindow(run) => {
                 let shift = 64 - run.total_bits;
@@ -489,7 +499,7 @@ pub fn emit_seq_codec(
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
 
-    if let Some(total_hdr_bits) = uplan.header_fusion_bits {
+    if let Some(total_hdr_bits) = header_fusion_bits {
         if s.ext_items.is_empty() {
             let _ = writeln!(out, "        let mut preamble: u64 = 0;");
         } else {
@@ -504,7 +514,7 @@ pub fn emit_seq_codec(
             );
             let _ = writeln!(out, "        let mut preamble: u64 = has_extensions as u64;");
         }
-        for &m_idx in &uplan.opt_root_offsets {
+        for &m_idx in &opt_root_offsets {
             let fname = &field_names[m_idx];
             let _ = writeln!(
                 out,
@@ -534,7 +544,7 @@ pub fn emit_seq_codec(
         }
         if opt_count > 0 && opt_count <= 64 {
             let _ = writeln!(out, "        let mut preamble: u64 = 0;");
-            for &m_idx in &uplan.opt_root_offsets {
+            for &m_idx in &opt_root_offsets {
                 let fname = &field_names[m_idx];
                 let _ = writeln!(
                     out,
@@ -544,9 +554,9 @@ pub fn emit_seq_codec(
             let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
         } else if opt_count > 64 {
             if has_sparse {
-                emit_wide_preamble_encode_and_scan(out, &uplan.opt_root_offsets, field_names);
+                emit_wide_preamble_encode_and_scan(out, &opt_root_offsets, field_names);
             } else {
-                for &m_idx in &uplan.opt_root_offsets {
+                for &m_idx in &opt_root_offsets {
                     let fname = &field_names[m_idx];
                     let _ = writeln!(out, "        writer.write_bit(self.{fname}.is_some())?;");
                 }
@@ -554,7 +564,7 @@ pub fn emit_seq_codec(
         }
     }
 
-    for seg in &uplan.segments {
+    for seg in segments {
         match seg {
             SeqRootSegment::FusedBitWindow(run) => {
                 let shift = 64 - run.total_bits;
@@ -745,7 +755,7 @@ pub fn emit_seq_codec(
     }
 
     if export_pub {
-        if let Some(child_offset) = uplan.sroa_delegate_field {
+        if let Some(child_offset) = *sroa_delegate_field {
             let child_fname = &field_names[child_offset];
             emit_decode_pdu_methods(out, has_lt, true);
             let _ = writeln!(out, "\n    #[inline]");
@@ -759,7 +769,7 @@ pub fn emit_seq_codec(
             emit_pdu_convenience_methods(out, has_lt, true, rule);
         }
     }
-    if let Some((stride_bits, fields)) = &uplan.emit_bit_window_methods {
+    if let Some((stride_bits, fields)) = &sp.emit_bit_window_methods {
         emit_batch_struct_window_methods(out, ctx, tid, *stride_bits, fields);
     }
     let _ = writeln!(out, "}}\n");

@@ -44,33 +44,28 @@ pub(super) fn field_target_size_align(
         FieldStorageKind::Bool => (mem::size_of::<bool>(), mem::align_of::<bool>()),
         FieldStorageKind::IntU8
         | FieldStorageKind::IntI8
-        | FieldStorageKind::FixedBitsU8
         | FieldStorageKind::FastRootEnumU8
         | FieldStorageKind::FastFixedBitsU8
         | FieldStorageKind::FastConstrainedU8
         | FieldStorageKind::FastConstrainedI8 => (1, 1),
         FieldStorageKind::IntU16
         | FieldStorageKind::IntI16
-        | FieldStorageKind::FixedBitsU16
         | FieldStorageKind::FastRootEnumU16
         | FieldStorageKind::FastFixedBitsU16
         | FieldStorageKind::FastConstrainedU16
         | FieldStorageKind::FastConstrainedI16 => (2, 2),
         FieldStorageKind::IntU32
         | FieldStorageKind::IntI32
-        | FieldStorageKind::EnumU32
-        | FieldStorageKind::FixedBitsU32
         | FieldStorageKind::FastRootEnumU32
         | FieldStorageKind::FastFixedBitsU32
         | FieldStorageKind::FastConstrainedU32
         | FieldStorageKind::FastConstrainedI32 => (4, 4),
         FieldStorageKind::IntU64
         | FieldStorageKind::IntI64
-        | FieldStorageKind::FixedBitsU64
         | FieldStorageKind::FastFixedBitsU64 => (8, 8),
         FieldStorageKind::IntI128 | FieldStorageKind::FixedBitsU128 => (16, 16),
         FieldStorageKind::FastExtEnum => (8, 4),
-        FieldStorageKind::FixedBytes | FieldStorageKind::InlineBytes => (field.aux as usize, 1),
+        FieldStorageKind::InlineBytes => (field.aux as usize, 1),
         FieldStorageKind::BitSlice => (
             mem::size_of::<BitSlice<'static>>(),
             mem::align_of::<BitSlice<'static>>(),
@@ -107,19 +102,11 @@ pub(super) fn field_target_size_align(
             (ioc.enum_size as usize, ioc.enum_align())
         }
         FieldStorageKind::Custom => {
-            if schema.custom_decode_dispatch.is_some() {
-                let meta = schema
-                    .custom_meta
-                    .get(field.aux as usize)
-                    .ok_or(CodecError::InvalidLayout)?;
-                (meta.field_size as usize, meta.field_align as usize)
-            } else {
-                let entry = schema
-                    .custom_codecs
-                    .get(field.aux as usize)
-                    .ok_or(CodecError::InvalidLayout)?;
-                (entry.field_size as usize, entry.field_align as usize)
-            }
+            let meta = schema
+                .custom_meta
+                .get(field.aux as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            (meta.field_size as usize, meta.field_align as usize)
         }
         FieldStorageKind::FlatIeContainer => {
             let c = schema

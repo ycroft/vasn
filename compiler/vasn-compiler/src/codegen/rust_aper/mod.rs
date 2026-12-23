@@ -14,7 +14,7 @@ use vasn_ir::TypeId;
 use crate::codegen::EmitOptions;
 use crate::codegen::decide::CodecDecisions;
 use crate::codegen::ir_view::RuleIrView;
-use crate::codegen::lower::{EmittedImplKind, FlatTableCodecPlan, FlatTableKind, LoweredCodec};
+use crate::codegen::lower::{EmittedImplKind, FlatTableKind, LoweredCodec};
 use crate::codegen::model::DataModel;
 use crate::codegen::profile::{CodegenError, CodegenRule, GeneratedCode};
 use crate::codegen::rust_common::{
@@ -139,21 +139,27 @@ pub fn emit_aper_rust(
 
     // 5. Emit codec `impl` blocks in pre-filtered Phase 3 dependency order.
     for imp in &lowered.emitted_impls {
-        match &imp.kind {
-            EmittedImplKind::Enum(plan) => {
-                emit_enum_codec(&mut out, &ctx, imp.tid, imp.export_pub, *plan);
+        match imp.kind {
+            EmittedImplKind::Enum => {
+                emit_enum_codec(&mut out, &ctx, imp.tid, imp.export_pub);
             }
-            EmittedImplKind::Struct(plan) => {
-                emit_seq_codec(&mut out, &ctx, imp.tid, imp.export_pub, plan);
+            EmittedImplKind::StructTableVm { struct_idx } => {
+                emit_seq_codec(&mut out, &ctx, imp.tid, imp.export_pub, Some(struct_idx));
             }
-            EmittedImplKind::Choice(plan) => {
-                emit_choice_codec(&mut out, &ctx, imp.tid, imp.export_pub, plan);
+            EmittedImplKind::StructCodegen => {
+                emit_seq_codec(&mut out, &ctx, imp.tid, imp.export_pub, None);
             }
-            EmittedImplKind::KeyedOpenType(plan) => {
-                emit_open_type_codec(&mut out, &ctx, imp.tid, plan);
+            EmittedImplKind::ChoiceTableVm { choice_idx } => {
+                emit_choice_codec(&mut out, &ctx, imp.tid, imp.export_pub, Some(choice_idx));
             }
-            EmittedImplKind::FlatTable(plan) => {
-                emit_flat_table_codec(&mut out, &ctx, imp.tid, imp.export_pub, *plan);
+            EmittedImplKind::ChoiceCodegen => {
+                emit_choice_codec(&mut out, &ctx, imp.tid, imp.export_pub, None);
+            }
+            EmittedImplKind::KeyedOpenType => {
+                emit_open_type_codec(&mut out, &ctx, imp.tid);
+            }
+            EmittedImplKind::FlatTable(kind) => {
+                emit_flat_table_codec(&mut out, &ctx, imp.tid, imp.export_pub, kind);
             }
         }
     }
@@ -169,9 +175,9 @@ fn emit_flat_table_codec(
     ctx: &AperEmitter<'_>,
     tid: TypeId,
     export_pub: bool,
-    plan: FlatTableCodecPlan,
+    kind: FlatTableKind,
 ) {
-    let (decode_into_fn, encode_fn, schema_field, idx) = match plan.kind {
+    let (decode_into_fn, encode_fn, schema_field, idx) = match kind {
         FlatTableKind::Container(idx) => (
             "decode_flat_ie_container_into_trusted",
             "encode_flat_ie_container_trusted",
@@ -191,6 +197,9 @@ fn emit_flat_table_codec(
             idx,
         ),
     };
+    let Some(dec) = ctx.decisions.decision(tid) else {
+        return;
+    };
     let name = ctx.names.type_name(tid);
     let has_lt = ctx.model.has_lifetime(tid);
     let vis = if export_pub { "pub " } else { "" };
@@ -204,7 +213,7 @@ fn emit_flat_table_codec(
     } else {
         "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
-    let inline_attr = plan.wrapper_inline.as_rust_attr();
+    let inline_attr = dec.decode_inline.as_rust_attr();
 
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");

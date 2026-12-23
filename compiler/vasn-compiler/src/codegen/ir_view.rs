@@ -795,17 +795,6 @@ impl<'a> RuleIrView<'a> {
         matches!(self.rule, CodegenRule::Uper)
     }
 
-    /// Returns `true` if `BatchConstrainedInt` with `scalar` is emitted via 6-ISA batch runtime
-    /// calls on Unrolled paths (`u8`, `u16`, `i8`, and `i16` in UPER).
-    #[inline]
-    pub const fn supports_unrolled_batch_int_scalar(&self, scalar: IntScalar) -> bool {
-        matches!(self.rule, CodegenRule::Uper)
-            && matches!(
-                scalar,
-                IntScalar::U8 | IntScalar::U16 | IntScalar::I8 | IntScalar::I16
-            )
-    }
-
     /// Maximum unaligned bit-field widths `(int_bits, enum_bits, bit_string_bits)` for this rule.
     #[inline]
     const fn max_unaligned_widths(&self) -> (u8, u8, u32) {

@@ -198,8 +198,7 @@ pub(super) unsafe fn decode_keyed_open_type<'a, const TRUSTED: bool>(
         } else if variant.kind() != Some(FieldStorageKind::Null) {
             let off = variant.byte_offset as usize;
             let enum_size = ioc.enum_size as usize;
-            let (vsz, valign) =
-                field_inner_size_align(variant, schema, schema.custom_decode_dispatch.is_some())?;
+            let (vsz, valign) = field_inner_size_align(variant, schema)?;
             if off < 2
                 || (off & (valign - 1)) != 0
                 || off.checked_add(vsz).is_none_or(|e| e > enum_size)
@@ -319,8 +318,7 @@ pub(super) unsafe fn encode_keyed_open_type<const TRUSTED: bool>(
                 return encode_open_type_empty(writer);
             }
             let enum_size = ioc.enum_size as usize;
-            let (vsz, valign) =
-                field_inner_size_align(variant, schema, schema.custom_encode_dispatch.is_some())?;
+            let (vsz, valign) = field_inner_size_align(variant, schema)?;
             if off < 2
                 || (off & (valign - 1)) != 0
                 || off.checked_add(vsz).is_none_or(|e| e > enum_size)

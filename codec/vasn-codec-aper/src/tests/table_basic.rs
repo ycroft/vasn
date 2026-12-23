@@ -219,7 +219,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         FieldLayoutEntry {
             offset: offset_of!(GlobalEnbId, plmn_identity) as u32,
             type_id: TypeId::new(0),
-            storage_kind: FieldStorageKind::FixedBytes.as_u8(),
+            storage_kind: FieldStorageKind::InlineBytes.as_u8(),
             is_optional: 0,
             opt_value_offset: 0,
             aux: 3,
@@ -244,7 +244,7 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         FieldLayoutEntry {
             offset: offset_of!(SupportedTaItem, tac) as u32,
             type_id: TypeId::new(1),
-            storage_kind: FieldStorageKind::FixedBytes.as_u8(),
+            storage_kind: FieldStorageKind::InlineBytes.as_u8(),
             is_optional: 0,
             opt_value_offset: 0,
             aux: 2,
@@ -267,16 +267,42 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         },
     ];
 
-    let custom_codecs = [
-        CustomCodecEntry {
-            decode: decode_enb_id,
-            encode: encode_enb_id,
+    unsafe fn dispatch_s1_decode<'a>(
+        idx: u16,
+        reader: &mut BitReader<'a>,
+        arena: &mut BumpArena<'a>,
+        dst: *mut u8,
+    ) -> Result<(), CodecError> {
+        match idx {
+            // SAFETY: Caller validates `dst` against `custom_meta[0]` (`EnbId`).
+            0 => unsafe { decode_enb_id(reader, arena, dst) },
+            // SAFETY: Caller validates `dst` against `custom_meta[1]` (`FixedVec<[u8; 3], 6>`).
+            1 => unsafe { decode_bplmns(reader, arena, dst) },
+            _ => Err(CodecError::InvalidLayout),
+        }
+    }
+
+    unsafe fn dispatch_s1_encode(
+        idx: u16,
+        writer: &mut BitWriter<'_>,
+        predictor: &mut OpenTypeLenPredictor,
+        src: *const u8,
+    ) -> Result<(), CodecError> {
+        match idx {
+            // SAFETY: Caller validates `src` against `custom_meta[0]` (`EnbId`).
+            0 => unsafe { encode_enb_id(writer, predictor, src) },
+            // SAFETY: Caller validates `src` against `custom_meta[1]` (`FixedVec<[u8; 3], 6>`).
+            1 => unsafe { encode_bplmns(writer, predictor, src) },
+            _ => Err(CodecError::InvalidLayout),
+        }
+    }
+
+    let custom_meta = [
+        CustomCodecMeta {
             field_size: size_of::<EnbId>() as u16,
             field_align: align_of::<EnbId>() as u16,
         },
-        CustomCodecEntry {
-            decode: decode_bplmns,
-            encode: encode_bplmns,
+        CustomCodecMeta {
             field_size: size_of::<FixedVec<[u8; 3], 6>>() as u16,
             field_align: align_of::<FixedVec<[u8; 3], 6>>() as u16,
         },
@@ -286,10 +312,9 @@ fn s1ap_s1_setup_request_35b_direct_and_tier0_table_roundtrip() {
         ir,
         structs: &structs,
         fields: &fields,
-        custom_codecs: &custom_codecs,
-        custom_meta: &[],
-        custom_decode_dispatch: None,
-        custom_encode_dispatch: None,
+        custom_meta: &custom_meta,
+        custom_decode_dispatch: Some(dispatch_s1_decode),
+        custom_encode_dispatch: Some(dispatch_s1_encode),
         bit_window_runs: &[],
         bit_window_slots: &[],
         seq_of_tables: &[],
@@ -435,6 +460,16 @@ struct InnerSeq {
     wide: i128,
 }
 
+#[repr(C, u16)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum OuterExtEnum {
+    V0 = 0,
+    V1 = 1,
+    V2 = 2,
+    UnknownExt(u32) = 3,
+}
+
 #[repr(C)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OuterSeq<'a> {
@@ -444,7 +479,7 @@ struct OuterSeq<'a> {
     opt_octets: AsnOpt<&'a [u8]>,
     opt_bits: AsnOpt<BitSlice<'a>>,
     fixed_bits: u32,
-    enum_val: u32,
+    enum_val: OuterExtEnum,
 }
 
 #[test]
@@ -586,7 +621,7 @@ fn tier0_table_nested_seq_asn_opt_alignment_and_ext_skip() {
         FieldLayoutEntry {
             offset: offset_of!(OuterSeq<'_>, fixed_bits) as u32,
             type_id: TypeId::new(7),
-            storage_kind: FieldStorageKind::FixedBitsU32.as_u8(),
+            storage_kind: FieldStorageKind::FastFixedBitsU32.as_u8(),
             is_optional: 0,
             opt_value_offset: 0,
             aux: 20,
@@ -594,10 +629,10 @@ fn tier0_table_nested_seq_asn_opt_alignment_and_ext_skip() {
         FieldLayoutEntry {
             offset: offset_of!(OuterSeq<'_>, enum_val) as u32,
             type_id: TypeId::new(8),
-            storage_kind: FieldStorageKind::EnumU32.as_u8(),
+            storage_kind: FieldStorageKind::FastExtEnum.as_u8(),
             is_optional: 0,
             opt_value_offset: 0,
-            aux: 0,
+            aux: 3,
         },
     ];
 
@@ -609,7 +644,6 @@ fn tier0_table_nested_seq_asn_opt_alignment_and_ext_skip() {
         },
         structs: &structs,
         fields: &fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,
@@ -635,7 +669,7 @@ fn tier0_table_nested_seq_asn_opt_alignment_and_ext_skip() {
         opt_octets: AsnOpt::none(),
         opt_bits: AsnOpt::some(BitSlice::from_bytes(&[0b1011_0100], 6)),
         fixed_bits: 0xABCDE,
-        enum_val: 5, // extension index 2 (3 root + 2)
+        enum_val: OuterExtEnum::UnknownExt(2), // extension index 2 (3 root + 2)
     };
 
     let mut buf = [0u8; 256];
@@ -702,26 +736,28 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
         val: u32,
     }
 
-    /// Never-called callback proving validation rejects bad size/align before invoking `Custom`.
+    /// Never-called dispatch proving validation rejects bad size/align before invoking `Custom`.
     ///
     /// # Safety
     /// Must never be invoked in this negative test.
     unsafe fn panic_decode<'a>(
+        _idx: u16,
         _reader: &mut BitReader<'a>,
         _arena: &mut BumpArena<'a>,
         _dst: *mut u8,
     ) -> Result<(), CodecError> {
-        panic!("custom decode callback must not run on invalid layout")
+        panic!("custom decode dispatch must not run on invalid layout")
     }
 
     /// # Safety
     /// Must never be invoked in this negative test.
     unsafe fn panic_encode(
+        _idx: u16,
         _writer: &mut BitWriter<'_>,
         _predictor: &mut OpenTypeLenPredictor,
         _src: *const u8,
     ) -> Result<(), CodecError> {
-        panic!("custom encode callback must not run on invalid layout")
+        panic!("custom encode dispatch must not run on invalid layout")
     }
 
     let mut t_u16 =
@@ -765,7 +801,6 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
         },
         structs: &bad_opt_structs,
         fields: &bad_opt_fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,
@@ -805,8 +840,8 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
     };
     assert_eq!(res_enc, Err(CodecError::InvalidLayout));
 
-    // 2. `CustomCodecEntry` with oversized `field_size` or invalid `field_align` must be rejected
-    //    before invoking `decode` or `encode`.
+    // 2. `CustomCodecMeta` with oversized `field_size` or invalid `field_align` must be rejected
+    //    before invoking `custom_decode_dispatch` or `custom_encode_dispatch`.
     for &(bad_size, bad_align) in &[
         (8u16, 4u16), // exceeds `size_of::<CustomHolder>() == 4`
         (4, 0),       // zero align
@@ -829,9 +864,7 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
             ext_desc_idx: NO_EXT_DESC,
             _pad: 0,
         }];
-        let bad_custom = [CustomCodecEntry {
-            decode: panic_decode,
-            encode: panic_encode,
+        let bad_custom_meta = [CustomCodecMeta {
             field_size: bad_size,
             field_align: bad_align,
         }];
@@ -842,10 +875,9 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
             },
             structs: &custom_structs,
             fields: &custom_fields,
-            custom_codecs: &bad_custom,
-            custom_meta: &[],
-            custom_decode_dispatch: None,
-            custom_encode_dispatch: None,
+            custom_meta: &bad_custom_meta,
+            custom_decode_dispatch: Some(panic_decode),
+            custom_encode_dispatch: Some(panic_encode),
             bit_window_runs: &[],
             bit_window_slots: &[],
             seq_of_tables: &[],
@@ -855,11 +887,11 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
             ioc_tables: &[],
             ioc_keys_u16: &[],
             ioc_keys_i64: &[],
-        flat_ie: AperFlatIeTables::EMPTY,
+            flat_ie: AperFlatIeTables::EMPTY,
         };
 
         let mut arena2 = BumpArena::new(&mut arena_mem);
-        // SAFETY: Validation rejects `bad_custom` before invoking `panic_decode`.
+        // SAFETY: Validation rejects `bad_custom_meta` before invoking `panic_decode`.
         let dec_res: Result<CustomHolder, CodecError> = unsafe {
             decode_struct(
                 &mut BitReader::new(&[0u8; 4]),
@@ -871,7 +903,7 @@ fn tier0_table_rejects_invalid_opt_overlap_and_custom_size_align() {
         assert_eq!(dec_res, Err(CodecError::InvalidLayout));
 
         let holder = CustomHolder { val: 7 };
-        // SAFETY: Validation rejects `bad_custom` before invoking `panic_encode`.
+        // SAFETY: Validation rejects `bad_custom_meta` before invoking `panic_encode`.
         let enc_res = unsafe {
             encode_struct(
                 &mut BitWriter::new(&mut out_buf),

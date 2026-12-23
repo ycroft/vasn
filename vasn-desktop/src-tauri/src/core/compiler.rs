@@ -619,7 +619,7 @@ fn build_optimization_summary(plan: &CodegenPlan) -> OptimizationSummaryDto {
         if is_nom {
             summary.total_nominal_types += 1;
             match plan.decisions.tier_of(tid) {
-                ExecTier::TableVm | ExecTier::FlatTable | ExecTier::ColdGen => {
+                ExecTier::TableVm | ExecTier::ColdGen => {
                     summary.table_count += 1;
                 }
                 ExecTier::Unrolled => {
@@ -652,25 +652,23 @@ fn build_optimization_summary(plan: &CodegenPlan) -> OptimizationSummaryDto {
 
     summary.batch_int_count = plan
         .decisions
-        .seq_ofs
-        .values()
-        .filter(|d| matches!(d, SeqOfDecision::BatchInt(_)))
+        .seq_of_decisions()
+        .filter(|(_, d)| matches!(d, SeqOfDecision::BatchInt(_)))
         .count();
 
     for td in plan.decisions.types.values() {
-        summary.fixed_bit_window_count += td.fused_bit_windows.len();
-        for run in &td.fused_bit_windows {
+        for run in td.fused_bit_windows() {
+            summary.fixed_bit_window_count += 1;
             if run_is_cross_layer(&run.fields) {
                 summary.cross_layer_window_count += 1;
             }
         }
-        summary.sparse_preamble_count += td.sparse_preambles.len();
+        summary.sparse_preamble_count += td.sparse_preambles().count();
     }
     summary.batch_struct_count = plan
         .decisions
-        .seq_ofs
-        .values()
-        .filter(|d| matches!(d, SeqOfDecision::BatchStruct(_)))
+        .seq_of_decisions()
+        .filter(|(_, d)| matches!(d, SeqOfDecision::BatchStruct(_)))
         .count();
 
     let mut blocked_anchors = BTreeSet::new();
@@ -695,26 +693,25 @@ fn collect_active_ops(
 ) -> Vec<String> {
     let mut ops = Vec::new();
     if let Some(td) = plan.decisions.decision(tid) {
-        if !td.fused_bit_windows.is_empty() {
+        if td.fused_bit_windows().next().is_some() {
             ops.push("FixedBitWindow".to_owned());
             if td
-                .fused_bit_windows
-                .iter()
+                .fused_bit_windows()
                 .any(|run| run_is_cross_layer(&run.fields))
             {
                 ops.push("CrossLayerWindow".to_owned());
             }
-        } else if td.tier == ExecTier::TableVm && !td.table_bit_windows.is_empty() {
+        } else if td.tier == ExecTier::TableVm && !td.table_bit_windows().is_empty() {
             ops.push("TableBitWindow".to_owned());
         }
         if matches!(
             plan.decisions.seq_of_decision(ir, tid),
             SeqOfDecision::BatchStruct(_)
-        ) || td.emit_bit_window_methods.is_some()
+        ) || td.emit_bit_window_methods().is_some()
         {
             ops.push("BatchStruct".to_owned());
         }
-        if !td.sparse_preambles.is_empty() {
+        if td.sparse_preambles().next().is_some() {
             ops.push("SparsePreamble".to_owned());
         }
     } else if matches!(
@@ -1115,19 +1112,21 @@ fn build_member_previews(
     let start = aper_desc.payload_start as usize;
     let total = usize::from(aper_desc.payload_count) + usize::from(aper_desc.ext_count);
     let end = start.saturating_add(total).min(tables.members.len());
-    let fused_runs = match (plan, reachable) {
+    let fused_runs: Vec<_> = match (plan, reachable) {
         (Some(p), true) => p
             .decisions
             .decision(tid)
-            .map_or(&[][..], |d| d.fused_bit_windows.as_slice()),
-        _ => &[],
+            .map(|d| d.fused_bit_windows().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
     };
-    let sparse_runs = match (plan, reachable) {
+    let sparse_runs: Vec<_> = match (plan, reachable) {
         (Some(p), true) => p
             .decisions
             .decision(tid)
-            .map_or(&[][..], |d| d.sparse_preambles.as_slice()),
-        _ => &[],
+            .map(|d| d.sparse_preambles().collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
     };
 
     let mut members = Vec::with_capacity(end.saturating_sub(start));

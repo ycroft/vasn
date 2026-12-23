@@ -1,6 +1,8 @@
 //! Unified `FixedBitWindow` (1..4 layers) and Table-mode `BitWindowRun` analyzer over Phase 1
 //! [`DataModel`] and [`RuleIrView`] (zero access to raw `IrTables::members`).
 
+use std::collections::BTreeSet;
+
 use vasn_ir::TypeId;
 
 use crate::codegen::decide::cost_model::CostModel;
@@ -410,4 +412,24 @@ pub(crate) fn find_table_bit_window_runs(
     }
 
     runs
+}
+
+/// Collects all types required to promote alongside `anchor` for `runs`, returning
+/// `(required_unroll, is_cross_layer)`.
+pub(crate) fn fbw_required_unroll(anchor: TypeId, runs: &[FusedBitRun]) -> (Vec<TypeId>, bool) {
+    let mut required = vec![anchor];
+    let mut seen = BTreeSet::from([anchor]);
+    let mut nested = Vec::new();
+    for run in runs {
+        for f in &run.fields {
+            f.collect_nested_seqs(&mut nested);
+        }
+    }
+    let is_cross_layer = !nested.is_empty();
+    for child_tid in nested {
+        if seen.insert(child_tid) {
+            required.push(child_tid);
+        }
+    }
+    (required, is_cross_layer)
 }

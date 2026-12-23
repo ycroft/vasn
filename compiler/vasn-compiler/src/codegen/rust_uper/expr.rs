@@ -49,11 +49,10 @@ pub(super) fn emit_decode_unboxed_into_stmt(
             )
         }
         Some(LogicalType::SeqOf(so)) => {
-            let uses_unrolled_batch = match ctx.decisions.seq_of_decision(ctx.ir, tid) {
-                SeqOfDecision::BatchInt(bi) => bi.unrolled_supported,
-                SeqOfDecision::BatchStruct(_) => true,
-                _ => false,
-            };
+            let uses_unrolled_batch = matches!(
+                ctx.decisions.seq_of_decision(ctx.ir, tid),
+                SeqOfDecision::BatchInt(_) | SeqOfDecision::BatchStruct(_)
+            );
             if so.static_cap > 0 && !uses_unrolled_batch {
                 let elem_boxed = so.elem_storage == EdgeStorage::BoxedRef;
                 let cap = so.static_cap;
@@ -368,7 +367,7 @@ pub(super) fn emit_decode_uper_seq_of(
                 )
             };
         }
-        SeqOfDecision::BatchInt(bi) if bi.unrolled_supported => {
+        SeqOfDecision::BatchInt(bi) => {
             let e_range = bi.range_u32();
             return match bi.scalar {
                 IntScalar::U8 => format!(
@@ -657,7 +656,7 @@ pub(super) fn emit_encode_uper_seq_of(
                     )
                 }
             }
-            SeqOfDecision::BatchInt(bi) if bi.unrolled_supported => {
+            SeqOfDecision::BatchInt(bi) => {
                 let e_range = bi.range_u32();
                 match bi.scalar {
                     IntScalar::U8 => format!(

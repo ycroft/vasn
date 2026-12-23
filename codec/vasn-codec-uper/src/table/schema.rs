@@ -68,51 +68,49 @@ pub enum FieldStorageKind {
     Null = 15,
     /// Nested table-mode `#[repr(C)]` `SEQUENCE` struct (index into `schema.structs` in `aux_idx`).
     NestedStruct = 16,
-    /// Custom codec callback in `schema.custom_codecs[aux_idx]` (for `CHOICE`, `SEQUENCE OF`,
+    /// Custom codec callback in `schema.custom_meta[aux_idx]` (for `CHOICE`, `SEQUENCE OF`,
     /// typed `OpenType`, `FixedVec`, etc.).
     Custom = 17,
-    /// Full [`EnumIndex`] (root or extension `ENUMERATED` value).
-    EnumIndex = 18,
     /// Open Type (`OPEN TYPE`) raw payload stored as `&'a [u8]`.
-    OpenTypeSlice = 19,
+    OpenTypeSlice = 18,
     /// Non-extensible `ENUMERATED` stored as `u8` (`root_count = aux_idx`, zero IR lookup).
-    FastRootEnumU8 = 20,
+    FastRootEnumU8 = 19,
     /// Non-extensible `ENUMERATED` stored as `u16` (`root_count = aux_idx`, zero IR lookup).
-    FastRootEnumU16 = 21,
+    FastRootEnumU16 = 20,
     /// Non-extensible `ENUMERATED` stored as `u32` (`root_count = aux_idx` if non-zero else `type_id.0`, zero IR lookup).
-    FastRootEnumU32 = 22,
+    FastRootEnumU32 = 21,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux_idx <= 8`) stored in `u8` (zero IR lookup).
-    FastFixedBitsU8 = 23,
+    FastFixedBitsU8 = 22,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux_idx <= 16`) stored in `u16` (zero IR lookup).
-    FastFixedBitsU16 = 24,
+    FastFixedBitsU16 = 23,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux_idx <= 32`) stored in `u32` (zero IR lookup).
-    FastFixedBitsU32 = 25,
+    FastFixedBitsU32 = 24,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux_idx <= 64`) stored in `u64` (zero IR lookup).
-    FastFixedBitsU64 = 26,
+    FastFixedBitsU64 = 25,
     /// Non-extensible constrained `INTEGER` stored as `u8` (`lb = aux_idx as i16`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedU8 = 27,
+    FastConstrainedU8 = 26,
     /// Non-extensible constrained `INTEGER` stored as `u16` (`lb = aux_idx as i16`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedU16 = 28,
+    FastConstrainedU16 = 27,
     /// Non-extensible constrained `INTEGER` stored as `u32` (`lb = aux_idx as i16`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedU32 = 29,
+    FastConstrainedU32 = 28,
     /// Non-extensible constrained `INTEGER` stored as `i8` (`lb = aux_idx as i16`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedI8 = 30,
+    FastConstrainedI8 = 29,
     /// Non-extensible constrained `INTEGER` stored as `i16` (`lb = aux_idx as i16`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedI16 = 31,
+    FastConstrainedI16 = 30,
     /// Non-extensible constrained `INTEGER` stored as `i32` (`lb = aux_idx as i16`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedI32 = 32,
+    FastConstrainedI32 = 31,
     /// Fused mandatory bit-window run (`aux_idx` indexes `schema.bit_window_runs`).
-    BitWindowRun = 33,
+    BitWindowRun = 32,
     /// `SEQUENCE OF <TableStruct>` stored as `&'a [Elem]` (`aux_idx` indexes `schema.seq_of_tables`).
-    SeqOfTableStruct = 34,
+    SeqOfTableStruct = 33,
     /// `SEQUENCE OF INTEGER (lb..ub)` using 6-ISA SIMD batch kernels (`aux_idx` indexes `schema.batch_ints`).
-    BatchConstrainedInt = 35,
+    BatchConstrainedInt = 34,
     /// table-mode `#[repr(C, u16)]` `CHOICE` enum (`aux_idx` indexes `schema.choices`).
-    Choice = 36,
+    Choice = 35,
     /// table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` (`aux_idx` indexes `schema.ioc_tables`).
-    KeyedOpenType = 37,
+    KeyedOpenType = 36,
     /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux_idx` = `root_count`, 8B / align 4).
-    FastExtEnum = 38,
+    FastExtEnum = 37,
 }
 
 impl FieldStorageKind {
@@ -138,27 +136,26 @@ impl FieldStorageKind {
             15 => Some(Self::Null),
             16 => Some(Self::NestedStruct),
             17 => Some(Self::Custom),
-            18 => Some(Self::EnumIndex),
-            19 => Some(Self::OpenTypeSlice),
-            20 => Some(Self::FastRootEnumU8),
-            21 => Some(Self::FastRootEnumU16),
-            22 => Some(Self::FastRootEnumU32),
-            23 => Some(Self::FastFixedBitsU8),
-            24 => Some(Self::FastFixedBitsU16),
-            25 => Some(Self::FastFixedBitsU32),
-            26 => Some(Self::FastFixedBitsU64),
-            27 => Some(Self::FastConstrainedU8),
-            28 => Some(Self::FastConstrainedU16),
-            29 => Some(Self::FastConstrainedU32),
-            30 => Some(Self::FastConstrainedI8),
-            31 => Some(Self::FastConstrainedI16),
-            32 => Some(Self::FastConstrainedI32),
-            33 => Some(Self::BitWindowRun),
-            34 => Some(Self::SeqOfTableStruct),
-            35 => Some(Self::BatchConstrainedInt),
-            36 => Some(Self::Choice),
-            37 => Some(Self::KeyedOpenType),
-            38 => Some(Self::FastExtEnum),
+            18 => Some(Self::OpenTypeSlice),
+            19 => Some(Self::FastRootEnumU8),
+            20 => Some(Self::FastRootEnumU16),
+            21 => Some(Self::FastRootEnumU32),
+            22 => Some(Self::FastFixedBitsU8),
+            23 => Some(Self::FastFixedBitsU16),
+            24 => Some(Self::FastFixedBitsU32),
+            25 => Some(Self::FastFixedBitsU64),
+            26 => Some(Self::FastConstrainedU8),
+            27 => Some(Self::FastConstrainedU16),
+            28 => Some(Self::FastConstrainedU32),
+            29 => Some(Self::FastConstrainedI8),
+            30 => Some(Self::FastConstrainedI16),
+            31 => Some(Self::FastConstrainedI32),
+            32 => Some(Self::BitWindowRun),
+            33 => Some(Self::SeqOfTableStruct),
+            34 => Some(Self::BatchConstrainedInt),
+            35 => Some(Self::Choice),
+            36 => Some(Self::KeyedOpenType),
+            37 => Some(Self::FastExtEnum),
             _ => None,
         }
     }
@@ -198,7 +195,7 @@ pub struct FieldLayoutEntry {
     pub type_id: TypeId,
     /// Kind-specific auxiliary index:
     /// - [`FieldStorageKind::NestedStruct`]: index into `schema.structs`
-    /// - [`FieldStorageKind::Custom`]: index into `schema.custom_codecs`
+    /// - [`FieldStorageKind::Custom`]: index into `schema.custom_meta`
     /// - [`FieldStorageKind::InlineBytes`]: exact fixed byte array length `N`
     pub aux_idx: u16,
     /// Relative byte offset of the inner `value` inside [`AsnOpt<F>`] (`AsnOpt::<F>::VALUE_OFFSET`)
@@ -356,43 +353,6 @@ const _: () = {
     assert!(mem::align_of::<StructLayout>() == 4);
     assert!(AsnOpt::<u8>::PRESENT_OFFSET == 0);
 };
-
-/// Decode callback signature for [`FieldStorageKind::Custom`] fields (`CHOICE`, `SEQUENCE OF`,
-/// typed `OpenType`, `FixedVec`, etc.).
-///
-/// # Safety
-/// `dst` must point to uninitialized, properly aligned writable memory of size `field_size` for
-/// the exact concrete field type expected by this callback. On `Ok(())`, the callback initializes
-/// `*dst`.
-pub type CustomDecodeFn = for<'a> unsafe fn(
-    reader: &mut BitReader<'a>,
-    arena: &mut BumpArena<'a>,
-    dst: *mut u8,
-) -> Result<(), CodecError>;
-
-/// Encode callback signature for [`FieldStorageKind::Custom`] fields.
-///
-/// # Safety
-/// `src` must point to an initialized, properly aligned value of the exact concrete field type
-/// expected by this callback.
-pub type CustomEncodeFn = unsafe fn(
-    writer: &mut BitWriter<'_>,
-    predictor: &mut OpenTypeLenPredictor,
-    src: *const u8,
-) -> Result<(), CodecError>;
-
-/// Registered custom field codec pair in [`UperTableSchema::custom_codecs`].
-#[derive(Copy, Clone)]
-pub struct CustomCodecEntry {
-    /// Custom field decode callback.
-    pub decode: CustomDecodeFn,
-    /// Custom field encode callback.
-    pub encode: CustomEncodeFn,
-    /// Exact `size_of::<Field>()` in bytes (validated before invoking callbacks).
-    pub field_size: u16,
-    /// Exact `align_of::<Field>()` in bytes (validated before invoking callbacks).
-    pub field_align: u16,
-}
 
 /// Compact 4-byte `#[repr(C)]` metadata for one index-dispatched [`FieldStorageKind::Custom`]
 /// field in pure `.rodata` (zero pointer relocations).
@@ -922,9 +882,7 @@ pub struct UperTableSchema<'s> {
     /// Flat field layout descriptors referenced by [`StructLayout::fields_start`], [`ExtItemDesc::fields_start`],
     /// [`ChoiceLayout::variants_start`], and [`IocTableLayout::variants_start`].
     pub fields: &'s [FieldLayoutEntry],
-    /// Legacy custom codec callbacks for non-`SEQUENCE` fields (`FixedVec`, etc.).
-    pub custom_codecs: &'s [CustomCodecEntry],
-    /// Compact 4-byte metadata table indexed by [`FieldLayoutEntry::aux_idx`] when using index dispatch.
+    /// Compact 4-byte metadata table indexed by [`FieldLayoutEntry::aux_idx`] for `Custom` fields.
     pub custom_meta: &'s [CustomCodecMeta],
     /// Optional single-entrypoint index-dispatched decode function for `Custom` fields.
     pub custom_decode_dispatch: Option<CustomDecodeDispatchFn>,
@@ -957,7 +915,6 @@ pub struct UperTableSchema<'s> {
 pub(super) fn field_inner_size_align(
     field: &FieldLayoutEntry,
     schema: &UperTableSchema<'_>,
-    use_custom_meta: bool,
 ) -> Result<(usize, usize), CodecError> {
     let kind = field.kind().ok_or(CodecError::InvalidLayout)?;
     let (size, align) = match kind {
@@ -1010,21 +967,12 @@ pub(super) fn field_inner_size_align(
             (nested.struct_size as usize, nested.struct_align as usize)
         }
         FieldStorageKind::Custom => {
-            if use_custom_meta {
-                let meta = schema
-                    .custom_meta
-                    .get(field.aux_idx as usize)
-                    .ok_or(CodecError::InvalidLayout)?;
-                (meta.field_size as usize, meta.field_align as usize)
-            } else {
-                let custom = schema
-                    .custom_codecs
-                    .get(field.aux_idx as usize)
-                    .ok_or(CodecError::InvalidLayout)?;
-                (custom.field_size as usize, custom.field_align as usize)
-            }
+            let meta = schema
+                .custom_meta
+                .get(field.aux_idx as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            (meta.field_size as usize, meta.field_align as usize)
         }
-        FieldStorageKind::EnumIndex => (mem::size_of::<EnumIndex>(), mem::align_of::<EnumIndex>()),
         FieldStorageKind::Choice => {
             let choice = schema
                 .choices
@@ -1055,14 +1003,13 @@ pub(super) fn validate_field_offsets(
     layout: &StructLayout,
     field: &FieldLayoutEntry,
     schema: &UperTableSchema<'_>,
-    use_custom_meta: bool,
 ) -> Result<(usize, usize), CodecError> {
     let struct_size = layout.struct_size as usize;
     let struct_align = layout.struct_align as usize;
     if !struct_align.is_power_of_two() {
         return Err(CodecError::InvalidLayout);
     }
-    let (inner_size, inner_align) = field_inner_size_align(field, schema, use_custom_meta)?;
+    let (inner_size, inner_align) = field_inner_size_align(field, schema)?;
     if inner_align > struct_align {
         return Err(CodecError::InvalidLayout);
     }
@@ -1115,7 +1062,7 @@ pub(super) fn resolve_uper_desc<'s>(
 }
 
 
-/// Helper to read a typed value from a raw `*const u8` pointer inside a [`CustomEncodeFn`].
+/// Helper to read a typed value from a raw `*const u8` pointer inside a [`CustomEncodeDispatchFn`].
 ///
 /// # Safety
 /// `src` must be properly aligned and point to an initialized value of type `T`.
@@ -1125,7 +1072,7 @@ pub unsafe fn custom_read_ref<'a, T>(src: *const u8) -> &'a T {
     unsafe { &*src.cast::<T>() }
 }
 
-/// Helper to write a typed value into a raw `*mut u8` pointer inside a [`CustomDecodeFn`].
+/// Helper to write a typed value into a raw `*mut u8` pointer inside a [`CustomDecodeDispatchFn`].
 ///
 /// # Safety
 /// `dst` must be properly aligned and point to writable storage for type `T`.

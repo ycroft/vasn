@@ -154,7 +154,7 @@ impl TableLowerer<'_> {
             let bw_runs = self
                 .decisions
                 .decision(tid)
-                .map_or(&[][..], |d| d.table_bit_windows.as_slice());
+                .map_or(&[][..], crate::codegen::decide::TypeDecision::table_bit_windows);
             let bw_by_start: BTreeMap<usize, &TableBitWindowRun> =
                 bw_runs.iter().map(|r| (r.member_start, r)).collect();
 

@@ -462,7 +462,6 @@ fn flat_ie_container_l1_l2_l3_and_pdu_envelope_end_to_end() {
         },
         structs: &structs,
         fields: &fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,

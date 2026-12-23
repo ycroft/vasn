@@ -681,7 +681,6 @@ pub(super) fn emit_uper_table_schema(out: &mut String, ctx: &UperEmitter<'_>) {
     let _ = writeln!(out, "    ir: SCHEMA_IR,");
     let _ = writeln!(out, "    structs: {structs_ref},");
     let _ = writeln!(out, "    fields: {fields_ref},");
-    let _ = writeln!(out, "    custom_codecs: &[],");
     let _ = writeln!(out, "    custom_meta: {custom_meta_ref},");
     let _ = writeln!(out, "    custom_decode_dispatch: {custom_dec_opt},");
     let _ = writeln!(out, "    custom_encode_dispatch: {custom_enc_opt},");

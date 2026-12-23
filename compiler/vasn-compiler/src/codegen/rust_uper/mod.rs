@@ -140,18 +140,24 @@ pub fn emit_uper_rust(
 
     // 5. Emit codec `impl` blocks in pre-filtered Phase 3 dependency order.
     for imp in &lowered.emitted_impls {
-        match &imp.kind {
-            EmittedImplKind::Enum(plan) => {
-                emit_enum_codec(&mut out, &ctx, imp.tid, imp.export_pub, *plan);
+        match imp.kind {
+            EmittedImplKind::Enum => {
+                emit_enum_codec(&mut out, &ctx, imp.tid, imp.export_pub);
             }
-            EmittedImplKind::Struct(plan) => {
-                emit_seq_codec(&mut out, &ctx, imp.tid, imp.export_pub, plan);
+            EmittedImplKind::StructTableVm { struct_idx } => {
+                emit_seq_codec(&mut out, &ctx, imp.tid, imp.export_pub, Some(struct_idx));
             }
-            EmittedImplKind::Choice(plan) => {
-                emit_choice_codec(&mut out, &ctx, imp.tid, imp.export_pub, plan);
+            EmittedImplKind::StructCodegen => {
+                emit_seq_codec(&mut out, &ctx, imp.tid, imp.export_pub, None);
             }
-            EmittedImplKind::KeyedOpenType(plan) => {
-                emit_open_type_codec(&mut out, &ctx, imp.tid, plan);
+            EmittedImplKind::ChoiceTableVm { choice_idx } => {
+                emit_choice_codec(&mut out, &ctx, imp.tid, imp.export_pub, Some(choice_idx));
+            }
+            EmittedImplKind::ChoiceCodegen => {
+                emit_choice_codec(&mut out, &ctx, imp.tid, imp.export_pub, None);
+            }
+            EmittedImplKind::KeyedOpenType => {
+                emit_open_type_codec(&mut out, &ctx, imp.tid);
             }
             EmittedImplKind::FlatTable(_) => {
                 unreachable!("FlatTable codecs are APER-only")

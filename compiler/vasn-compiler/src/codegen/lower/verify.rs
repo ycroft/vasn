@@ -4,13 +4,11 @@
 //! table index, slice range, runtime IR descriptor reference, and custom callback index in
 //! [`LoweredCodec`] is strictly in bounds before Phase 4 renders a single line of target code.
 
-use crate::codegen::decide::{CodecDecisions, ExecTier};
+use crate::codegen::decide::{ChoicePlan, CodecDecisions, ExecTier, StructBodyPlan};
 use crate::codegen::lower::LoweredCodec;
 use crate::codegen::lower::custom_ops::CustomDecodeOp;
 use crate::codegen::lower::table_image::FieldStorageOp;
-use crate::codegen::lower::unrolled_plan::{
-    ChoiceCodecPlan, EmittedImplKind, FlatTableKind, StructCodecPlan,
-};
+use crate::codegen::lower::unrolled_plan::{EmittedImplKind, FlatTableKind};
 use crate::codegen::model::{DataModel, LogicalType};
 use crate::codegen::profile::{CodegenError, CodegenRule};
 
@@ -67,7 +65,7 @@ pub fn verify_lowered(
         }
     };
 
-    // 1. Every TableVm Struct / Choice and FlatTable nominal must appear in its index map.
+    // 1. Every TableVm Struct / Choice and APER Flat* nominal must appear in its index map.
     for (tid, ltype) in model.active_types() {
         match decisions.tier_of(tid) {
             ExecTier::TableVm => match ltype {
@@ -83,14 +81,11 @@ pub fn verify_lowered(
                         tid.as_u32()
                     )));
                 }
-                _ => {}
-            },
-            ExecTier::FlatTable => match ltype {
                 LogicalType::FlatIeContainer(_)
                     if !img.flat_container_indices.contains_key(&tid) =>
                 {
                     return Err(CodegenError::InvalidIr(format!(
-                        "Phase 3 invariant violated: FlatTable Container TypeId({}) missing from flat_container_indices",
+                        "Phase 3 invariant violated: TableVm FlatContainer TypeId({}) missing from flat_container_indices",
                         tid.as_u32()
                     )));
                 }
@@ -98,7 +93,7 @@ pub fn verify_lowered(
                     if !img.flat_choice_ext_indices.contains_key(&tid) =>
                 {
                     return Err(CodegenError::InvalidIr(format!(
-                        "Phase 3 invariant violated: FlatTable ChoiceExt TypeId({}) missing from flat_choice_ext_indices",
+                        "Phase 3 invariant violated: TableVm FlatChoiceExt TypeId({}) missing from flat_choice_ext_indices",
                         tid.as_u32()
                     )));
                 }
@@ -106,7 +101,7 @@ pub fn verify_lowered(
                     if !img.flat_pdu_env_indices.contains_key(&tid) =>
                 {
                     return Err(CodegenError::InvalidIr(format!(
-                        "Phase 3 invariant violated: FlatTable PduEnvelope TypeId({}) missing from flat_pdu_env_indices",
+                        "Phase 3 invariant violated: TableVm FlatPduEnvelope TypeId({}) missing from flat_pdu_env_indices",
                         tid.as_u32()
                     )));
                 }
@@ -437,24 +432,48 @@ pub fn verify_lowered(
         }
     }
 
-    // 9. Verify table indices referenced by `emitted_impls`.
+    // 9. Verify table indices and Phase 2 alignment referenced by `emitted_impls`.
     for (i, imp) in lowered.emitted_impls.iter().enumerate() {
-        match &imp.kind {
-            EmittedImplKind::Struct(StructCodecPlan::TableVm { struct_idx, .. }) => {
+        match imp.kind {
+            EmittedImplKind::StructTableVm { struct_idx } => {
                 check_index(
                     &format!("emitted_impls[{i}].struct_idx"),
-                    *struct_idx as usize,
+                    struct_idx as usize,
                     img.structs.len(),
                 )?;
             }
-            EmittedImplKind::Choice(ChoiceCodecPlan::TableVm { choice_idx, .. }) => {
+            EmittedImplKind::StructCodegen => {
+                let is_codegen = decisions
+                    .decision(imp.tid)
+                    .and_then(|d| d.struct_plan())
+                    .is_some_and(|sp| matches!(sp.body, StructBodyPlan::Codegen { .. }));
+                if !is_codegen {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 3 invariant violated: emitted_impls[{i}] StructCodegen TypeId({}) lacks StructBodyPlan::Codegen",
+                        imp.tid.as_u32()
+                    )));
+                }
+            }
+            EmittedImplKind::ChoiceTableVm { choice_idx } => {
                 check_index(
                     &format!("emitted_impls[{i}].choice_idx"),
-                    *choice_idx as usize,
+                    choice_idx as usize,
                     img.choices.len(),
                 )?;
             }
-            EmittedImplKind::FlatTable(ft) => match ft.kind {
+            EmittedImplKind::ChoiceCodegen => {
+                let is_codegen = decisions
+                    .decision(imp.tid)
+                    .and_then(|d| d.choice_plan())
+                    .is_some_and(|cp| matches!(cp, ChoicePlan::Codegen { .. }));
+                if !is_codegen {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 3 invariant violated: emitted_impls[{i}] ChoiceCodegen TypeId({}) lacks ChoicePlan::Codegen",
+                        imp.tid.as_u32()
+                    )));
+                }
+            }
+            EmittedImplKind::FlatTable(kind) => match kind {
                 FlatTableKind::Container(idx) => {
                     check_index(
                         &format!("emitted_impls[{i}].flat_container"),
@@ -477,10 +496,7 @@ pub fn verify_lowered(
                     )?;
                 }
             },
-            EmittedImplKind::Enum(_)
-            | EmittedImplKind::Struct(StructCodecPlan::Unrolled(_))
-            | EmittedImplKind::Choice(ChoiceCodecPlan::Unrolled(_))
-            | EmittedImplKind::KeyedOpenType(_) => {}
+            EmittedImplKind::Enum | EmittedImplKind::KeyedOpenType => {}
         }
     }
 

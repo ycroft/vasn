@@ -8,11 +8,9 @@ use std::fmt::Write as _;
 
 use vasn_ir::{TypeId, TypeKind};
 
-use crate::codegen::decide::{CodecDecisions, FusedBitField, FusedBitKind};
+use crate::codegen::decide::{ChoicePlan, CodecDecisions, FusedBitField, FusedBitKind};
 use crate::codegen::ir_view::{RuleIrView, bit_string_scalar};
-use crate::codegen::lower::{
-    ChoiceCodecPlan, EnumCodecPlan, LoweredCodec, OpenTypeCodecPlan, UnrolledChoicePlan,
-};
+use crate::codegen::lower::LoweredCodec;
 use crate::codegen::model::{ChoiceModel, DataModel, EdgeStorage, FieldModel, LogicalType};
 use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::{NameRegistry, rust_type_expr, to_snake_case};
@@ -108,11 +106,14 @@ pub fn emit_enum_codec(
     ctx: &impl SharedEmitHooks,
     tid: TypeId,
     export_pub: bool,
-    plan: EnumCodecPlan,
 ) {
     let Some(LogicalType::Enum(e)) = ctx.model().logical_type(tid) else {
         return;
     };
+    let Some(dec) = ctx.decisions().decision(tid) else {
+        return;
+    };
+    let is_unit_enum = dec.enum_plan().is_some_and(|ep| ep.is_unit_enum);
     let rule = ctx.rule();
     let root_cnt_usize = usize::from(e.root_count);
     let ext_cnt_usize = usize::from(e.ext_count);
@@ -121,14 +122,14 @@ pub fn emit_enum_codec(
     let name = ctx.names().type_name(tid);
     let variants = &ctx.names().enum_variants[&tid];
     let vis = if export_pub { "pub " } else { "" };
-    let dec_inline_attr = plan.decode_inline.as_rust_attr();
-    let enc_inline_attr = plan.encode_inline.as_rust_attr();
+    let dec_inline_attr = dec.decode_inline.as_rust_attr();
+    let enc_inline_attr = dec.encode_inline.as_rust_attr();
 
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "impl {name} {{");
-    if plan.is_unit_enum {
+    if is_unit_enum {
         let vname = &variants[0];
         let _ = writeln!(out, "    {dec_inline_attr}");
         let _ = writeln!(
@@ -515,12 +516,7 @@ pub fn emit_alias_root_helpers(out: &mut String, ctx: &impl SharedEmitHooks) {
 }
 
 /// Emits an IOC-dispatched `OpenType` enum codec (`__decode_with_key_into` + `encode_with_key`).
-pub fn emit_open_type_codec(
-    out: &mut String,
-    ctx: &impl SharedEmitHooks,
-    tid: TypeId,
-    plan: &OpenTypeCodecPlan,
-) {
+pub fn emit_open_type_codec(out: &mut String, ctx: &impl SharedEmitHooks, tid: TypeId) {
     let ir = ctx.ir();
     let model = ctx.model();
     let names = ctx.names();
@@ -528,11 +524,17 @@ pub fn emit_open_type_codec(
     let Some(LogicalType::KeyedOpenType(ot)) = model.logical_type(tid) else {
         return;
     };
+    let Some(dec) = ctx.decisions().decision(tid) else {
+        return;
+    };
+    let Some(ot_plan) = dec.open_type_plan() else {
+        return;
+    };
     let name = names.type_name(tid);
     let has_lt = model.has_lifetime(tid);
     let variants = &names.open_type_variants[&tid];
-    let dec_inline_attr = plan.decode_inline.as_rust_attr();
-    let enc_inline_attr = plan.encode_inline.as_rust_attr();
+    let dec_inline_attr = dec.decode_inline.as_rust_attr();
+    let enc_inline_attr = dec.encode_inline.as_rust_attr();
     let impl_hdr = if has_lt {
         format!("impl<'a> {name}<'a>")
     } else {
@@ -552,7 +554,7 @@ pub fn emit_open_type_codec(
     let _ = writeln!(out, "    {dec_into_sig} {{");
     match rule {
         CodegenRule::Aper => {
-            let ot_reader_fn = if plan.use_inline_reader {
+            let ot_reader_fn = if ot_plan.use_inline_reader {
                 "decode_open_type_reader"
             } else {
                 "decode_open_type_reader_outlined"
@@ -655,7 +657,7 @@ pub fn emit_open_type_codec(
             let _ = writeln!(out, "                encode_open_type_empty(writer)");
         } else {
             let stmt = ctx.emit_encode_value_stmt(entry.target_tid, boxed, "v", "__sub", "__pred");
-            if plan.in_place_arms.contains(&entry.key) {
+            if ot_plan.in_place_arms.contains(&entry.key) {
                 let _ = writeln!(
                     out,
                     "                encode_open_type_predicted_in_place(writer, __pred_id, predictor, |__sub, __pred| {{ let _ = __pred; {stmt} Ok(()) }})"
@@ -820,13 +822,16 @@ pub fn emit_choice_codec(
     ctx: &impl SharedEmitHooks,
     tid: TypeId,
     export_pub: bool,
-    plan: &ChoiceCodecPlan,
+    table_choice_idx: Option<u32>,
 ) {
     let ir = ctx.ir();
     let model = ctx.model();
     let names = ctx.names();
     let rule = ctx.rule();
     let Some(LogicalType::Choice(c)) = model.logical_type(tid) else {
+        return;
+    };
+    let Some(dec) = ctx.decisions().decision(tid) else {
         return;
     };
     let name = names.type_name(tid);
@@ -844,16 +849,12 @@ pub fn emit_choice_codec(
     };
 
     // Table-eligible CHOICE: 1-line delegation to trusted `decode_choice_into_trusted` / `encode_choice_trusted`!
-    if let ChoiceCodecPlan::TableVm {
-        choice_idx,
-        wrapper_inline,
-    } = plan
-    {
+    if let Some(choice_idx) = table_choice_idx {
         let schema_name = match rule {
             CodegenRule::Aper => "APER_TABLE_SCHEMA",
             CodegenRule::Uper => "UPER_TABLE_SCHEMA",
         };
-        let wrapper_inline_attr = wrapper_inline.as_rust_attr();
+        let wrapper_inline_attr = dec.decode_inline.as_rust_attr();
         if !export_pub {
             let _ = writeln!(out, "#[allow(dead_code)]");
         }
@@ -900,18 +901,23 @@ pub fn emit_choice_codec(
         return;
     }
 
-    let ChoiceCodecPlan::Unrolled(uplan) = plan else {
-        unreachable!()
+    let Some(ChoicePlan::Codegen {
+        header_fusion_bits,
+        outline_extensions,
+        sroa_split_arms,
+    }) = dec.choice_plan()
+    else {
+        unreachable!("ChoiceCodegen must carry ChoicePlan::Codegen")
     };
     let root_cnt = c.root_arms.len();
     let ext_cnt = c.ext_arms.len();
     let extensible = c.extensible;
     let repr_c_u16 = (root_cnt + ext_cnt) < usize::from(u16::MAX);
-    let dec_inline_attr = uplan.decode_inline.as_rust_attr();
-    let enc_inline_attr = uplan.encode_inline.as_rust_attr();
-    let outline_ext = uplan.outline_extensions;
-    let is_recursive = uplan.is_recursive;
-    let choice_hdr_fusion = uplan.header_fusion_bits;
+    let dec_inline_attr = dec.decode_inline.as_rust_attr();
+    let enc_inline_attr = dec.encode_inline.as_rust_attr();
+    let outline_ext = *outline_extensions;
+    let is_recursive = model.is_recursive(tid);
+    let choice_hdr_fusion = *header_fusion_bits;
     let cold_dec_sig = if has_lt {
         "unsafe fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     } else {
@@ -1141,23 +1147,33 @@ pub fn emit_choice_codec(
         }
     }
 
-    if let Some(ref pure_arms) = uplan.sroa_split_arms {
-        emit_uper_choice_sroa_pdu_tail(out, ctx, tid, c, uplan, pure_arms, export_pub, has_lt, vis);
+    if let Some(ref pure_arms) = *sroa_split_arms {
+        emit_uper_choice_sroa_pdu_tail(
+            out,
+            ctx,
+            tid,
+            c,
+            choice_hdr_fusion,
+            pure_arms,
+            export_pub,
+            has_lt,
+            vis,
+        );
     } else if export_pub {
         emit_pdu_convenience_methods(out, has_lt, true, rule);
     }
     let _ = writeln!(out, "}}\n");
 }
 
-/// Renders the UPER SROA split `encode_pdu` / `__encode_pdu_slow` tail directly from Phase 3's
-/// `UnrolledChoicePlan::sroa_split_arms` (zero SROA analysis in Phase 4).
+/// Renders the UPER SROA split `encode_pdu` / `__encode_pdu_slow` tail directly from Phase 2's
+/// `ChoicePlan::Codegen { sroa_split_arms, .. }` (zero SROA analysis in Phase 4).
 #[allow(clippy::too_many_arguments)]
 fn emit_uper_choice_sroa_pdu_tail(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
     tid: TypeId,
     c: &ChoiceModel,
-    uplan: &UnrolledChoicePlan,
+    header_fusion_bits: Option<u32>,
     pure_arms: &[usize],
     export_pub: bool,
     has_lt: bool,
@@ -1190,7 +1206,7 @@ fn emit_uper_choice_sroa_pdu_tail(
         };
         let _ = writeln!(out, "            {pat} => {{");
         let _ = writeln!(out, "                let mut writer = BitWriter::new(buf);");
-        if let Some(total_hdr_bits) = uplan.header_fusion_bits {
+        if let Some(total_hdr_bits) = header_fusion_bits {
             let _ = writeln!(
                 out,
                 "                writer.write_bits({offset}, {total_hdr_bits})?;"

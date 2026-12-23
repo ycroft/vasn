@@ -99,8 +99,6 @@ pub struct FlatChoiceExtPlan {
     pub ext_ot_tid: TypeId,
     /// Original `members` table start offset (for debug variant name lookup).
     pub members_start: u32,
-    /// Member offsets of regular (non-`choice-Extensions`) root alternatives in wire order.
-    pub regular_member_offsets: Vec<usize>,
     /// Regular (non-`choice-Extensions`) root alternatives in wire order (self-contained for Phases 2–4).
     pub regular_arms: Vec<ChoiceArmModel>,
     /// Promoted known entries from `ExtIEs` in ASN.1 declaration order.
@@ -584,11 +582,9 @@ pub(super) fn analyze_flat_ie(
         }
         if let Some((ext_alt_idx, shape)) = ext_arm {
             if let Some(ext_entries) = extract_ioc_flat_entries(tables, shape.sid, false, true) {
-                let regular_member_offsets: Vec<usize> =
-                    (0..root_cnt).filter(|&i| i != ext_alt_idx).collect();
-                let regular_arms: Vec<ChoiceArmModel> = regular_member_offsets
-                    .iter()
-                    .map(|&off| {
+                let regular_arms: Vec<ChoiceArmModel> = (0..root_cnt)
+                    .filter(|&off| off != ext_alt_idx)
+                    .map(|off| {
                         let m = members[off];
                         ChoiceArmModel {
                             member_offset: off,
@@ -610,7 +606,6 @@ pub(super) fn analyze_flat_ie(
                         ext_alt_idx: ext_alt_idx as u16,
                         ext_ot_tid: shape.ot_tid,
                         members_start: desc.payload_start,
-                        regular_member_offsets,
                         regular_arms,
                         ext_entries,
                     },
@@ -951,14 +946,9 @@ fn collect_value_size_deps(
     }
 
     if let Some(ch) = plan.choice_exts.get(&tid) {
-        if let Some(desc) = tables.aper_type(tid) {
-            let start = desc.payload_start as usize;
-            for &off in &ch.regular_member_offsets {
-                if !boxed_edges.contains(&(tid, BoxEdge::Member(off))) {
-                    if let Some(m) = tables.members.get(start + off) {
-                        deps.push(ir.resolve_alias(m.type_id));
-                    }
-                }
+        for arm in &ch.regular_arms {
+            if arm.storage != EdgeStorage::BoxedRef {
+                deps.push(arm.concrete_tid);
             }
         }
         for e in &ch.ext_entries {
@@ -1052,18 +1042,13 @@ fn estimate_type_size(
         32
     } else if let Some(ch) = plan.choice_exts.get(&tid) {
         let mut max_v = 24usize; // UnknownExt(RawProtocolIe)
-        if let Some(desc) = tables.aper_type(tid) {
-            let start = desc.payload_start as usize;
-            for &off in &ch.regular_member_offsets {
-                let v = if boxed_edges.contains(&(tid, BoxEdge::Member(off))) {
-                    8
-                } else if let Some(m) = tables.members.get(start + off) {
-                    estimate_type_size(tables, ir, plan, boxed_edges, m.type_id, visiting)
-                } else {
-                    0
-                };
-                max_v = max_v.max(v);
-            }
+        for arm in &ch.regular_arms {
+            let v = if arm.storage == EdgeStorage::BoxedRef {
+                8
+            } else {
+                estimate_type_size(tables, ir, plan, boxed_edges, arm.type_id, visiting)
+            };
+            max_v = max_v.max(v);
         }
         for e in &ch.ext_entries {
             let v = if e.use_arena_ref {
@@ -1225,11 +1210,8 @@ fn collect_flattened_active_types(
             continue;
         }
         if let Some(ch) = plan.choice_exts.get(&tid) {
-            let start = desc.payload_start as usize;
-            for &off in &ch.regular_member_offsets {
-                if let Some(m) = tables.members.get(start + off) {
-                    enqueue(m.type_id, &mut active, &mut queue);
-                }
+            for arm in &ch.regular_arms {
+                enqueue(arm.type_id, &mut active, &mut queue);
             }
             for e in &ch.ext_entries {
                 enqueue(e.target_tid, &mut active, &mut queue);

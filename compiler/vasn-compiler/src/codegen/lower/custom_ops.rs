@@ -659,7 +659,7 @@ impl CustomOpBuilder {
                                 },
                             );
                         }
-                        SeqOfDecision::BatchInt(bi) if bi.unrolled_supported => {
+                        SeqOfDecision::BatchInt(bi) => {
                             return (
                                 CustomDecodeOp::SeqOfBatchInt {
                                     seq_of_tid: concrete,
@@ -1087,13 +1087,11 @@ fn build_encode_key(
                         direct_bool: bb.direct_bool,
                         elem_ty: canonical_type_key(model, ir, so.elem_tid, elem_boxed),
                     },
-                    SeqOfDecision::BatchInt(bi) if bi.unrolled_supported => {
-                        SeqOfElemEncodeKey::BatchInt {
-                            scalar: scalar_tag(bi.scalar),
-                            lb: bi.lb,
-                            ub: bi.ub,
-                        }
-                    }
+                    SeqOfDecision::BatchInt(bi) => SeqOfElemEncodeKey::BatchInt {
+                        scalar: scalar_tag(bi.scalar),
+                        lb: bi.lb,
+                        ub: bi.ub,
+                    },
                     SeqOfDecision::BatchStruct(bs) => SeqOfElemEncodeKey::BatchStruct {
                         elem_tid: bs.elem_tid,
                         stride_bits: bs.stride_bits,

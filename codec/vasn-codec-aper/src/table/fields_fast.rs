@@ -157,16 +157,11 @@ pub(super) unsafe fn decode_field_trusted<'a>(
             unsafe { (ops.decode_field_trusted)(reader, arena, schema, field, skind, p, depth) }
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_decode_dispatch {
-                debug_assert!(field.aux <= u16::MAX as u32);
-                // SAFETY: Caller guarantees `p` matches `schema.custom_meta[field.aux]`.
-                return unsafe { dispatch_fn(field.aux as u16, reader, arena, p) };
-            }
-            debug_assert!((field.aux as usize) < schema.custom_codecs.len());
-            // SAFETY: Caller guarantees `field.aux` is in bounds of `custom_codecs`.
-            let entry = unsafe { schema.custom_codecs.get_unchecked(field.aux as usize) };
-            // SAFETY: Caller guarantees `p` matches `entry`.
-            unsafe { (entry.decode)(reader, arena, p) }
+            let dispatch_fn = schema.custom_decode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            debug_assert!(field.aux <= u16::MAX as u32);
+            debug_assert!((field.aux as usize) < schema.custom_meta.len());
+            // SAFETY: Caller guarantees `p` matches `schema.custom_meta[field.aux]`.
+            unsafe { dispatch_fn(field.aux as u16, reader, arena, p) }
         }
         _ => {
             // SAFETY: Caller guarantees `dst` spans `struct_size` writable bytes valid for `'a`.
@@ -301,16 +296,11 @@ pub(super) unsafe fn encode_field_trusted(
             unsafe { (ops.encode_field_trusted)(writer, predictor, schema, field, skind, p, depth) }
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_encode_dispatch {
-                debug_assert!(field.aux <= u16::MAX as u32);
-                // SAFETY: Caller guarantees `p` matches `schema.custom_meta[field.aux]`.
-                return unsafe { dispatch_fn(field.aux as u16, writer, predictor, p) };
-            }
-            debug_assert!((field.aux as usize) < schema.custom_codecs.len());
-            // SAFETY: Caller guarantees `field.aux` is in bounds of `custom_codecs`.
-            let entry = unsafe { schema.custom_codecs.get_unchecked(field.aux as usize) };
-            // SAFETY: Caller guarantees `p` matches `entry`.
-            unsafe { (entry.encode)(writer, predictor, p) }
+            let dispatch_fn = schema.custom_encode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            debug_assert!(field.aux <= u16::MAX as u32);
+            debug_assert!((field.aux as usize) < schema.custom_meta.len());
+            // SAFETY: Caller guarantees `p` matches `schema.custom_meta[field.aux]`.
+            unsafe { dispatch_fn(field.aux as u16, writer, predictor, p) }
         }
         _ => {
             // SAFETY: Caller guarantees `src` spans `struct_size` initialized bytes.

@@ -7,12 +7,12 @@
 //!    and lifetime `'a` analysis.
 //! 2. **Phase 2 — Unified Optimization & Scheduling ([`decide`])**: single authoritative decision
 //!    owner consuming `(&DataModel, &RuleIrView, &DecisionConfig)` and emitting a verified
-//!    [`CodecDecisions`] containing per-type [`TypeDecision`] records (4-state [`ExecTier`],
-//!    [`InlineHint`], monotonic [`UnrollReason`], all active SIMD / Table / SROA plans, and
-//!    complete diagnostic ledger).
+//!    [`CodecDecisions`] containing per-type [`TypeDecision`] records (3-state [`ExecTier`],
+//!    [`InlineHint`], monotonic [`UnrollReason`], canonical [`SeqRootSegment`] streams, all active
+//!    SIMD / Table / SROA plans, and complete diagnostic ledger).
 //! 3. **Phase 3 — Backend-Independent Lowering ([`lower`])**: lowers verified Phases 1–2 outputs
 //!    into concrete target-independent [`LoweredCodec`] data structures (`RuntimeIrTables`,
-//!    `TableImage`, `CustomOpTable`, per-type `EmittedImpl` codec plans) with mandatory
+//!    `TableImage`, `CustomOpTable`, dependency-closed `EmittedImpl` index tags) with mandatory
 //!    [`verify_lowered`] checking.
 //! 4. **Phase 4 — Pure Code Emission (`rust_common/`, `rust_aper/`, `rust_uper/`)**: strictly
 //!    isolated APER (`vasn-codec-aper`) and UPER (`vasn-codec-uper`) renderers translating
@@ -29,10 +29,11 @@ pub mod rust_common;
 pub mod rust_uper;
 
 pub use decide::{
-    BatchBoolPlan, BatchIntPlan, BatchStructPlan, CodecDecisions, CostModel, DecisionConfig,
-    ExecTier, FusedBitField, FusedBitKind, InlineHint, OpenTypeDispatch, OptDelivery,
-    OptDiagnostic, OptDiagnosticKind, SeqOfDecision, SparsePreambleRun, TableBitWindowRun,
-    TableBitWindowSlotPlan, TypeDecision, UnrollReason, decide_codegen, verify_decisions,
+    BatchBoolPlan, BatchIntPlan, BatchStructPlan, ChoicePlan, CodecDecisions, CostModel,
+    DecisionConfig, EnumPlan, ExecTier, FusedBitField, FusedBitKind, InlineHint, OpenTypeDispatch,
+    OpenTypePlan, OptDelivery, OptDiagnostic, OptDiagnosticKind, SeqOfDecision, SeqRootSegment,
+    SparsePreambleRun, StructBodyPlan, StructPlan, TableBitWindowRun, TableBitWindowSlotPlan,
+    TypeDecision, TypePlanKind, UnrollReason, decide_codegen, verify_decisions,
 };
 pub use ir_view::{
     IntScalar, RuleIrView, TableBitWindowSlotKind, TableBitWindowSlotSpec, TableIocKeyKind,

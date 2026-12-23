@@ -13,13 +13,23 @@ use crate::*;
 
 #[test]
 fn table_engine_all_storage_kinds_and_layout_guards() {
+    #[repr(C, u16)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[allow(dead_code)]
+    enum RichExtCause {
+        V0 = 0,
+        V1 = 1,
+        V2 = 2,
+        UnknownExt(u32) = 3,
+    }
+
     #[repr(C)]
     #[derive(Debug, PartialEq, Eq)]
     struct RichColdSeq<'a> {
         flag: bool,
         plmn: [u8; 3],
         wide_counter: u64,
-        cause: EnumIndex,
+        cause: RichExtCause,
         label: &'a str,
         bits: BitSlice<'a>,
         empty_null: (),
@@ -95,9 +105,9 @@ fn table_engine_all_storage_kinds_and_layout_guards() {
         FieldLayoutEntry::mandatory(
             offset_of!(RichColdSeq<'_>, cause),
             TypeId::new(3),
-            FieldStorageKind::EnumIndex,
-            align_of::<EnumIndex>(),
-            0,
+            FieldStorageKind::FastExtEnum,
+            align_of::<RichExtCause>(),
+            3,
         ),
         FieldLayoutEntry::mandatory(
             offset_of!(RichColdSeq<'_>, label),
@@ -146,7 +156,6 @@ fn table_engine_all_storage_kinds_and_layout_guards() {
         ir,
         structs: &structs,
         fields: &fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,
@@ -166,7 +175,7 @@ fn table_engine_all_storage_kinds_and_layout_guards() {
         flag: true,
         plmn: [0x00, 0xF1, 0x10],
         wide_counter: u64::MAX - 7,
-        cause: EnumIndex::Extension(5),
+        cause: RichExtCause::UnknownExt(5),
         label: "gNB-01",
         bits: BitSlice::from_bytes(&[0b1011_0100], 6),
         empty_null: (),
@@ -248,7 +257,6 @@ fn critical2_table_engine_rejects_overlapping_asn_opt_value_rel_offset_zero() {
         ir,
         structs: &structs,
         fields: &fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,
@@ -340,7 +348,6 @@ fn high1_table_engine_extensible_semi_constrained_unconstrained_and_wide_bounds(
         ir,
         structs: &structs,
         fields: &fields,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,
@@ -467,7 +474,6 @@ fn high1_table_engine_extensible_semi_constrained_unconstrained_and_wide_bounds(
         ir: ir_w,
         structs: &structs_w,
         fields: &fields_w,
-        custom_codecs: &[],
         custom_meta: &[],
         custom_decode_dispatch: None,
         custom_encode_dispatch: None,

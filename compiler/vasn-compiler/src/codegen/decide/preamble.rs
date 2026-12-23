@@ -17,11 +17,12 @@ pub struct SparsePreambleRun {
 }
 
 /// Finds all contiguous runs of `>= min_run` optional/default non-extension, non-keyed-`OpenType`
-/// root members in `s`.
-///
-/// Member ranges returned here are strictly disjoint from `FixedBitWindow` runs (which only
-/// cover mandatory `!f.has_preamble_bit` root members).
-pub(crate) fn find_sparse_preamble_runs(s: &StructModel, min_run: usize) -> Vec<SparsePreambleRun> {
+/// root members in `s` not already claimed by a higher-priority segment pass.
+pub(crate) fn find_sparse_preamble_runs(
+    s: &StructModel,
+    min_run: usize,
+    claimed: &[bool],
+) -> Vec<SparsePreambleRun> {
     let mut runs = Vec::new();
     let mut opt_pos = 0usize;
     let mut run_member_start: Option<usize> = None;
@@ -45,7 +46,9 @@ pub(crate) fn find_sparse_preamble_runs(s: &StructModel, min_run: usize) -> Vec<
     };
 
     for f in &s.root_fields {
-        let eligible = f.has_preamble_bit && !f.is_extension && f.keyed_open_type.is_none();
+        let already_claimed = claimed.get(f.member_offset).copied().unwrap_or(false);
+        let eligible =
+            !already_claimed && f.has_preamble_bit && !f.is_extension && f.keyed_open_type.is_none();
         if eligible {
             if run_member_start.is_none() {
                 run_member_start = Some(f.member_offset);

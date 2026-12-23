@@ -39,7 +39,7 @@ pub fn compute_stats(
         }
         stats.emitted_types += 1;
         match decisions.tier_of(tid) {
-            ExecTier::TableVm | ExecTier::FlatTable | ExecTier::ColdGen => {
+            ExecTier::TableVm | ExecTier::ColdGen => {
                 stats.table_count += 1;
             }
             ExecTier::Unrolled => {
@@ -68,60 +68,9 @@ pub fn compute_stats(
     stats
 }
 
-/// Emits the zero-`Vec` arena slice decoding helper `__vasn_decode_slice` (allows nested
-/// element decoders to allocate from the same `BumpArena` without double-borrowing `arena`).
+/// Emits the zero-`Vec` in-place arena slice decoding helper `__vasn_decode_slice_into` (allows
+/// nested element decoders to allocate from the same `BumpArena` without double-borrowing `arena`).
 pub fn emit_arena_slice_helper(out: &mut String) {
-    let _ = writeln!(out, "#[allow(dead_code)]");
-    let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "fn __vasn_decode_slice<'a, T, F>(arena: &mut BumpArena<'a>, len: usize, mut decode_item: F) -> Result<&'a [T], CodecError>"
-    );
-    let _ = writeln!(out, "where");
-    let _ = writeln!(
-        out,
-        "    F: FnMut(&mut BumpArena<'a>) -> Result<T, CodecError>,"
-    );
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "    if len == 0 {{");
-    let _ = writeln!(out, "        return Ok(&[]);");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "    let elem_size = core::mem::size_of::<T>();");
-    let _ = writeln!(
-        out,
-        "    let total_size = len.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;"
-    );
-    let _ = writeln!(out, "    let align = core::mem::align_of::<T>();");
-    let _ = writeln!(out, "    let raw = arena.alloc_raw(total_size, align)?.cast::<T>();");
-    let _ = writeln!(out, "    for i in 0..len {{");
-    let _ = writeln!(out, "        match decode_item(arena) {{");
-    let _ = writeln!(out, "            Ok(v) => {{");
-    let _ = writeln!(
-        out,
-        "                // SAFETY: `alloc_raw` reserved `len` aligned slots for `T` strictly before subsequent `decode_item` bumps."
-    );
-    let _ = writeln!(out, "                unsafe {{ raw.add(i).write(v); }}");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "            Err(e) => {{");
-    let _ = writeln!(
-        out,
-        "                // SAFETY: Elements `0..i` were initialized above; drop them before returning `Err`."
-    );
-    let _ = writeln!(
-        out,
-        "                unsafe {{ for j in 0..i {{ core::ptr::drop_in_place(raw.add(j)); }} }}"
-    );
-    let _ = writeln!(out, "                return Err(e);");
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(
-        out,
-        "    // SAFETY: All `len` elements at `raw` are initialized and valid for lifetime `'a`."
-    );
-    let _ = writeln!(out, "    Ok(unsafe {{ core::slice::from_raw_parts(raw, len) }})");
-    let _ = writeln!(out, "}}\n");
-
     let _ = writeln!(out, "#[allow(dead_code)]");
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(

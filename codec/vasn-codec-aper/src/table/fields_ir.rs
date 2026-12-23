@@ -229,46 +229,26 @@ pub(super) unsafe fn decode_field_value<'a>(
             };
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_decode_dispatch {
-                let idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
-                let meta = schema
-                    .custom_meta
-                    .get(idx as usize)
-                    .ok_or(CodecError::InvalidLayout)?;
-                let field_size = meta.field_size as usize;
-                let field_align = meta.field_align as usize;
-                if field_align == 0 || !field_align.is_power_of_two() {
-                    return Err(CodecError::InvalidLayout);
-                }
-                // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr`
-                // proves `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
-                let p =
-                    unsafe { checked_mut_ptr(dst, struct_size, val_off, field_size, field_align)? };
-                // SAFETY: Caller of `decode_struct` / `decode_struct_into` guarantees
-                // `dispatch_fn(idx, ...)` and `(meta.field_size, meta.field_align)` match the
-                // concrete field type at `val_off` inside the target struct.
-                unsafe {
-                    dispatch_fn(idx, reader, arena, p)?;
-                }
-                return Ok(());
-            }
-            let entry = schema
-                .custom_codecs
-                .get(field.aux as usize)
+            let dispatch_fn = schema.custom_decode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            let idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            let meta = schema
+                .custom_meta
+                .get(idx as usize)
                 .ok_or(CodecError::InvalidLayout)?;
-            let field_size = entry.field_size as usize;
-            let field_align = entry.field_align as usize;
+            let field_size = meta.field_size as usize;
+            let field_align = meta.field_align as usize;
             if field_align == 0 || !field_align.is_power_of_two() {
                 return Err(CodecError::InvalidLayout);
             }
-            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
-            // `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
-            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, field_size, field_align)? };
-            // SAFETY: Caller of `decode_struct` / `decode_struct_into` guarantees `entry.decode`
-            // and `(entry.field_size, entry.field_align)` match the concrete field type at
-            // `val_off` inside the target struct.
+            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr`
+            // proves `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
+            let p =
+                unsafe { checked_mut_ptr(dst, struct_size, val_off, field_size, field_align)? };
+            // SAFETY: Caller of `decode_struct` / `decode_struct_into` guarantees
+            // `dispatch_fn(idx, ...)` and `(meta.field_size, meta.field_align)` match the
+            // concrete field type at `val_off` inside the target struct.
             unsafe {
-                (entry.decode)(reader, arena, p)?;
+                dispatch_fn(idx, reader, arena, p)?;
             }
             return Ok(());
         }
@@ -322,21 +302,7 @@ pub(super) unsafe fn decode_field_value<'a>(
             let v = decode_ir_int(reader, &schema.ir, desc)?;
             write_val!(i128, v);
         }
-        FieldStorageKind::EnumU32 => {
-            let root_count = desc.payload_count as u32;
-            let idx = match decode_enumerated(reader, root_count, desc.is_extensible())? {
-                EnumIndex::Root(i) => i,
-                EnumIndex::Extension(e) => root_count
-                    .checked_add(e)
-                    .ok_or(CodecError::InvalidEnumIndex)?,
-            };
-            write_val!(u32, idx);
-        }
-        FieldStorageKind::FixedBitsU8
-        | FieldStorageKind::FixedBitsU16
-        | FieldStorageKind::FixedBitsU32
-        | FieldStorageKind::FixedBitsU64
-        | FieldStorageKind::FixedBitsU128 => {
+        FieldStorageKind::FixedBitsU128 => {
             if desc.is_extensible() && reader.read_bit()? {
                 return Err(CodecError::CapacityExceeded);
             }
@@ -345,64 +311,11 @@ pub(super) unsafe fn decode_field_value<'a>(
             } else {
                 u32::try_from(desc.lb_or_aux).map_err(|_| CodecError::InvalidConstraint)?
             };
-            match skind {
-                FieldStorageKind::FixedBitsU8 => {
-                    if bit_len > 8 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    let v = decode_bit_string_fixed_u64(reader, bit_len)? as u8;
-                    write_val!(u8, v);
-                }
-                FieldStorageKind::FixedBitsU16 => {
-                    if bit_len > 16 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    let v = decode_bit_string_fixed_u64(reader, bit_len)? as u16;
-                    write_val!(u16, v);
-                }
-                FieldStorageKind::FixedBitsU32 => {
-                    if bit_len > 32 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    let v = decode_bit_string_fixed_u64(reader, bit_len)? as u32;
-                    write_val!(u32, v);
-                }
-                FieldStorageKind::FixedBitsU64 => {
-                    if bit_len > 64 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    let v = decode_bit_string_fixed_u64(reader, bit_len)?;
-                    write_val!(u64, v);
-                }
-                FieldStorageKind::FixedBitsU128 => {
-                    if bit_len > 128 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    let v = decode_bit_string_fixed_u128(reader, bit_len)?;
-                    write_val!(u128, v);
-                }
-                _ => unreachable!(),
+            if bit_len > 128 {
+                return Err(CodecError::InvalidConstraint);
             }
-        }
-        FieldStorageKind::FixedBytes => {
-            if desc.is_extensible() && reader.read_bit()? {
-                return Err(CodecError::CapacityExceeded);
-            }
-            let n = field.aux as usize;
-            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
-            // `[val_off .. val_off + n]` is strictly in bounds.
-            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, n, 1)? };
-            if n > 0 {
-                // SAFETY: `p` points to `n` disjoint writable bytes inside `dst`.
-                let out_slice = unsafe { slice::from_raw_parts_mut(p, n) };
-                if n <= 2 {
-                    reader.read_unaligned_bytes(out_slice)?;
-                } else {
-                    reader.align_to_octet()?;
-                    let s = reader.read_aligned_bytes(n)?;
-                    out_slice.copy_from_slice(s);
-                }
-            }
+            let v = decode_bit_string_fixed_u128(reader, bit_len)?;
+            write_val!(u128, v);
         }
         FieldStorageKind::BitSlice => {
             let (lb, ub, ext) = size_bounds(desc)?;
@@ -654,48 +567,27 @@ pub(super) unsafe fn encode_field_value(
             };
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_encode_dispatch {
-                let idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
-                let meta = schema
-                    .custom_meta
-                    .get(idx as usize)
-                    .ok_or(CodecError::InvalidLayout)?;
-                let field_size = meta.field_size as usize;
-                let field_align = meta.field_align as usize;
-                if field_align == 0 || !field_align.is_power_of_two() {
-                    return Err(CodecError::InvalidLayout);
-                }
-                // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
-                // verifies `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
-                let p = unsafe {
-                    checked_const_ptr(src, struct_size, val_off, field_size, field_align)?
-                };
-                // SAFETY: Caller of `encode_struct` / `encode_struct_from` guarantees
-                // `dispatch_fn(idx, ...)` and `(meta.field_size, meta.field_align)` match the
-                // concrete initialized field type at `val_off` inside `src`.
-                unsafe {
-                    dispatch_fn(idx, writer, predictor, p)?;
-                }
-                return Ok(());
-            }
-            let entry = schema
-                .custom_codecs
-                .get(field.aux as usize)
+            let dispatch_fn = schema.custom_encode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            let idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
+            let meta = schema
+                .custom_meta
+                .get(idx as usize)
                 .ok_or(CodecError::InvalidLayout)?;
-            let field_size = entry.field_size as usize;
-            let field_align = entry.field_align as usize;
+            let field_size = meta.field_size as usize;
+            let field_align = meta.field_align as usize;
             if field_align == 0 || !field_align.is_power_of_two() {
                 return Err(CodecError::InvalidLayout);
             }
             // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
             // verifies `[val_off .. val_off + field_size]` is in bounds and aligned to `field_align`.
-            let p =
-                unsafe { checked_const_ptr(src, struct_size, val_off, field_size, field_align)? };
-            // SAFETY: Caller of `encode_struct` / `encode_struct_from` guarantees `entry.encode`
-            // and `(entry.field_size, entry.field_align)` match the concrete initialized field
-            // type at `val_off` inside `src`.
+            let p = unsafe {
+                checked_const_ptr(src, struct_size, val_off, field_size, field_align)?
+            };
+            // SAFETY: Caller of `encode_struct` / `encode_struct_from` guarantees
+            // `dispatch_fn(idx, ...)` and `(meta.field_size, meta.field_align)` match the
+            // concrete initialized field type at `val_off` inside `src`.
             unsafe {
-                (entry.encode)(writer, predictor, p)?;
+                dispatch_fn(idx, writer, predictor, p)?;
             }
             return Ok(());
         }
@@ -732,21 +624,7 @@ pub(super) unsafe fn encode_field_value(
         FieldStorageKind::IntI128 => {
             encode_ir_int(writer, &schema.ir, desc, read_val!(i128))?;
         }
-        FieldStorageKind::EnumU32 => {
-            let root_count = desc.payload_count as u32;
-            let raw = read_val!(u32);
-            let idx = if raw < root_count {
-                EnumIndex::Root(raw)
-            } else {
-                EnumIndex::Extension(raw - root_count)
-            };
-            encode_enumerated(writer, idx, root_count, desc.is_extensible())?;
-        }
-        FieldStorageKind::FixedBitsU8
-        | FieldStorageKind::FixedBitsU16
-        | FieldStorageKind::FixedBitsU32
-        | FieldStorageKind::FixedBitsU64
-        | FieldStorageKind::FixedBitsU128 => {
+        FieldStorageKind::FixedBitsU128 => {
             if desc.is_extensible() {
                 writer.write_bit(false)?;
             }
@@ -755,58 +633,10 @@ pub(super) unsafe fn encode_field_value(
             } else {
                 u32::try_from(desc.lb_or_aux).map_err(|_| CodecError::InvalidConstraint)?
             };
-            match skind {
-                FieldStorageKind::FixedBitsU8 => {
-                    if bit_len > 8 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    encode_bit_string_fixed_u64(writer, read_val!(u8) as u64, bit_len)?;
-                }
-                FieldStorageKind::FixedBitsU16 => {
-                    if bit_len > 16 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    encode_bit_string_fixed_u64(writer, read_val!(u16) as u64, bit_len)?;
-                }
-                FieldStorageKind::FixedBitsU32 => {
-                    if bit_len > 32 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    encode_bit_string_fixed_u64(writer, read_val!(u32) as u64, bit_len)?;
-                }
-                FieldStorageKind::FixedBitsU64 => {
-                    if bit_len > 64 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    encode_bit_string_fixed_u64(writer, read_val!(u64), bit_len)?;
-                }
-                FieldStorageKind::FixedBitsU128 => {
-                    if bit_len > 128 {
-                        return Err(CodecError::InvalidConstraint);
-                    }
-                    encode_bit_string_fixed_u128(writer, read_val!(u128), bit_len)?;
-                }
-                _ => unreachable!(),
+            if bit_len > 128 {
+                return Err(CodecError::InvalidConstraint);
             }
-        }
-        FieldStorageKind::FixedBytes => {
-            if desc.is_extensible() {
-                writer.write_bit(false)?;
-            }
-            let n = field.aux as usize;
-            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
-            // verifies `[val_off .. val_off + n]` is strictly in bounds.
-            let p = unsafe { checked_const_ptr(src, struct_size, val_off, n, 1)? };
-            if n > 0 {
-                // SAFETY: `p` points to `n` initialized readable bytes inside `src`.
-                let in_slice = unsafe { slice::from_raw_parts(p, n) };
-                if n <= 2 {
-                    writer.write_unaligned_bytes(in_slice)?;
-                } else {
-                    writer.align_to_octet_zero()?;
-                    writer.write_aligned_bytes(in_slice)?;
-                }
-            }
+            encode_bit_string_fixed_u128(writer, read_val!(u128), bit_len)?;
         }
         FieldStorageKind::BitSlice => {
             let (lb, ub, ext) = size_bounds(desc)?;

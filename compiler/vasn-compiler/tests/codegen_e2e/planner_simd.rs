@@ -7,8 +7,8 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vasn_compiler::codegen::{
-    ExecTier, FusedBitField, FusedBitKind, OptDelivery, OptDiagnosticKind, SeqOfDecision,
-    UnrollReason,
+    ChoicePlan, ExecTier, FusedBitField, FusedBitKind, OptDelivery, OptDiagnosticKind,
+    SeqOfDecision, StructBodyPlan, UnrollReason,
 };
 use vasn_compiler::{
     CodegenConfig, CodegenRule, CompilerConfig, CodegenProfile, UnrollPolicy, compile_files, compile_sources,
@@ -57,12 +57,12 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
         assert!(plan.decisions.is_auto_unrolled(mid_tid));
         assert!(!plan.decisions.is_hot(mid_tid));
         assert!(
-            !plan
-                .decisions
+            plan.decisions
                 .decision(mid_tid)
                 .unwrap()
-                .fused_bit_windows
-                .is_empty()
+                .fused_bit_windows()
+                .next()
+                .is_some()
         );
 
         let generated = generate_rust(&view, &cfg).expect("generate");
@@ -94,8 +94,9 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
                 .decisions
                 .decision(mid_tid)
                 .unwrap()
-                .fused_bit_windows
-                .is_empty()
+                .fused_bit_windows()
+                .next()
+                .is_none()
         );
         assert!(
             tbl_plan.decisions.diagnostics().iter().any(|m| {
@@ -206,8 +207,9 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
             .decisions
             .decision(tid)
             .unwrap()
-            .fused_bit_windows
-            .is_empty()
+            .fused_bit_windows()
+            .next()
+            .is_none()
     );
     // Cold-gain-gate-blocked candidates remain visible in `decisions.diagnostics()` with
     // `passes_cold_gain_gate == false` for Studio / diagnostics!
@@ -239,12 +241,13 @@ fn cold_gain_gate_filters_low_coverage_large_struct_until_marked_hot() {
     assert!(hot_plan.decisions.is_hot(tid));
     assert!(hot_plan.decisions.is_auto_unrolled(tid));
     assert!(
-        !hot_plan
+        hot_plan
             .decisions
             .decision(tid)
             .unwrap()
-            .fused_bit_windows
-            .is_empty()
+            .fused_bit_windows()
+            .next()
+            .is_some()
     );
 
     let hot_gen = generate_rust(&view, &hot_cfg).expect("generate hot");
@@ -498,7 +501,29 @@ fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
             no_std_header: true,
         };
         let forced_plan = plan_codegen(&view, &forced_cfg).expect("forced plan");
-        assert!(forced_plan.decisions.forced_unrolled);
+        let ext_seq_tid = find_tid_by_name(&view, "ExtSeq");
+        let ext_choice_tid = find_tid_by_name(&view, "ExtChoice");
+        assert!(matches!(
+            forced_plan
+                .decisions
+                .decision(ext_seq_tid)
+                .and_then(|d| d.struct_plan())
+                .map(|sp| &sp.body),
+            Some(StructBodyPlan::Codegen {
+                outline_extensions: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            forced_plan
+                .decisions
+                .decision(ext_choice_tid)
+                .and_then(|d| d.choice_plan()),
+            Some(ChoicePlan::Codegen {
+                outline_extensions: true,
+                ..
+            })
+        ));
 
         let forced_gen = generate_rust(&view, &forced_cfg).expect("generate forced");
         let seq_impl = extract_impl_block(&forced_gen.source, "ExtSeq");
@@ -529,7 +554,27 @@ fn unroll_all_preserves_cold_extension_outlining_on_seq_and_choice() {
             no_std_header: true,
         };
         let hybrid_plan = plan_codegen(&view, &hybrid_cfg).expect("hybrid plan");
-        assert!(!hybrid_plan.decisions.forced_unrolled);
+        assert!(matches!(
+            hybrid_plan
+                .decisions
+                .decision(ext_seq_tid)
+                .and_then(|d| d.struct_plan())
+                .map(|sp| &sp.body),
+            Some(StructBodyPlan::Codegen {
+                outline_extensions: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            hybrid_plan
+                .decisions
+                .decision(ext_choice_tid)
+                .and_then(|d| d.choice_plan()),
+            Some(ChoicePlan::Codegen {
+                outline_extensions: false,
+                ..
+            })
+        ));
 
         let hybrid_gen = generate_rust(&view, &hybrid_cfg).expect("generate hybrid");
         let seq_hyb = extract_impl_block(&hybrid_gen.source, "ExtSeq");
@@ -697,7 +742,12 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
         }
 
         // Parent3 must fuse all 3 root slots (hdr=3b + mid=(1+3+2)=6b + tail=5b = 14b) in 1 run.
-        let p3_runs = &plan.decisions.decision(parent3_tid).unwrap().fused_bit_windows;
+        let p3_runs: Vec<_> = plan
+            .decisions
+            .decision(parent3_tid)
+            .unwrap()
+            .fused_bit_windows()
+            .collect();
         assert_eq!(p3_runs.len(), 1);
         assert_eq!(p3_runs[0].member_start, 0);
         assert_eq!(p3_runs[0].fields.len(), 3);
@@ -705,7 +755,12 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
         assert!(matches!(p3_runs[0].fields[1].kind, FusedBitKind::NestedSeq { .. }));
 
         // Parent2 must fuse child (4b) + count (4b) = 8b in 1 run.
-        let p2_runs = &plan.decisions.decision(parent2_tid).unwrap().fused_bit_windows;
+        let p2_runs: Vec<_> = plan
+            .decisions
+            .decision(parent2_tid)
+            .unwrap()
+            .fused_bit_windows()
+            .collect();
         assert_eq!(p2_runs.len(), 1);
         assert_eq!(p2_runs[0].member_start, 0);
         assert_eq!(p2_runs[0].fields.len(), 2);
@@ -717,8 +772,9 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
             plan.decisions
                 .decision(parent_null_tid)
                 .unwrap()
-                .fused_bit_windows
-                .is_empty()
+                .fused_bit_windows()
+                .next()
+                .is_none()
         );
 
         let gen_simd = generate_rust(&view, &simd_cfg).expect("generate simd");
@@ -1006,7 +1062,7 @@ fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
         let mut batch_struct_elem_count = 0usize;
         for td in plan.decisions.types.values() {
             let mut has_nested = false;
-            for run in &td.fused_bit_windows {
+            for run in td.fused_bit_windows() {
                 total_runs += 1;
                 let run_depth = run.fields.iter().map(max_depth).max().unwrap_or(1);
                 if run_depth > 1 {
@@ -1018,25 +1074,24 @@ fn e2e_cross_layer_fixed_bit_window_nr_and_lte_rrc_dl_dcch_opt3_smoke() {
             if has_nested {
                 cross_layer_structs += 1;
             }
-            if td.emit_bit_window_methods.is_some() {
+            if td.emit_bit_window_methods().is_some() {
                 batch_struct_elem_count += 1;
             }
-            if !td.sparse_preambles.is_empty() {
+            let sp_cnt = td.sparse_preambles().count();
+            if sp_cnt > 0 {
                 sparse_structs += 1;
-                sparse_runs_total += td.sparse_preambles.len();
+                sparse_runs_total += sp_cnt;
             }
         }
         let batch_struct_count = plan
             .decisions
-            .seq_ofs
-            .values()
-            .filter(|d| matches!(d, SeqOfDecision::BatchStruct(_)))
+            .seq_of_decisions()
+            .filter(|(_, d)| matches!(d, SeqOfDecision::BatchStruct(_)))
             .count();
         let batch_struct_fast_k = plan
             .decisions
-            .seq_ofs
-            .values()
-            .filter(|d| {
+            .seq_of_decisions()
+            .filter(|(_, d)| {
                 matches!(
                     d,
                     SeqOfDecision::BatchStruct(b) if matches!(b.stride_bits, 4 | 8 | 10 | 12 | 16)
@@ -1227,12 +1282,12 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
 
         // Verify Phase 2 APER/UPER symmetric header fusion plans + 64-optional boundary.
         assert_eq!(
-            auto_plan.decisions.decision(ext5_tid).and_then(|d| d.header_fusion_bits),
+            auto_plan.decisions.decision(ext5_tid).and_then(|d| d.header_fusion_bits()),
             Some(6),
             "{suffix}: Ext5OptSeq must plan 6-bit fused ext+preamble"
         );
         assert_eq!(
-            auto_plan.decisions.decision(ext64_tid).and_then(|d| d.header_fusion_bits),
+            auto_plan.decisions.decision(ext64_tid).and_then(|d| d.header_fusion_bits()),
             None,
             "{suffix}: Ext64OptSeq (64 optionals) must NOT fuse ext+preamble"
         );
@@ -1269,7 +1324,7 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
             unr_plan
                 .decisions
                 .decision(ch_tid)
-                .and_then(|d| d.header_fusion_bits),
+                .and_then(|d| d.header_fusion_bits()),
             Some(4),
             "{suffix}: Unrolled ExtChoiceParity must activate 4-bit fused ext(0)+idx"
         );

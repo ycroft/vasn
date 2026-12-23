@@ -35,13 +35,12 @@ pub use flat_ie::{
 pub use schema::{
     AperFlatIeTables, AperTableSchema, BitWindowRunDesc, BitWindowSlot, BitWindowSlotFlags,
     BitWindowSlotKind, ChoiceLayout, ChoiceLayoutFlags, ChoiceUnknownExtPayload,
-    ChoiceUnknownExtRepr, CustomCodecEntry, CustomCodecMeta, CustomDecodeDispatchFn,
-    CustomEncodeDispatchFn, ExtItemDesc, ExtItemFlags, FieldLayoutEntry, FieldOptionalKind,
-    FieldStorageKind, FlatChoiceExtLayout, FlatIeContainerFlags, FlatIeContainerLayout,
-    FlatIeItemMeta, FlatIeOps, FlatPduEnvelopeFlags, FlatPduEnvelopeLayout, FlatSingleIeDesc,
-    FlatSingleIeFlags, IocKeyKind, IocTableFlags, IocTableLayout, NO_EXT_DESC,
-    OpenTypeUnknownPayload, OpenTypeUnknownRepr, RawExtContainer, RawProtocolIe, SeqOfTableDesc,
-    SeqOfTableFlags, StructExtDesc, StructLayout,
+    ChoiceUnknownExtRepr, CustomCodecMeta, CustomDecodeDispatchFn, CustomEncodeDispatchFn,
+    ExtItemDesc, ExtItemFlags, FieldLayoutEntry, FieldOptionalKind, FieldStorageKind,
+    FlatChoiceExtLayout, FlatIeContainerFlags, FlatIeContainerLayout, FlatIeItemMeta, FlatIeOps,
+    FlatPduEnvelopeFlags, FlatPduEnvelopeLayout, FlatSingleIeDesc, FlatSingleIeFlags, IocKeyKind,
+    IocTableFlags, IocTableLayout, NO_EXT_DESC, OpenTypeUnknownPayload, OpenTypeUnknownRepr,
+    RawExtContainer, RawProtocolIe, SeqOfTableDesc, SeqOfTableFlags, StructExtDesc, StructLayout,
 };
 pub use sequence::{
     decode_struct, decode_struct_into, decode_struct_into_trusted, decode_struct_trusted,

@@ -166,9 +166,7 @@ impl From<vasn_compiler::ExecTier> for UnrollTierDto {
     fn from(value: vasn_compiler::ExecTier) -> Self {
         match value {
             vasn_compiler::ExecTier::Unrolled => Self::Unrolled,
-            vasn_compiler::ExecTier::TableVm
-            | vasn_compiler::ExecTier::FlatTable
-            | vasn_compiler::ExecTier::ColdGen => Self::Table,
+            vasn_compiler::ExecTier::TableVm | vasn_compiler::ExecTier::ColdGen => Self::Table,
         }
     }
 }

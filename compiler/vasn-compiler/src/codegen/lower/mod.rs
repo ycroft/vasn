@@ -38,11 +38,7 @@ pub use table_image::{
     LoweredFlatSingleIe, LoweredIocTable, LoweredSeqOfTable, LoweredStructExt, LoweredStructLayout,
     TableImage,
 };
-pub use unrolled_plan::{
-    ChoiceCodecPlan, EmittedImpl, EmittedImplKind, EnumCodecPlan, FlatTableCodecPlan,
-    FlatTableKind, OpenTypeCodecPlan, SeqRootSegment, StructCodecPlan, UnrolledChoicePlan,
-    UnrolledSeqPlan,
-};
+pub use unrolled_plan::{EmittedImpl, EmittedImplKind, FlatTableKind};
 pub use verify::verify_lowered;
 
 /// Phase 3 output: complete, verified, target-language-free lowered representation consumed

@@ -148,15 +148,10 @@ pub(super) unsafe fn decode_field_trusted<'a>(
             }
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_decode_dispatch {
-                // SAFETY: Caller guarantees `dst` matches `schema.custom_meta[field.aux_idx]`.
-                return unsafe { dispatch_fn(field.aux_idx, reader, arena, dst) };
-            }
-            debug_assert!((field.aux_idx as usize) < schema.custom_codecs.len());
-            // SAFETY: Caller guarantees `field.aux_idx` is in bounds of `custom_codecs`.
-            let custom = unsafe { schema.custom_codecs.get_unchecked(field.aux_idx as usize) };
-            // SAFETY: Caller guarantees `dst` matches `custom`.
-            unsafe { (custom.decode)(reader, arena, dst) }
+            let dispatch_fn = schema.custom_decode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            debug_assert!((field.aux_idx as usize) < schema.custom_meta.len());
+            // SAFETY: Caller guarantees `dst` matches `schema.custom_meta[field.aux_idx]`.
+            unsafe { dispatch_fn(field.aux_idx, reader, arena, dst) }
         }
         _ => {
             // SAFETY: Caller guarantees `dst` is aligned and writable for `kind`.
@@ -269,15 +264,10 @@ pub(super) unsafe fn encode_field_trusted(
             }
         }
         FieldStorageKind::Custom => {
-            if let Some(dispatch_fn) = schema.custom_encode_dispatch {
-                // SAFETY: Caller guarantees `src` matches `schema.custom_meta[field.aux_idx]`.
-                return unsafe { dispatch_fn(field.aux_idx, writer, predictor, src) };
-            }
-            debug_assert!((field.aux_idx as usize) < schema.custom_codecs.len());
-            // SAFETY: Caller guarantees `field.aux_idx` is in bounds of `custom_codecs`.
-            let custom = unsafe { schema.custom_codecs.get_unchecked(field.aux_idx as usize) };
-            // SAFETY: Caller guarantees `src` matches `custom`.
-            unsafe { (custom.encode)(writer, predictor, src) }
+            let dispatch_fn = schema.custom_encode_dispatch.ok_or(CodecError::InvalidLayout)?;
+            debug_assert!((field.aux_idx as usize) < schema.custom_meta.len());
+            // SAFETY: Caller guarantees `src` matches `schema.custom_meta[field.aux_idx]`.
+            unsafe { dispatch_fn(field.aux_idx, writer, predictor, src) }
         }
         _ => {
             // SAFETY: Caller guarantees `src` points to an initialized value for `kind`.

@@ -44,10 +44,11 @@ use super::schema::*;
 /// # Safety
 /// - `T` must be a `#[repr(C)]` struct whose exact memory layout (`size_of::<T>()`,
 ///   `align_of::<T>()`, every field's byte offset, Rust type, optionality `AsnOpt<V>` +
-///   `VALUE_OFFSET`, nested struct layouts, and `CustomCodecEntry` target types) matches
-///   `schema.structs[struct_idx]` and all transitively referenced entries in `schema`.
+///   `VALUE_OFFSET`, nested struct layouts, and `CustomCodecMeta` / `custom_decode_dispatch`
+///   target types) matches `schema.structs[struct_idx]` and all transitively referenced entries
+///   in `schema`.
 /// - Every borrowed reference stored in `T` (`&'a [u8]`, `&'a str`, `BitSlice<'a>`, or any
-///   borrowed reference written by a `CustomCodecEntry` / `NestedSeq`) must be covariant with or
+///   borrowed reference written by `custom_decode_dispatch` / `NestedSeq`) must be covariant with or
 ///   strictly bounded by lifetime `'a` (never `'static` or any lifetime outliving `'a`).
 /// - Every non-padding field of `T` must be covered by `schema.structs[struct_idx]` so `T` is
 ///   fully initialized on `Ok(_)`, and `T` must not rely on dropping partially initialized fields
@@ -91,8 +92,9 @@ pub unsafe fn decode_struct<'a, T>(
 /// # Safety
 /// - `T` must be a `#[repr(C)]` struct whose exact memory layout (`size_of::<T>()`,
 ///   `align_of::<T>()`, every field's byte offset, Rust type, optionality `AsnOpt<V>` +
-///   `VALUE_OFFSET`, nested struct layouts, and `CustomCodecEntry` target types) matches
-///   `schema.structs[struct_idx]` and all transitively referenced entries in `schema`.
+///   `VALUE_OFFSET`, nested struct layouts, and `CustomCodecMeta` / `custom_encode_dispatch`
+///   target types) matches `schema.structs[struct_idx]` and all transitively referenced entries
+///   in `schema`.
 /// - Satisfied automatically for `vasn-compiler`-generated table-mode structs and static
 ///   `AperTableSchema` tables.
 pub unsafe fn encode_struct<T>(

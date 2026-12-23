@@ -57,82 +57,70 @@ pub enum FieldStorageKind {
     IntI64 = 8,
     /// `i128` (16B).
     IntI128 = 9,
-    /// Canonical `ENUMERATED` index stored as `u32` (`0..root_count` for root, `root_count + ext` for ext).
-    EnumU32 = 10,
-    /// Fixed-size `BIT STRING (SIZE(k))` (`k <= 8`) stored LSB right-aligned in `u8`.
-    FixedBitsU8 = 11,
-    /// Fixed-size `BIT STRING (SIZE(k))` (`k <= 16`) stored LSB right-aligned in `u16`.
-    FixedBitsU16 = 12,
-    /// Fixed-size `BIT STRING (SIZE(k))` (`k <= 32`) stored LSB right-aligned in `u32`.
-    FixedBitsU32 = 13,
-    /// Fixed-size `BIT STRING (SIZE(k))` (`k <= 64`) stored LSB right-aligned in `u64`.
-    FixedBitsU64 = 14,
     /// Fixed-size `BIT STRING (SIZE(k))` (`k <= 128`) stored LSB right-aligned in `u128`.
-    FixedBitsU128 = 15,
-    /// Fixed-size `OCTET STRING (SIZE(N))` stored inline as `[u8; N]` (`N` in [`FieldLayoutEntry::aux`]).
-    FixedBytes = 16,
+    FixedBitsU128 = 10,
     /// Variable/general `BIT STRING` stored as [`BitSlice<'a>`].
-    BitSlice = 17,
+    BitSlice = 11,
     /// Variable/general `OCTET STRING` stored as `&'a [u8]`.
-    OctetSlice = 18,
+    OctetSlice = 12,
     /// Character string stored as `&'a str`.
-    StrSlice = 19,
+    StrSlice = 13,
     /// Nested table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct (index into `AperTableSchema::structs` in `aux`).
-    NestedSeq = 20,
-    /// Custom callback codec (index into `AperTableSchema::custom_meta` / `custom_codecs` in `aux`)
+    NestedSeq = 14,
+    /// Custom callback codec (index into `AperTableSchema::custom_meta` in `aux`)
     /// for safe Rust `CHOICE` enums, `SEQUENCE OF` containers, typed `OPEN TYPE` fields, or unrolled children.
-    Custom = 21,
+    Custom = 15,
     /// Open Type (`OPEN TYPE`) raw payload stored as `&'a [u8]`.
-    OpenTypeSlice = 22,
+    OpenTypeSlice = 16,
     /// Non-extensible fixed `OCTET STRING (SIZE(N))` stored inline as `[u8; N]` (`N = aux`, zero IR lookup).
     /// Follows X.691 §17.6 (`N <= 2` unaligned) / §17.7 (`N >= 3` octet-aligned).
-    InlineBytes = 23,
+    InlineBytes = 17,
     /// Non-extensible `ENUMERATED` stored as `u8` (`root_count = aux`, zero IR lookup).
-    FastRootEnumU8 = 24,
+    FastRootEnumU8 = 18,
     /// Non-extensible `ENUMERATED` stored as `u16` (`root_count = aux`, zero IR lookup).
-    FastRootEnumU16 = 25,
+    FastRootEnumU16 = 19,
     /// Non-extensible `ENUMERATED` stored as `u32` (`root_count = aux`, zero IR lookup).
-    FastRootEnumU32 = 26,
+    FastRootEnumU32 = 20,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 8`) stored in `u8` (zero IR lookup).
-    FastFixedBitsU8 = 27,
+    FastFixedBitsU8 = 21,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 16`) stored in `u16` (zero IR lookup).
-    FastFixedBitsU16 = 28,
+    FastFixedBitsU16 = 22,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 32`) stored in `u32` (zero IR lookup).
-    FastFixedBitsU32 = 29,
+    FastFixedBitsU32 = 23,
     /// Non-extensible `BIT STRING (SIZE(N))` (`N = aux <= 64`) stored in `u64` (zero IR lookup).
-    FastFixedBitsU64 = 30,
+    FastFixedBitsU64 = 24,
     /// Non-extensible constrained `INTEGER` stored as `u8` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedU8 = 31,
+    FastConstrainedU8 = 25,
     /// Non-extensible constrained `INTEGER` stored as `u16` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedU16 = 32,
+    FastConstrainedU16 = 26,
     /// Non-extensible constrained `INTEGER` stored as `u32` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedU32 = 33,
+    FastConstrainedU32 = 27,
     /// Non-extensible constrained `INTEGER` stored as `i8` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedI8 = 34,
+    FastConstrainedI8 = 28,
     /// Non-extensible constrained `INTEGER` stored as `i16` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedI16 = 35,
+    FastConstrainedI16 = 29,
     /// Non-extensible constrained `INTEGER` stored as `i32` (`lb = aux as i32`, `range = type_id.0`, zero IR lookup).
-    FastConstrainedI32 = 36,
+    FastConstrainedI32 = 30,
     /// Fused mandatory unaligned bit-window run (`aux` indexes `schema.bit_window_runs`).
-    BitWindowRun = 37,
+    BitWindowRun = 31,
     /// `SEQUENCE OF <TableStruct | Choice>` stored as `&'a [Elem]` (`aux` indexes `schema.seq_of_tables`).
-    SeqOfTableStruct = 38,
+    SeqOfTableStruct = 32,
     /// `()` unit value (`NULL`, X.691 §18 — 0 bytes, 0 bits on wire).
-    Null = 39,
+    Null = 33,
     /// table-mode `#[repr(C, u16)]` `CHOICE` enum (`aux` indexes `schema.choices`).
-    Choice = 40,
+    Choice = 34,
     /// table-mode `#[repr(C, u16)]` keyed `OpenTypeEnum` (`aux` indexes `schema.ioc_tables`).
-    KeyedOpenType = 41,
+    KeyedOpenType = 35,
     /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux` = `root_count`, 8B / align 4).
-    FastExtEnum = 42,
+    FastExtEnum = 36,
     /// Flattened 3GPP `ProtocolIE-Container` or non-empty `ProtocolExtensionContainer` (`aux` indexes `schema.flat_ie.containers`).
-    FlatIeContainer = 43,
+    FlatIeContainer = 37,
     /// Empty 3GPP `ProtocolExtensionContainer` (`{ ... }`) stored as `Option<&'a RawExtContainer<'a>>` (8B, `aux = 0`).
-    OptRawExtContainer = 44,
+    OptRawExtContainer = 38,
     /// Flattened 3GPP `CHOICE` with promoted `choice-Extensions` (`aux` indexes `schema.flat_ie.choices`).
-    FlatChoiceWithExt = 45,
+    FlatChoiceWithExt = 39,
     /// Flattened 3GPP PDU envelope (`InitiatingMessage`/`SuccessfulOutcome`/`UnsuccessfulOutcome`, `aux` indexes `schema.flat_ie.pdu_envelopes`).
-    FlatPduEnvelope = 46,
+    FlatPduEnvelope = 40,
 }
 
 impl FieldStorageKind {
@@ -150,43 +138,37 @@ impl FieldStorageKind {
             7 => Some(Self::IntI32),
             8 => Some(Self::IntI64),
             9 => Some(Self::IntI128),
-            10 => Some(Self::EnumU32),
-            11 => Some(Self::FixedBitsU8),
-            12 => Some(Self::FixedBitsU16),
-            13 => Some(Self::FixedBitsU32),
-            14 => Some(Self::FixedBitsU64),
-            15 => Some(Self::FixedBitsU128),
-            16 => Some(Self::FixedBytes),
-            17 => Some(Self::BitSlice),
-            18 => Some(Self::OctetSlice),
-            19 => Some(Self::StrSlice),
-            20 => Some(Self::NestedSeq),
-            21 => Some(Self::Custom),
-            22 => Some(Self::OpenTypeSlice),
-            23 => Some(Self::InlineBytes),
-            24 => Some(Self::FastRootEnumU8),
-            25 => Some(Self::FastRootEnumU16),
-            26 => Some(Self::FastRootEnumU32),
-            27 => Some(Self::FastFixedBitsU8),
-            28 => Some(Self::FastFixedBitsU16),
-            29 => Some(Self::FastFixedBitsU32),
-            30 => Some(Self::FastFixedBitsU64),
-            31 => Some(Self::FastConstrainedU8),
-            32 => Some(Self::FastConstrainedU16),
-            33 => Some(Self::FastConstrainedU32),
-            34 => Some(Self::FastConstrainedI8),
-            35 => Some(Self::FastConstrainedI16),
-            36 => Some(Self::FastConstrainedI32),
-            37 => Some(Self::BitWindowRun),
-            38 => Some(Self::SeqOfTableStruct),
-            39 => Some(Self::Null),
-            40 => Some(Self::Choice),
-            41 => Some(Self::KeyedOpenType),
-            42 => Some(Self::FastExtEnum),
-            43 => Some(Self::FlatIeContainer),
-            44 => Some(Self::OptRawExtContainer),
-            45 => Some(Self::FlatChoiceWithExt),
-            46 => Some(Self::FlatPduEnvelope),
+            10 => Some(Self::FixedBitsU128),
+            11 => Some(Self::BitSlice),
+            12 => Some(Self::OctetSlice),
+            13 => Some(Self::StrSlice),
+            14 => Some(Self::NestedSeq),
+            15 => Some(Self::Custom),
+            16 => Some(Self::OpenTypeSlice),
+            17 => Some(Self::InlineBytes),
+            18 => Some(Self::FastRootEnumU8),
+            19 => Some(Self::FastRootEnumU16),
+            20 => Some(Self::FastRootEnumU32),
+            21 => Some(Self::FastFixedBitsU8),
+            22 => Some(Self::FastFixedBitsU16),
+            23 => Some(Self::FastFixedBitsU32),
+            24 => Some(Self::FastFixedBitsU64),
+            25 => Some(Self::FastConstrainedU8),
+            26 => Some(Self::FastConstrainedU16),
+            27 => Some(Self::FastConstrainedU32),
+            28 => Some(Self::FastConstrainedI8),
+            29 => Some(Self::FastConstrainedI16),
+            30 => Some(Self::FastConstrainedI32),
+            31 => Some(Self::BitWindowRun),
+            32 => Some(Self::SeqOfTableStruct),
+            33 => Some(Self::Null),
+            34 => Some(Self::Choice),
+            35 => Some(Self::KeyedOpenType),
+            36 => Some(Self::FastExtEnum),
+            37 => Some(Self::FlatIeContainer),
+            38 => Some(Self::OptRawExtContainer),
+            39 => Some(Self::FlatChoiceWithExt),
+            40 => Some(Self::FlatPduEnvelope),
             _ => None,
         }
     }
@@ -243,9 +225,10 @@ pub struct FieldLayoutEntry {
     /// `AsnOpt::<V>::VALUE_OFFSET as u16` when `is_optional != 0` (ensuring exact alignment for any `V`);
     /// `0` when mandatory.
     pub opt_value_offset: u16,
-    /// Storage-specific auxiliary value: byte length for `FixedBytes`/`InlineBytes`, bit width
-    /// for `FastFixedBits*`, root count for `FastRootEnum*`/`FastExtEnum`, `lb` for `FastConstrained*`,
-    /// or index into `structs`/`choices`/`ioc_tables`/`bit_window_runs`/`seq_of_tables`/`custom_meta`.
+    /// Storage-specific auxiliary value: byte length for `InlineBytes`, bit width for
+    /// `FastFixedBits*`/`FixedBitsU128`, root count for `FastRootEnum*`/`FastExtEnum`, `lb` for
+    /// `FastConstrained*`, or index into
+    /// `structs`/`choices`/`ioc_tables`/`bit_window_runs`/`seq_of_tables`/`custom_meta`.
     pub aux: u32,
 }
 
@@ -281,52 +264,6 @@ const _: () = {
     assert!(mem::size_of::<StructLayout>() == 20);
     assert!(mem::align_of::<StructLayout>() == 4);
 };
-
-/// Callback pair for table-mode [`FieldStorageKind::Custom`] fields (e.g., safe Rust `CHOICE` enums,
-/// `SEQUENCE OF` containers, `OPEN TYPE` payloads, or unrolled child codecs).
-#[derive(Copy, Clone)]
-pub struct CustomCodecEntry {
-    /// Decodes a field value directly into uninitialized memory at `dst`.
-    ///
-    /// # Safety
-    /// - `dst` must be non-null, aligned to the concrete field type `F`, and valid for
-    ///   `size_of::<F>()` writable bytes for lifetime `'a`.
-    /// - On `Ok(())`, `dst` holds an initialized value of type `F`.
-    /// - On `Err(_)`, `dst` must be left uninitialized with no leaked partial values.
-    pub decode: for<'a> unsafe fn(
-        &mut BitReader<'a>,
-        &mut BumpArena<'a>,
-        *mut u8,
-    ) -> Result<(), CodecError>,
-
-    /// Encodes an initialized field value located at `src`.
-    ///
-    /// # Safety
-    /// - `src` must be non-null, aligned to the concrete field type `F`, and point to a valid
-    ///   initialized value of type `F` for the duration of the call.
-    pub encode: unsafe fn(
-        &mut BitWriter<'_>,
-        &mut OpenTypeLenPredictor,
-        *const u8,
-    ) -> Result<(), CodecError>,
-
-    /// Exact `core::mem::size_of::<Field>()` in bytes (validated against `struct_size` before
-    /// invoking `decode` or `encode`).
-    pub field_size: u16,
-
-    /// Exact `core::mem::align_of::<Field>()` in bytes (must be a non-zero power of two; validated
-    /// before invoking `decode` or `encode`).
-    pub field_align: u16,
-}
-
-impl fmt::Debug for CustomCodecEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CustomCodecEntry")
-            .field("field_size", &self.field_size)
-            .field("field_align", &self.field_align)
-            .finish_non_exhaustive()
-    }
-}
 
 /// Compact 4-byte `#[repr(C)]` metadata for one index-dispatched [`FieldStorageKind::Custom`]
 /// field in pure `.rodata` (zero pointer relocations).
@@ -1094,9 +1031,7 @@ pub struct AperTableSchema<'s> {
     /// Flat field layout table sliced by [`StructLayout::fields_start`], [`ExtItemDesc::fields_start`],
     /// [`ChoiceLayout::variants_start`], [`IocTableLayout::variants_start`], and flat-IE layouts.
     pub fields: &'s [FieldLayoutEntry],
-    /// Legacy custom field callback table indexed by [`FieldLayoutEntry::aux`] for `Custom`.
-    pub custom_codecs: &'s [CustomCodecEntry],
-    /// Compact 4-byte metadata table indexed by [`FieldLayoutEntry::aux`] when using index dispatch.
+    /// Compact 4-byte metadata table indexed by [`FieldLayoutEntry::aux`] for `Custom` fields.
     pub custom_meta: &'s [CustomCodecMeta],
     /// Optional single-entrypoint index-dispatched decode function for `Custom` fields.
     pub custom_decode_dispatch: Option<CustomDecodeDispatchFn>,
@@ -1130,7 +1065,6 @@ impl fmt::Debug for AperTableSchema<'_> {
             .field("ir", &self.ir)
             .field("structs", &self.structs)
             .field("fields", &self.fields)
-            .field("custom_codecs", &self.custom_codecs)
             .field("custom_meta", &self.custom_meta)
             .field("has_decode_dispatch", &self.custom_decode_dispatch.is_some())
             .field("has_encode_dispatch", &self.custom_encode_dispatch.is_some())
