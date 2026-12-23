@@ -6,7 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+### Changed
+- **Performance Baseline v2 — LTE Live-Traffic + `vasn-simd` (`benches/`)**:
+  - Replaced legacy 17-sample `benches/corpus/` with the 47-benchmark **v2 LTE Live-Traffic Baseline** (`3` busy-hour scenes × `4` replays × `3` production tiers `table`/`auto`/`guided` + `11` `vasn-simd` microkernels across `SWAR` and `AVX2+BMI2`), powered by SHA-256-cached 126-stream generation (`1 B..22,041 B`, Apple/Huawei/Xiaomi/Cat.4 profiles, full-depth recursive eNodeB containers, X.691 `>= 16 KiB` fragmentation).
+  - Replaced hardcoded CLI build flags with 9 declarative `.vasn-profile` configs (`benches/profiles/{lte_rrc,s1ap,x2ap}_{table,auto,guided}.vasn-profile`, full 12-root LTE-RRC + flattened S1AP/X2AP) and split per-tier isolated benchmark binaries (`bench_tier_driver.rs` + `bench_simd_driver.rs`) to eliminate cross-tier `mod 32` uop-cache alignment interference.
+  - Upgraded `benches/evolve.py` (`schema_version = 2`) and `benches/asm_profile.py` with `BumpArena` telemetry, `AVX2/SWAR` ratio reporting, 3-stack `guided` footprint guardrails (`<= +5.0%`), M5 `__decode_into` symbol profiling, `--allow-missing-aarch64`, and message-level `evolve.py drilldown` (`--outer-only`, `--compare`).
 
 ## [0.5.0] - 2026-12-21
 

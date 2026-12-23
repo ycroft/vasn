@@ -6,7 +6,7 @@ bitstreams across 4 classic UE capability profiles (Apple / Huawei / Xiaomi / Ca
 parallel `vasn-tracer-cli encode`, and expands 3 live-network busy-hour traffic models into
 deterministic weighted replay schedules.
 
-Kept decoupled from `benches/corpus/corpus_3gpp.json` and `benches/evolve.py`.
+Standalone zero-dep CLI; also invoked automatically with SHA-256 caching by `benches/evolve.py` (v2).
 
 Subcommands:
   generate  Encode all 126 LTE bitstreams in parallel and export JSON / .hex / schedules / report.md.

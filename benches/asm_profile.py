@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Dual-arch deep ASM profiler & diff tool for `vasn` (`AGENTS.md §8.3`).
+"""Dual-arch deep ASM profiler & diff tool for `vasn` v2 LTE Live-Traffic Baseline (`AGENTS.md §8.3`).
 
 Pure Python 3 standard library (zero external dependencies). Analyzes:
-  1. Standalone `.rlib` `.text` / `.rodata` footprints (`objdump -h`) for all 13 generated
-     codec crates and 4 runtime crates (`SWAR` and `AVX2+BMI2`).
-  2. Linked `bench_swar` / `bench_avx2` symbol footprints (`nm --print-size --size-sort`),
-     including top-5 largest symbols per S1AP tier.
-  3. Deep x86_64 function-level frame profiles (`objdump -d`) for tracked hot functions:
+  1. Standalone `.rlib` `.text` / `.rodata` footprints (`objdump -h`) for all 9 generated
+     LTE-RRC / S1AP / X2AP codec crates (`table`, `auto`, `guided`) and 4 runtime crates
+     (`SWAR` and `AVX2+BMI2`).
+  2. Per-tier linked binary (`bench_{table,auto,guided}_{swar,avx2}`) symbol footprints
+     (`nm --print-size --size-sort`), including top-5 largest symbols per crate.
+  3. Deep x86_64 function-level frame profiles (`objdump -d`) for tracked hot functions
+     (with M5 `__decode_into` fallback when thin `decode_pdu` wrappers inline into callers):
      `size_bytes`, `insn_count`, `stack_frame_bytes`, `callee_saved_pushes`, `call_count`,
      `branch_count`, and `avx2_bmi2_insns`.
   4. `libvasn_simd.rlib` multi-ISA vector instruction audit:
@@ -23,7 +25,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -31,49 +32,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
-GENERATED_MODS: tuple[tuple[str, str], ...] = (
-    ("s1ap_table", "aper"),
-    ("s1ap_auto", "aper"),
-    ("s1ap_guided", "aper"),
-    ("s1ap_full", "aper"),
-    ("lte_table", "uper"),
-    ("lte_auto", "uper"),
-    ("lte_full", "uper"),
-    ("lte_biz_table", "uper"),
-    ("lte_biz_auto", "uper"),
-    ("lte_biz_guided", "uper"),
-    ("nr_table", "uper"),
-    ("nr_auto", "uper"),
-    ("nr_full", "uper"),
-    ("nr_biz_table", "uper"),
-    ("nr_biz_auto", "uper"),
-    ("nr_biz_guided", "uper"),
-    ("mini_table", "uper"),
-    ("mini_auto", "uper"),
-    ("mini_full", "uper"),
+TIERS: tuple[str, ...] = ("table", "auto", "guided")
+
+PROTOCOLS: tuple[tuple[str, str], ...] = (
+    ("lte_rrc", "uper"),
+    ("s1ap", "aper"),
+    ("x2ap", "aper"),
 )
 
-# Fallback mapping from Plan 1 crate names (`_table`/`_auto`/`_guided`/`_full`) to legacy
-# snapshot crate names (`_simd`/`_hybrid`/`_unrolled` and `_t0`/`_t1`/`_t2`).
-LEGACY_MOD_ALIASES: dict[str, tuple[str, ...]] = {
-    "s1ap_table": ("s1ap_t0",),
-    "s1ap_auto": ("s1ap_simd", "s1ap_t1"),
-    "s1ap_guided": ("s1ap_hybrid",),
-    "s1ap_full": ("s1ap_unrolled", "s1ap_t2"),
-    "lte_table": ("lte_t0",),
-    "lte_auto": ("lte_simd", "lte_t1"),
-    "lte_full": ("lte_unrolled", "lte_t2"),
-    "lte_biz_auto": ("lte_biz_simd",),
-    "lte_biz_guided": ("lte_biz_hybrid",),
-    "nr_table": ("nr_t0",),
-    "nr_auto": ("nr_simd", "nr_t1"),
-    "nr_full": ("nr_unrolled", "nr_t2"),
-    "nr_biz_auto": ("nr_biz_simd",),
-    "nr_biz_guided": ("nr_biz_hybrid",),
-    "mini_table": ("mini_t0",),
-    "mini_auto": ("mini_simd", "mini_t1"),
-    "mini_full": ("mini_unrolled", "mini_t2"),
-}
+GENERATED_MODS: tuple[tuple[str, str, str], ...] = tuple(
+    (f"{proto}_{tier}", rule, tier)
+    for proto, rule in PROTOCOLS
+    for tier in TIERS
+)
 
 RUNTIME_RLIBS: tuple[str, ...] = (
     "libvasn_ir.rlib",
@@ -82,46 +53,32 @@ RUNTIME_RLIBS: tuple[str, ...] = (
     "libvasn_codec_uper.rlib",
 )
 
-# Exact legacy-mangled crate prefixes matching `run_phase3_baseline.sh` (Entry #0 continuity).
 MANGLED_CRATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (name, re.compile(rf"{len(name)}{re.escape(name)}"))
-    for name, _ in GENERATED_MODS
+    for name, _, _ in GENERATED_MODS
 )
 
-# Demangled crate prefix matcher (fallback for v0 mangling & display names).
 DEMANGLED_CRATE_RE = re.compile(
     r"(?:^|<|::)("
-    + "|".join(re.escape(name) for name, _ in GENERATED_MODS)
+    + "|".join(re.escape(name) for name, _, _ in GENERATED_MODS)
     + r")::"
 )
 
-# Tracked hot functions for deep x86_64 frame profiling.
-TRACKED_HOT_FUNCTIONS: tuple[tuple[str, str, str], ...] = (
-    ("nr_auto::UlCcchMessage::encode_pdu", "nr_auto", "UlCcchMessage::encode_pdu"),
-    ("nr_auto::UlCcchMessage::decode_pdu", "nr_auto", "UlCcchMessage::decode_pdu"),
-    ("nr_full::UlCcchMessage::encode_pdu", "nr_full", "UlCcchMessage::encode_pdu"),
-    ("nr_full::UlCcchMessage::decode_pdu", "nr_full", "UlCcchMessage::decode_pdu"),
-    ("lte_auto::UlCcchMessage::encode_pdu", "lte_auto", "UlCcchMessage::encode_pdu"),
-    ("lte_auto::UlCcchMessage::decode_pdu", "lte_auto", "UlCcchMessage::decode_pdu"),
-    ("lte_full::UlCcchMessage::encode_pdu", "lte_full", "UlCcchMessage::encode_pdu"),
-    ("lte_full::UlCcchMessage::decode_pdu", "lte_full", "UlCcchMessage::decode_pdu"),
-    ("s1ap_table::S1apPdu::decode_pdu", "s1ap_table", "S1apPdu::decode_pdu"),
-    ("s1ap_table::S1apPdu::encode_pdu", "s1ap_table", "S1apPdu::encode_pdu"),
-    ("s1ap_auto::S1apPdu::decode_pdu", "s1ap_auto", "S1apPdu::decode_pdu"),
-    ("s1ap_auto::S1apPdu::encode_pdu", "s1ap_auto", "S1apPdu::encode_pdu"),
-    ("s1ap_guided::S1apPdu::decode_pdu", "s1ap_guided", "S1apPdu::decode_pdu"),
-    ("s1ap_guided::S1apPdu::encode_pdu", "s1ap_guided", "S1apPdu::encode_pdu"),
-    ("s1ap_full::S1apPdu::decode_pdu", "s1ap_full", "S1apPdu::decode_pdu"),
-    ("s1ap_full::S1apPdu::encode_pdu", "s1ap_full", "S1apPdu::encode_pdu"),
-    ("lte_biz_guided::DlDcchMessage::decode_pdu", "lte_biz_guided", "DlDcchMessage::decode_pdu"),
-    ("lte_biz_guided::DlDcchMessage::encode_pdu", "lte_biz_guided", "DlDcchMessage::encode_pdu"),
-    ("nr_biz_guided::DlDcchMessage::decode_pdu", "nr_biz_guided", "DlDcchMessage::decode_pdu"),
-    ("nr_biz_guided::DlDcchMessage::encode_pdu", "nr_biz_guided", "DlDcchMessage::encode_pdu"),
-    ("nr_biz_guided::UeNrCapability::decode_pdu", "nr_biz_guided", "UeNrCapability::decode_pdu"),
-    ("nr_biz_guided::UeNrCapability::encode_pdu", "nr_biz_guided", "UeNrCapability::encode_pdu"),
+# (display_label, tier, crate_name, Type::method)
+TRACKED_HOT_FUNCTIONS: tuple[tuple[str, str, str, str], ...] = tuple(
+    (f"{proto}_{tier}::{ty}::{meth}", tier, f"{proto}_{tier}", f"{ty}::{meth}")
+    for proto, ty in (
+        ("s1ap", "S1apPdu"),
+        ("x2ap", "X2apPdu"),
+        ("lte_rrc", "UlDcchMessage"),
+        ("lte_rrc", "DlDcchMessage"),
+        ("lte_rrc", "UeEutraCapability"),
+        ("lte_rrc", "HandoverPreparationInformation"),
+    )
+    for tier in TIERS
+    for meth in ("decode_pdu", "encode_pdu")
 )
 
-# Regexes for instruction classification (consistent with Entry #0 baseline audit).
 X86_INSN_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+([a-z0-9]+)(?:\s+(.*))?$")
 X86_AVX2_BMI2_MNEM_RE = re.compile(
     r"^(?:vpshufb|vpcmpeq|vpmovmskb|vmovdqu|vmovdqa|vpand|vpor|vpxor|vpsrl|vpsll|vpadd|vpsub|"
@@ -180,9 +137,9 @@ def measure_rlib_sections(rlib_path: Path) -> dict[str, int]:
     return {"text": text_bytes, "rodata": rodata_bytes, "total": text_bytes + rodata_bytes}
 
 
-def _match_mangled_crate(sym_name: str) -> str | None:
+def _match_mangled_crate(sym_name: str, allowed: set[str]) -> str | None:
     for mod_name, pat in MANGLED_CRATE_PATTERNS:
-        if pat.search(sym_name):
+        if mod_name in allowed and pat.search(sym_name):
             return mod_name
     return None
 
@@ -197,16 +154,17 @@ def strip_rust_hash(demangled: str) -> str:
     return re.sub(r"::h[0-9a-f]{16}$", "", demangled)
 
 
-def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
-    """Compute per-crate linked `.T`/`.R` byte totals and top-5 symbols via `nm --print-size`."""
+def measure_tier_binary_symbols(bin_path: Path, tier: str) -> dict[str, Any]:
+    """Compute per-crate linked `.T`/`.R` byte totals and top-5 symbols in one tier binary."""
+    tier_mods = [f"{proto}_{tier}" for proto, _ in PROTOCOLS]
+    allowed = set(tier_mods)
     per_mod: dict[str, dict[str, Any]] = {
         name: {"text": 0, "rodata": 0, "total": 0, "symbol_count": 0}
-        for name, _ in GENERATED_MODS
+        for name in tier_mods
     }
     if not bin_path.exists():
-        return {"modules": per_mod, "top_symbols": {}}
+        return {"modules": per_mod, "top_symbols": {m: [] for m in tier_mods}, "_text_syms": []}
 
-    # 1. Exact mangled pass (100% consistent with Entry #0 `run_phase3_baseline.sh`).
     proc_mangled = _run_cmd(["nm", "--print-size", str(bin_path)], check=False)
     for line in proc_mangled.stdout.splitlines():
         parts = line.split(None, 3)
@@ -218,7 +176,7 @@ def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
             continue
         sym_type = parts[2]
         sym_name = parts[3]
-        mod = _match_mangled_crate(sym_name)
+        mod = _match_mangled_crate(sym_name, allowed)
         if mod is None:
             continue
         entry = per_mod[mod]
@@ -232,16 +190,8 @@ def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
     for entry in per_mod.values():
         entry["total"] = entry["text"] + entry["rodata"]
 
-    # 2. Demangled size-sorted pass for top-5 largest text symbols per S1AP tier & function index.
     proc_dem = _run_cmd(["nm", "--print-size", "--size-sort", "-C", str(bin_path)], check=False)
-    s1ap_tops: dict[str, list[dict[str, Any]]] = {
-        "s1ap_table": [],
-        "s1ap_auto": [],
-        "s1ap_guided": [],
-        "s1ap_full": [],
-        "lte_biz_guided": [],
-        "nr_biz_guided": [],
-    }
+    mod_tops: dict[str, list[dict[str, Any]]] = {m: [] for m in tier_mods}
     all_text_syms: list[tuple[int, int, str]] = []
     for line in proc_dem.stdout.splitlines():
         parts = line.split(None, 3)
@@ -257,8 +207,8 @@ def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
         if sym_type in ("T", "t", "W", "w"):
             all_text_syms.append((addr, sz, demangled))
             mod = _match_demangled_crate(demangled)
-            if mod in s1ap_tops:
-                s1ap_tops[mod].append(
+            if mod in mod_tops:
+                mod_tops[mod].append(
                     {
                         "name": strip_rust_hash(demangled),
                         "size_bytes": sz,
@@ -267,7 +217,7 @@ def measure_linked_symbols(bin_path: Path) -> dict[str, Any]:
                 )
 
     top_symbols: dict[str, list[dict[str, Any]]] = {}
-    for mod, items in s1ap_tops.items():
+    for mod, items in mod_tops.items():
         items.sort(key=lambda x: x["size_bytes"], reverse=True)
         top_symbols[mod] = items[:5]
 
@@ -345,19 +295,19 @@ def _disassemble_x86_range(bin_path: Path, start_addr: int, size_bytes: int) -> 
     }
 
 
-def profile_hot_functions_x86(
-    bin_path: Path, text_syms: list[tuple[int, int, str]]
+def profile_hot_functions_for_tier(
+    bin_path: Path, tier: str, text_syms: list[tuple[int, int, str]]
 ) -> dict[str, Any]:
-    """Extract deep x86_64 frame profiles for tracked hot functions + largest S1AP symbols."""
+    """Extract deep x86_64 frame profiles for tracked hot functions + top-3 guided symbols in one tier binary."""
     if not bin_path.exists():
         return {}
 
     profiles: dict[str, Any] = {}
 
-    # 1. Tracked hot PDU entrypoints (`nr_simd/unrolled`, `lte_simd/unrolled`, `s1ap_table/simd/hybrid/unrolled`).
-    for label, mod_prefix, fn_suffix in TRACKED_HOT_FUNCTIONS:
-        parts = fn_suffix.split("::")
-        ty_name, method_name = parts[0], parts[1]
+    for label, fn_tier, mod_prefix, fn_suffix in TRACKED_HOT_FUNCTIONS:
+        if fn_tier != tier:
+            continue
+        ty_name, method_name = fn_suffix.split("::", 1)
 
         def find_exact(m_name: str) -> list[tuple[int, int, str]]:
             angle_target = f"<{mod_prefix}::{ty_name}>::{m_name}"
@@ -370,10 +320,15 @@ def profile_hot_functions_x86(
 
         matches = find_exact(method_name)
         matched_via_fallback = False
-        if not matches and method_name.endswith("_pdu"):
-            # If thin `*_pdu` wrapper was inlined into bench_driver, inspect inner `decode`/`encode`.
-            base_method = method_name[:-4]
-            matches = find_exact(base_method)
+        if not matches and method_name == "decode_pdu":
+            # M5: `SEQUENCE`/`CHOICE`/`FlatTable` emit `unsafe fn __decode_into` rather than `fn decode`.
+            for cand_method in ("__decode_into", "decode"):
+                matches = find_exact(cand_method)
+                if matches:
+                    matched_via_fallback = True
+                    break
+        elif not matches and method_name == "encode_pdu":
+            matches = find_exact("encode")
             matched_via_fallback = bool(matches)
 
         if not matches:
@@ -389,7 +344,6 @@ def profile_hot_functions_x86(
             }
             continue
 
-        # Pick largest matching symbol (in case of multiple instantiations).
         addr, sz, demangled = max(matches, key=lambda x: x[1])
         prof = _disassemble_x86_range(bin_path, addr, sz)
         prof["symbol"] = strip_rust_hash(demangled)
@@ -397,19 +351,21 @@ def profile_hot_functions_x86(
             prof["fallback_inner_symbol"] = True
         profiles[label] = prof
 
-    # 2. Top-3 largest symbols in `s1ap_table`, `s1ap_auto`, `s1ap_guided`, `s1ap_full` (for bloat tracking).
-    for mod_name in ("s1ap_table", "s1ap_auto", "s1ap_guided", "s1ap_full"):
-        mod_syms = [
-            (addr, sz, name)
-            for addr, sz, name in text_syms
-            if _match_demangled_crate(name) == mod_name
-        ]
-        mod_syms.sort(key=lambda x: x[1], reverse=True)
-        for rank, (addr, sz, demangled) in enumerate(mod_syms[:3], start=1):
-            key = f"{mod_name}::#top{rank}"
-            prof = _disassemble_x86_range(bin_path, addr, sz)
-            prof["symbol"] = strip_rust_hash(demangled)
-            profiles[key] = prof
+    # Top-3 largest symbols per production guided crate (for bloat & framing inspection).
+    if tier == "guided":
+        for proto, _ in PROTOCOLS:
+            mod_name = f"{proto}_guided"
+            mod_syms = [
+                (addr, sz, name)
+                for addr, sz, name in text_syms
+                if _match_demangled_crate(name) == mod_name
+            ]
+            mod_syms.sort(key=lambda x: x[1], reverse=True)
+            for rank, (addr, sz, demangled) in enumerate(mod_syms[:3], start=1):
+                key = f"{mod_name}::#top{rank}"
+                prof = _disassemble_x86_range(bin_path, addr, sz)
+                prof["symbol"] = strip_rust_hash(demangled)
+                profiles[key] = prof
 
     return profiles
 
@@ -489,8 +445,8 @@ def audit_aarch64_simd_rlib(rlib_path: Path, *, mode: str = "neon") -> dict[str,
     return {"available": True, "total": total, "top_mnemonics": top}
 
 
-def profile_build_dir(build_dir: Path) -> dict[str, Any]:
-    """Collect complete `.rlib`, linked `nm`, deep x86_64 frame, and 4-ISA SIMD profiles."""
+def profile_build_dir(build_dir: Path, *, tiers: tuple[str, ...] = TIERS) -> dict[str, Any]:
+    """Collect complete `.rlib`, per-tier linked `nm`, deep x86_64 frame, and 4-ISA SIMD profiles."""
     swar_deps = build_dir / "target_swar" / "release"
     avx2_deps = build_dir / "target_avx2" / "release"
     swar_mods = build_dir / "swar_mods"
@@ -499,10 +455,13 @@ def profile_build_dir(build_dir: Path) -> dict[str, Any]:
 
     # 1. Generated `.rlib` and `.rs` sizes
     rlib_generated: dict[str, Any] = {}
-    for mod_name, rule in GENERATED_MODS:
+    for mod_name, rule, mod_tier in GENERATED_MODS:
+        if mod_tier not in tiers:
+            continue
         rs_path = gen_dir / f"{mod_name}.rs"
         rlib_generated[mod_name] = {
             "rule": rule,
+            "tier": mod_tier,
             "gen_rs_bytes": rs_path.stat().st_size if rs_path.exists() else 0,
             "swar": measure_rlib_sections(swar_mods / f"lib{mod_name}.rlib"),
             "avx2": measure_rlib_sections(avx2_mods / f"lib{mod_name}.rlib"),
@@ -516,24 +475,25 @@ def profile_build_dir(build_dir: Path) -> dict[str, Any]:
             "avx2": measure_rlib_sections(avx2_deps / crate_file),
         }
 
-    # 3. Linked binary symbol footprints (`bench_swar`, `bench_avx2`)
-    bench_swar = build_dir / "bench_swar"
-    bench_avx2 = build_dir / "bench_avx2"
-    linked_swar_raw = measure_linked_symbols(bench_swar)
-    linked_avx2_raw = measure_linked_symbols(bench_avx2)
+    # 3 & 4. Per-tier linked binary symbol footprints & deep x86_64 hot-function frame profiles
+    linked_swar_mods: dict[str, Any] = {}
+    linked_avx2_mods: dict[str, Any] = {}
+    linked_swar_tops: dict[str, Any] = {}
+    linked_avx2_tops: dict[str, Any] = {}
+    hot_fn_avx2: dict[str, Any] = {}
+    hot_fn_swar: dict[str, Any] = {}
 
-    # 4. Deep x86_64 hot-function frame profiles (`bench_avx2` primary, `bench_swar` secondary)
-    hot_fn_avx2 = profile_hot_functions_x86(bench_avx2, linked_avx2_raw.get("_text_syms", []))
-    hot_fn_swar = profile_hot_functions_x86(bench_swar, linked_swar_raw.get("_text_syms", []))
-
-    linked_swar = {
-        "modules": linked_swar_raw["modules"],
-        "top_symbols": linked_swar_raw["top_symbols"],
-    }
-    linked_avx2 = {
-        "modules": linked_avx2_raw["modules"],
-        "top_symbols": linked_avx2_raw["top_symbols"],
-    }
+    for tier in tiers:
+        bin_swar = build_dir / f"bench_{tier}_swar"
+        bin_avx2 = build_dir / f"bench_{tier}_avx2"
+        swar_raw = measure_tier_binary_symbols(bin_swar, tier)
+        avx2_raw = measure_tier_binary_symbols(bin_avx2, tier)
+        linked_swar_mods.update(swar_raw["modules"])
+        linked_avx2_mods.update(avx2_raw["modules"])
+        linked_swar_tops.update(swar_raw["top_symbols"])
+        linked_avx2_tops.update(avx2_raw["top_symbols"])
+        hot_fn_avx2.update(profile_hot_functions_for_tier(bin_avx2, tier, avx2_raw.get("_text_syms", [])))
+        hot_fn_swar.update(profile_hot_functions_for_tier(bin_swar, tier, swar_raw.get("_text_syms", [])))
 
     # 5. Multi-ISA `libvasn_simd.rlib` instruction audit
     aarch64_neon_rlib = (
@@ -558,8 +518,8 @@ def profile_build_dir(build_dir: Path) -> dict[str, Any]:
     return {
         "rlib_generated": rlib_generated,
         "rlib_runtime": rlib_runtime,
-        "linked_swar": linked_swar,
-        "linked_avx2": linked_avx2,
+        "linked_swar": {"modules": linked_swar_mods, "top_symbols": linked_swar_tops},
+        "linked_avx2": {"modules": linked_avx2_mods, "top_symbols": linked_avx2_tops},
         "hot_functions_avx2": hot_fn_avx2,
         "hot_functions_swar": hot_fn_swar,
         "simd_isa_audit": simd_isa_audit,
@@ -578,49 +538,30 @@ def _pct_delta(base: float, cand: float) -> float:
     return ((cand - base) / base) * 100.0
 
 
-def _lookup_mod_stats(mods: dict[str, Any], mod_name: str) -> dict[str, Any]:
-    if mod_name in mods:
-        return mods[mod_name]
-    for legacy in LEGACY_MOD_ALIASES.get(mod_name, ()):
-        if legacy in mods:
-            return mods[legacy]
-    return {"text": 0, "total": 0}
-
-
-def _lookup_hot_fn(fns: dict[str, Any], fn_key: str) -> dict[str, Any]:
-    if fn_key in fns:
-        return fns[fn_key]
-    mod_prefix, sep, rest = fn_key.partition("::")
-    if sep:
-        for legacy in LEGACY_MOD_ALIASES.get(mod_prefix, ()):
-            legacy_key = f"{legacy}::{rest}"
-            if legacy_key in fns:
-                return fns[legacy_key]
-    return {}
-
-
 def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markdown: bool = False) -> str:
     """Format a crisp side-by-side ASM & binary footprint delta report."""
     base = _extract_asm_section(base_doc)
     cand = _extract_asm_section(cand_doc)
     lines: list[str] = []
 
-    # 1. Linked binary symbol footprint delta (AVX2+BMI2)
-    lines.append("### Linked Symbol Footprint Delta (`bench_avx2`, `nm --print-size`)")
+    # 1. Linked binary symbol footprint delta (per-tier AVX2+BMI2 binaries)
+    lines.append("### Linked Symbol Footprint Delta (`bench_{table,auto,guided}_avx2`, `nm --print-size`)")
     if markdown:
         lines.append("| Module | Base `.T` | Cand `.T` | Delta `.T` | Base Total | Cand Total | Delta Total |")
         lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
     else:
         lines.append(
-            f"{'Module':<14} | {'Base .T':>10} {'Cand .T':>10} {'Delta':>10} | {'Base Tot':>10} {'Cand Tot':>10} {'Delta':>10}"
+            f"{'Module':<16} | {'Base .T':>10} {'Cand .T':>10} {'Delta':>10} | {'Base Tot':>10} {'Cand Tot':>10} {'Delta':>10}"
         )
-        lines.append("-" * 82)
+        lines.append("-" * 84)
 
     b_mods = base.get("linked_avx2", {}).get("modules", {})
     c_mods = cand.get("linked_avx2", {}).get("modules", {})
-    for mod_name, _ in GENERATED_MODS:
-        bm = _lookup_mod_stats(b_mods, mod_name)
-        cm = _lookup_mod_stats(c_mods, mod_name)
+    for mod_name, _, _ in GENERATED_MODS:
+        if mod_name not in b_mods and mod_name not in c_mods:
+            continue
+        bm = b_mods.get(mod_name, {"text": 0, "total": 0})
+        cm = c_mods.get(mod_name, {"text": 0, "total": 0})
         dt = _pct_delta(bm.get("text", 0), cm.get("text", 0))
         dtot = _pct_delta(bm.get("total", 0), cm.get("total", 0))
         if markdown:
@@ -630,35 +571,30 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
             )
         else:
             lines.append(
-                f"{mod_name:<14} | {bm.get('text', 0):>10,} {cm.get('text', 0):>10,} {dt:>+9.1f}% | "
+                f"{mod_name:<16} | {bm.get('text', 0):>10,} {cm.get('text', 0):>10,} {dt:>+9.1f}% | "
                 f"{bm.get('total', 0):>10,} {cm.get('total', 0):>10,} {dtot:>+9.1f}%"
             )
 
     # 2. Deep x86_64 hot-function frame profile delta
     lines.append("")
-    lines.append("### Deep x86_64 Function Frame Profile Delta (`bench_avx2`)")
+    lines.append("### Deep x86_64 Function Frame Profile Delta (`bench_{table,auto,guided}_avx2`)")
     b_fns = base.get("hot_functions_avx2", {})
     c_fns = cand.get("hot_functions_avx2", {})
-    fn_keys = [k for k, _, _ in TRACKED_HOT_FUNCTIONS]
+    fn_keys = [k for k, _, _, _ in TRACKED_HOT_FUNCTIONS if k in b_fns or k in c_fns]
     if markdown:
         lines.append("| Function | Size (B) | Frame (B) | Pushes | Calls | Branches | AVX2/BMI2 |")
         lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")
     else:
         lines.append(
-            f"{'Function':<40} | {'Size (B)':>15} | {'Frame (B)':>11} | {'Push':>7} | {'Calls':>7} | {'Br':>9} | {'SIMD':>7}"
+            f"{'Function':<54} | {'Size (B)':>15} | {'Frame (B)':>11} | {'Push':>7} | {'Calls':>7} | {'Br':>9} | {'SIMD':>7}"
         )
-        lines.append("-" * 112)
+        lines.append("-" * 126)
 
     for k in fn_keys:
-        bf = _lookup_hot_fn(b_fns, k)
-        cf = _lookup_hot_fn(c_fns, k)
+        bf = b_fns.get(k, {})
+        cf = c_fns.get(k, {})
         if bf.get("inlined_into_caller") and cf.get("inlined_into_caller"):
-            size_s = "inlined"
-            frm_s = "-"
-            push_s = "-"
-            call_s = "-"
-            br_s = "-"
-            simd_s = "-"
+            size_s, frm_s, push_s, call_s, br_s, simd_s = "inlined", "-", "-", "-", "-", "-"
         else:
             size_s = f"{bf.get('size_bytes', 0)}->{cf.get('size_bytes', 0)}"
             frm_s = f"{bf.get('stack_frame_bytes', 0)}->{cf.get('stack_frame_bytes', 0)}"
@@ -672,7 +608,7 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
             )
         else:
             lines.append(
-                f"{k:<40} | {size_s:>15} | {frm_s:>11} | {push_s:>7} | {call_s:>7} | {br_s:>9} | {simd_s:>7}"
+                f"{k:<54} | {size_s:>15} | {frm_s:>11} | {push_s:>7} | {call_s:>7} | {br_s:>9} | {simd_s:>7}"
             )
 
     # 3. `libvasn_simd.rlib` multi-ISA instruction count delta
@@ -699,9 +635,8 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
         b_cnt = bi.get("avx512_specific_total", bi.get("total", 0)) if key == "x86_64_avx512" else bi.get("total", 0)
         c_cnt = ci.get("avx512_specific_total", ci.get("total", 0)) if key == "x86_64_avx512" else ci.get("total", 0)
         if not bi.get("available") and not ci.get("available"):
-            val_str = "N/A"
             if markdown:
-                lines.append(f"| {label} | {val_str} | {val_str} | — |")
+                lines.append(f"| {label} | N/A | N/A | — |")
             else:
                 lines.append(f"{label:<28} | {'N/A':>10} {'N/A':>10} {'-':>10}")
             continue

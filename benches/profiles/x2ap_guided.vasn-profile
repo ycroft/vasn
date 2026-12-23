@@ -1,0 +1,9 @@
+# X2AP APER stack (flattened ProtocolIE) — Hot-Guided (`unroll = auto` + live-traffic hot types)
+roots = X2AP-PDU
+unroll = auto
+api = roots
+flatten_protocol_ie = true
+hot_depth = 4
+hot = X2AP-PDU, HandoverRequest, HandoverRequestAcknowledge, SNStatusTransfer
+hot = UEContextRelease, RLFIndication, SgNBAdditionRequest
+hot = UE-ContextInformation, E-RABs-ToBeSetup-Item, E-RABs-Admitted-Item, E-RAB-Level-QoS-Parameters

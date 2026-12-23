@@ -1,0 +1,5 @@
+# S1AP APER stack (flattened ProtocolIE) — Auto-Unroll (`unroll = auto`)
+roots = S1AP-PDU, SourceeNB-ToTargeteNB-TransparentContainer, TargeteNB-ToSourceeNB-TransparentContainer
+unroll = auto
+api = roots
+flatten_protocol_ie = true

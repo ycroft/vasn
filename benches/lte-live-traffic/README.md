@@ -1,11 +1,11 @@
 # `benches/lte-live-traffic` — LTE 现网真实话务比例码流生成器
 
-面向未来性能基准测试的 **LTE 现网真实话务模型与 126 条全流程码流生成器**（与现有静态小语料 [`benches/corpus/`](../corpus/) 及 `benches/evolve.py` 完全解耦）。
+为 `vasn` v2 性能自进化基线（[`benches/evolve.py`](../evolve.py)）提供底层语料的 **LTE 现网真实话务模型与 126 条全流程码流生成器**（同时保持零依赖独立 CLI，可脱离 `evolve.py` 单独运行与定制话务比例）：
 
-- **全流程真实嵌套**：覆盖 LTE-RRC（Uu 全信道 + InterNode 容器）、S1AP（真嵌套 `UERadioCapability` 与 `SourceeNB-ToTargeteNB-TransparentContainer`）、X2AP（含 `HandoverPreparationInformation` 与 EN-DC `CG-ConfigInfo`）以及 4G 锚点 EN-DC NR 能力容器，所有构造器均已通过 `vasn` 往返与 Wireshark `tshark 4.2.2` 126/126 零告警校验；
+- **全流程真实嵌套**：覆盖 LTE-RRC（Uu 全信道 + InterNode 容器）、S1AP（规范 IE 顺序、真嵌套 `UERadioCapability` 与 `SourceeNB-ToTargeteNB-TransparentContainer`）、X2AP（含 `HandoverPreparationInformation` 与 EN-DC `CG-ConfigInfo`）以及 4G 锚点 EN-DC NR 能力容器，所有构造器均已通过 `vasn` 全深度往返与 Wireshark `tshark 4.2.2` 126/126 零告警校验；
 - **四类经典终端画像**：Apple 旗舰（纯 LTE 17.9 KB / EN-DC 21.5~22.0 KB，触发 Rel-16 分段与 X.691 ≥16K 分片）、华为旗舰（10.7~13.4 KB）、小米旗舰（8.6~11.0 KB）及 LTE Cat.4 对照组（159~665 B）；
 - **三套现网话务比例模型**：城区综合宏站（X2:S1 = 81:19）、高速/跨厂家边界、4G 锚点 EN-DC，可一键展开确定性 1,000 条加权回放序列；
-- **零产物入库、秒级按需生成**：仓库仅保留源码与 JSON 配置（16 个文件，~240 KB），`output/` 已列入 `.gitignore`，4 核并发编码约 **4.5 秒**即可产出全套码流与调度序列，且**无任何第三方依赖或 `tshark` 依赖**。
+- **零产物入库、秒级按需生成与哈希缓存**：仓库仅保留源码与 JSON 配置（16 个文件，~240 KB），`output/` 已列入 `.gitignore`；4 核并发编码约 **4 秒**即可产出全套码流与调度序列，`benches/evolve.py` 自动按 SHA-256 缓存在 `/tmp/vasn_evolve_traffic_cache/` 中（冷生成 ~4 秒，热复用 0 秒），且**无任何第三方依赖或 `tshark` 依赖**。
 
 ---
 

@@ -15,7 +15,7 @@
 | **6-ISA 向量运行时** | `vasn-simd` / `vasn-codec-aper` / `vasn-codec-uper` | `#![no_std]` 零堆分配运行时与 `BumpArena`；编译期静态分派 6-ISA（`SWAR` / `SSE4.2` / `AVX2+BMI2` / `AVX-512` / `NEON` / `SVE`）× 7 大领域算子（`bit_window`/`batch_int`/`bit_bool`/`ioc_u16`/`bit_copy`/`char_str`/`preamble`）；表引擎完整支持扩展组 `[[ ... ]]`、`CHOICE`、`KeyedOpenType`、`FastExtEnum`、内联微操作、`BitWindowRun`、`BatchConstrainedInt`、`BatchBool`、`FlatIeOps` 按需裁剪 | `DONE` |
 | **追踪器与多格式序列化** | `vasn-tracer` / `vasn-tracer-cli` | 内存直编（无需落盘 `.rs` 或调用 `rustc`）+ 比特级追踪编解码；`VASN-JSON v1`（[`docs/vasn-json-spec.md`](vasn-json-spec.md)）、XER XML、ASN.1 Value Notation 无损往返；Strict / Tolerant 错码隔离诊断 | `DONE` |
 | **桌面端工作台** | `vasn-desktop` | Tauri v2 + React 19 + Vite；多模块 3GPP 工程编译管理、双向实时悬停高亮比特网格 / Hex / 协议树视图、中英文切换、HTTP Web Bridge（[`docs/desktop-ipc-contract.md`](desktop-ipc-contract.md)） | `DONE` |
-| **工程化与发布体系** | `benches/` / `scripts/` / `.github/` | `benches/evolve.py` + `asm_profile.py` 性能自进化框架；17 条真实 3GPP 业务语料；`scripts/release.py` 锁步发版与 GitHub Actions Linux/Windows 双平台二进制归档 | `DONE` |
+| **工程化与发布体系** | `benches/` / `scripts/` / `.github/` | `benches/evolve.py` (v2) + `asm_profile.py` 性能自进化框架；LTE 现网真实话务基线（126 条 `1 B..22 KB` 全流程码流 × 3 场景 + 11 个 `vasn-simd` 微基准，9 份 `.vasn-profile`，支持 `drilldown` 单消息钻取）；`scripts/release.py` 锁步发版与 GitHub Actions Linux/Windows 双平台二进制归档 | `DONE` |
 
 ---
 

@@ -901,3 +901,104 @@ Baseline: 1e57b06 (2026-12-18T18:10:27Z)  vs  Candidate: 4f145bd (2026-12-18T19:
 - **Conformance Gate**: `cargo test`, `qemu-aarch64`, `tshark` differential
 - **Decision & Rationale**: `Keep` / `Revert`
 -->
+
+---
+
+## v2 Baseline — LTE Live-Traffic (Full-Channel LTE-RRC + Flattened S1AP + Flattened X2AP + `vasn-simd`)
+
+> Switched from v1 synthetic small-sample corpus (17 payloads, 6B..1.3KB) to 3GPP LTE live-network weighted traffic (126 payloads, 1B..22KB, Apple/Huawei/Xiaomi/Cat.4 profiles, full-depth recursive container decode/encode, per-tier isolated binaries `table`/`auto`/`guided`, `schema_version = 2`). Historical v1 entries `#0–#11` are preserved above.
+
+| Date | Commit | Target | Entry & Hypothesis | Latency Delta | Throughput | Guided Footprints (`.T+.R`) | SIMD ISA | Conformance | Decision |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-22 | `367d42d` | LTE Live-Traffic (3 scenes × 4 replays × 3 tiers) + 11 vasn-simd | **v2-#0**: Establish clean v2 live-network baseline (1B..22KB, full-depth recursive containers, per-tier isolated binaries, schema_version=2) | `urban_macro_all_guided`: dec `29296.7ns` / enc `23115.0ns` | dec `0.18` / enc `0.23` Gbps | `lte_rrc_guided` 883,560B; `s1ap_guided` 102,270B; `x2ap_guided` 95,903B | AVX2=1934, NEON=0, SVE=0, AVX512=1140 | PASS | **Baseline** |
+<!-- V2_LEDGER_TABLE_END -->
+
+### v2 Detailed Iteration Notes
+
+#### Entry v2-#0 — 2026-12-22 — LTE Live-Traffic Baseline v2 (Full-Channel LTE-RRC + Flattened S1AP + Flattened X2AP + vasn-simd) (`367d42d`)
+
+- **Target**: LTE Live-Traffic (3 scenes × 4 replays × 3 tiers) + 11 vasn-simd
+- **Hypothesis**: Establish clean v2 live-network baseline (1B..22KB, full-depth recursive containers, per-tier isolated binaries, schema_version=2)
+- **Conformance Gate**: PASS
+- **Decision**: **Baseline**
+- **Notes**: Replaces v1 17-stream small-sample corpus. Per-message drilldown on lte_urban_macro guided/AVX2 confirms 4.8% jumbo_>8KB flagship UE-Cap messages account for ~97% of full-depth eNodeB CPU and up to 1.33 MiB BumpArena usage (outer APER framing is <0.6% of total cost).
+
+=== vasn v2 LTE Live-Traffic Snapshot (commit=367d42d, wall=299.09s, cpu=Intel(R) Xeon(R) CPU @ 2.30GHz, benchmarks=47, noisy=8) ===
+
+### Scene: `lte_urban_macro` (AVX2+BMI2 vs SWAR, Full-Depth Real-eNodeB Containers)
+| Key | AvgB | Dec ns | Dec Gbps | Enc ns | Enc Gbps | AVX2/SWAR (Dec/Enc) | IQR% | PeakArena | AvgArena |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
+| `urban_macro_lte_rrc_table` | 85.1 | 1553.4 | 0.44 | 1248.5 | 0.55 | 1.02x / 1.01x | 6.2%* | 38.9 KB | 9.6 KB |
+| `urban_macro_lte_rrc_auto` | 85.1 | 1114.3 | 0.61 | 820.1 | 0.83 | 1.00x / 1.07x | 3.4% | 38.9 KB | 9.6 KB |
+| `urban_macro_lte_rrc_guided` | 85.1 | 886.9 | 0.77 | 683.1 | 1.00 | 1.01x / 1.01x | 8.1%* | 38.9 KB | 9.6 KB |
+| `urban_macro_s1ap_table` | 1368.4 | 77711.0 | 0.14 | 62497.4 | 0.18 | 1.05x / 1.02x | 3.7% | 1312.6 KB | 90.2 KB |
+| `urban_macro_s1ap_auto` | 1368.4 | 73893.4 | 0.15 | 56876.2 | 0.19 | 1.08x / 1.14x | 2.0% | 1312.6 KB | 90.2 KB |
+| `urban_macro_s1ap_guided` | 1368.4 | 61257.6 | 0.18 | 46707.3 | 0.23 | 1.09x / 1.07x | 3.3% | 1312.6 KB | 90.2 KB |
+| `urban_macro_x2ap_table` | 2471.0 | 136558.9 | 0.14 | 111387.6 | 0.18 | 1.07x / 1.03x | 2.8% | 1294.8 KB | 167.2 KB |
+| `urban_macro_x2ap_auto` | 2471.0 | 133004.2 | 0.15 | 102583.0 | 0.19 | 1.10x / 1.12x | 1.0% | 1294.8 KB | 167.2 KB |
+| `urban_macro_x2ap_guided` | 2471.0 | 112193.8 | 0.18 | 86998.9 | 0.23 | 1.07x / 1.01x | 3.5% | 1294.8 KB | 167.2 KB |
+| `urban_macro_all_table` | 658.0 | 37197.8 | 0.14 | 33007.3 | 0.16 | 1.03x / 0.93x | 4.6% | 1312.6 KB | 47.4 KB |
+| `urban_macro_all_auto` | 658.0 | 35418.4 | 0.15 | 27974.5 | 0.19 | 1.05x / 1.11x | 2.3% | 1312.6 KB | 47.4 KB |
+| `urban_macro_all_guided` | 658.0 | 29296.7 | 0.18 | 23115.0 | 0.23 | 1.06x / 1.03x | 4.6% | 1312.6 KB | 47.4 KB |
+
+### Scene: `lte_high_mobility` (AVX2+BMI2 vs SWAR, Full-Depth Real-eNodeB Containers)
+| Key | AvgB | Dec ns | Dec Gbps | Enc ns | Enc Gbps | AVX2/SWAR (Dec/Enc) | IQR% | PeakArena | AvgArena |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
+| `high_mobility_lte_rrc_table` | 73.3 | 1880.3 | 0.31 | 1438.4 | 0.41 | 0.98x / 1.02x | 1.6% | 38.9 KB | 9.9 KB |
+| `high_mobility_lte_rrc_auto` | 73.3 | 1312.7 | 0.45 | 992.0 | 0.59 | 1.01x / 1.05x | 3.3% | 38.9 KB | 9.9 KB |
+| `high_mobility_lte_rrc_guided` | 73.3 | 1045.9 | 0.56 | 813.2 | 0.72 | 0.99x / 0.99x | 4.6% | 38.9 KB | 9.9 KB |
+| `high_mobility_s1ap_table` | 1380.3 | 77958.0 | 0.14 | 65027.7 | 0.17 | 1.03x / 1.01x | 2.9% | 1312.6 KB | 91.1 KB |
+| `high_mobility_s1ap_auto` | 1380.3 | 76952.3 | 0.14 | 60592.1 | 0.18 | 1.02x / 1.09x | 1.5% | 1312.6 KB | 91.1 KB |
+| `high_mobility_s1ap_guided` | 1380.3 | 64172.4 | 0.17 | 50719.9 | 0.22 | 1.02x / 1.00x | 3.2% | 1312.6 KB | 91.1 KB |
+| `high_mobility_x2ap_table` | 2449.7 | 137913.1 | 0.14 | 111947.3 | 0.18 | 1.04x / 1.02x | 5.3%* | 1294.8 KB | 165.8 KB |
+| `high_mobility_x2ap_auto` | 2449.7 | 131900.5 | 0.15 | 102770.0 | 0.19 | 1.04x / 1.10x | 2.2% | 1294.8 KB | 165.8 KB |
+| `high_mobility_x2ap_guided` | 2449.7 | 112927.0 | 0.17 | 83795.9 | 0.23 | 1.03x / 1.03x | 3.8% | 1294.8 KB | 165.8 KB |
+| `high_mobility_all_table` | 751.1 | 40558.9 | 0.15 | 36408.3 | 0.17 | 1.08x / 1.00x | 1.6% | 1312.6 KB | 53.5 KB |
+| `high_mobility_all_auto` | 751.1 | 40729.0 | 0.15 | 34859.6 | 0.17 | 1.04x / 1.05x | 13.2%* | 1312.6 KB | 53.5 KB |
+| `high_mobility_all_guided` | 751.1 | 33486.7 | 0.18 | 27962.7 | 0.21 | 1.08x / 1.01x | 3.5% | 1312.6 KB | 53.5 KB |
+
+### Scene: `lte_endc_anchor` (AVX2+BMI2 vs SWAR, Full-Depth Real-eNodeB Containers)
+| Key | AvgB | Dec ns | Dec Gbps | Enc ns | Enc Gbps | AVX2/SWAR (Dec/Enc) | IQR% | PeakArena | AvgArena |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: |
+| `endc_anchor_lte_rrc_table` | 94.2 | 1614.0 | 0.47 | 1297.8 | 0.58 | 1.01x / 1.01x | 4.4% | 38.9 KB | 9.9 KB |
+| `endc_anchor_lte_rrc_auto` | 94.2 | 1131.2 | 0.67 | 867.3 | 0.87 | 1.02x / 1.06x | 5.2%* | 38.9 KB | 9.9 KB |
+| `endc_anchor_lte_rrc_guided` | 94.2 | 902.5 | 0.84 | 704.1 | 1.07 | 1.03x / 1.05x | 1.9% | 38.9 KB | 9.9 KB |
+| `endc_anchor_s1ap_table` | 1691.9 | 78548.0 | 0.17 | 65571.3 | 0.21 | 1.08x / 1.02x | 7.2%* | 1329.2 KB | 94.3 KB |
+| `endc_anchor_s1ap_auto` | 1691.9 | 78496.8 | 0.17 | 59952.8 | 0.23 | 1.03x / 1.11x | 3.3% | 1329.2 KB | 94.3 KB |
+| `endc_anchor_s1ap_guided` | 1691.9 | 63414.8 | 0.21 | 47926.5 | 0.28 | 1.06x / 1.07x | 1.1% | 1329.2 KB | 94.3 KB |
+| `endc_anchor_x2ap_table` | 2148.0 | 74475.4 | 0.23 | 61267.1 | 0.28 | 1.12x / 1.06x | 2.7% | 1307.8 KB | 92.7 KB |
+| `endc_anchor_x2ap_auto` | 2148.0 | 73490.8 | 0.23 | 64251.9 | 0.27 | 1.05x / 0.99x | 11.4%* | 1307.8 KB | 92.7 KB |
+| `endc_anchor_x2ap_guided` | 2148.0 | 60573.9 | 0.28 | 45961.1 | 0.37 | 1.06x / 1.05x | 1.5% | 1307.8 KB | 92.7 KB |
+| `endc_anchor_all_table` | 798.2 | 33708.1 | 0.19 | 30337.3 | 0.21 | 1.11x / 1.07x | 4.6% | 1329.2 KB | 46.0 KB |
+| `endc_anchor_all_auto` | 798.2 | 34287.9 | 0.19 | 27686.3 | 0.23 | 1.04x / 1.11x | 5.2%* | 1329.2 KB | 46.0 KB |
+| `endc_anchor_all_guided` | 798.2 | 27993.5 | 0.23 | 22275.1 | 0.29 | 1.05x / 1.04x | 2.6% | 1329.2 KB | 46.0 KB |
+
+### Direct `vasn-simd` Microkernels (AVX2+BMI2 vs SWAR)
+| Kernel | Bytes | Dec ns | Dec Gbps | Enc ns | Enc Gbps | AVX2/SWAR (Dec/Enc) | IQR% |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: |
+| `simd_batch_int_32x8b_off0` | 32 | 12.70 | 20.16 | 13.58 | 18.86 | 0.92x / 0.94x | 1.7% |
+| `simd_batch_int_32x8b_off5` | 33 | 25.62 | 10.31 | 31.26 | 8.45 | 1.28x / 1.17x | 2.1% |
+| `simd_batch_int_32x10b_off0` | 40 | 17.86 | 17.91 | 13.98 | 22.89 | 4.78x / 3.46x | 1.0% |
+| `simd_batch_int_32x10b_off5` | 41 | 39.73 | 8.26 | 39.64 | 8.27 | 2.57x / 1.84x | 0.3% |
+| `simd_batch_int_32x12b_off0` | 48 | 15.98 | 24.02 | 15.40 | 24.94 | 2.74x / 3.34x | 1.0% |
+| `simd_batch_int_32x12b_off5` | 49 | 31.40 | 12.48 | 34.69 | 11.30 | 2.09x / 2.26x | 2.0% |
+| `simd_batch_int_32x16b_off0` | 64 | 13.24 | 38.68 | 12.42 | 41.22 | 2.97x / 2.78x | 1.1% |
+| `simd_ioc_u16_32keys` | 64 | 3.01 | 170.34 | - | - | 2.79x | 0.5% |
+| `simd_bit_copy_64b_unaligned` | 64 | 51.91 | 9.86 | - | - | 1.17x | 0.3% |
+| `simd_char_str_printable_64b` | 64 | 5.43 | 94.28 | - | - | 11.81x | 0.9% |
+| `simd_preamble_64b` | 64 | 9.82 | 52.13 | 326.38 | 1.57 | 1.40x / 1.11x | 2.7% |
+
+### Linked Per-Tier Binary Footprints (`bench_{table,auto,guided}_avx2`, bytes)
+| Crate | `.text` (B) | `.rodata` (B) | Total (B) | Symbols |
+| :--- | ---: | ---: | ---: | ---: |
+| `lte_rrc_table` | 62,781 | 198,948 | **261,729** | 66 |
+| `lte_rrc_auto` | 650,072 | 142,188 | **792,260** | 1,018 |
+| `lte_rrc_guided` | 750,888 | 132,672 | **883,560** | 1,108 |
+| `s1ap_table` | 23,220 | 38,968 | **62,188** | 49 |
+| `s1ap_auto` | 31,571 | 38,140 | **69,711** | 47 |
+| `s1ap_guided` | 66,054 | 36,216 | **102,270** | 105 |
+| `x2ap_table` | 14,793 | 58,379 | **73,172** | 24 |
+| `x2ap_auto` | 22,170 | 57,371 | **79,541** | 22 |
+| `x2ap_guided` | 39,584 | 56,319 | **95,903** | 60 |
+
+libvasn_simd.rlib ISA ops: AVX2+BMI2=1934, NEON=0, SVE=0, AVX-512=1140 (total vec=2217)

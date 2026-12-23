@@ -1,0 +1,5 @@
+# S1AP APER stack (flattened ProtocolIE) — Pure Table (`unroll = none`)
+roots = S1AP-PDU, SourceeNB-ToTargeteNB-TransparentContainer, TargeteNB-ToSourceeNB-TransparentContainer
+unroll = none
+api = roots
+flatten_protocol_ie = true

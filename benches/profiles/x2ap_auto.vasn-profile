@@ -1,0 +1,5 @@
+# X2AP APER stack (flattened ProtocolIE) — Auto-Unroll (`unroll = auto`)
+roots = X2AP-PDU
+unroll = auto
+api = roots
+flatten_protocol_ie = true

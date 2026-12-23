@@ -1,0 +1,11 @@
+# LTE-RRC full 12-root Uu + InterNode stack — Hot-Guided (`unroll = auto` + live-traffic hot types)
+roots = BCCH-BCH-Message, BCCH-DL-SCH-Message, PCCH-Message, UL-CCCH-Message, DL-CCCH-Message, UL-DCCH-Message, DL-DCCH-Message, UE-EUTRA-Capability, UECapabilityInformation, UERadioAccessCapabilityInformation, HandoverPreparationInformation, HandoverCommand
+unroll = auto
+api = roots
+hot_depth = 4
+hot = UL-CCCH-Message, DL-CCCH-Message, UL-DCCH-Message, DL-DCCH-Message, PCCH-Message
+hot = RRCConnectionRequest, RRCConnectionSetup, RRCConnectionSetupComplete
+hot = RRCConnectionReconfiguration, RRCConnectionReconfigurationComplete, RRCConnectionRelease
+hot = MeasurementReport, MeasResults, MeasResultEUTRA
+hot = UE-EUTRA-Capability, BandCombinationParameters-r10, BandCombinationParameters-r11, BandCombinationParameters-r13
+hot = HandoverPreparationInformation

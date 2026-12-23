@@ -174,8 +174,6 @@ def build_s1ap_init_ctx_setup_req(
         },
         {"id": 73, "criticality": "reject", "value": "10110010" * 32},
     ]
-    if ue_radio_cap_hex:
-        ies.append({"id": 74, "criticality": "ignore", "value": ue_radio_cap_hex})
     ies.append(
         {
             "id": 41,
@@ -183,6 +181,8 @@ def build_s1ap_init_ctx_setup_req(
             "value": {"servingPLMN": plmn, "equivalentPLMNs": [p["bcd_hex"] for p in net["plmns"][1:]]},
         }
     )
+    if ue_radio_cap_hex:
+        ies.append({"id": 74, "criticality": "ignore", "value": ue_radio_cap_hex})
     return {
         "initiatingMessage": {
             "procedureCode": 9,
@@ -253,6 +253,7 @@ def build_s1ap_paging(net: dict[str, Any]) -> dict[str, Any]:
                             "s-TMSI": {"mMEC": net["mme"]["mmec_hex"], "m-TMSI": net["mme"]["m_tmsi_hex"]}
                         },
                     },
+                    {"id": 109, "criticality": "ignore", "value": "ps"},
                     {
                         "id": 46,
                         "criticality": "ignore",
@@ -269,7 +270,6 @@ def build_s1ap_paging(net: dict[str, Any]) -> dict[str, Any]:
                             },
                         ],
                     },
-                    {"id": 109, "criticality": "ignore", "value": "ps"},
                 ]
             },
         }

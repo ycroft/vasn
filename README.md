@@ -181,8 +181,8 @@ cargo test --workspace --target aarch64-unknown-linux-gnu
 RUSTFLAGS="-C target-feature=+sve" QEMU_CPU=max \
   cargo test -p vasn-simd -p vasn-codec-aper -p vasn-codec-uper --target aarch64-unknown-linux-gnu
 
-# Reproduce the release performance & binary-size baseline (see docs/perf-ledger.md)
-./benches/run_phase3_baseline.sh
+# Reproduce the v2 LTE live-traffic performance & binary-size baseline (see docs/perf-ledger.md)
+python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
 ```
 
 ---

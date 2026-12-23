@@ -1,0 +1,4 @@
+# LTE-RRC full 12-root Uu + InterNode stack — Pure Table (`unroll = none`)
+roots = BCCH-BCH-Message, BCCH-DL-SCH-Message, PCCH-Message, UL-CCCH-Message, DL-CCCH-Message, UL-DCCH-Message, DL-DCCH-Message, UE-EUTRA-Capability, UECapabilityInformation, UERadioAccessCapabilityInformation, HandoverPreparationInformation, HandoverCommand
+unroll = none
+api = roots
