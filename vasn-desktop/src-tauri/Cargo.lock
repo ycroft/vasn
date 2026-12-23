@@ -3381,7 +3381,7 @@ dependencies = [
 
 [[package]]
 name = "vasn-compiler"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "vasn-ir",
  "vasn-peg",
@@ -3389,7 +3389,7 @@ dependencies = [
 
 [[package]]
 name = "vasn-desktop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3404,15 +3404,15 @@ dependencies = [
 
 [[package]]
 name = "vasn-ir"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "vasn-peg"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "vasn-tracer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3423,7 +3423,7 @@ dependencies = [
 
 [[package]]
 name = "vasn-value"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "vasn-ir",
 ]

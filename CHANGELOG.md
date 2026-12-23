@@ -6,11 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+
+## [0.6.0] - 2026-12-23
+
+### Added
+- **Configurable `CostModel` Across `.vasn-profile`, CLI, and VASN Studio**:
+  - Centralized all 10 compiler optimization, cold-gate, inlining, and SROA thresholds into a validated `CostModel`, exposed via `.vasn-profile` (`cost.*`), `vasn-compiler-cli gen-rust`, and VASN Studio's Optimization panel with live dry-run preview.
+- **Strict `--hot` Type Validation**:
+  - Rejects unknown or unreachable `--hot` / `hot = ...` type names cleanly during Rust codegen across all `--unroll` policies while surfacing live warnings in VASN Studio's IR Explorer.
+- **Multi-Root, API Export & ProtocolIE Flattening Workbench in VASN Studio**:
+  - Removed synthetic `NR-RRC-Root.asn` and `LTE-RRC-Root.asn` modules (bumping built-in protocol seed version to 3 with automatic stale-file cleanup and excluding opaque `CONTAINING` edges from root-ranking heuristics).
+  - Extended `BuildProfile` with `codegen.{roots, apiExport, flattenProtocolIe}` and upgraded Compiler Studio with a searchable multi-select `RootPickerModal`, binary API export (`roots` / `all`), and APER 3GPP ProtocolIE flattening controls.
+
 ### Changed
+- **Explicit Entry Roots & Simplified `--api` Policy**:
+  - Codegen now requires explicit root types (`CodegenError::EmptyRoots`), adds `.vasn-profile` `roots = ...` merged with CLI `--root`, and simplifies `ApiExportPolicy` / `--api` to `roots` (default) | `all`.
+- **Unidirectional 4-Phase Codegen Pipeline (`Model -> Decide -> Lower -> Emit`) & IR Schema v3**:
+  - Restructured `vasn-compiler` into four strictly unidirectional phases (`RuleIrView -> Model -> Decide -> Lower -> Emit`) with a 3-state `ExecTier::{TableVm, ColdGen, Unrolled}`, kind-typed `TypePlanKind`, canonical non-overlapping `SeqRootSegment` streams, generic order-independent `PromotionEdge` fixpoint, and mandatory Phase 2/3 verifiers (`verify_decisions` / `verify_lowered`).
+  - Bumped `vasn-ir` to `IR_SCHEMA_VERSION = 3`, removing legacy `EmitMode`, `SimdOpHint`, and `ModuleId` fields, and removed obsolete Table VM `CustomCodecEntry` / `custom_codecs` scaffolding from `vasn-codec-aper` and `vasn-codec-uper`.
 - **Performance Baseline v2 — LTE Live-Traffic + `vasn-simd` (`benches/`)**:
   - Replaced legacy 17-sample `benches/corpus/` with the 47-benchmark **v2 LTE Live-Traffic Baseline** (`3` busy-hour scenes × `4` replays × `3` production tiers `table`/`auto`/`guided` + `11` `vasn-simd` microkernels across `SWAR` and `AVX2+BMI2`), powered by SHA-256-cached 126-stream generation (`1 B..22,041 B`, Apple/Huawei/Xiaomi/Cat.4 profiles, full-depth recursive eNodeB containers, X.691 `>= 16 KiB` fragmentation).
   - Replaced hardcoded CLI build flags with 9 declarative `.vasn-profile` configs (`benches/profiles/{lte_rrc,s1ap,x2ap}_{table,auto,guided}.vasn-profile`, full 12-root LTE-RRC + flattened S1AP/X2AP) and split per-tier isolated benchmark binaries (`bench_tier_driver.rs` + `bench_simd_driver.rs`) to eliminate cross-tier `mod 32` uop-cache alignment interference.
   - Upgraded `benches/evolve.py` (`schema_version = 2`) and `benches/asm_profile.py` with `BumpArena` telemetry, `AVX2/SWAR` ratio reporting, 3-stack `guided` footprint guardrails (`<= +5.0%`), M5 `__decode_into` symbol profiling, `--allow-missing-aarch64`, and message-level `evolve.py drilldown` (`--outer-only`, `--compare`).
+
+### Performance
+- **Cross-Layer Table `BitWindowRun` & Branchless Table Header Fusion**:
+  - Enabled cross-layer Table VM `BitWindowRun` across both APER and UPER with full APER/UPER Table parity.
+  - Fused Table VM `ext_bit + preamble` header reads and writes branchlessly in both `vasn-codec-aper` and `vasn-codec-uper`.
+
+### Fixed
+- **Deterministic ProtocolIE Flattening Boxing Order**:
+  - Evaluated `flatten_ie` Pass 5 boxing in bottom-up Tarjan SCC order so container boxing decisions are strictly independent of `TypeId` numbering.
 
 ## [0.5.0] - 2026-12-21
 
