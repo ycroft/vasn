@@ -400,6 +400,16 @@ pub fn verify_lowered(
                     custom_len,
                 )?;
             }
+            CustomDecodeOp::SeqOfUnrolledNominalSlice { elem_concrete, .. } => {
+                if img.struct_indices.contains_key(&elem_concrete)
+                    || img.choice_indices.contains_key(&elem_concrete)
+                {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 3 invariant violated: custom_ops[{i}] SeqOfUnrolledNominalSlice targets TableVm TypeId({})",
+                        elem_concrete.as_u32()
+                    )));
+                }
+            }
             CustomDecodeOp::FlatIeContainer { container_idx, .. } => {
                 check_index(
                     &format!("custom_ops[{i}].flat_container"),

@@ -202,3 +202,95 @@ pub(crate) fn analyze_seq_of_candidate(
         passes_cold_gain_gate: so.size_ub.is_none_or(|u| u >= 2),
     }))
 }
+
+/// Compiler plan for P4 `SEQUENCE OF` / `FlatSingleIeList` small loop-body struct auto-unrolling.
+///
+/// Complements P1 (`BatchBool`), P2 (`BatchConstrainedInt`), and P3 (`BatchStruct`) when the list
+/// element is a small non-recursive `SEQUENCE`/`SET` containing `OPTIONAL` fields, extensions,
+/// nested lists, or other variable-width members that cannot fit in fixed-width `BatchStruct`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SeqOfLoopBodyPlan {
+    /// Concrete element `SEQUENCE`/`SET` [`TypeId`].
+    pub elem_tid: TypeId,
+    /// Root member count of `elem_tid`.
+    pub root_fields: usize,
+    /// `[elem_tid, ...small inline child structs]` promoted to `ExecTier::Unrolled`.
+    pub required_unroll: Vec<TypeId>,
+    /// `true` when `size_ub` is unbounded or `>= 2` (actual multi-element loop).
+    pub passes_cold_gain_gate: bool,
+}
+
+fn eligible_loop_body_struct<'m>(
+    model: &'m DataModel,
+    cost: &CostModel,
+    tid: TypeId,
+) -> Option<&'m crate::codegen::model::StructModel> {
+    let max_fields = cost.max_auto_seq_of_elem_fields;
+    if max_fields == 0 || model.is_recursive(tid) {
+        return None;
+    }
+    let LogicalType::Struct(s) = model.logical_type(tid)? else {
+        return None;
+    };
+    if s.root_fields.is_empty()
+        || s.root_fields.len() > max_fields
+        || s.all_fields().count() > max_fields.saturating_mul(2)
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// Evaluates P4 loop-body small struct auto-unrolling for a `SEQUENCE OF` or APER
+/// `FlatSingleIeList` (works identically across UPER and APER).
+///
+/// Promotes the direct small non-recursive element `SEQUENCE`/`SET` plus direct inline small
+/// non-extension child `SEQUENCE`/`SET`s up to `cost.max_auto_seq_of_child_depth` hops, keeping
+/// `CHOICE`, `KeyedOpenType`, `BoxedRef`, extensions, and large structs untouched.
+pub(crate) fn analyze_seq_of_loop_body(
+    model: &DataModel,
+    cost: &CostModel,
+    elem_concrete: TypeId,
+    size_ub: Option<u32>,
+    elem_storage: EdgeStorage,
+) -> Option<SeqOfLoopBodyPlan> {
+    if cost.max_auto_seq_of_elem_fields == 0 || elem_storage != EdgeStorage::Inline {
+        return None;
+    }
+    if size_ub == Some(0) || size_ub == Some(1) {
+        return None;
+    }
+    let elem_struct = eligible_loop_body_struct(model, cost, elem_concrete)?;
+
+    let mut required = vec![elem_concrete];
+    let mut seen = BTreeSet::from([elem_concrete]);
+    let mut frontier: Vec<(TypeId, usize)> = vec![(elem_concrete, 0)];
+
+    while let Some((cur_tid, depth)) = frontier.pop() {
+        if depth >= cost.max_auto_seq_of_child_depth {
+            continue;
+        }
+        let Some(LogicalType::Struct(s)) = model.logical_type(cur_tid) else {
+            continue;
+        };
+        for f in &s.root_fields {
+            if f.storage != EdgeStorage::Inline || f.is_extension {
+                continue;
+            }
+            let child_tid = f.concrete_tid;
+            if eligible_loop_body_struct(model, cost, child_tid).is_some()
+                && seen.insert(child_tid)
+            {
+                required.push(child_tid);
+                frontier.push((child_tid, depth + 1));
+            }
+        }
+    }
+
+    Some(SeqOfLoopBodyPlan {
+        elem_tid: elem_concrete,
+        root_fields: elem_struct.root_fields.len(),
+        required_unroll: required,
+        passes_cold_gain_gate: true,
+    })
+}

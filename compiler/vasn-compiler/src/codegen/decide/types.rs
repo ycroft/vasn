@@ -171,6 +171,15 @@ pub enum OptDiagnosticKind {
         /// Exact element bit stride (`1..=64`).
         stride_bits: u32,
     },
+    /// P4 `SEQUENCE OF` / `FlatSingleIeList` small loop-body struct auto-unrolling (`CodegenOnly`).
+    SeqOfLoopBody {
+        /// Concrete element `SEQUENCE`/`SET` `TypeId`.
+        elem_tid: TypeId,
+        /// Root member count of the element struct.
+        root_fields: usize,
+        /// Number of transitive inline child `SEQUENCE`/`SET` structs promoted alongside `elem_tid`.
+        promoted_children: usize,
+    },
     /// 1-layer sparse `PreambleScan` runs (`CodegenOnly`).
     SparsePreamble {
         /// Number of contiguous optional/default runs.

@@ -212,6 +212,15 @@ pub enum CustomDecodeOp {
         /// Index into `TableImage::choices`.
         choice_idx: u32,
     },
+    /// Pool `SEQUENCE OF`/`SET OF` of unrolled/coldgen `SEQUENCE`/`SET`/`CHOICE` (`__vasn_decode_slice_into` calling `Elem::__decode_into` directly).
+    SeqOfUnrolledNominalSlice {
+        /// Concrete `SeqOf` `TypeId`.
+        seq_of_tid: TypeId,
+        /// Element `TypeId`.
+        elem_tid: TypeId,
+        /// Resolved concrete nominal element `TypeId`.
+        elem_concrete: TypeId,
+    },
     /// Pool `SEQUENCE OF`/`SET OF` of custom element (`__*_tbl_decode_custom_slice_raw`).
     SeqOfCustomSlice {
         /// Concrete `SeqOf` `TypeId`.
@@ -380,6 +389,10 @@ enum CustomDecodeKey {
     },
     SeqOfTableChoiceSlice {
         choice_idx: u32,
+        len_spec: SeqOfLenDecodeSpec,
+    },
+    SeqOfUnrolledNominalSlice {
+        elem_concrete: TypeId,
         len_spec: SeqOfLenDecodeSpec,
     },
     SeqOfCustomSlice {
@@ -726,6 +739,22 @@ impl CustomOpBuilder {
                             },
                             CustomDecodeKey::SeqOfTableChoiceSlice {
                                 choice_idx: cidx,
+                                len_spec,
+                            },
+                        );
+                    }
+                    if matches!(
+                        model.logical_type(so.elem_concrete),
+                        Some(LogicalType::Struct(_) | LogicalType::Choice(_))
+                    ) {
+                        return (
+                            CustomDecodeOp::SeqOfUnrolledNominalSlice {
+                                seq_of_tid: concrete,
+                                elem_tid: so.elem_tid,
+                                elem_concrete: so.elem_concrete,
+                            },
+                            CustomDecodeKey::SeqOfUnrolledNominalSlice {
+                                elem_concrete: so.elem_concrete,
                                 len_spec,
                             },
                         );

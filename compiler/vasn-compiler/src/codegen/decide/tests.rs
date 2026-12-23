@@ -672,3 +672,136 @@ fn rewrite_segment_run_prevents_overlapping_rewrites() {
     ));
     assert_eq!(segs.len(), 3);
 }
+
+#[test]
+fn seq_of_loop_body_promotes_small_optional_elem_and_bounded_children() {
+    let asn = r#"
+        TestMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            DeepLeaf ::= SEQUENCE {
+                v INTEGER (0..3) OPTIONAL
+            }
+            MidChild ::= SEQUENCE {
+                m1 ENUMERATED { supported } OPTIONAL,
+                deep DeepLeaf OPTIONAL
+            }
+            TooDeep ::= SEQUENCE {
+                t INTEGER (0..3) OPTIONAL
+            }
+            SmallLoopElem ::= SEQUENCE {
+                flag1 ENUMERATED { supported } OPTIONAL,
+                mid   MidChild OPTIONAL,
+                code  INTEGER (0..7) OPTIONAL
+            }
+            TooLargeElem ::= SEQUENCE {
+                f1 INTEGER (0..7) OPTIONAL, f2 INTEGER (0..7) OPTIONAL,
+                f3 INTEGER (0..7) OPTIONAL, f4 INTEGER (0..7) OPTIONAL,
+                sep OCTET STRING,
+                f5 INTEGER (0..7) OPTIONAL, f6 INTEGER (0..7) OPTIONAL,
+                f7 INTEGER (0..7) OPTIONAL, f8 INTEGER (0..7) OPTIONAL
+            }
+            SingletonElem ::= SEQUENCE {
+                s1 INTEGER (0..7) OPTIONAL
+            }
+            SmallList     ::= SEQUENCE (SIZE(1..16)) OF SmallLoopElem
+            TooLargeList  ::= SEQUENCE (SIZE(1..16)) OF TooLargeElem
+            SingletonList ::= SEQUENCE (SIZE(1)) OF SingletonElem
+            Root ::= SEQUENCE {
+                small     SmallList,
+                large     TooLargeList,
+                singleton SingletonList,
+                unused    TooDeep OPTIONAL
+            }
+        END
+    "#;
+
+    // 1. Both UPER and APER promote SmallLoopElem + MidChild + DeepLeaf (depth 2) in Auto,
+    //    while keeping TooLargeElem (> 8 root fields), SingletonElem (SIZE(1)), and Root in TableVm.
+    for rule in [CodegenRule::Uper, CodegenRule::Aper] {
+        let (compiled, model, decs) = compile_and_decide(
+            asn,
+            rule,
+            &["Root"],
+            false,
+            UnrollPolicy::Auto,
+            &[],
+        );
+        let tables = compiled.tables.as_view();
+        let ir = RuleIrView::new(&tables, rule);
+        let root_tid = find_tid(&ir, &model, "Root");
+        let small_tid = find_tid(&ir, &model, "SmallLoopElem");
+        let mid_tid = find_tid(&ir, &model, "MidChild");
+        let deep_tid = find_tid(&ir, &model, "DeepLeaf");
+        let large_tid = find_tid(&ir, &model, "TooLargeElem");
+        let single_tid = find_tid(&ir, &model, "SingletonElem");
+
+        assert_eq!(decs.tier_of(root_tid), ExecTier::TableVm, "{rule:?}: Root");
+        assert_eq!(decs.tier_of(small_tid), ExecTier::Unrolled, "{rule:?}: SmallLoopElem");
+        assert_eq!(decs.tier_of(mid_tid), ExecTier::Unrolled, "{rule:?}: MidChild (depth 1)");
+        assert_eq!(decs.tier_of(deep_tid), ExecTier::Unrolled, "{rule:?}: DeepLeaf (depth 2)");
+        assert_eq!(decs.tier_of(large_tid), ExecTier::TableVm, "{rule:?}: TooLargeElem (>8 fields)");
+        assert_eq!(decs.tier_of(single_tid), ExecTier::TableVm, "{rule:?}: SingletonElem (SIZE(1))");
+
+        assert!(
+            decs.diagnostics.iter().any(|d| {
+                d.activated
+                    && matches!(
+                        d.kind,
+                        OptDiagnosticKind::SeqOfLoopBody {
+                            elem_tid,
+                            root_fields: 3,
+                            promoted_children: 2,
+                        } if elem_tid == small_tid
+                    )
+            }),
+            "{rule:?}: expected activated SeqOfLoopBody diagnostic for SmallLoopElem"
+        );
+    }
+
+    // 2. Pure Table (`UnrollPolicy::None`) must promote nothing.
+    let (compiled_pt, model_pt, decs_pt) = compile_and_decide(
+        asn,
+        CodegenRule::Uper,
+        &["Root"],
+        false,
+        UnrollPolicy::None,
+        &[],
+    );
+    let tables_pt = compiled_pt.tables.as_view();
+    let ir_pt = RuleIrView::new(&tables_pt, CodegenRule::Uper);
+    assert_eq!(
+        decs_pt.tier_of(find_tid(&ir_pt, &model_pt, "SmallLoopElem")),
+        ExecTier::TableVm
+    );
+
+    // 3. `cost.max_auto_seq_of_elem_fields = 0` cleanly disables P4 while preserving `Auto`.
+    let compiled_off = compile_sources(&[("test.asn", asn)], &CompilerConfig::default()).unwrap();
+    let tables_off = compiled_off.tables.as_view();
+    let mcfg = ModelConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["Root".to_owned()],
+        flatten_protocol_ie: false,
+    };
+    let model_off = build_data_model(&tables_off, &mcfg).unwrap();
+    let ir_off = RuleIrView::new(&tables_off, CodegenRule::Uper);
+    let cost_off = CostModel {
+        max_auto_seq_of_elem_fields: 0,
+        ..CostModel::default()
+    };
+    let decs_off = decide_codegen(
+        &model_off,
+        &ir_off,
+        &DecisionConfig {
+            unroll: UnrollPolicy::Auto,
+            hot_types: Vec::new(),
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: cost_off,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        decs_off.tier_of(find_tid(&ir_off, &model_off, "SmallLoopElem")),
+        ExecTier::TableVm
+    );
+}
+

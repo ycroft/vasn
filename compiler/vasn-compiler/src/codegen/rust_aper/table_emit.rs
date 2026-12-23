@@ -1208,6 +1208,18 @@ fn render_aper_custom_decode_arm(ctx: &AperEmitter<'_>, entry: &CustomOpEntry) -
                 "let __cnt = {len_decode};\n            let val: {field_ty_a} = if __cnt == 0 {{ &[] }} else {{\n                // SAFETY: `{elem_ty_a}` matches `APER_TABLE_SCHEMA.choices[{choice_idx}]`.\n                let __ptr = unsafe {{ __aper_tbl_decode_choice_slice_raw(reader, arena, __cnt, {choice_idx})? }};\n                // SAFETY: Helper initialized `__cnt` aligned `{elem_ty_a}` elements in `arena` for `'a`.\n                unsafe {{ core::slice::from_raw_parts(__ptr.cast::<{elem_ty_a}>(), __cnt) }}\n            }};\n            // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
             )
         }
+        CustomDecodeOp::SeqOfUnrolledNominalSlice {
+            seq_of_tid,
+            elem_tid,
+            elem_concrete,
+        } => {
+            let len_decode = aper_seq_of_len_decode_expr(ctx, *seq_of_tid, "reader");
+            let elem_ty_a = rust_type_expr(ctx.ir, ctx.model, ctx.names, *elem_tid, false, "'a");
+            let elem_name = ctx.names.type_name(*elem_concrete);
+            format!(
+                "let __cnt = {len_decode};\n            let val: {field_ty_a} = __vasn_decode_slice_into(arena, __cnt, |__arena, __slot: *mut {elem_ty_a}| {{\n                // SAFETY: `__slot` is aligned and writable for `{elem_ty_a}` in `arena` for `'a`.\n                unsafe {{ {elem_name}::__decode_into(reader, __arena, __slot)?; }}\n                Ok(())\n            }})?;\n            // SAFETY: Table-engine `AperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+            )
+        }
         CustomDecodeOp::SeqOfCustomSlice {
             seq_of_tid,
             elem_tid,

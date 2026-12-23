@@ -390,6 +390,11 @@ fn push_stats_json(out: &mut String, s: &TimingStats) {
     out.push_str("]}");
 }
 
+/// 64-byte (cache-line) aligned wrapper so stack/static SIMD benchmark buffers never drift
+/// across 64B cache-line boundaries when `argv` length changes under `setarch -R` (ASLR off).
+#[repr(C, align(64))]
+struct Aligned64<T>(T);
+
 fn bench_batch_int(
     cfg: &mut RunConfig,
     key: &str,
@@ -402,32 +407,32 @@ fn bench_batch_int(
     if !cfg.should_run(key) {
         return;
     }
-    let mut packed = [0u8; 64];
-    vasn_simd::ops::batch_int::pack_kbit_u16(samples, k, &mut packed, start_bit).unwrap();
-    let mut out = [0u16; 32];
-    vasn_simd::ops::batch_int::unpack_kbit_u16(&packed, start_bit, k, &mut out).unwrap();
-    assert_eq!(&out, samples, "batch_int round-trip mismatch for {key}");
+    let mut packed = Aligned64([0u8; 64]);
+    vasn_simd::ops::batch_int::pack_kbit_u16(samples, k, &mut packed.0, start_bit).unwrap();
+    let mut out = Aligned64([0u16; 32]);
+    vasn_simd::ops::batch_int::unpack_kbit_u16(&packed.0, start_bit, k, &mut out.0).unwrap();
+    assert_eq!(&out.0, samples, "batch_int round-trip mismatch for {key}");
 
     let rounds = cfg.rounds;
     let dec = measure(rounds, wire_bytes, || {
         vasn_simd::ops::batch_int::unpack_kbit_u16(
-            black_box(&packed),
+            black_box(&packed.0),
             start_bit,
             k,
-            black_box(&mut out),
+            black_box(&mut out.0),
         )
         .unwrap();
-        black_box(out[31]);
+        black_box(out.0[31]);
     });
     let enc = measure(rounds, wire_bytes, || {
         vasn_simd::ops::batch_int::pack_kbit_u16(
             black_box(samples),
             k,
-            black_box(&mut packed),
+            black_box(&mut packed.0),
             start_bit,
         )
         .unwrap();
-        black_box(packed[wire_bytes - 1]);
+        black_box(packed.0[wire_bytes - 1]);
     });
 
     cfg.record(BenchEntry {
@@ -444,31 +449,31 @@ fn bench_batch_int(
 fn main() {
     let mut cfg = RunConfig::from_args();
 
-    let samples_8b: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 7 + 3) & 0xFF);
-    let samples_10b: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 33) & 0x3FF);
-    let samples_12b: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 131) & 0xFFF);
-    let samples_16b: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 2029) ^ 0xA55A);
+    let samples_8b = Aligned64(core::array::from_fn(|i| ((i as u16) * 7 + 3) & 0xFF));
+    let samples_10b = Aligned64(core::array::from_fn(|i| ((i as u16) * 33) & 0x3FF));
+    let samples_12b = Aligned64(core::array::from_fn(|i| ((i as u16) * 131) & 0xFFF));
+    let samples_16b = Aligned64(core::array::from_fn(|i| ((i as u16) * 2029) ^ 0xA55A));
 
     // 1. Batch k-bit integer pack/unpack across aligned (off=0) & unaligned (off=5) offsets
-    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off0", "simd batch_int 32x8b (off=0)", &samples_8b, 8, 0, 32);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off5", "simd batch_int 32x8b (off=5)", &samples_8b, 8, 5, 33);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off0", "simd batch_int 32x10b (off=0)", &samples_10b, 10, 0, 40);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off5", "simd batch_int 32x10b (off=5)", &samples_10b, 10, 5, 41);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off0", "simd batch_int 32x12b (off=0)", &samples_12b, 12, 0, 48);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off5", "simd batch_int 32x12b (off=5)", &samples_12b, 12, 5, 49);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x16b_off0", "simd batch_int 32x16b (off=0)", &samples_16b, 16, 0, 64);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off0", "simd batch_int 32x8b (off=0)", &samples_8b.0, 8, 0, 32);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off5", "simd batch_int 32x8b (off=5)", &samples_8b.0, 8, 5, 33);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off0", "simd batch_int 32x10b (off=0)", &samples_10b.0, 10, 0, 40);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off5", "simd batch_int 32x10b (off=5)", &samples_10b.0, 10, 5, 41);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off0", "simd batch_int 32x12b (off=0)", &samples_12b.0, 12, 0, 48);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off5", "simd batch_int 32x12b (off=5)", &samples_12b.0, 12, 5, 49);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x16b_off0", "simd batch_int 32x16b (off=0)", &samples_16b.0, 16, 0, 64);
 
     // 2. 32-key sparse SimdSoaU16 IOC lookup (6 hits across low/mid/high lanes + 2 misses)
     if cfg.should_run("simd_ioc_u16_32keys") {
-        const KEYS: [u16; 32] = [
+        static KEYS: Aligned64<[u16; 32]> = Aligned64([
             0, 2, 8, 9, 16, 20, 24, 26, 33, 40, 43, 52, 59, 60, 61, 64, 66, 67, 75, 80, 96, 100,
             107, 109, 114, 127, 134, 137, 145, 160, 175, 200,
-        ];
+        ]);
         const PROBES: [u16; 8] = [0, 59, 60, 64, 137, 200, 42, 999];
         for &p in &PROBES {
             assert_eq!(
-                vasn_simd::ops::ioc_u16::find_u16_sorted(&KEYS, p),
-                vasn_simd::ops::ioc_u16::swar::find_u16_sorted(&KEYS, p),
+                vasn_simd::ops::ioc_u16::find_u16_sorted(&KEYS.0, p),
+                vasn_simd::ops::ioc_u16::swar::find_u16_sorted(&KEYS.0, p),
                 "ioc_u16 mismatch for needle={p}"
             );
         }
@@ -476,7 +481,7 @@ fn main() {
             let mut acc = 0usize;
             for &needle in &PROBES {
                 if let Some(idx) =
-                    vasn_simd::ops::ioc_u16::find_u16_sorted(black_box(&KEYS), black_box(needle))
+                    vasn_simd::ops::ioc_u16::find_u16_sorted(black_box(&KEYS.0), black_box(needle))
                 {
                     acc = acc.wrapping_add(idx);
                 }
@@ -496,22 +501,23 @@ fn main() {
 
     // 3. Unaligned 64-byte (512-bit) bit copy: src_off=3 -> dst_off=5
     if cfg.should_run("simd_bit_copy_64b_unaligned") {
-        let src: [u8; 72] = core::array::from_fn(|i| ((i as u8).wrapping_mul(37)) ^ 0x5A);
-        let mut dst = [0xAAu8; 72];
+        let src: Aligned64<[u8; 72]> =
+            Aligned64(core::array::from_fn(|i| ((i as u8).wrapping_mul(37)) ^ 0x5A));
+        let mut dst = Aligned64([0xAAu8; 72]);
         let mut ref_dst = [0xAAu8; 72];
-        vasn_simd::ops::bit_copy::copy_bits_unaligned(&src, 3, &mut dst, 5, 512);
-        vasn_simd::ops::bit_copy::swar::copy_bits_unaligned(&src, 3, &mut ref_dst, 5, 512);
-        assert_eq!(dst, ref_dst, "bit_copy mismatch vs SWAR oracle");
+        vasn_simd::ops::bit_copy::copy_bits_unaligned(&src.0, 3, &mut dst.0, 5, 512);
+        vasn_simd::ops::bit_copy::swar::copy_bits_unaligned(&src.0, 3, &mut ref_dst, 5, 512);
+        assert_eq!(dst.0, ref_dst, "bit_copy mismatch vs SWAR oracle");
 
         let dec = measure(cfg.rounds, 64, || {
             vasn_simd::ops::bit_copy::copy_bits_unaligned(
-                black_box(&src),
+                black_box(&src.0),
                 3,
-                black_box(&mut dst),
+                black_box(&mut dst.0),
                 5,
                 512,
             );
-            black_box(dst[64]);
+            black_box(dst.0[64]);
         });
         cfg.record(BenchEntry {
             key: "simd_bit_copy_64b_unaligned".to_owned(),
@@ -526,15 +532,15 @@ fn main() {
 
     // 4. Restricted character string validation: 64-byte PrintableString (`eNBname`)
     if cfg.should_run("simd_char_str_printable_64b") {
-        const ENB_NAME_64B: &[u8; 64] =
-            b"vasn-5g-metro-core-ran-enb-site-west-042-sector-alpha-band-n78-1";
-        assert!(vasn_simd::ops::char_str::validate_printable(ENB_NAME_64B));
-        let mut bad = *ENB_NAME_64B;
+        static ENB_NAME_64B: Aligned64<[u8; 64]> =
+            Aligned64(*b"vasn-5g-metro-core-ran-enb-site-west-042-sector-alpha-band-n78-1");
+        assert!(vasn_simd::ops::char_str::validate_printable(&ENB_NAME_64B.0));
+        let mut bad = ENB_NAME_64B.0;
         bad[63] = b'@';
         assert!(!vasn_simd::ops::char_str::validate_printable(&bad));
 
         let dec = measure(cfg.rounds, 64, || {
-            let ok = vasn_simd::ops::char_str::validate_printable(black_box(ENB_NAME_64B));
+            let ok = vasn_simd::ops::char_str::validate_printable(black_box(&ENB_NAME_64B.0));
             black_box(ok);
         });
         cfg.record(BenchEntry {
@@ -550,37 +556,37 @@ fn main() {
 
     // 5. Preamble 64-byte (512-bit) bitmap popcount & set-bit index scan
     if cfg.should_run("simd_preamble_64b") {
-        let bitmap: [u8; 64] = core::array::from_fn(|i| match i & 3 {
+        let bitmap: Aligned64<[u8; 64]> = Aligned64(core::array::from_fn(|i| match i & 3 {
             0 => 0xA5,
             1 => 0x24,
             2 => 0x81,
             _ => 0x12,
-        });
-        let expected_cnt = vasn_simd::ops::preamble::swar::popcount_bitmap(&bitmap, 512);
+        }));
+        let expected_cnt = vasn_simd::ops::preamble::swar::popcount_bitmap(&bitmap.0, 512);
         assert_eq!(
-            vasn_simd::ops::preamble::popcount_bitmap(&bitmap, 512),
+            vasn_simd::ops::preamble::popcount_bitmap(&bitmap.0, 512),
             expected_cnt
         );
-        let mut indices = [0u16; 512];
+        let mut indices = Aligned64([0u16; 512]);
         let mut ref_indices = [0u16; 512];
-        let got_n = vasn_simd::ops::preamble::extract_set_indices(&bitmap, 512, &mut indices);
+        let got_n = vasn_simd::ops::preamble::extract_set_indices(&bitmap.0, 512, &mut indices.0);
         let ref_n =
-            vasn_simd::ops::preamble::swar::extract_set_indices(&bitmap, 512, &mut ref_indices);
+            vasn_simd::ops::preamble::swar::extract_set_indices(&bitmap.0, 512, &mut ref_indices);
         assert_eq!(got_n, ref_n);
-        assert_eq!(&indices[..got_n], &ref_indices[..ref_n]);
+        assert_eq!(&indices.0[..got_n], &ref_indices[..ref_n]);
 
         let dec = measure(cfg.rounds, 64, || {
-            let c = vasn_simd::ops::preamble::popcount_bitmap(black_box(&bitmap), 512);
+            let c = vasn_simd::ops::preamble::popcount_bitmap(black_box(&bitmap.0), 512);
             black_box(c);
         });
         let enc = measure(cfg.rounds, 64, || {
             let n = vasn_simd::ops::preamble::extract_set_indices(
-                black_box(&bitmap),
+                black_box(&bitmap.0),
                 512,
-                black_box(&mut indices),
+                black_box(&mut indices.0),
             );
             black_box(n);
-            black_box(indices[0]);
+            black_box(indices.0[0]);
         });
         cfg.record(BenchEntry {
             key: "simd_preamble_64b".to_owned(),

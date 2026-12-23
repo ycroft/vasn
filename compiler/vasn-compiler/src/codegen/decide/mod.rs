@@ -25,7 +25,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use vasn_ir::TypeId;
 
 use crate::codegen::ir_view::RuleIrView;
-use crate::codegen::model::{DataModel, LogicalType};
+use crate::codegen::model::{
+    ChoiceModel, DataModel, EdgeStorage, FlatSingleIeListPlan, LogicalType, SeqOfModel,
+    StructModel,
+};
 use crate::codegen::profile::{ApiExportPolicy, CodegenError, CodegenRule, UnrollPolicy};
 
 pub use bit_window::{
@@ -43,7 +46,7 @@ pub use types::{
 };
 pub use verify::verify_decisions;
 
-use seq_of::SeqOfCandidate;
+use seq_of::{SeqOfCandidate, SeqOfLoopBodyPlan};
 
 /// Minimal monotone tier-promotion edge solved generically by [`resolve_tier_fixpoint`].
 struct PromotionEdge {
@@ -69,6 +72,8 @@ struct Stage1 {
     choice_headers: BTreeMap<TypeId, (u32, usize)>,
     table_seq_ofs: BTreeMap<TypeId, SeqOfDecision>,
     batch_structs: BTreeMap<TypeId, (BatchStructPlan, usize)>,
+    loop_body_diags: Vec<(TypeId, usize)>,
+    loop_body_tids: BTreeSet<TypeId>,
 }
 
 struct TierSchedule {
@@ -137,206 +142,319 @@ fn analyze_candidates(
         match ltype {
             LogicalType::FlatIeContainer(_)
             | LogicalType::FlatChoiceExt(_)
-            | LogicalType::FlatPduEnvelope(_) => {
-                s1.flat_table_only.insert(tid);
-                s1.diagnostics.push(OptDiagnostic {
-                    anchor: tid,
-                    delivery: OptDelivery::TableDriven,
-                    required_unroll: Vec::new(),
-                    passes_cold_gain_gate: false,
-                    activated: true,
-                    kind: OptDiagnosticKind::FlatProtocolIe,
-                });
-            }
-            LogicalType::Struct(s) => {
-                if !hot_path::can_struct_use_table_vm(ir, s) {
-                    s1.naturally_non_table_seqs.insert(tid);
-                }
-
-                let root_cnt = s.root_fields.len();
-                let mut claimed = vec![false; root_cnt];
-
-                let fused_runs = bit_window::find_fused_bit_runs(model, ir, &config.cost, s);
-                if !fused_runs.is_empty() {
-                    for r in &fused_runs {
-                        claimed[r.member_start..r.member_start + r.member_count()].fill(true);
-                    }
-                    let fused_fields: usize = fused_runs.iter().map(|r| r.fields.len()).sum();
-                    let fused_leaf_fields: usize = fused_runs
-                        .iter()
-                        .map(|r| r.fields.iter().map(FusedBitField::leaf_count).sum::<usize>())
-                        .sum();
-                    let saved_reads = fused_leaf_fields - fused_runs.len();
-                    let passes_cold_gain_gate = config.cost.passes_bit_window_cold_gate(
-                        saved_reads,
-                        fused_fields,
-                        root_cnt,
-                    );
-                    let (required, is_cross_layer) =
-                        bit_window::fbw_required_unroll(tid, &fused_runs);
-                    let diag_idx = s1.diagnostics.len();
-                    s1.diagnostics.push(OptDiagnostic {
-                        anchor: tid,
-                        delivery: OptDelivery::CodegenOnly,
-                        required_unroll: required.clone(),
-                        passes_cold_gain_gate,
-                        activated: false,
-                        kind: OptDiagnosticKind::FixedBitWindow {
-                            run_count: fused_runs.len(),
-                            fused_fields,
-                            fused_leaf_fields,
-                            saved_reads,
-                            root_cnt,
-                            is_cross_layer,
-                        },
-                    });
-                    s1.edges.push(PromotionEdge {
-                        anchor: tid,
-                        required,
-                        passes_cold_gate: passes_cold_gain_gate,
-                        strict_children: false,
-                    });
-                    s1.fbw.insert(tid, (fused_runs, diag_idx));
-                }
-
-                let table_runs =
-                    bit_window::find_table_bit_window_runs(model, ir, &config.cost, tid, s);
-                if !table_runs.is_empty() {
-                    let slot_count = table_runs.iter().map(|r| r.slots.len()).sum();
-                    let diag_idx = s1.diagnostics.len();
-                    s1.diagnostics.push(OptDiagnostic {
-                        anchor: tid,
-                        delivery: OptDelivery::TableDriven,
-                        required_unroll: Vec::new(),
-                        passes_cold_gain_gate: false,
-                        activated: false,
-                        kind: OptDiagnosticKind::TableBitWindow {
-                            run_count: table_runs.len(),
-                            slot_count,
-                        },
-                    });
-                    s1.table_bw.insert(tid, (table_runs, diag_idx));
-                }
-
-                let sparse_runs = preamble::find_sparse_preamble_runs(
-                    s,
-                    config.cost.min_sparse_preamble_run,
-                    &claimed,
-                );
-                if !sparse_runs.is_empty() {
-                    let passes_cold_gain_gate =
-                        config.cost.passes_sparse_preamble_cold_gate(root_cnt);
-                    let covered_fields = sparse_runs.iter().map(|r| r.member_count).sum();
-                    let diag_idx = s1.diagnostics.len();
-                    s1.diagnostics.push(OptDiagnostic {
-                        anchor: tid,
-                        delivery: OptDelivery::CodegenOnly,
-                        required_unroll: vec![tid],
-                        passes_cold_gain_gate,
-                        activated: false,
-                        kind: OptDiagnosticKind::SparsePreamble {
-                            run_count: sparse_runs.len(),
-                            covered_fields,
-                            opt_count: s.opt_root_count,
-                            root_cnt,
-                        },
-                    });
-                    s1.edges.push(PromotionEdge {
-                        anchor: tid,
-                        required: vec![tid],
-                        passes_cold_gate: passes_cold_gain_gate,
-                        strict_children: true,
-                    });
-                    s1.sparse.insert(tid, (sparse_runs, diag_idx));
-                }
-
-                if let Some(total_bits) = preamble::analyze_seq_header_fusion(ir, s) {
-                    s1.seq_headers.insert(tid, total_bits);
-                    s1.diagnostics.push(OptDiagnostic {
-                        anchor: tid,
-                        delivery: OptDelivery::TableDriven,
-                        required_unroll: Vec::new(),
-                        passes_cold_gain_gate: false,
-                        activated: true,
-                        kind: OptDiagnosticKind::SeqHeaderFusion { total_bits },
-                    });
-                }
-            }
-            LogicalType::Choice(c) => {
-                if !c.root_arms.is_empty()
-                    && c.root_arms.len() + c.ext_arms.len() < usize::from(u16::MAX)
-                {
-                    s1.table_eligible_choices.insert(tid);
-                }
-                if let Some(total_bits) = preamble::analyze_choice_header_fusion(ir, c) {
-                    let diag_idx = s1.diagnostics.len();
-                    s1.diagnostics.push(OptDiagnostic {
-                        anchor: tid,
-                        delivery: OptDelivery::CodegenOnly,
-                        required_unroll: Vec::new(),
-                        passes_cold_gain_gate: false,
-                        activated: false,
-                        kind: OptDiagnosticKind::ChoiceHeaderFusion { total_bits },
-                    });
-                    s1.choice_headers.insert(tid, (total_bits, diag_idx));
-                }
-            }
+            | LogicalType::FlatPduEnvelope(_) => record_flat_table_only(&mut s1, tid),
+            LogicalType::Struct(s) => analyze_struct_candidates(&mut s1, model, ir, config, tid, s),
+            LogicalType::Choice(c) => analyze_choice_candidates(&mut s1, ir, tid, c),
             LogicalType::SeqOf(so) => {
-                if let Some(cand) = seq_of::analyze_seq_of_candidate(model, ir, &config.cost, so) {
-                    match cand {
-                        SeqOfCandidate::Bool(bb) => {
-                            s1.table_seq_ofs.insert(tid, SeqOfDecision::BatchBool(bb));
-                            s1.diagnostics.push(OptDiagnostic {
-                                anchor: tid,
-                                delivery: OptDelivery::TableDriven,
-                                required_unroll: Vec::new(),
-                                passes_cold_gain_gate: false,
-                                activated: true,
-                                kind: OptDiagnosticKind::BatchBool(bb),
-                            });
-                        }
-                        SeqOfCandidate::Int(bi) => {
-                            s1.table_seq_ofs.insert(tid, SeqOfDecision::BatchInt(bi));
-                            s1.diagnostics.push(OptDiagnostic {
-                                anchor: tid,
-                                delivery: OptDelivery::TableDriven,
-                                required_unroll: Vec::new(),
-                                passes_cold_gain_gate: false,
-                                activated: true,
-                                kind: OptDiagnosticKind::BatchConstrainedInt(bi),
-                            });
-                        }
-                        SeqOfCandidate::Struct(bs) => {
-                            let required = bs.required_unroll(tid);
-                            let diag_idx = s1.diagnostics.len();
-                            let passes_cold_gain_gate = bs.passes_cold_gain_gate;
-                            s1.diagnostics.push(OptDiagnostic {
-                                anchor: tid,
-                                delivery: OptDelivery::CodegenOnly,
-                                required_unroll: required.clone(),
-                                passes_cold_gain_gate,
-                                activated: false,
-                                kind: OptDiagnosticKind::BatchStruct {
-                                    elem_tid: bs.elem_tid,
-                                    stride_bits: bs.stride_bits,
-                                },
-                            });
-                            s1.edges.push(PromotionEdge {
-                                anchor: tid,
-                                required,
-                                passes_cold_gate: passes_cold_gain_gate,
-                                strict_children: true,
-                            });
-                            s1.batch_structs.insert(tid, (bs, diag_idx));
-                        }
-                    }
-                }
+                analyze_seq_of_candidates(&mut s1, model, ir, config, tid, so);
+            }
+            LogicalType::FlatSingleIeList(single) => {
+                analyze_flat_single_ie_list_candidates(&mut s1, model, ir, config, tid, single);
             }
             _ => {}
         }
     }
 
     s1
+}
+
+fn record_flat_table_only(s1: &mut Stage1, tid: TypeId) {
+    s1.flat_table_only.insert(tid);
+    s1.diagnostics.push(OptDiagnostic {
+        anchor: tid,
+        delivery: OptDelivery::TableDriven,
+        required_unroll: Vec::new(),
+        passes_cold_gain_gate: false,
+        activated: true,
+        kind: OptDiagnosticKind::FlatProtocolIe,
+    });
+}
+
+fn analyze_struct_candidates(
+    s1: &mut Stage1,
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+    tid: TypeId,
+    s: &StructModel,
+) {
+    if !hot_path::can_struct_use_table_vm(ir, s) {
+        s1.naturally_non_table_seqs.insert(tid);
+    }
+
+    let mut claimed = vec![false; s.root_fields.len()];
+    analyze_struct_fixed_bit_window(s1, model, ir, &config.cost, tid, s, &mut claimed);
+    analyze_struct_table_bit_window(s1, model, ir, &config.cost, tid, s);
+    analyze_struct_sparse_preamble(s1, &config.cost, tid, s, &claimed);
+    analyze_struct_header_fusion(s1, ir, tid, s);
+}
+
+fn analyze_struct_fixed_bit_window(
+    s1: &mut Stage1,
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    cost: &CostModel,
+    tid: TypeId,
+    s: &StructModel,
+    claimed: &mut [bool],
+) {
+    let fused_runs = bit_window::find_fused_bit_runs(model, ir, cost, s);
+    if fused_runs.is_empty() {
+        return;
+    }
+
+    let root_cnt = s.root_fields.len();
+    for r in &fused_runs {
+        claimed[r.member_start..r.member_start + r.member_count()].fill(true);
+    }
+    let fused_fields: usize = fused_runs.iter().map(|r| r.fields.len()).sum();
+    let fused_leaf_fields: usize = fused_runs
+        .iter()
+        .map(|r| r.fields.iter().map(FusedBitField::leaf_count).sum::<usize>())
+        .sum();
+    let saved_reads = fused_leaf_fields - fused_runs.len();
+    let passes_cold_gain_gate =
+        cost.passes_bit_window_cold_gate(saved_reads, fused_fields, root_cnt);
+    let (required, is_cross_layer) = bit_window::fbw_required_unroll(tid, &fused_runs);
+    let diag_idx = s1.diagnostics.len();
+    s1.diagnostics.push(OptDiagnostic {
+        anchor: tid,
+        delivery: OptDelivery::CodegenOnly,
+        required_unroll: required.clone(),
+        passes_cold_gain_gate,
+        activated: false,
+        kind: OptDiagnosticKind::FixedBitWindow {
+            run_count: fused_runs.len(),
+            fused_fields,
+            fused_leaf_fields,
+            saved_reads,
+            root_cnt,
+            is_cross_layer,
+        },
+    });
+    s1.edges.push(PromotionEdge {
+        anchor: tid,
+        required,
+        passes_cold_gate: passes_cold_gain_gate,
+        strict_children: false,
+    });
+    s1.fbw.insert(tid, (fused_runs, diag_idx));
+}
+
+fn analyze_struct_table_bit_window(
+    s1: &mut Stage1,
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    cost: &CostModel,
+    tid: TypeId,
+    s: &StructModel,
+) {
+    let table_runs = bit_window::find_table_bit_window_runs(model, ir, cost, tid, s);
+    if table_runs.is_empty() {
+        return;
+    }
+
+    let slot_count = table_runs.iter().map(|r| r.slots.len()).sum();
+    let diag_idx = s1.diagnostics.len();
+    s1.diagnostics.push(OptDiagnostic {
+        anchor: tid,
+        delivery: OptDelivery::TableDriven,
+        required_unroll: Vec::new(),
+        passes_cold_gain_gate: false,
+        activated: false,
+        kind: OptDiagnosticKind::TableBitWindow {
+            run_count: table_runs.len(),
+            slot_count,
+        },
+    });
+    s1.table_bw.insert(tid, (table_runs, diag_idx));
+}
+
+fn analyze_struct_sparse_preamble(
+    s1: &mut Stage1,
+    cost: &CostModel,
+    tid: TypeId,
+    s: &StructModel,
+    claimed: &[bool],
+) {
+    let sparse_runs = preamble::find_sparse_preamble_runs(s, cost.min_sparse_preamble_run, claimed);
+    if sparse_runs.is_empty() {
+        return;
+    }
+
+    let root_cnt = s.root_fields.len();
+    let passes_cold_gain_gate = cost.passes_sparse_preamble_cold_gate(root_cnt);
+    let covered_fields = sparse_runs.iter().map(|r| r.member_count).sum();
+    let diag_idx = s1.diagnostics.len();
+    s1.diagnostics.push(OptDiagnostic {
+        anchor: tid,
+        delivery: OptDelivery::CodegenOnly,
+        required_unroll: vec![tid],
+        passes_cold_gain_gate,
+        activated: false,
+        kind: OptDiagnosticKind::SparsePreamble {
+            run_count: sparse_runs.len(),
+            covered_fields,
+            opt_count: s.opt_root_count,
+            root_cnt,
+        },
+    });
+    s1.edges.push(PromotionEdge {
+        anchor: tid,
+        required: vec![tid],
+        passes_cold_gate: passes_cold_gain_gate,
+        strict_children: true,
+    });
+    s1.sparse.insert(tid, (sparse_runs, diag_idx));
+}
+
+fn analyze_struct_header_fusion(
+    s1: &mut Stage1,
+    ir: &RuleIrView<'_>,
+    tid: TypeId,
+    s: &StructModel,
+) {
+    if let Some(total_bits) = preamble::analyze_seq_header_fusion(ir, s) {
+        s1.seq_headers.insert(tid, total_bits);
+        s1.diagnostics.push(OptDiagnostic {
+            anchor: tid,
+            delivery: OptDelivery::TableDriven,
+            required_unroll: Vec::new(),
+            passes_cold_gain_gate: false,
+            activated: true,
+            kind: OptDiagnosticKind::SeqHeaderFusion { total_bits },
+        });
+    }
+}
+
+fn analyze_choice_candidates(s1: &mut Stage1, ir: &RuleIrView<'_>, tid: TypeId, c: &ChoiceModel) {
+    if !c.root_arms.is_empty() && c.root_arms.len() + c.ext_arms.len() < usize::from(u16::MAX) {
+        s1.table_eligible_choices.insert(tid);
+    }
+    if let Some(total_bits) = preamble::analyze_choice_header_fusion(ir, c) {
+        let diag_idx = s1.diagnostics.len();
+        s1.diagnostics.push(OptDiagnostic {
+            anchor: tid,
+            delivery: OptDelivery::CodegenOnly,
+            required_unroll: Vec::new(),
+            passes_cold_gain_gate: false,
+            activated: false,
+            kind: OptDiagnosticKind::ChoiceHeaderFusion { total_bits },
+        });
+        s1.choice_headers.insert(tid, (total_bits, diag_idx));
+    }
+}
+
+fn analyze_seq_of_candidates(
+    s1: &mut Stage1,
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+    tid: TypeId,
+    so: &SeqOfModel,
+) {
+    if let Some(cand) = seq_of::analyze_seq_of_candidate(model, ir, &config.cost, so) {
+        match cand {
+            SeqOfCandidate::Bool(bb) => {
+                s1.table_seq_ofs.insert(tid, SeqOfDecision::BatchBool(bb));
+                s1.diagnostics.push(OptDiagnostic {
+                    anchor: tid,
+                    delivery: OptDelivery::TableDriven,
+                    required_unroll: Vec::new(),
+                    passes_cold_gain_gate: false,
+                    activated: true,
+                    kind: OptDiagnosticKind::BatchBool(bb),
+                });
+            }
+            SeqOfCandidate::Int(bi) => {
+                s1.table_seq_ofs.insert(tid, SeqOfDecision::BatchInt(bi));
+                s1.diagnostics.push(OptDiagnostic {
+                    anchor: tid,
+                    delivery: OptDelivery::TableDriven,
+                    required_unroll: Vec::new(),
+                    passes_cold_gain_gate: false,
+                    activated: true,
+                    kind: OptDiagnosticKind::BatchConstrainedInt(bi),
+                });
+            }
+            SeqOfCandidate::Struct(bs) => {
+                let required = bs.required_unroll(tid);
+                let diag_idx = s1.diagnostics.len();
+                let passes_cold_gain_gate = bs.passes_cold_gain_gate;
+                s1.diagnostics.push(OptDiagnostic {
+                    anchor: tid,
+                    delivery: OptDelivery::CodegenOnly,
+                    required_unroll: required.clone(),
+                    passes_cold_gain_gate,
+                    activated: false,
+                    kind: OptDiagnosticKind::BatchStruct {
+                        elem_tid: bs.elem_tid,
+                        stride_bits: bs.stride_bits,
+                    },
+                });
+                s1.edges.push(PromotionEdge {
+                    anchor: tid,
+                    required,
+                    passes_cold_gate: passes_cold_gain_gate,
+                    strict_children: true,
+                });
+                s1.batch_structs.insert(tid, (bs, diag_idx));
+            }
+        }
+    } else if let Some(lb) = seq_of::analyze_seq_of_loop_body(
+        model,
+        &config.cost,
+        so.elem_concrete,
+        so.size_ub,
+        so.elem_storage,
+    ) {
+        record_seq_of_loop_body(s1, tid, lb);
+    }
+}
+
+fn analyze_flat_single_ie_list_candidates(
+    s1: &mut Stage1,
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+    tid: TypeId,
+    single: &FlatSingleIeListPlan,
+) {
+    let elem_concrete = ir.resolve_alias(single.inner_tid);
+    let size_ub = (single.ub != u32::MAX).then_some(single.ub);
+    if let Some(lb) = seq_of::analyze_seq_of_loop_body(
+        model,
+        &config.cost,
+        elem_concrete,
+        size_ub,
+        EdgeStorage::Inline,
+    ) {
+        record_seq_of_loop_body(s1, tid, lb);
+    }
+}
+
+fn record_seq_of_loop_body(s1: &mut Stage1, anchor: TypeId, lb: SeqOfLoopBodyPlan) {
+    let diag_idx = s1.diagnostics.len();
+    s1.diagnostics.push(OptDiagnostic {
+        anchor,
+        delivery: OptDelivery::CodegenOnly,
+        required_unroll: lb.required_unroll.clone(),
+        passes_cold_gain_gate: lb.passes_cold_gain_gate,
+        activated: false,
+        kind: OptDiagnosticKind::SeqOfLoopBody {
+            elem_tid: lb.elem_tid,
+            root_fields: lb.root_fields,
+            promoted_children: lb.required_unroll.len().saturating_sub(1),
+        },
+    });
+    s1.loop_body_tids.extend(lb.required_unroll.iter().copied());
+    s1.edges.push(PromotionEdge {
+        anchor: lb.elem_tid,
+        required: lb.required_unroll,
+        passes_cold_gate: lb.passes_cold_gain_gate,
+        strict_children: false,
+    });
+    s1.loop_body_diags.push((lb.elem_tid, diag_idx));
 }
 
 fn resolve_tier_fixpoint(
@@ -496,6 +614,16 @@ fn finalize_decisions(
                 s1.diagnostics[diag_idx].activated = true;
             }
         }
+        for (elem_tid, diag_idx) in core::mem::take(&mut s1.loop_body_diags) {
+            if schedule
+                .promoted_unrolled
+                .get(&elem_tid)
+                .copied()
+                .unwrap_or(false)
+            {
+                s1.diagnostics[diag_idx].activated = true;
+            }
+        }
     }
 
     // UPER SROA analysis over frozen tiers.
@@ -615,7 +743,41 @@ fn finalize_decisions(
                         &config.cost,
                         tid,
                     );
-                    let (dec_hint, enc_hint) = if tier == ExecTier::ColdGen {
+                    let has_fbw_or_sparse = segments.iter().any(|seg| {
+                        matches!(
+                            seg,
+                            SeqRootSegment::FusedBitWindow(_) | SeqRootSegment::SparsePreamble(_)
+                        )
+                    });
+                    let is_loop_body_only =
+                        !is_hot && !has_fbw_or_sparse && s1.loop_body_tids.contains(&tid);
+                    let non_unit_enum_fields = s
+                        .root_fields
+                        .iter()
+                        .filter(|f| {
+                            !matches!(
+                                model.logical_type(f.concrete_tid),
+                                Some(LogicalType::Enum(e)) if !e.extensible && e.root_count == 1
+                            )
+                        })
+                        .count();
+                    let has_nested_container = s.root_fields.iter().any(|f| {
+                        matches!(
+                            model.logical_type(f.concrete_tid),
+                            Some(
+                                LogicalType::SeqOf(_)
+                                    | LogicalType::FlatSingleIeList(_)
+                                    | LogicalType::Choice(_)
+                                    | LogicalType::FlatIeContainer(_)
+                            )
+                        )
+                    });
+                    let is_heavy_auto_struct = !is_hot
+                        && (s.root_fields.len() > 12
+                            || !s.ext_items.is_empty()
+                            || (is_loop_body_only
+                                && (non_unit_enum_fields > 4 || has_nested_container)));
+                    let (dec_hint, enc_hint) = if tier == ExecTier::ColdGen || is_heavy_auto_struct {
                         (InlineHint::Never, InlineHint::Never)
                     } else {
                         let dec_h = if is_hot
