@@ -72,7 +72,7 @@ const ENCODE_BUF_BYTES: usize = 65_536;
 // 1. CLI & Statistics
 // ============================================================================
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TimingStats {
     median_ns: f64,
     min_ns: f64,
@@ -83,19 +83,22 @@ struct TimingStats {
     mpps: f64,
     gbps: f64,
     noisy: bool,
+    preempted_rounds: usize,
+    samples_ns: Vec<f64>,
 }
 
 impl TimingStats {
-    fn from_samples(samples: &mut [f64], wire_bytes: f64) -> Self {
-        samples.sort_by(|a, b| a.total_cmp(b));
-        let n = samples.len();
-        let min_ns = samples[0];
-        let max_ns = samples[n - 1];
-        let median_ns = samples[n / 2];
-        let p5_ns = percentile_sorted(samples, 0.05);
-        let p25_ns = percentile_sorted(samples, 0.25);
-        let p75_ns = percentile_sorted(samples, 0.75);
-        let p95_ns = percentile_sorted(samples, 0.95);
+    fn from_samples(samples_ns: Vec<f64>, wire_bytes: f64, preempted_rounds: usize) -> Self {
+        let mut sorted = samples_ns.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let n = sorted.len();
+        let min_ns = sorted[0];
+        let max_ns = sorted[n - 1];
+        let median_ns = sorted[n / 2];
+        let p5_ns = percentile_sorted(&sorted, 0.05);
+        let p25_ns = percentile_sorted(&sorted, 0.25);
+        let p75_ns = percentile_sorted(&sorted, 0.75);
+        let p95_ns = percentile_sorted(&sorted, 0.95);
         let iqr_pct = if median_ns > 0.0 {
             ((p75_ns - p25_ns) / median_ns) * 100.0
         } else {
@@ -113,6 +116,8 @@ impl TimingStats {
             mpps,
             gbps,
             noisy: iqr_pct > NOISY_IQR_PCT,
+            preempted_rounds,
+            samples_ns,
         }
     }
 }
@@ -129,8 +134,69 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
+/// Reads Linux guest preemption (`nonvoluntary_ctxt_switches`) and KVM host `steal` ticks
+/// strictly outside timed loops so preempted rounds can be discarded and re-measured.
+/// If this process is pinned to a single CPU (`Cpus_allowed_list: N`), reads that CPU's
+/// exact `cpuN` steal counter from `/proc/stat`; otherwise falls back to aggregate `cpu`.
+#[cfg(target_os = "linux")]
+fn read_preempt_counters() -> (u64, u64) {
+    let mut nonvol_cs = 0u64;
+    let mut single_cpu: Option<usize> = None;
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+                if let Ok(v) = rest.trim().parse::<u64>() {
+                    nonvol_cs = v;
+                }
+            } else if let Some(rest) = line.strip_prefix("Cpus_allowed_list:") {
+                if let Ok(cpu) = rest.trim().parse::<usize>() {
+                    single_cpu = Some(cpu);
+                }
+            }
+        }
+    }
+
+    let mut steal_ticks = 0u64;
+    if let Ok(stat) = fs::read_to_string("/proc/stat") {
+        let want_prefix = single_cpu.map(|c| format!("cpu{c} "));
+        let mut fallback = 0u64;
+        let mut matched = false;
+        for line in stat.lines() {
+            if let Some(ref pfx) = want_prefix {
+                if line.starts_with(pfx.as_str()) {
+                    if let Some(tok) = line.split_whitespace().nth(8) {
+                        steal_ticks = tok.parse::<u64>().unwrap_or(0);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if line.starts_with("cpu ") {
+                if let Some(tok) = line.split_whitespace().nth(8) {
+                    fallback = tok.parse::<u64>().unwrap_or(0);
+                    if want_prefix.is_none() {
+                        steal_ticks = fallback;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            steal_ticks = fallback;
+        }
+    }
+    (nonvol_cs, steal_ticks)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_preempt_counters() -> (u64, u64) {
+    (0, 0)
+}
+
 /// Calibrates `round_cycles` strictly outside timing, warms up caches + `OpenTypeLenPredictor`,
-/// then runs `rounds` timed rounds and returns exact per-operation statistics.
+/// then runs `rounds` timed rounds (discarding and retrying OS-preempted / KVM-steal rounds up
+/// to `rounds * 2` retries) and returns exact per-operation statistics.
 fn measure_adaptive<F: FnMut()>(
     rounds: usize,
     target_round_ns: f64,
@@ -140,6 +206,7 @@ fn measure_adaptive<F: FnMut()>(
     wire_bytes_per_op: f64,
     mut body: F,
 ) -> TimingStats {
+    let rounds = rounds.max(1);
     // 1 priming call to train predictors & estimate single-cycle duration
     let t0 = Instant::now();
     body();
@@ -153,16 +220,26 @@ fn measure_adaptive<F: FnMut()>(
     }
 
     let denom = (round_cycles * ops_per_cycle) as f64;
-    let mut samples = vec![0.0f64; rounds];
-    for slot in &mut samples {
+    let max_discards = rounds.saturating_mul(2);
+    let mut samples = Vec::with_capacity(rounds);
+    let mut preempted_rounds = 0usize;
+
+    while samples.len() < rounds {
+        let (nv0, st0) = read_preempt_counters();
         let start = Instant::now();
         for _ in 0..round_cycles {
             body();
         }
-        *slot = (start.elapsed().as_nanos() as f64) / denom;
+        let elapsed_ns = start.elapsed().as_nanos() as f64;
+        let (nv1, st1) = read_preempt_counters();
+        if (nv1 > nv0 || st1 > st0) && preempted_rounds < max_discards {
+            preempted_rounds += 1;
+            continue;
+        }
+        samples.push(elapsed_ns / denom);
     }
 
-    TimingStats::from_samples(&mut samples, wire_bytes_per_op)
+    TimingStats::from_samples(samples, wire_bytes_per_op, preempted_rounds)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -178,6 +255,7 @@ struct CliArgs {
     json_mode: bool,
     only_keys: Vec<String>,
     filter_substr: Option<String>,
+    rounds: Option<usize>,
     drilldown: bool,
     scene_filter: Option<String>,
     outer_only: bool,
@@ -193,6 +271,7 @@ impl CliArgs {
         let mut json_mode = false;
         let mut only_keys = Vec::new();
         let mut filter_substr = None;
+        let mut rounds = None;
         let mut drilldown = false;
         let mut scene_filter = None;
         let mut outer_only = false;
@@ -223,6 +302,11 @@ impl CliArgs {
                     }
                 }
                 "--filter" => filter_substr = args.next(),
+                "--rounds" => {
+                    let v = args.next().expect("--rounds requires a positive integer");
+                    let n: usize = v.parse().expect("invalid --rounds");
+                    rounds = Some(n.max(1));
+                }
                 "--drilldown" => drilldown = true,
                 "--scene" => scene_filter = args.next(),
                 "--outer-only" => outer_only = true,
@@ -243,7 +327,7 @@ impl CliArgs {
                 "-h" | "--help" => {
                     eprintln!(
                         "Usage: bench_tier --traffic-dir <dir> --tier <table|auto> \
-                         [--json] [--only k1,k2] [--filter substr] [--drilldown] [--scene name] [--outer-only] \
+                         [--json] [--rounds <N>] [--only k1,k2] [--filter substr] [--drilldown] [--scene name] [--outer-only] \
                          [--only-msg <key> --profile-iters <N> --op <dec|enc|both>]"
                     );
                     std::process::exit(0);
@@ -266,6 +350,7 @@ impl CliArgs {
             json_mode,
             only_keys,
             filter_substr,
+            rounds,
             drilldown,
             scene_filter,
             outer_only,
@@ -1329,12 +1414,20 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn push_stats_json(out: &mut String, s: TimingStats) {
+fn push_stats_json(out: &mut String, s: &TimingStats) {
     out.push_str(&format!(
-        "{{\"median_ns\": {:.4}, \"min_ns\": {:.4}, \"max_ns\": {:.4}, \"p5_ns\": {:.4}, \"p95_ns\": {:.4}, \"iqr_pct\": {:.4}, \"mpps\": {:.4}, \"gbps\": {:.4}, \"noisy\": {}}}",
+        "{{\"median_ns\": {:.4}, \"min_ns\": {:.4}, \"max_ns\": {:.4}, \"p5_ns\": {:.4}, \"p95_ns\": {:.4}, \"iqr_pct\": {:.4}, \"mpps\": {:.4}, \"gbps\": {:.4}, \"noisy\": {}, \"preempted_rounds\": {}, \"samples_ns\": [",
         s.median_ns, s.min_ns, s.max_ns, s.p5_ns, s.p95_ns, s.iqr_pct, s.mpps, s.gbps,
-        if s.noisy { "true" } else { "false" }
+        if s.noisy { "true" } else { "false" },
+        s.preempted_rounds
     ));
+    for (i, sample) in s.samples_ns.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("{:.4}", sample));
+    }
+    out.push_str("]}");
 }
 
 struct ReplayEntry {
@@ -1553,6 +1646,7 @@ fn run_replays(
     scratch: &mut EncodeScratch,
     deep: bool,
 ) {
+    let rounds = args.rounds.unwrap_or(ROUNDS);
     let mut entries = Vec::new();
     if !args.json_mode {
         println!(
@@ -1560,7 +1654,7 @@ fn run_replays(
             args.tier,
             vasn_simd::active_backend(),
             deep,
-            ROUNDS
+            rounds
         );
         println!(
             "{:<34} {:>7} | {:>9} {:>7} {:>7} {:>6} | {:>9} {:>7} {:>7} {:>6} | {:>9}",
@@ -1604,7 +1698,7 @@ fn run_replays(
             .collect();
 
         let dec_stats = measure_adaptive(
-            ROUNDS,
+            rounds,
             TARGET_REPLAY_ROUND_NS,
             MIN_REPLAY_CYCLES,
             200,
@@ -1622,7 +1716,7 @@ fn run_replays(
         // Fresh predictor per replay so prior scenes never bias OpenType length predictions
         let mut pred = OpenTypeLenPredictor::new();
         let enc_stats = measure_adaptive(
-            ROUNDS,
+            rounds,
             TARGET_REPLAY_ROUND_NS,
             MIN_REPLAY_CYCLES,
             200,
@@ -1677,7 +1771,7 @@ fn run_replays(
     }
 
     if args.json_mode {
-        let mut out = String::with_capacity(entries.len() * 640 + 256);
+        let mut out = String::with_capacity(entries.len() * 800 + 256);
         out.push_str("{\n");
         out.push_str(&format!("  \"tier\": \"{}\",\n", json_escape(&args.tier)));
         out.push_str(&format!(
@@ -1685,7 +1779,7 @@ fn run_replays(
             json_escape(vasn_simd::active_backend())
         ));
         out.push_str(&format!("  \"deep\": {},\n", if deep { "true" } else { "false" }));
-        out.push_str(&format!("  \"rounds\": {},\n", ROUNDS));
+        out.push_str(&format!("  \"rounds\": {},\n", rounds));
         out.push_str(&format!("  \"noisy_iqr_threshold_pct\": {:.1},\n", NOISY_IQR_PCT));
         out.push_str("  \"benchmarks\": {\n");
         for (idx, e) in entries.iter().enumerate() {
@@ -1701,9 +1795,9 @@ fn run_replays(
             out.push_str("      \"dec_op\": \"decode\",\n");
             out.push_str("      \"enc_op\": \"encode\",\n");
             out.push_str("      \"dec\": ");
-            push_stats_json(&mut out, e.dec);
+            push_stats_json(&mut out, &e.dec);
             out.push_str(",\n      \"enc\": ");
-            push_stats_json(&mut out, e.enc);
+            push_stats_json(&mut out, &e.enc);
             out.push_str("\n    }");
             if idx + 1 < entries.len() {
                 out.push(',');
@@ -1727,6 +1821,7 @@ fn run_drilldown(
     scratch: &mut EncodeScratch,
     deep: bool,
 ) {
+    let rounds = args.rounds.unwrap_or(DRILLDOWN_ROUNDS);
     let mut hits = vec![0usize; corpus.len()];
     if let Some(ref sc) = args.scene_filter {
         for sched in schedules {
@@ -1749,7 +1844,7 @@ fn run_drilldown(
         }
         let wire_len = m.wire_bytes.len();
         let dec = measure_adaptive(
-            DRILLDOWN_ROUNDS,
+            rounds,
             TARGET_DRILLDOWN_ROUND_NS,
             1,
             50_000,
@@ -1765,7 +1860,7 @@ fn run_drilldown(
         let mut pred = OpenTypeLenPredictor::new();
         let prep = &mut prepared_dense[slot];
         let enc = measure_adaptive(
-            DRILLDOWN_ROUNDS,
+            rounds,
             TARGET_DRILLDOWN_ROUND_NS,
             1,
             50_000,
@@ -1792,7 +1887,7 @@ fn run_drilldown(
     }
 
     if args.json_mode {
-        let mut out = String::with_capacity(rows.len() * 512 + 256);
+        let mut out = String::with_capacity(rows.len() * 640 + 256);
         out.push_str("{\n");
         out.push_str(&format!("  \"tier\": \"{}\",\n", json_escape(&args.tier)));
         out.push_str(&format!(
@@ -1800,6 +1895,7 @@ fn run_drilldown(
             json_escape(vasn_simd::active_backend())
         ));
         out.push_str(&format!("  \"deep\": {},\n", if deep { "true" } else { "false" }));
+        out.push_str(&format!("  \"rounds\": {},\n", rounds));
         match &args.scene_filter {
             Some(sc) => out.push_str(&format!("  \"scene\": \"{}\",\n", json_escape(sc))),
             None => out.push_str("  \"scene\": null,\n"),
@@ -1816,9 +1912,9 @@ fn run_drilldown(
             out.push_str(&format!("      \"arena_bytes\": {},\n", r.arena_bytes));
             out.push_str(&format!("      \"schedule_hits\": {},\n", r.schedule_hits));
             out.push_str("      \"dec\": ");
-            push_stats_json(&mut out, r.dec);
+            push_stats_json(&mut out, &r.dec);
             out.push_str(",\n      \"enc\": ");
-            push_stats_json(&mut out, r.enc);
+            push_stats_json(&mut out, &r.enc);
             out.push_str("\n    }");
             if i + 1 < rows.len() {
                 out.push(',');

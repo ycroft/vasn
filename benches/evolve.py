@@ -6,9 +6,10 @@ on the LTE Live-Traffic Baseline (`benches/lte-live-traffic/`, 3 scenes × 4 rep
 tiers `table`/`auto` = 24 replays across full-channel LTE-RRC + flattened S1AP + flattened X2AP)
 plus the 11 `vasn-simd` operator microkernels (35 canonical benchmarks total):
 
-  - `baseline`: Isolated multi-ISA build (SWAR, AVX2+BMI2, aarch64 NEON/SVE & AVX-512),
-    hash-cached live-traffic corpus generation, per-tier binary execution (`bench_{table,auto}`
-    + `bench_simd`), 11-round stats with 1x noisy retry, and deep ASM/footprint profiling -> JSON.
+  - `baseline`: Isolated multi-ISA build (SWAR, AVX2+BMI2 with 64B function alignment, aarch64
+    NEON/SVE & AVX-512), hash-cached live-traffic corpus generation, per-tier isolated binaries
+    (`bench_{table,auto}` + `bench_simd`), quiet-core `taskset` + ASLR-off (`setarch -R`) +
+    preemption/steal-discarded 3x7 interleaved pooled stats with fair retry, and deep ASM profiling -> JSON.
   - `run`: Measures a candidate working tree against a baseline snapshot, evaluates the Tiered
     Pareto Judge (Primary Gain + Noise-Aware Guardrails across all 35 keys + 6-crate `table`/`auto`
     footprint guardrails + Full Conformance Gate), and emits `KEEP` (exit 0) / `REVERT` (exit 2).
@@ -30,8 +31,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import subprocess
@@ -66,6 +69,16 @@ GUARDED_FOOTPRINT_MODS: tuple[str, ...] = (
     "x2ap_table",
     "x2ap_auto",
 )
+
+# Host measurement hardening defaults
+IS_X86_64 = platform.machine().lower() in ("x86_64", "amd64")
+CODE_ALIGNMENT_BYTES = 64 if IS_X86_64 else 0
+X86_BENCH_ALIGN_FLAGS: tuple[str, ...] = (
+    ("-C", "llvm-args=-align-all-functions=6") if IS_X86_64 else ()
+)
+DEFAULT_INTERLEAVED_PASSES = 3
+DEFAULT_ROUNDS_PER_PASS = 7
+_ASLR_PREFIX_CACHE: list[str] | None = None
 
 # Tiered Pareto Judge thresholds
 PRIMARY_LATENCY_GAIN_PCT = 3.0
@@ -107,6 +120,126 @@ def _run(
             _log(proc.stdout.rstrip())
         raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout, proc.stderr)
     return proc
+
+
+def _select_quiet_cpu(spec: str = "auto") -> int | None:
+    """Select the quietest available CPU core for `taskset -c` (minimum hardware device IRQs + steal/softirq)."""
+    spec_norm = (spec or "auto").strip().lower()
+    if spec_norm in ("none", "off", "false", "-1"):
+        return None
+    if not sys.platform.startswith("linux") or not shutil.which("taskset"):
+        return None
+
+    try:
+        allowed = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        allowed = list(range(os.cpu_count() or 1))
+    if not allowed:
+        return None
+
+    if spec_norm != "auto":
+        try:
+            chosen = int(spec_norm)
+        except ValueError as exc:
+            raise ValueError(f"Invalid --pin-cpu value {spec!r}; expected 'auto', 'none', or CPU index") from exc
+        if chosen not in allowed:
+            raise ValueError(f"Requested --pin-cpu {chosen} not in allowed affinity set {allowed}")
+        return chosen
+
+    if len(allowed) == 1:
+        return allowed[0]
+
+    dev_irqs: dict[int, int] = {c: 0 for c in allowed}
+    sys_irqs: dict[int, int] = {c: 0 for c in allowed}
+    steal_softirq: dict[int, int] = {c: 0 for c in allowed}
+
+    proc_irqs = Path("/proc/interrupts")
+    if proc_irqs.exists():
+        try:
+            lines = proc_irqs.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if lines:
+                hdr = lines[0].split()
+                col_to_cpu: list[int | None] = []
+                for tok in hdr:
+                    if tok.startswith("CPU") and tok[3:].isdigit():
+                        col_to_cpu.append(int(tok[3:]))
+                    else:
+                        col_to_cpu.append(None)
+                for line in lines[1:]:
+                    if ":" not in line:
+                        continue
+                    label, rest = line.split(":", 1)
+                    label_s = label.strip()
+                    toks = rest.split()
+                    is_hw = label_s.isdigit()
+                    is_sys = label_s in ("LOC", "RES", "CAL", "TLB")
+                    if not (is_hw or is_sys):
+                        continue
+                    for idx, cpu_id in enumerate(col_to_cpu):
+                        if cpu_id is None or cpu_id not in dev_irqs or idx >= len(toks):
+                            continue
+                        if toks[idx].isdigit():
+                            val = int(toks[idx])
+                            if is_hw:
+                                dev_irqs[cpu_id] += val
+                            else:
+                                sys_irqs[cpu_id] += val
+        except OSError:
+            pass
+
+    proc_stat = Path("/proc/stat")
+    if proc_stat.exists():
+        try:
+            for line in proc_stat.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 9 and parts[0].startswith("cpu") and parts[0][3:].isdigit():
+                    cid = int(parts[0][3:])
+                    if cid in steal_softirq:
+                        # cols after cpuN: 1=user 2=nice 3=sys 4=idle 5=iowait 6=irq 7=softirq 8=steal
+                        steal_softirq[cid] = int(parts[7]) + int(parts[8])
+        except OSError:
+            pass
+
+    # Prefer non-CPU0 cores when available (CPU0 handles legacy Linux housekeeping/timers)
+    candidates = [c for c in allowed if c != 0] or allowed
+    return min(candidates, key=lambda c: (dev_irqs[c], steal_softirq[c], sys_irqs[c], -c))
+
+
+def _aslr_disable_prefix() -> list[str]:
+    """Return `['setarch', <arch>, '-R']` when supported on Linux to prevent PIE ASLR layout drift."""
+    global _ASLR_PREFIX_CACHE
+    if _ASLR_PREFIX_CACHE is not None:
+        return list(_ASLR_PREFIX_CACHE)
+    if not sys.platform.startswith("linux") or not shutil.which("setarch"):
+        _ASLR_PREFIX_CACHE = []
+        return []
+    arch = platform.machine()
+    probe = subprocess.run(
+        ["setarch", arch, "-R", "true"],
+        capture_output=True,
+        check=False,
+    )
+    _ASLR_PREFIX_CACHE = ["setarch", arch, "-R"] if probe.returncode == 0 else []
+    return list(_ASLR_PREFIX_CACHE)
+
+
+def _bench_exec_prefix(pin_cpu: int | None) -> list[str]:
+    """Build low-perturbation command prefix (`setarch -R` + `taskset -c <cpu>`)."""
+    prefix = _aslr_disable_prefix()
+    if pin_cpu is not None and shutil.which("taskset"):
+        prefix.extend(["taskset", "-c", str(pin_cpu)])
+    return prefix
+
+
+def _describe_isolation(pin_cpu: int | None, passes: int, rounds_per_pass: int) -> dict[str, Any]:
+    return {
+        "pin_cpu": pin_cpu,
+        "aslr_disabled": bool(_aslr_disable_prefix()),
+        "code_alignment_bytes": CODE_ALIGNMENT_BYTES,
+        "interleaved_passes": passes,
+        "rounds_per_pass": rounds_per_pass,
+        "preempt_discard_enabled": sys.platform.startswith("linux"),
+    }
 
 
 def _resolve_schema_dir(protocol: str) -> Path:
@@ -265,16 +398,29 @@ def _build_isolated_workspace(
     traffic_cache_dir: Path = DEFAULT_TRAFFIC_CACHE_DIR,
     force_regen_traffic: bool = False,
 ) -> dict[str, Any]:
-    """Compile runtimes, prepare live-traffic TSVs, generate 9 crates, and link per-tier binaries."""
+    """Compile runtimes, prepare live-traffic TSVs, generate 6 crates, and link per-tier binaries."""
+    flags_marker = f"align={CODE_ALIGNMENT_BYTES}\n"
+    flags_file = build_dir / "build_flags.txt"
+    if resume_build and (not flags_file.exists() or flags_file.read_text(encoding="utf-8") != flags_marker):
+        _log("[build] Build/alignment flags changed; invalidating --resume-build for clean rebuild.")
+        resume_build = False
+
     if build_dir.exists() and not resume_build:
         shutil.rmtree(build_dir)
     for sub in ("gen", "swar_mods", "avx2_mods"):
         (build_dir / sub).mkdir(parents=True, exist_ok=True)
+    flags_file.write_text(flags_marker, encoding="utf-8")
 
     isa_build_status: dict[str, str] = {}
     manifest = str(REPO_ROOT / "Cargo.toml")
+    align_str = " ".join(X86_BENCH_ALIGN_FLAGS)
+    swar_rustflags = align_str if align_str else None
+    avx2_rustflags = (
+        f"-C target-feature=+avx2,+bmi2 {align_str}" if align_str else "-C target-feature=+avx2,+bmi2"
+    )
 
-    _log("[1/6] Building release runtime rlibs (x86_64 SWAR) + vasn-compiler-cli + vasn-tracer-cli...")
+    align_note = f", align={CODE_ALIGNMENT_BYTES}B" if CODE_ALIGNMENT_BYTES else ""
+    _log(f"[1/6] Building release runtime rlibs (x86_64 SWAR{align_note}) + vasn-compiler-cli + vasn-tracer-cli...")
     _run(
         [
             "cargo",
@@ -297,11 +443,12 @@ def _build_isolated_workspace(
             "vasn-compiler-cli",
             "-p",
             "vasn-tracer-cli",
-        ]
+        ],
+        env={"RUSTFLAGS": swar_rustflags} if swar_rustflags else None,
     )
     isa_build_status["x86_64_swar"] = "ok"
 
-    _log("[2/6] Building release runtime rlibs (x86_64 AVX2+BMI2)...")
+    _log(f"[2/6] Building release runtime rlibs (x86_64 AVX2+BMI2{align_note})...")
     _run(
         [
             "cargo",
@@ -321,7 +468,7 @@ def _build_isolated_workspace(
             "-p",
             "vasn-codec-uper",
         ],
-        env={"RUSTFLAGS": "-C target-feature=+avx2,+bmi2"},
+        env={"RUSTFLAGS": avx2_rustflags},
     )
     isa_build_status["x86_64_avx2_bmi2"] = "ok"
 
@@ -468,6 +615,7 @@ def _build_isolated_workspace(
             "codegen-units=8",
             "-D",
             "warnings",
+            *X86_BENCH_ALIGN_FLAGS,
         ]
         if isa == "avx2":
             cmd.extend(["-C", "target-feature=+avx2,+bmi2"])
@@ -510,7 +658,7 @@ def _build_isolated_workspace(
     ]
     total_rlibs = len(sized_mods) * 2
     if compile_jobs:
-        _log(f"[4/6] Compiling {len(compile_jobs)}/{total_rlibs} generated codec crates with rustc -O3 (workers={max_workers})...")
+        _log(f"[4/6] Compiling {len(compile_jobs)}/{total_rlibs} generated codec crates with rustc -O3{align_note} (workers={max_workers})...")
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futs = [pool.submit(_run, cmd) for cmd in compile_jobs]
             for f in as_completed(futs):
@@ -539,6 +687,7 @@ def _build_isolated_workspace(
                     "opt-level=3",
                     "-D",
                     "warnings",
+                    *X86_BENCH_ALIGN_FLAGS,
                     *isa_flags,
                     "-L",
                     f"dependency={deps}",
@@ -571,6 +720,7 @@ def _build_isolated_workspace(
                     "opt-level=3",
                     "-D",
                     "warnings",
+                    *X86_BENCH_ALIGN_FLAGS,
                     *isa_flags,
                     "-L",
                     f"dependency={deps}",
@@ -582,7 +732,7 @@ def _build_isolated_workspace(
                 ]
             )
 
-    _log(f"[5/6] Linking {len(link_jobs)} isolated benchmark binaries (per-tier + simd, SWAR & AVX2+BMI2)...")
+    _log(f"[5/6] Linking {len(link_jobs)} isolated benchmark binaries (per-tier + simd, SWAR & AVX2+BMI2{align_note})...")
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futs = [pool.submit(_run, cmd) for cmd in link_jobs]
         for f in as_completed(futs):
@@ -609,67 +759,300 @@ def _max_entry_iqr(entry: dict[str, Any]) -> float:
     return max(dec_iqr, enc_iqr)
 
 
-def _run_isa_benchmarks(
+def _percentile_sorted(sorted_vals: list[float], p: float) -> float:
+    pos = p * (len(sorted_vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return sorted_vals[lo]
+    frac = pos - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+def _pool_timing_passes(
+    pass_stats: list[dict[str, Any]],
+    wire_bytes: float,
+    noisy_thresh: float,
+) -> dict[str, Any]:
+    """Pool raw round samples across interleaved passes into exact timing & drift statistics."""
+    all_samples: list[float] = []
+    pass_medians: list[float] = []
+    preempted_total = 0
+    for ps in pass_stats:
+        raw_s = ps.get("samples_ns")
+        if isinstance(raw_s, list) and raw_s:
+            all_samples.extend(float(x) for x in raw_s)
+        else:
+            all_samples.append(float(ps["median_ns"]))
+        pass_medians.append(round(float(ps["median_ns"]), 4))
+        preempted_total += int(ps.get("preempted_rounds", 0))
+
+    all_samples.sort()
+    n = len(all_samples)
+    min_ns = all_samples[0]
+    max_ns = all_samples[-1]
+    median_ns = all_samples[n // 2]
+    p5_ns = _percentile_sorted(all_samples, 0.05)
+    p25_ns = _percentile_sorted(all_samples, 0.25)
+    p75_ns = _percentile_sorted(all_samples, 0.75)
+    p95_ns = _percentile_sorted(all_samples, 0.95)
+    iqr_pct = ((p75_ns - p25_ns) / median_ns) * 100.0 if median_ns > 0.0 else 0.0
+    mpps = 1000.0 / median_ns if median_ns > 0.0 else 0.0
+    gbps = (wire_bytes * 8.0) / median_ns if median_ns > 0.0 else 0.0
+    pass_spread_pct = (
+        ((max(pass_medians) - min(pass_medians)) / median_ns) * 100.0
+        if median_ns > 0.0 and len(pass_medians) >= 2
+        else 0.0
+    )
+    return {
+        "median_ns": round(median_ns, 4),
+        "min_ns": round(min_ns, 4),
+        "max_ns": round(max_ns, 4),
+        "p5_ns": round(p5_ns, 4),
+        "p95_ns": round(p95_ns, 4),
+        "iqr_pct": round(iqr_pct, 4),
+        "mpps": round(mpps, 4),
+        "gbps": round(gbps, 4),
+        "noisy": iqr_pct > noisy_thresh,
+        "samples_count": n,
+        "preempted_rounds": preempted_total,
+        "pass_medians_ns": pass_medians,
+        "pass_spread_pct": round(pass_spread_pct, 4),
+    }
+
+
+def _finalize_pooled_entry(
+    meta_entry: dict[str, Any],
+    dec_passes: list[dict[str, Any]],
+    enc_passes: list[dict[str, Any]],
+    noisy_thresh: float,
+) -> dict[str, Any]:
+    wb = float(meta_entry.get("wire_bytes", 0.0))
+    out = {k: v for k, v in meta_entry.items() if k not in ("dec", "enc")}
+    out["dec"] = _pool_timing_passes(dec_passes, wb, noisy_thresh)
+    out["enc"] = _pool_timing_passes(enc_passes, wb, noisy_thresh) if enc_passes else None
+    return out
+
+
+def _run_interleaved_benchmarks(
     build_dir: Path,
     traffic_dir: Path,
-    isa: str,
     *,
     tiers: tuple[str, ...] = TIERS,
     include_simd: bool = True,
-) -> dict[str, Any]:
-    """Execute per-tier binaries + SIMD binary sequentially for one ISA with 1x noisy retry."""
-    merged: dict[str, Any] = {}
-    backend_name = ""
-    rounds = 11
+    pin_cpu: int | None = None,
+    passes: int = DEFAULT_INTERLEAVED_PASSES,
+    rounds_per_pass: int = DEFAULT_ROUNDS_PER_PASS,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run SWAR + AVX2 benchmarks in alternating interleaved passes pinned to a quiet core."""
+    passes = max(1, passes)
+    rounds_per_pass = max(1, rounds_per_pass)
+    exec_prefix = _bench_exec_prefix(pin_cpu)
+    _log(
+        f"      Isolation: pin_cpu={pin_cpu}, aslr_off={bool(_aslr_disable_prefix())}, "
+        f"align={CODE_ALIGNMENT_BYTES}B, interleaved={passes}x{rounds_per_pass} rounds"
+    )
+
+    backends: dict[str, str] = {"swar": "", "avx2": ""}
     noisy_thresh = 5.0
+    meta_by_isa: dict[str, dict[str, dict[str, Any]]] = {"swar": {}, "avx2": {}}
+    dec_acc: dict[str, dict[str, list[dict[str, Any]]]] = {"swar": {}, "avx2": {}}
+    enc_acc: dict[str, dict[str, list[dict[str, Any]]]] = {"swar": {}, "avx2": {}}
+    simd_key_order: list[str] = []
 
-    def run_bin_with_retry(bin_path: Path, base_args: list[str], tag: str) -> dict[str, Any]:
-        nonlocal backend_name, rounds, noisy_thresh
-        _log(f"      Running {tag} ({bin_path.name})...")
-        raw = _run([str(bin_path), *base_args, "--json"]).stdout
-        data = json.loads(raw)
-        backend_name = data.get("backend", backend_name)
-        rounds = data.get("rounds", rounds)
-        noisy_thresh = data.get("noisy_iqr_threshold_pct", noisy_thresh)
-        benches = data.get("benchmarks", {})
+    def record_pass_output(isa: str, raw_json: str, *, track_simd_order: bool = False) -> None:
+        nonlocal noisy_thresh
+        data = json.loads(raw_json)
+        if data.get("backend"):
+            backends[isa] = data["backend"]
+        noisy_thresh = float(data.get("noisy_iqr_threshold_pct", noisy_thresh))
+        for k, entry in data.get("benchmarks", {}).items():
+            if track_simd_order and k not in simd_key_order:
+                simd_key_order.append(k)
+            meta_by_isa[isa].setdefault(k, entry)
+            dec_acc[isa].setdefault(k, []).append(entry["dec"])
+            if isinstance(entry.get("enc"), dict):
+                enc_acc[isa].setdefault(k, []).append(entry["enc"])
 
-        noisy_keys = [k for k, v in benches.items() if _is_entry_noisy(v)]
-        if noisy_keys:
-            _log(f"      Retrying {len(noisy_keys)} noisy benchmark(s) in {bin_path.name}: {', '.join(noisy_keys)}")
-            retry_raw = _run([str(bin_path), *base_args, "--json", "--only", ",".join(noisy_keys)]).stdout
-            retry_benches = json.loads(retry_raw).get("benchmarks", {})
-            for k, cand in retry_benches.items():
-                if k in benches and _max_entry_iqr(cand) < _max_entry_iqr(benches[k]):
-                    benches[k] = cand
-        return benches
+    # 1. Per-scene interleaved replay passes (alternating forward/reverse across (isa, tier))
+    slots: list[tuple[str, str]] = [(isa, tier) for isa in ("swar", "avx2") for tier in tiers]
+    for scene in SCENES:
+        _log(f"      Scene `{scene}` ({passes} interleaved passes x {rounds_per_pass} rounds)...")
+        for p in range(passes):
+            order = slots if (p % 2 == 0) else list(reversed(slots))
+            for isa, tier in order:
+                bin_path = build_dir / f"bench_{tier}_{isa}"
+                scene_keys = [f"{scene}_{iface}_{tier}" for iface in IFACES]
+                cmd = [
+                    *exec_prefix,
+                    str(bin_path),
+                    "--traffic-dir",
+                    str(traffic_dir),
+                    "--tier",
+                    tier,
+                    "--rounds",
+                    str(rounds_per_pass),
+                    "--only",
+                    ",".join(scene_keys),
+                    "--json",
+                ]
+                record_pass_output(isa, _run(cmd).stdout)
 
-    # Run per-tier LTE live-traffic binaries
-    tier_results: dict[str, dict[str, Any]] = {}
-    for tier in tiers:
-        bin_path = build_dir / f"bench_{tier}_{isa}"
-        tier_results[tier] = run_bin_with_retry(
-            bin_path, ["--traffic-dir", str(traffic_dir), "--tier", tier], f"{isa}/{tier}"
-        )
+    # 2. Interleaved SIMD microkernel passes
+    if include_simd:
+        _log(f"      SIMD microkernels ({passes} interleaved passes x {rounds_per_pass} rounds)...")
+        simd_slots = ["swar", "avx2"]
+        for p in range(passes):
+            order = simd_slots if (p % 2 == 0) else list(reversed(simd_slots))
+            for isa in order:
+                cmd = [
+                    *exec_prefix,
+                    str(build_dir / f"bench_simd_{isa}"),
+                    "--rounds",
+                    str(rounds_per_pass),
+                    "--json",
+                ]
+                record_pass_output(isa, _run(cmd).stdout, track_simd_order=True)
 
-    # Canonical output order: scene -> iface -> tier
+    # 3. Assemble pooled canonical results
+    merged: dict[str, dict[str, Any]] = {"swar": {}, "avx2": {}}
+    for isa in ("swar", "avx2"):
+        for scene in SCENES:
+            for iface in IFACES:
+                for tier in tiers:
+                    k = f"{scene}_{iface}_{tier}"
+                    if k in meta_by_isa[isa]:
+                        merged[isa][k] = _finalize_pooled_entry(
+                            meta_by_isa[isa][k], dec_acc[isa][k], enc_acc[isa].get(k, []), noisy_thresh
+                        )
+        for k in simd_key_order:
+            if k in meta_by_isa[isa]:
+                merged[isa][k] = _finalize_pooled_entry(
+                    meta_by_isa[isa][k], dec_acc[isa][k], enc_acc[isa].get(k, []), noisy_thresh
+                )
+
+    # 4. Fair interleaved confirmation retry for any remaining noisy replay or SIMD keys
+    noisy_replay_pairs: list[tuple[str, str]] = []
     for scene in SCENES:
         for iface in IFACES:
-            for tier in tiers:
-                k = f"{scene}_{iface}_{tier}"
-                if k in tier_results.get(tier, {}):
-                    merged[k] = tier_results[tier][k]
+            if any(
+                _is_entry_noisy(merged[isa][f"{scene}_{iface}_{tier}"])
+                for isa in ("swar", "avx2")
+                for tier in tiers
+                if f"{scene}_{iface}_{tier}" in merged[isa]
+            ):
+                noisy_replay_pairs.append((scene, iface))
 
-    # Run isolated SIMD microkernels
-    if include_simd:
-        simd_benches = run_bin_with_retry(build_dir / f"bench_simd_{isa}", [], f"{isa}/simd")
-        merged.update(simd_benches)
+    if noisy_replay_pairs:
+        _log(
+            f"      Interleaved retry for {len(noisy_replay_pairs)} noisy replay group(s): "
+            + ", ".join(f"{s}_{i}" for s, i in noisy_replay_pairs)
+        )
+        r_meta: dict[str, dict[str, dict[str, Any]]] = {"swar": {}, "avx2": {}}
+        r_dec: dict[str, dict[str, list[dict[str, Any]]]] = {"swar": {}, "avx2": {}}
+        r_enc: dict[str, dict[str, list[dict[str, Any]]]] = {"swar": {}, "avx2": {}}
+        for p in range(passes):
+            order = slots if (p % 2 == 0) else list(reversed(slots))
+            for isa, tier in order:
+                keys = [f"{s}_{i}_{tier}" for s, i in noisy_replay_pairs]
+                cmd = [
+                    *exec_prefix,
+                    str(build_dir / f"bench_{tier}_{isa}"),
+                    "--traffic-dir",
+                    str(traffic_dir),
+                    "--tier",
+                    tier,
+                    "--rounds",
+                    str(rounds_per_pass),
+                    "--only",
+                    ",".join(keys),
+                    "--json",
+                ]
+                for k, entry in json.loads(_run(cmd).stdout).get("benchmarks", {}).items():
+                    r_meta[isa].setdefault(k, entry)
+                    r_dec[isa].setdefault(k, []).append(entry["dec"])
+                    if isinstance(entry.get("enc"), dict):
+                        r_enc[isa].setdefault(k, []).append(entry["enc"])
+        for scene, iface in noisy_replay_pairs:
+            # Replace the entire (scene, iface) across all (isa, tier) if worst IQR improved, keeping pairings intact
+            old_worst = max(
+                _max_entry_iqr(merged[isa][f"{scene}_{iface}_{tier}"])
+                for isa in ("swar", "avx2")
+                for tier in tiers
+                if f"{scene}_{iface}_{tier}" in merged[isa]
+            )
+            cands = {
+                (isa, f"{scene}_{iface}_{tier}"): _finalize_pooled_entry(
+                    r_meta[isa][f"{scene}_{iface}_{tier}"],
+                    r_dec[isa][f"{scene}_{iface}_{tier}"],
+                    r_enc[isa].get(f"{scene}_{iface}_{tier}", []),
+                    noisy_thresh,
+                )
+                for isa in ("swar", "avx2")
+                for tier in tiers
+                if f"{scene}_{iface}_{tier}" in r_meta[isa]
+            }
+            if cands and max(_max_entry_iqr(v) for v in cands.values()) < old_worst:
+                for (isa, k), val in cands.items():
+                    merged[isa][k] = val
 
-    return {
-        "backend": backend_name,
-        "rounds": rounds,
-        "noisy_iqr_threshold_pct": noisy_thresh,
-        "benchmarks": merged,
-    }
+    noisy_simd_keys = [
+        k
+        for k in simd_key_order
+        if any(k in merged[isa] and _is_entry_noisy(merged[isa][k]) for isa in ("swar", "avx2"))
+    ]
+    if noisy_simd_keys:
+        _log(f"      Interleaved retry for {len(noisy_simd_keys)} noisy SIMD kernel(s): {', '.join(noisy_simd_keys)}")
+        r_meta_s: dict[str, dict[str, dict[str, Any]]] = {"swar": {}, "avx2": {}}
+        r_dec_s: dict[str, dict[str, list[dict[str, Any]]]] = {"swar": {}, "avx2": {}}
+        r_enc_s: dict[str, dict[str, list[dict[str, Any]]]] = {"swar": {}, "avx2": {}}
+        for p in range(passes):
+            order = ["swar", "avx2"] if (p % 2 == 0) else ["avx2", "swar"]
+            for isa in order:
+                cmd = [
+                    *exec_prefix,
+                    str(build_dir / f"bench_simd_{isa}"),
+                    "--rounds",
+                    str(rounds_per_pass),
+                    "--only",
+                    ",".join(noisy_simd_keys),
+                    "--json",
+                ]
+                for k, entry in json.loads(_run(cmd).stdout).get("benchmarks", {}).items():
+                    r_meta_s[isa].setdefault(k, entry)
+                    r_dec_s[isa].setdefault(k, []).append(entry["dec"])
+                    if isinstance(entry.get("enc"), dict):
+                        r_enc_s[isa].setdefault(k, []).append(entry["enc"])
+        for k in noisy_simd_keys:
+            old_worst = max(_max_entry_iqr(merged[isa][k]) for isa in ("swar", "avx2") if k in merged[isa])
+            cands = {
+                isa: _finalize_pooled_entry(r_meta_s[isa][k], r_dec_s[isa][k], r_enc_s[isa].get(k, []), noisy_thresh)
+                for isa in ("swar", "avx2")
+                if k in r_meta_s[isa]
+            }
+            if cands and max(_max_entry_iqr(v) for v in cands.values()) < old_worst:
+                for isa, val in cands.items():
+                    merged[isa][k] = val
+
+    total_rounds = passes * rounds_per_pass
+    return (
+        {
+            "backend": backends["swar"],
+            "rounds": total_rounds,
+            "passes": passes,
+            "rounds_per_pass": rounds_per_pass,
+            "noisy_iqr_threshold_pct": noisy_thresh,
+            "benchmarks": merged["swar"],
+        },
+        {
+            "backend": backends["avx2"],
+            "rounds": total_rounds,
+            "passes": passes,
+            "rounds_per_pass": rounds_per_pass,
+            "noisy_iqr_threshold_pct": noisy_thresh,
+            "benchmarks": merged["avx2"],
+        },
+    )
 
 
 def collect_snapshot(
@@ -681,9 +1064,13 @@ def collect_snapshot(
     resume_build: bool = False,
     traffic_cache_dir: Path = DEFAULT_TRAFFIC_CACHE_DIR,
     force_regen_traffic: bool = False,
+    pin_cpu_spec: str = "auto",
+    passes: int = DEFAULT_INTERLEAVED_PASSES,
+    rounds_per_pass: int = DEFAULT_ROUNDS_PER_PASS,
 ) -> dict[str, Any]:
-    """Build isolated workspace, run all SWAR + AVX2 benchmarks, and collect ASM profiles."""
+    """Build isolated workspace, run interleaved SWAR + AVX2 benchmarks, and collect ASM profiles."""
     t_start = time.monotonic()
+    pin_cpu = _select_quiet_cpu(pin_cpu_spec)
     try:
         meta = collect_metadata()
         build_info = _build_isolated_workspace(
@@ -699,10 +1086,21 @@ def collect_snapshot(
         meta["isa_build_status"] = build_info["isa_build_status"]
         meta["codegen_stats"] = build_info.get("codegen_stats", {})
         meta["tiers"] = list(tiers)
+        meta["isolation"] = _describe_isolation(pin_cpu, passes, rounds_per_pass)
 
-        _log("[6/6] Executing 11-round SWAR & AVX2+BMI2 benchmarks + deep ASM profiling...")
-        swar_data = _run_isa_benchmarks(build_dir, traffic_dir, "swar", tiers=tiers, include_simd=True)
-        avx2_data = _run_isa_benchmarks(build_dir, traffic_dir, "avx2", tiers=tiers, include_simd=True)
+        _log(
+            f"[6/6] Executing {passes}x{rounds_per_pass}-round interleaved SWAR & AVX2+BMI2 benchmarks "
+            f"(pin_cpu={pin_cpu}) + deep ASM profiling..."
+        )
+        swar_data, avx2_data = _run_interleaved_benchmarks(
+            build_dir,
+            traffic_dir,
+            tiers=tiers,
+            include_simd=True,
+            pin_cpu=pin_cpu,
+            passes=passes,
+            rounds_per_pass=rounds_per_pass,
+        )
         asm_data = asm_profile.profile_build_dir(build_dir, tiers=tiers)
 
         meta["wall_seconds"] = round(time.monotonic() - t_start, 2)
@@ -1169,17 +1567,35 @@ def format_comparison(
 
 
 def format_baseline_summary(snap: dict[str, Any], *, markdown: bool = False) -> str:
-    """Render concise v2 baseline summary showing all 3 scenes × 3 tiers + SWAR/AVX2 speedups + SIMD + footprints."""
+    """Render concise v2 baseline summary showing all 3 scenes × 2 tiers + SWAR/AVX2 speedups + SIMD + footprints."""
     lines: list[str] = []
     meta = snap["metadata"]
     avx2_b = snap["benchmarks"]["avx2"]["benchmarks"]
     swar_b = snap["benchmarks"]["swar"]["benchmarks"]
     noisy = [k for k, v in avx2_b.items() if _is_entry_noisy(v)]
 
+    iso = meta.get("isolation") or {}
+    preempt_tot = 0
+    max_spread = 0.0
+    for bmap in (swar_b, avx2_b):
+        for v in bmap.values():
+            for opk in ("dec", "enc"):
+                st = v.get(opk)
+                if isinstance(st, dict):
+                    preempt_tot += int(st.get("preempted_rounds", 0))
+                    max_spread = max(max_spread, float(st.get("pass_spread_pct", 0.0)))
+
     lines.append(
         f"=== vasn v2 LTE Live-Traffic Snapshot (commit={meta['git_commit']}, "
         f"wall={meta['wall_seconds']}s, cpu={meta['cpu_model']}, benchmarks={len(avx2_b)}, noisy={len(noisy)}) ==="
     )
+    if iso:
+        lines.append(
+            f"Isolation: pin_cpu={iso.get('pin_cpu')}, aslr_off={iso.get('aslr_disabled')}, "
+            f"align={iso.get('code_alignment_bytes', 0)}B, "
+            f"interleaved={iso.get('interleaved_passes', 1)}x{iso.get('rounds_per_pass', 11)}, "
+            f"preempted_rounds_discarded={preempt_tot}, max_pass_spread={max_spread:.2f}%"
+        )
 
     # 3 Scenes overview
     for scene in SCENES:
@@ -1327,8 +1743,18 @@ def _run_drilldown_json(
     outer_only: bool = False,
     only_key: str | None = None,
     filter_sub: str | None = None,
+    pin_cpu: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    cmd = [str(bin_path), "--traffic-dir", str(traffic_dir), "--tier", tier, "--drilldown", "--json"]
+    cmd = [
+        *_bench_exec_prefix(pin_cpu),
+        str(bin_path),
+        "--traffic-dir",
+        str(traffic_dir),
+        "--tier",
+        tier,
+        "--drilldown",
+        "--json",
+    ]
     if scene and scene != "all":
         cmd.extend(["--scene", scene])
     if outer_only:
@@ -1366,6 +1792,7 @@ def run_top(args: argparse.Namespace) -> int:
     build_dir: Path = args.build_dir
     ref_ns_b = float(args.ref_ns_per_b)
     scene = args.scene
+    pin_cpu = _select_quiet_cpu(args.pin_cpu)
     try:
         build_info = _build_isolated_workspace(
             build_dir,
@@ -1377,14 +1804,14 @@ def run_top(args: argparse.Namespace) -> int:
             force_regen_traffic=args.regen_traffic,
         )
         traffic_dir = Path(build_info["traffic_dir"])
-        _log(f"[top] Measuring table/auto × avx2/swar × full/outer-only on scene={scene}...")
+        _log(f"[top] Measuring table/auto × avx2/swar × full/outer-only on scene={scene} (pin_cpu={pin_cpu})...")
 
-        auto_avx_full = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", scene=scene, outer_only=False)
-        auto_avx_outer = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", scene=scene, outer_only=True)
-        tab_avx_full = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", scene=scene, outer_only=False)
-        tab_avx_outer = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", scene=scene, outer_only=True)
-        auto_swar_full = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", scene=scene, outer_only=False)
-        auto_swar_outer = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", scene=scene, outer_only=True)
+        auto_avx_full = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", scene=scene, outer_only=False, pin_cpu=pin_cpu)
+        auto_avx_outer = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", scene=scene, outer_only=True, pin_cpu=pin_cpu)
+        tab_avx_full = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", scene=scene, outer_only=False, pin_cpu=pin_cpu)
+        tab_avx_outer = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", scene=scene, outer_only=True, pin_cpu=pin_cpu)
+        auto_swar_full = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", scene=scene, outer_only=False, pin_cpu=pin_cpu)
+        auto_swar_outer = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", scene=scene, outer_only=True, pin_cpu=pin_cpu)
 
         def build_rows(
             keys: list[str],
@@ -1682,6 +2109,7 @@ def run_inspect(args: argparse.Namespace) -> int:
     msg_key: str = args.msg
     tier: str = args.tier
     op: str = args.op
+    pin_cpu = _select_quiet_cpu(args.pin_cpu)
     try:
         build_info = _build_isolated_workspace(
             build_dir,
@@ -1700,12 +2128,12 @@ def run_inspect(args: argparse.Namespace) -> int:
         wb = minfo["wire_bytes"]
 
         # 1. 4-way timing ratios (Table vs Auto, Full vs Outer, SWAR vs AVX2, Dec vs Enc)
-        t_full = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", only_key=msg_key, outer_only=False)[msg_key]
-        t_out = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", only_key=msg_key, outer_only=True)[msg_key]
-        a_full = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", only_key=msg_key, outer_only=False)[msg_key]
-        a_out = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", only_key=msg_key, outer_only=True)[msg_key]
-        s_full = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", only_key=msg_key, outer_only=False)[msg_key]
-        s_out = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", only_key=msg_key, outer_only=True)[msg_key]
+        t_full = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", only_key=msg_key, outer_only=False, pin_cpu=pin_cpu)[msg_key]
+        t_out = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", only_key=msg_key, outer_only=True, pin_cpu=pin_cpu)[msg_key]
+        a_full = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", only_key=msg_key, outer_only=False, pin_cpu=pin_cpu)[msg_key]
+        a_out = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", only_key=msg_key, outer_only=True, pin_cpu=pin_cpu)[msg_key]
+        s_full = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", only_key=msg_key, outer_only=False, pin_cpu=pin_cpu)[msg_key]
+        s_out = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", only_key=msg_key, outer_only=True, pin_cpu=pin_cpu)[msg_key]
 
         print(
             f"## Single-Message Inspection: `{msg_key}` (`{minfo['protocol']}` / `{minfo['root_type']}`, "
@@ -1846,6 +2274,7 @@ def run_drilldown(args: argparse.Namespace) -> int:
     """Message-level latency, weighted CPU share, and regression locator."""
     tier = args.tier
     build_dir: Path = args.build_dir
+    pin_cpu = _select_quiet_cpu(args.pin_cpu)
     try:
         build_info = _build_isolated_workspace(
             build_dir,
@@ -1859,7 +2288,16 @@ def run_drilldown(args: argparse.Namespace) -> int:
         traffic_dir = Path(build_info["traffic_dir"])
         isa = args.profile
         bin_path = build_dir / f"bench_{tier}_{isa}"
-        cmd = [str(bin_path), "--traffic-dir", str(traffic_dir), "--tier", tier, "--drilldown", "--json"]
+        cmd = [
+            *_bench_exec_prefix(pin_cpu),
+            str(bin_path),
+            "--traffic-dir",
+            str(traffic_dir),
+            "--tier",
+            tier,
+            "--drilldown",
+            "--json",
+        ]
         if args.scene and args.scene != "all":
             cmd.extend(["--scene", args.scene])
         if args.outer_only:
@@ -1867,7 +2305,7 @@ def run_drilldown(args: argparse.Namespace) -> int:
         if args.filter:
             cmd.extend(["--filter", args.filter])
 
-        _log(f"[drilldown] Running {bin_path.name} (scene={args.scene}, outer_only={args.outer_only})...")
+        _log(f"[drilldown] Running {bin_path.name} (scene={args.scene}, outer_only={args.outer_only}, pin_cpu={pin_cpu})...")
         data = json.loads(_run(cmd).stdout)
         msgs = data.get("messages", [])
 
@@ -2044,11 +2482,18 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--regen-traffic", action="store_true", help="Force regeneration of cached LTE traffic TSVs.")
         p.add_argument("--keep-tmp", action="store_true", help="Keep isolated build directory after run.")
         p.add_argument("--resume-build", action="store_true", help="Reuse up-to-date .rs/.rlib artifacts in --build-dir.")
+        p.add_argument(
+            "--pin-cpu",
+            default="auto",
+            help="CPU pinning policy via taskset (`auto` picks quietest non-IRQ core, `none` disables, or CPU index).",
+        )
 
     # 1. baseline
     p_base = sub.add_parser("baseline", help="Build & measure full canonical v2 baseline snapshot (35 benchmarks: table/auto + 11 simd).")
     p_base.add_argument("--out", type=Path, default=DEFAULT_BASELINE_PATH, help="Output JSON snapshot path.")
     p_base.add_argument("--tiers", default="table,auto", help="Comma-separated tiers to measure.")
+    p_base.add_argument("--passes", type=int, default=DEFAULT_INTERLEAVED_PASSES, help="Interleaved passes per scene/SIMD (default 3).")
+    p_base.add_argument("--rounds-per-pass", type=int, default=DEFAULT_ROUNDS_PER_PASS, help="Timed rounds per pass (default 7; 3x7=21 pooled samples).")
     p_base.add_argument("--skip-optional-isa", action="store_true", help="Skip SVE & AVX-512 ISA audits.")
     add_common_build_args(p_base)
 
@@ -2062,6 +2507,8 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE_PATH, help="Baseline snapshot JSON.")
     p_run.add_argument("--out", type=Path, help="Optional candidate snapshot JSON output path.")
     p_run.add_argument("--tiers", default="table,auto", help="Comma-separated tiers to measure.")
+    p_run.add_argument("--passes", type=int, default=DEFAULT_INTERLEAVED_PASSES, help="Interleaved passes per scene/SIMD (default 3).")
+    p_run.add_argument("--rounds-per-pass", type=int, default=DEFAULT_ROUNDS_PER_PASS, help="Timed rounds per pass (default 7; 3x7=21 pooled samples).")
     p_run.add_argument("--skip-optional-isa", action="store_true", help="Skip SVE & AVX-512 ISA audits.")
     p_run.add_argument(
         "--allow-missing-aarch64",
@@ -2143,6 +2590,9 @@ def main(argv: list[str] | None = None) -> int:
             resume_build=args.resume_build,
             traffic_cache_dir=args.traffic_cache,
             force_regen_traffic=args.regen_traffic,
+            pin_cpu_spec=args.pin_cpu,
+            passes=args.passes,
+            rounds_per_pass=args.rounds_per_pass,
         )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(snap, indent=2) + "\n", encoding="utf-8")
@@ -2163,6 +2613,9 @@ def main(argv: list[str] | None = None) -> int:
             resume_build=args.resume_build,
             traffic_cache_dir=args.traffic_cache,
             force_regen_traffic=args.regen_traffic,
+            pin_cpu_spec=args.pin_cpu,
+            passes=args.passes,
+            rounds_per_pass=args.rounds_per_pass,
         )
         if args.conformance:
             conformance_res = run_conformance_gate(allow_missing_aarch64=args.allow_missing_aarch64)

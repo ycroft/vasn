@@ -13,16 +13,18 @@
 //! - `--filter <substr>`      Run only benchmarks whose key contains `<substr>`.
 
 use std::env;
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::hint::black_box;
 use std::time::Instant;
 
-/// Number of timed rounds per benchmark (`median_ns` = `p50`, plus `p5`/`p25`/`p75`/`p95`).
+/// Default number of timed rounds per benchmark (`median_ns` = `p50`, plus `p5`/`p25`/`p75`/`p95`).
 const ROUNDS: usize = 11;
 
 /// IQR noise threshold (`(p75 - p25) / median * 100 > 5.0` flags the benchmark as noisy).
 const NOISY_IQR_PCT: f64 = 5.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TimingStats {
     median_ns: f64,
     min_ns: f64,
@@ -33,18 +35,22 @@ struct TimingStats {
     mpps: f64,
     gbps: f64,
     noisy: bool,
+    preempted_rounds: usize,
+    samples_ns: Vec<f64>,
 }
 
 impl TimingStats {
-    fn from_samples(mut samples: [f64; ROUNDS], wire_bytes: f64) -> Self {
-        samples.sort_by(|a, b| a.total_cmp(b));
-        let min_ns = samples[0];
-        let max_ns = samples[ROUNDS - 1];
-        let median_ns = samples[ROUNDS / 2];
-        let p5_ns = percentile_sorted(&samples, 0.05);
-        let p25_ns = percentile_sorted(&samples, 0.25);
-        let p75_ns = percentile_sorted(&samples, 0.75);
-        let p95_ns = percentile_sorted(&samples, 0.95);
+    fn from_samples(samples_ns: Vec<f64>, wire_bytes: f64, preempted_rounds: usize) -> Self {
+        let mut sorted = samples_ns.clone();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let n = sorted.len();
+        let min_ns = sorted[0];
+        let max_ns = sorted[n - 1];
+        let median_ns = sorted[n / 2];
+        let p5_ns = percentile_sorted(&sorted, 0.05);
+        let p25_ns = percentile_sorted(&sorted, 0.25);
+        let p75_ns = percentile_sorted(&sorted, 0.75);
+        let p95_ns = percentile_sorted(&sorted, 0.95);
         let iqr_pct = if median_ns > 0.0 {
             ((p75_ns - p25_ns) / median_ns) * 100.0
         } else {
@@ -70,12 +76,14 @@ impl TimingStats {
             mpps,
             gbps,
             noisy: iqr_pct > NOISY_IQR_PCT,
+            preempted_rounds,
+            samples_ns,
         }
     }
 }
 
-fn percentile_sorted(sorted: &[f64; ROUNDS], p: f64) -> f64 {
-    let pos = p * ((ROUNDS - 1) as f64);
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    let pos = p * ((sorted.len() - 1) as f64);
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
     if lo == hi {
@@ -86,13 +94,71 @@ fn percentile_sorted(sorted: &[f64; ROUNDS], p: f64) -> f64 {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn read_preempt_counters() -> (u64, u64) {
+    let mut nonvol_cs = 0u64;
+    let mut single_cpu: Option<usize> = None;
+    if let Ok(status) = fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("nonvoluntary_ctxt_switches:") {
+                if let Ok(v) = rest.trim().parse::<u64>() {
+                    nonvol_cs = v;
+                }
+            } else if let Some(rest) = line.strip_prefix("Cpus_allowed_list:") {
+                if let Ok(cpu) = rest.trim().parse::<usize>() {
+                    single_cpu = Some(cpu);
+                }
+            }
+        }
+    }
+
+    let mut steal_ticks = 0u64;
+    if let Ok(stat) = fs::read_to_string("/proc/stat") {
+        let want_prefix = single_cpu.map(|c| format!("cpu{c} "));
+        let mut fallback = 0u64;
+        let mut matched = false;
+        for line in stat.lines() {
+            if let Some(ref pfx) = want_prefix {
+                if line.starts_with(pfx.as_str()) {
+                    if let Some(tok) = line.split_whitespace().nth(8) {
+                        steal_ticks = tok.parse::<u64>().unwrap_or(0);
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if line.starts_with("cpu ") {
+                if let Some(tok) = line.split_whitespace().nth(8) {
+                    fallback = tok.parse::<u64>().unwrap_or(0);
+                    if want_prefix.is_none() {
+                        steal_ticks = fallback;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !matched {
+            steal_ticks = fallback;
+        }
+    }
+    (nonvol_cs, steal_ticks)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_preempt_counters() -> (u64, u64) {
+    (0, 0)
+}
+
 const TARGET_ROUND_NS: f64 = 25_000_000.0;
 
 fn measure_ops<F: FnMut()>(
+    rounds: usize,
     ops_per_iter: usize,
     wire_bytes: f64,
     mut body: F,
 ) -> TimingStats {
+    let rounds = rounds.max(1);
     // Calibrate iteration count to hit ~25 ms/round regardless of kernel latency
     let mut probe_iters: usize = 1_024;
     let mut probe_ns = 0.0f64;
@@ -115,19 +181,28 @@ fn measure_ops<F: FnMut()>(
         body();
     }
     let denom = (round_iters * ops_per_iter) as f64;
-    let mut samples = [0.0f64; ROUNDS];
-    for slot in &mut samples {
+    let max_discards = rounds.saturating_mul(2);
+    let mut samples = Vec::with_capacity(rounds);
+    let mut preempted_rounds = 0usize;
+    while samples.len() < rounds {
+        let (nv0, st0) = read_preempt_counters();
         let start = Instant::now();
         for _ in 0..round_iters {
             body();
         }
-        *slot = (start.elapsed().as_nanos() as f64) / denom;
+        let elapsed_ns = start.elapsed().as_nanos() as f64;
+        let (nv1, st1) = read_preempt_counters();
+        if (nv1 > nv0 || st1 > st0) && preempted_rounds < max_discards {
+            preempted_rounds += 1;
+            continue;
+        }
+        samples.push(elapsed_ns / denom);
     }
-    TimingStats::from_samples(samples, wire_bytes)
+    TimingStats::from_samples(samples, wire_bytes, preempted_rounds)
 }
 
-fn measure<F: FnMut()>(wire_bytes: usize, body: F) -> TimingStats {
-    measure_ops(1, wire_bytes as f64, body)
+fn measure<F: FnMut()>(rounds: usize, wire_bytes: usize, body: F) -> TimingStats {
+    measure_ops(rounds, 1, wire_bytes as f64, body)
 }
 
 struct BenchEntry {
@@ -142,6 +217,7 @@ struct BenchEntry {
 
 struct RunConfig {
     json_mode: bool,
+    rounds: usize,
     only_keys: Vec<String>,
     filter_substr: Option<String>,
     entries: Vec<BenchEntry>,
@@ -151,12 +227,17 @@ struct RunConfig {
 impl RunConfig {
     fn from_args() -> Self {
         let mut json_mode = false;
+        let mut rounds = ROUNDS;
         let mut only_keys = Vec::new();
         let mut filter_substr = None;
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--json" => json_mode = true,
+                "--rounds" => {
+                    let v = args.next().expect("--rounds requires a positive integer");
+                    rounds = v.parse::<usize>().expect("invalid --rounds").max(1);
+                }
                 "--only" => {
                     if let Some(val) = args.next() {
                         for part in val.split(',') {
@@ -169,7 +250,7 @@ impl RunConfig {
                 }
                 "--filter" => filter_substr = args.next(),
                 "-h" | "--help" => {
-                    eprintln!("Usage: bench_simd [--json] [--only k1,k2] [--filter substr]");
+                    eprintln!("Usage: bench_simd [--json] [--rounds <N>] [--only k1,k2] [--filter substr]");
                     std::process::exit(0);
                 }
                 other => {
@@ -180,6 +261,7 @@ impl RunConfig {
         }
         Self {
             json_mode,
+            rounds,
             only_keys,
             filter_substr,
             entries: Vec::new(),
@@ -205,7 +287,7 @@ impl RunConfig {
                 println!(
                     "=== Direct `vasn-simd` Kernel Microbenchmarks (backend={}, rounds={}) ===",
                     vasn_simd::active_backend(),
-                    ROUNDS
+                    self.rounds
                 );
                 println!(
                     "{:<34} {:>6} | {:>9} {:>7} {:>7} {:>6} | {:>9} {:>7} {:>7} {:>6}",
@@ -217,7 +299,7 @@ impl RunConfig {
             }
             let df = if entry.dec.noisy { "*" } else { " " };
             match entry.enc {
-                Some(enc) => {
+                Some(ref enc) => {
                     let ef = if enc.noisy { "*" } else { " " };
                     println!(
                         "{:<34} {:>6.0} | {:>9.2} {:>7.2} {:>7.2} {:>5.1}{} | {:>9.2} {:>7.2} {:>7.2} {:>5.1}{}",
@@ -240,13 +322,13 @@ impl RunConfig {
     }
 
     fn emit_json(&self) {
-        let mut out = String::with_capacity(self.entries.len() * 480 + 256);
+        let mut out = String::with_capacity(self.entries.len() * 640 + 256);
         out.push_str("{\n");
         out.push_str(&format!(
             "  \"backend\": \"{}\",\n",
             json_escape(vasn_simd::active_backend())
         ));
-        out.push_str(&format!("  \"rounds\": {},\n", ROUNDS));
+        out.push_str(&format!("  \"rounds\": {},\n", self.rounds));
         out.push_str(&format!("  \"noisy_iqr_threshold_pct\": {:.1},\n", NOISY_IQR_PCT));
         out.push_str("  \"benchmarks\": {\n");
         for (idx, e) in self.entries.iter().enumerate() {
@@ -260,10 +342,10 @@ impl RunConfig {
                 None => out.push_str("      \"enc_op\": null,\n"),
             }
             out.push_str("      \"dec\": ");
-            push_stats_json(&mut out, e.dec);
+            push_stats_json(&mut out, &e.dec);
             out.push_str(",\n      \"enc\": ");
             match e.enc {
-                Some(st) => push_stats_json(&mut out, st),
+                Some(ref st) => push_stats_json(&mut out, st),
                 None => out.push_str("null"),
             }
             out.push_str("\n    }");
@@ -292,12 +374,20 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn push_stats_json(out: &mut String, s: TimingStats) {
+fn push_stats_json(out: &mut String, s: &TimingStats) {
     out.push_str(&format!(
-        "{{\"median_ns\": {:.4}, \"min_ns\": {:.4}, \"max_ns\": {:.4}, \"p5_ns\": {:.4}, \"p95_ns\": {:.4}, \"iqr_pct\": {:.4}, \"mpps\": {:.4}, \"gbps\": {:.4}, \"noisy\": {}}}",
+        "{{\"median_ns\": {:.4}, \"min_ns\": {:.4}, \"max_ns\": {:.4}, \"p5_ns\": {:.4}, \"p95_ns\": {:.4}, \"iqr_pct\": {:.4}, \"mpps\": {:.4}, \"gbps\": {:.4}, \"noisy\": {}, \"preempted_rounds\": {}, \"samples_ns\": [",
         s.median_ns, s.min_ns, s.max_ns, s.p5_ns, s.p95_ns, s.iqr_pct, s.mpps, s.gbps,
-        if s.noisy { "true" } else { "false" }
+        if s.noisy { "true" } else { "false" },
+        s.preempted_rounds
     ));
+    for (i, sample) in s.samples_ns.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("{:.4}", sample));
+    }
+    out.push_str("]}");
 }
 
 fn bench_batch_int(
@@ -318,7 +408,8 @@ fn bench_batch_int(
     vasn_simd::ops::batch_int::unpack_kbit_u16(&packed, start_bit, k, &mut out).unwrap();
     assert_eq!(&out, samples, "batch_int round-trip mismatch for {key}");
 
-    let dec = measure(wire_bytes, || {
+    let rounds = cfg.rounds;
+    let dec = measure(rounds, wire_bytes, || {
         vasn_simd::ops::batch_int::unpack_kbit_u16(
             black_box(&packed),
             start_bit,
@@ -328,7 +419,7 @@ fn bench_batch_int(
         .unwrap();
         black_box(out[31]);
     });
-    let enc = measure(wire_bytes, || {
+    let enc = measure(rounds, wire_bytes, || {
         vasn_simd::ops::batch_int::pack_kbit_u16(
             black_box(samples),
             k,
@@ -381,7 +472,7 @@ fn main() {
                 "ioc_u16 mismatch for needle={p}"
             );
         }
-        let dec = measure_ops(PROBES.len(), 64.0, || {
+        let dec = measure_ops(cfg.rounds, PROBES.len(), 64.0, || {
             let mut acc = 0usize;
             for &needle in &PROBES {
                 if let Some(idx) =
@@ -412,7 +503,7 @@ fn main() {
         vasn_simd::ops::bit_copy::swar::copy_bits_unaligned(&src, 3, &mut ref_dst, 5, 512);
         assert_eq!(dst, ref_dst, "bit_copy mismatch vs SWAR oracle");
 
-        let dec = measure(64, || {
+        let dec = measure(cfg.rounds, 64, || {
             vasn_simd::ops::bit_copy::copy_bits_unaligned(
                 black_box(&src),
                 3,
@@ -442,7 +533,7 @@ fn main() {
         bad[63] = b'@';
         assert!(!vasn_simd::ops::char_str::validate_printable(&bad));
 
-        let dec = measure(64, || {
+        let dec = measure(cfg.rounds, 64, || {
             let ok = vasn_simd::ops::char_str::validate_printable(black_box(ENB_NAME_64B));
             black_box(ok);
         });
@@ -478,11 +569,11 @@ fn main() {
         assert_eq!(got_n, ref_n);
         assert_eq!(&indices[..got_n], &ref_indices[..ref_n]);
 
-        let dec = measure(64, || {
+        let dec = measure(cfg.rounds, 64, || {
             let c = vasn_simd::ops::preamble::popcount_bitmap(black_box(&bitmap), 512);
             black_box(c);
         });
-        let enc = measure(64, || {
+        let enc = measure(cfg.rounds, 64, || {
             let n = vasn_simd::ops::preamble::extract_set_indices(
                 black_box(&bitmap),
                 512,

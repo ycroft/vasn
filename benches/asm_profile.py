@@ -10,7 +10,7 @@ Pure Python 3 standard library (zero external dependencies). Analyzes:
   3. Deep x86_64 function-level frame profiles (`objdump -d`) for tracked hot functions
      (including runtime Table VM & Flat-IE hot kernels and `#top1..3` `auto` symbols):
      `size_bytes`, `insn_count`, `stack_frame_bytes`, `callee_saved_pushes`, `call_count`,
-     `branch_count`, `avx2_bmi2_insns`, and `addr_mod32`.
+     `branch_count`, `avx2_bmi2_insns`, `addr_mod32`, and `addr_mod64`.
   4. `libvasn_simd.rlib` multi-ISA vector instruction audit:
      `x86_64` AVX2+BMI2, `aarch64` NEON, `aarch64` SVE (`+sve`), and
      `x86_64` AVX-512 (`+avx512f,+avx512bw,+avx512vl`).
@@ -88,12 +88,20 @@ TRACKED_HOT_FUNCTIONS: tuple[tuple[str, str, str, str], ...] = tuple(
 TRACKED_RUNTIME_FUNCTIONS: tuple[tuple[str, str], ...] = (
     ("aper::decode_struct_into_trusted", "vasn_codec_aper::table::sequence::decode_struct_into_trusted"),
     ("aper::encode_struct_from_trusted", "vasn_codec_aper::table::sequence::encode_struct_from_trusted"),
-    ("aper::decode_flat_ie_container", "vasn_codec_aper::table::flat_ie::decode_flat_ie_container_core"),
-    ("aper::encode_flat_ie_container", "vasn_codec_aper::table::flat_ie::encode_flat_ie_container_core"),
+    (
+        "aper::decode_flat_ie_container_into_trusted",
+        "vasn_codec_aper::table::flat_ie::decode_flat_ie_container_into_trusted",
+    ),
+    (
+        "aper::encode_flat_ie_container_from_trusted",
+        "vasn_codec_aper::table::flat_ie::encode_flat_ie_container_from_trusted",
+    ),
     ("uper::decode_struct_into_trusted", "vasn_codec_uper::table::sequence::decode_struct_into_trusted"),
     ("uper::encode_struct_from_trusted", "vasn_codec_uper::table::sequence::encode_struct_from_trusted"),
     ("uper::decode_field_trusted", "vasn_codec_uper::table::fields_fast::decode_field_trusted"),
     ("uper::encode_field_trusted", "vasn_codec_uper::table::fields_fast::encode_field_trusted"),
+    ("uper::decode_fast_primitive", "vasn_codec_uper::table::fields_fast::decode_fast_primitive"),
+    ("uper::encode_fast_primitive", "vasn_codec_uper::table::fields_fast::encode_fast_primitive"),
 )
 
 X86_INSN_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+([a-z0-9]+)(?:\s+(.*))?$")
@@ -317,6 +325,7 @@ def _disassemble_x86_range(bin_path: Path, start_addr: int, size_bytes: int) -> 
         "branch_count": branch_count,
         "avx2_bmi2_insns": avx2_bmi2_insns,
         "addr_mod32": start_addr % 32,
+        "addr_mod64": start_addr % 64,
     }
 
 
