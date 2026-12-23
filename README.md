@@ -20,10 +20,10 @@ VASN is organized into a zero-dependency shared core and four subsystems:
 
 ### Key Performance & Codegen Highlights
 
-- **Orthogonal `Table` / `Unrolled` Codegen (`--unroll=none|auto|all` + `--hot` / `.vasn-profile`)**: Balances throughput and L1 instruction-cache footprint within a single compiled module:
+- **Orthogonal `Table` / `Unrolled` Codegen (`--unroll=none|auto|all` + optional `--hot` / `.vasn-profile`)**: Balances throughput and L1 instruction-cache footprint via a 4-phase (`Model -> Decide -> Lower -> Emit`) pipeline:
   - **Pure Table (`--unroll none`)**: All `SEQUENCE`, `CHOICE`, and `KeyedOpenType` types compile to compact `#[repr(C)]` + `AsnOpt<T>` + `offset_of!` `.rodata` tables driven by a single shared table engine (`#[inline(never)]`) that still accelerates hot inner loops via runtime SIMD (`BatchConstrainedInt`, `BatchBool`, 6-ISA `SimdSoaU16`, `BitWindowRun`, `UnalignedBitCopy`).
-  - **Auto-Unroll (`--unroll auto`, default) & Hot-Guided (`--hot` / `.vasn-profile`)**: Automatic heuristic analysis (`UnrollReason::AUTO`) promotes high-ROI patterns with gentle `#[inline]` — including **Cross-Layer `FixedBitWindow`** (1..N nested fixed-width `SEQUENCE`/`SET` bit fusion), **2-Layer UPER `BatchStruct`** (vectorized `SEQUENCE OF` fixed-width structs), **UPER `BatchBool`** (bulk 1-bit boolean arrays), and **1-Layer `SparsePreamble`** (`leading_zeros()` / 6-ISA `preamble::extract_set_indices`) — while orthogonal **Hot-Guided** (`--hot`) overlays compose on top of either `none` or `auto` with `#[inline(always)]`, `#[cold]` extension outlining, `OpenTypeLenPredictor` in-place OpenType encoding, and UPER SROA.
-  - **Full-Unroll (`--unroll all`)**: Blanket unrolling across every reachable type for Pareto benchmarking.
+  - **Auto-Unroll (`--unroll auto`, default)**: Automatic heuristic analysis (`CostModel`, `UnrollReason::AUTO`) promotes high-ROI patterns — including **Cross-Layer `FixedBitWindow`** (1..N nested fixed-width `SEQUENCE`/`SET` bit fusion), **2-Layer UPER `BatchStruct`** (vectorized `SEQUENCE OF` fixed-width structs), **UPER `BatchBool`** (bulk 1-bit boolean arrays), and **1-Layer `SparsePreamble`** — without requiring manual tuning.
+  - **Optional User `--hot` & `--unroll all`**: Explicit user-defined hot-path overlays (`--hot` / `.vasn-profile`) and blanket unrolling (`--unroll all`) remain available for custom deployments; canonical performance benchmarks evaluate strictly out-of-the-box `table` and `auto` modes.
 - **Zero Heap Allocation in Production Codecs**: Fixed small `BIT STRING (<=128b)` maps to LSB-aligned `u8..u128`; small `OCTET STRING (<=16B)` maps to `[u8; N]`; variable collections use `BumpArena` slices (`&'a [T]`) by default or user-capped stack `FixedVec<T, CAP>` via `--cap`.
 - **7 Domain SIMD Operators × 6 ISAs (`SVE`, `NEON`, `AVX-512`, `AVX2`, `SSE4.2`, `SWAR`)**: `bit_window`, `batch_int`, `bit_bool`, `ioc_u16`, `bit_copy`, `char_str`, and `preamble` — selected statically at compile time with zero runtime dispatch overhead.
 - **Physically Isolated APER & UPER**: Separate IR descriptors, separate codec crates, and separate codegen backends — no BER/CER/DER compromises on the hot path.
@@ -71,13 +71,12 @@ cargo run --release -p vasn-compiler-cli -- stats tests/fixtures/x681_x682_x683_
 # Inspect lowered APER or UPER IR tables and IOC dispatch strategies
 cargo run --release -p vasn-compiler-cli -- dump-ir tests/fixtures/rrc_mini.asn --rule uper
 
-# Generate a Hot-Guided Rust codec (or pass `--unroll none` for Pure Table / `--unroll auto` for Auto-Unroll)
+# Generate an out-of-the-box Rust codec (`--unroll auto` default, or `--unroll none` for Pure Table; optional `--hot` / `--profile`)
 cargo run --release -p vasn-compiler-cli -- gen-rust \
   tests/fixtures/rrc_mini.asn \
   --rule uper \
   --root Mini-DL-DCCH-Message \
   --unroll auto \
-  --hot Mini-DL-DCCH-Message,MiniRRCReconfiguration \
   --out /tmp/rrc_uper.rs
 ```
 
@@ -192,6 +191,7 @@ python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
 - [`AGENTS.md`](AGENTS.md) — Engineering architecture, zero-dep policy, and multi-agent governance
 - [`docs/feature-roadmap.md`](docs/feature-roadmap.md) — Functional capability matrix, `F1–F7` feature milestones, verification gates, and feature roadmap
 - [`docs/perf-roadmap.md`](docs/perf-roadmap.md) — Real 4G/5G performance baseline, unified `M1–M12` performance milestone registry & codename legend, and speed-ROI roadmap
+- [`docs/perf-analysis-methodology.md`](docs/perf-analysis-methodology.md) — 3-step Top-Down APER/UPER bottleneck discovery & profiling methodology (`evolve.py top` / `inspect`)
 - [`docs/spec-wiki/README.md`](docs/spec-wiki/README.md) — Clause-indexed ITU-T X.680–X.683 & X.691–X.693 reference wiki
 - [`docs/vasn-json-spec.md`](docs/vasn-json-spec.md) — Frozen `VASN-JSON v1.0` lossless JSON mapping standard
 - [`docs/desktop-ipc-contract.md`](docs/desktop-ipc-contract.md) — Frozen VASN Studio v1 IPC & HTTP Bridge contract

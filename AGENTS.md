@@ -77,37 +77,28 @@ vasn/
   1. **Phase 1 (Syntax -> CST/AST)**: Hand-written zero-copy Lexer + `vasn-peg` parses modules, imports/exports, type/value/class/object-set assignments. For `CLASS` object definitions whose grammar is defined by `WITH SYNTAX`, Phase 1 captures the balanced token slice (`RawSyntaxTokens`).
   2. **Phase 2 (Semantic, IOC & Parameterization Lowering)**: Resolves multi-file `IMPORTS`, monomorphizes X.683 parameterized templates (e.g., `ProtocolIE-Container { ... }`), dynamically compiles each `CLASS`'s `WITH SYNTAX` clause via `vasn-peg` to parse object/object-set definitions, resolves X.682 table & component-relation constraints, and lowers everything into flat, cache-friendly `vasn-ir` tables.
 
-### 3.2 Backend: Separate APER/UPER Spaces & Orthogonal `Table` / `Unrolled` Codegen
-To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses an **orthogonal `Table` / `Unrolled` codegen model** across strictly separate **APER** and **UPER** compilation spaces:
+### 3.2 Backend: Separate APER/UPER Spaces & 4-Phase `Model -> Decide -> Lower -> Emit` Codegen
+To balance **peak throughput** against **binary `.text` size & L1i cache hit rate**, `compiler` uses a strictly unidirectional **4-phase codegen pipeline (`Model -> Decide -> Lower -> Emit`)** across physically separate **APER** and **UPER** compilation spaces:
 
-- **Canonical Terminology (`UnrollPolicy` + `--hot` Overlay)**:
-  - **`SIMD`** refers strictly to hardware ISAs (`SWAR`, `SSE4.2`, `AVX2`, `AVX-512`, `NEON`, `SVE`) and domain vector operators (`BatchConstrainedInt`, `SimdSoaU16`, `BitWindowRun`, `UnalignedBitCopy`, `PreambleScan`, etc.) — used inside **both** the shared `Table` engine and `Unrolled` codecs, never as a codegen mode name.
-  - **Per-type `EmitMode`**: Every reachable type emits as either **`EmitMode::Table`** (shared table engine + `.rodata` layout descriptors) or **`EmitMode::Unrolled`** (specialized Rust codec).
-  - **Build/CLI Policy (`--unroll=none|auto|all` + orthogonal `--hot` / `.vasn-profile`)**:
-    - **Pure Table (`unroll = none`)**: 100% table-driven, minimal BIN & optimal L1i locality (still uses runtime SIMD operators inside the table engine).
-    - **Auto-Unroll (`unroll = auto`, default)**: Table-driven base + automatic heuristic unrolling (`UnrollReason::AUTO`) for high-ROI patterns passing the cold gain gate.
-    - **Hot-Guided (`unroll = none|auto` + `hot = ...`)**: Composes explicit `.vasn-profile` / `--hot` hot-path specialization (`UnrollReason::HOT`) on top of either `none` or `auto`.
-    - **Full-Unroll (`unroll = all`)**: Blanket unrolling across all reachable types (for Pareto benchmarking).
+- **Canonical Terminology (`UnrollPolicy`, `ExecTier`, & Optional `--hot`)**:
+  - **`SIMD`** refers strictly to hardware ISAs (`SWAR`, `SSE4.2`, `AVX2`, `AVX-512`, `NEON`, `SVE`) and domain vector operators (`BatchConstrainedInt`, `BatchBool`, `SimdSoaU16`, `BitWindowRun`, `UnalignedBitCopy`, `PreambleScan`, etc.) — used inside **both** the shared Table VM and `Unrolled` codecs, never as a codegen mode name.
+  - **Per-type `ExecTier`**: Every reachable type lowers to **`ExecTier::TableVm`** (shared table engine + `.rodata` layout descriptors), **`ExecTier::ColdGen`** (non-table generated code without hot promotion), or **`ExecTier::Unrolled`** (specialized Rust codec with `UnrollReason::{AUTO, HOT}` bitflags).
+  - **Build/CLI Policy (`--unroll=none|auto|all`, optional `--hot` / `.vasn-profile`, & configurable `CostModel`)**:
+    - **Pure Table (`unroll = none`)**: 100% table-driven, minimal BIN & optimal L1i locality (still uses runtime SIMD operators inside the Table VM).
+    - **Auto-Unroll (`unroll = auto`, default)**: Table-driven base + automatic heuristic unrolling (`UnrollReason::AUTO`) driven by validated `CostModel` thresholds.
+    - **Optional User `--hot` (`unroll = none|auto` + `hot = ...`)**: Optional user-defined hot-path specialization (`UnrollReason::HOT`). Canonical performance baselines (`benches/`) evaluate strictly out-of-the-box **`table`** and **`auto`** tiers — never hand-written `hot` lists.
+    - **Full-Unroll (`unroll = all`)**: Blanket unrolling across all reachable types (experimental / non-canonical).
 
-- **3-Pass Planner Pipeline (`planner.rs`)**:
-  - **Pass 1 (`SimdAnalysisPass`) — Global SIMD Pattern Recognition & Cold Gain Gate**:
-    - Scans all reachable types globally for vectorizable patterns (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `UnalignedBitCopy`, `PreambleScan`, `SimdIocU16`, `RestrictedStringPack`).
-    - Applies the **Plan 2+ cold gain gate** to drive automatic 1..N layer unrolling when `unroll = auto`:
-      ```text
-      (saved_reads >= 2 || fused_fields * 3 >= root_cnt) && (root_cnt <= 24 || fused_fields * 3 >= root_cnt)
-      ```
-    - Already-unrolled types (`HOT`, or naturally non-table types) unconditionally activate all recognized SIMD operators.
-  - **Pass 2 (`HotPathPass`) — Declarative `.vasn-profile` Hot-Path Propagation**:
-    - Driven by orthogonal `.vasn-profile` directives (`unroll = none | auto | all`, `hot = ...`, `hot_depth = 4`), running bounded BFS along mandatory root paths from marked PDUs / S1AP ProcedureCodes / RRC branches.
-  - **Pass 3 (Monotonic Merge) — `EmitMode` (`Table` vs `Unrolled`) & `UnrollReason` Bitflags (`AUTO | HOT`)**:
-    - **`Table`**: Types emit zero per-type generated codec functions and execute via compact `#[repr(C)]` `TypeTable` (`T`), `MemberTable` (`M`), and `StructLayout`/`ChoiceLayout`/`IocTableLayout` static tables in `.rodata` (including `ext_count > 0`, `[[ ... ]]` extension groups, `#[repr(C, u16)]` `CHOICE` & `KeyedOpenType`, and `FastExtEnum`).
-    - **`Unrolled` (`AUTO` only)**: Emits specialized unrolled codecs with gentle `#[inline]` to unlock recognized SIMD operators (`FixedBitWindow`, `BatchConstrainedInt`, `BatchStruct`, `PreambleScan`, `SimdSoaU16`, etc.) without aggressive inlining bloat.
-    - **`Unrolled` (`HOT`, with or without `AUTO`)**: Applies aggressive `#[inline(always)]`, `#[cold]` extension outlining into `.text.unlikely` (strict invariant: skip outlining if any extension member is `HOT` or `AUTO`), OpenType `in_place` encoding (`OpenTypeLenPredictor`), and UPER SROA register promotion.
+- **4-Phase Codegen Pipeline (`compiler/vasn-compiler/src/codegen/`)**:
+  - **Phase 1 (`model/`)**: Builds frozen ABI & `LogicalType` graph, Tarjan SCC cycle breaking, lifetime fixed-point, and opt-in APER 3GPP ProtocolIE flattening (`--flatten-protocol-ie`).
+  - **Phase 2 (`decide/`)**: Runs SIMD/structural pattern recognition (`FixedBitWindow`, `BatchConstrainedInt`, `BatchBool`, `BatchStruct`, `SparsePreamble`, `SroaPlan`), optional `--hot` BFS propagation, order-independent `PromotionEdge` fixpoint over `ExecTier`, canonical disjoint `SeqRootSegment` streams, and mandatory `verify_decisions` checks, governed by 10 validated `CostModel` knobs (`cost_model.rs`).
+  - **Phase 3 (`lower/`)**: Lowers decisions into `TableImage` (`StructLayout`/`ChoiceLayout`/`IocTableLayout`/`BitWindowRun`/`FlatIe*`), deduplicated `CustomOpTable`, `EmittedImpl` list, pruned `SCHEMA_IR` (`IR_SCHEMA_VERSION = 3`), and mandatory `verify_lowered` checks.
+  - **Phase 4 (`rust_common/`, `rust_{aper,uper}/`)**: Pure renderers emitting `#![no_std]` zero-copy `__decode_into(dst: *mut Self)` / `decode_pdu -> Result<&'a mut Self, CodecError>` and `encode_pdu`.
 
-#### Implemented Cross-Layer & Structural SIMD Passes (`SimdAnalysisPass`)
-1. **Cross-Layer `FixedBitWindow` (1..N layers, max depth 4)**: Flattens mandatory, non-extensible, zero-preamble, non-recursive fixed-width child `SEQUENCE`/`SET`s directly into parent 64-bit `bit_window` loads/stores across APER & UPER (verified 8 cross-layer runs in NR-RRC `DL-DCCH-Message`, 27 in LTE-RRC `DL-DCCH-Message`).
-2. **2-Layer `BatchStruct` SIMD (UPER `SEQUENCE OF` fixed-width `SEQUENCE`)**: Atomically unrolls `[seq_of, elem_seq]` and emits `#[inline(always)] __from_bit_window`/`__to_bit_window` lowered to `vasn_codec_uper::{decode,encode}_batch_fixed_struct` (reusing 6-ISA `batch_int` for `4|8|10|12|16`-bit strides and 6-ISA `bit_copy` tiled pre-shift + branchless `load_window_be` for general `1..=64`-bit strides; verified 25 sites in NR-RRC and 32 in LTE-RRC).
-3. **1-Layer Sparse `PreambleScan` (APER & UPER)**: Detects contiguous `>= 8` root `OPTIONAL`/`DEFAULT` runs (strictly disjoint from `FixedBitWindow`, so both compose on the same struct) and emits `leading_zeros()` sparse jump loops (`8..=64` optional fields) or 6-ISA `vasn_simd::ops::preamble::extract_set_indices` (`> 64` optional fields), cold-gated at `root_cnt <= 24` (verified 30 runs in NR-RRC, 17 in LTE-RRC).
+#### Implemented Cross-Layer & Structural SIMD Passes (`codegen/decide/`)
+1. **Cross-Layer `FixedBitWindow` (1..N layers, default max depth 4)**: Flattens mandatory, non-extensible, zero-preamble, non-recursive fixed-width child `SEQUENCE`/`SET`s directly into parent 64-bit `bit_window` loads/stores across APER & UPER (both Table VM `BitWindowRun` and Unrolled).
+2. **2-Layer `BatchStruct` & `BatchBool` SIMD (UPER)**: Atomically unrolls `[seq_of, elem_seq]` fixed-width structs into `vasn_codec_uper::{decode,encode}_batch_fixed_struct` and accelerates `SEQUENCE OF BOOLEAN` (including single-`bool` wrapper structs) via 6-ISA `vasn_simd::ops::bit_bool`.
+3. **1-Layer Sparse `PreambleScan` (APER & UPER)**: Detects contiguous `>= 8` root `OPTIONAL`/`DEFAULT` runs (strictly disjoint from `FixedBitWindow`, so both compose on the same struct) and emits `leading_zeros()` sparse jump loops (`8..=64` optional fields) or `vasn_simd::ops::preamble::extract_set_indices` (`> 64` optional fields).
 
 ---
 

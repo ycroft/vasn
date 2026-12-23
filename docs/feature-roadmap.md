@@ -1,6 +1,6 @@
 # `vasn` 功能架构状态与演进路线 (`docs/feature-roadmap.md`)
 
-> **定位**：`vasn` 唯一的功能能力矩阵、功能里程碑归档（`F1–F7`）、质量验证门禁与功能演进路线图（合并原 `docs/STATE.md`）。性能优化与性能里程碑（`M1–M12`）独立维护于 [`docs/perf-roadmap.md`](perf-roadmap.md)。
+> **定位**：`vasn` 唯一的功能能力矩阵、功能里程碑归档（`F1–F7`）、质量验证门禁与功能演进路线图（合并原 `docs/STATE.md`）。性能优化与性能里程碑独立维护于 [`docs/perf-roadmap.md`](perf-roadmap.md)。
 > **当前版本**：`v0.4.0` 已发布，`main`（`v0.5.0-dev`）持续演进；全部 10 个 Cargo crate 与 `vasn-desktop` 锁步版本管理。
 
 ---
@@ -51,7 +51,7 @@
 1. **3GPP 无线/核心网协议扩展验证与扁平化覆盖**：
    - 将 `--flatten-protocol-ie` 与真实语料回归进一步覆盖 **NGAP (TS 38.413)**、**X2AP (TS 36.423)**、**F1AP (TS 38.473)**、**E1AP (TS 38.463)** 等 APER `ProtocolIE-Container` 协议族，并在 `tshark` 差分套件中补齐对应真实码流。
 2. **UPER 大稀疏扩展块 / 子结构可选间接化（Opt-in）**：
-   - 提供可配置的编译策略（如阈值或扩展块独立开关），允许将 NR `BandNr` / `CellGroupConfig` 等超大稀疏扩展区或可选子结构映射为 `Option<&'a FooExt<'a>>` / `Option<&'a T>`（与 `M4` APER L3 扁平化保持一致风格），兼顾超低 Arena 内存占用、扩展前向兼容与性能（与 [`docs/perf-roadmap.md`](perf-roadmap.md) **`M7 / P0-1B`** 联动，默认不改变既有类型签名）。
+   - 提供可配置的编译策略（如阈值或扩展块独立开关），允许将 NR `BandNr` / `CellGroupConfig` 等超大稀疏扩展区或可选子结构映射为 `Option<&'a FooExt<'a>>` / `Option<&'a T>`（与 `M4` APER L3 扁平化保持一致风格），兼顾超低 Arena 内存占用、扩展前向兼容与性能（默认不改变既有类型签名，后续在引入 5G NR 现网基线时按实测需求推进）。
 3. **公共 API 与 Profile 工程化增强**：
    - 完善 `.vasn-profile` 声明式配置能力（统一管理 `unroll`、`hot`、`api_roots`、`flatten_protocol_ie`、`storage`、`path_caps`），支持大型协议库单配置文件零命令行参数复现构建。
 

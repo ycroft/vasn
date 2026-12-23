@@ -2,17 +2,17 @@
 """Dual-arch deep ASM profiler & diff tool for `vasn` v2 LTE Live-Traffic Baseline (`AGENTS.md §8.3`).
 
 Pure Python 3 standard library (zero external dependencies). Analyzes:
-  1. Standalone `.rlib` `.text` / `.rodata` footprints (`objdump -h`) for all 9 generated
-     LTE-RRC / S1AP / X2AP codec crates (`table`, `auto`, `guided`) and 4 runtime crates
+  1. Standalone `.rlib` `.text` / `.rodata` footprints (`objdump -h`) for all 6 generated
+     LTE-RRC / S1AP / X2AP codec crates (`table`, `auto`) and 4 runtime crates
      (`SWAR` and `AVX2+BMI2`).
-  2. Per-tier linked binary (`bench_{table,auto,guided}_{swar,avx2}`) symbol footprints
-     (`nm --print-size --size-sort`), including top-5 largest symbols per crate.
+  2. Per-tier linked binary (`bench_{table,auto}_{swar,avx2}`) symbol footprints
+     (`nm --print-size --size-sort`), including top-5 largest symbols per generated & runtime crate.
   3. Deep x86_64 function-level frame profiles (`objdump -d`) for tracked hot functions
-     (with M5 `__decode_into` fallback when thin `decode_pdu` wrappers inline into callers):
+     (including runtime Table VM & Flat-IE hot kernels and `#top1..3` `auto` symbols):
      `size_bytes`, `insn_count`, `stack_frame_bytes`, `callee_saved_pushes`, `call_count`,
-     `branch_count`, and `avx2_bmi2_insns`.
+     `branch_count`, `avx2_bmi2_insns`, and `addr_mod32`.
   4. `libvasn_simd.rlib` multi-ISA vector instruction audit:
-     `x86_64` AVX2+BMI2, `aarch64` NEON, optional `aarch64` SVE (`+sve`), and optional
+     `x86_64` AVX2+BMI2, `aarch64` NEON, `aarch64` SVE (`+sve`), and
      `x86_64` AVX-512 (`+avx512f,+avx512bw,+avx512vl`).
   5. Side-by-side ASM & footprint diff between any two snapshots (`diff <base> <cand>`).
 
@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-TIERS: tuple[str, ...] = ("table", "auto", "guided")
+TIERS: tuple[str, ...] = ("table", "auto")
 
 PROTOCOLS: tuple[tuple[str, str], ...] = (
     ("lte_rrc", "uper"),
@@ -46,6 +46,12 @@ GENERATED_MODS: tuple[tuple[str, str, str], ...] = tuple(
     for tier in TIERS
 )
 
+RUNTIME_CRATES: tuple[str, ...] = (
+    "vasn_codec_aper",
+    "vasn_codec_uper",
+    "vasn_simd",
+)
+
 RUNTIME_RLIBS: tuple[str, ...] = (
     "libvasn_ir.rlib",
     "libvasn_simd.rlib",
@@ -55,12 +61,12 @@ RUNTIME_RLIBS: tuple[str, ...] = (
 
 MANGLED_CRATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     (name, re.compile(rf"{len(name)}{re.escape(name)}"))
-    for name, _, _ in GENERATED_MODS
+    for name in ([m for m, _, _ in GENERATED_MODS] + list(RUNTIME_CRATES))
 )
 
 DEMANGLED_CRATE_RE = re.compile(
     r"(?:^|<|::)("
-    + "|".join(re.escape(name) for name, _, _ in GENERATED_MODS)
+    + "|".join(re.escape(name) for name in ([m for m, _, _ in GENERATED_MODS] + list(RUNTIME_CRATES)))
     + r")::"
 )
 
@@ -77,6 +83,17 @@ TRACKED_HOT_FUNCTIONS: tuple[tuple[str, str, str, str], ...] = tuple(
     )
     for tier in TIERS
     for meth in ("decode_pdu", "encode_pdu")
+)
+
+TRACKED_RUNTIME_FUNCTIONS: tuple[tuple[str, str], ...] = (
+    ("aper::decode_struct_into_trusted", "vasn_codec_aper::table::sequence::decode_struct_into_trusted"),
+    ("aper::encode_struct_from_trusted", "vasn_codec_aper::table::sequence::encode_struct_from_trusted"),
+    ("aper::decode_flat_ie_container", "vasn_codec_aper::table::flat_ie::decode_flat_ie_container_core"),
+    ("aper::encode_flat_ie_container", "vasn_codec_aper::table::flat_ie::encode_flat_ie_container_core"),
+    ("uper::decode_struct_into_trusted", "vasn_codec_uper::table::sequence::decode_struct_into_trusted"),
+    ("uper::encode_struct_from_trusted", "vasn_codec_uper::table::sequence::encode_struct_from_trusted"),
+    ("uper::decode_field_trusted", "vasn_codec_uper::table::fields_fast::decode_field_trusted"),
+    ("uper::encode_field_trusted", "vasn_codec_uper::table::fields_fast::encode_field_trusted"),
 )
 
 X86_INSN_LINE_RE = re.compile(r"^\s*([0-9a-f]+):\s+([a-z0-9]+)(?:\s+(.*))?$")
@@ -157,13 +174,19 @@ def strip_rust_hash(demangled: str) -> str:
 def measure_tier_binary_symbols(bin_path: Path, tier: str) -> dict[str, Any]:
     """Compute per-crate linked `.T`/`.R` byte totals and top-5 symbols in one tier binary."""
     tier_mods = [f"{proto}_{tier}" for proto, _ in PROTOCOLS]
-    allowed = set(tier_mods)
+    all_tracked = tier_mods + list(RUNTIME_CRATES)
+    allowed = set(all_tracked)
     per_mod: dict[str, dict[str, Any]] = {
         name: {"text": 0, "rodata": 0, "total": 0, "symbol_count": 0}
-        for name in tier_mods
+        for name in all_tracked
     }
     if not bin_path.exists():
-        return {"modules": per_mod, "top_symbols": {m: [] for m in tier_mods}, "_text_syms": []}
+        return {
+            "modules": {m: per_mod[m] for m in tier_mods},
+            "runtime_modules": {m: per_mod[m] for m in RUNTIME_CRATES},
+            "top_symbols": {m: [] for m in all_tracked},
+            "_text_syms": [],
+        }
 
     proc_mangled = _run_cmd(["nm", "--print-size", str(bin_path)], check=False)
     for line in proc_mangled.stdout.splitlines():
@@ -191,7 +214,7 @@ def measure_tier_binary_symbols(bin_path: Path, tier: str) -> dict[str, Any]:
         entry["total"] = entry["text"] + entry["rodata"]
 
     proc_dem = _run_cmd(["nm", "--print-size", "--size-sort", "-C", str(bin_path)], check=False)
-    mod_tops: dict[str, list[dict[str, Any]]] = {m: [] for m in tier_mods}
+    mod_tops: dict[str, list[dict[str, Any]]] = {m: [] for m in all_tracked}
     all_text_syms: list[tuple[int, int, str]] = []
     for line in proc_dem.stdout.splitlines():
         parts = line.split(None, 3)
@@ -222,7 +245,8 @@ def measure_tier_binary_symbols(bin_path: Path, tier: str) -> dict[str, Any]:
         top_symbols[mod] = items[:5]
 
     return {
-        "modules": per_mod,
+        "modules": {m: per_mod[m] for m in tier_mods},
+        "runtime_modules": {m: per_mod[m] for m in RUNTIME_CRATES},
         "top_symbols": top_symbols,
         "_text_syms": all_text_syms,
     }
@@ -292,13 +316,14 @@ def _disassemble_x86_range(bin_path: Path, start_addr: int, size_bytes: int) -> 
         "call_count": call_count,
         "branch_count": branch_count,
         "avx2_bmi2_insns": avx2_bmi2_insns,
+        "addr_mod32": start_addr % 32,
     }
 
 
 def profile_hot_functions_for_tier(
     bin_path: Path, tier: str, text_syms: list[tuple[int, int, str]]
 ) -> dict[str, Any]:
-    """Extract deep x86_64 frame profiles for tracked hot functions + top-3 guided symbols in one tier binary."""
+    """Extract deep x86_64 frame profiles for tracked hot functions, runtime VM hot kernels & top-3 auto symbols."""
     if not bin_path.exists():
         return {}
 
@@ -351,10 +376,24 @@ def profile_hot_functions_for_tier(
             prof["fallback_inner_symbol"] = True
         profiles[label] = prof
 
-    # Top-3 largest symbols per production guided crate (for bloat & framing inspection).
-    if tier == "guided":
+    # Track core runtime Table VM & Flat-IE hot kernels (collected on `table` binary).
+    if tier == "table":
+        for rt_label, rt_prefix in TRACKED_RUNTIME_FUNCTIONS:
+            matches = [
+                (addr, sz, name)
+                for addr, sz, name in text_syms
+                if strip_rust_hash(name).startswith(rt_prefix)
+            ]
+            if matches:
+                addr, sz, demangled = max(matches, key=lambda x: x[1])
+                prof = _disassemble_x86_range(bin_path, addr, sz)
+                prof["symbol"] = strip_rust_hash(demangled)
+                profiles[rt_label] = prof
+
+    # Top-3 largest symbols per production `auto` crate (for bloat & framing inspection).
+    if tier == "auto":
         for proto, _ in PROTOCOLS:
-            mod_name = f"{proto}_guided"
+            mod_name = f"{proto}_auto"
             mod_syms = [
                 (addr, sz, name)
                 for addr, sz, name in text_syms
@@ -478,6 +517,8 @@ def profile_build_dir(build_dir: Path, *, tiers: tuple[str, ...] = TIERS) -> dic
     # 3 & 4. Per-tier linked binary symbol footprints & deep x86_64 hot-function frame profiles
     linked_swar_mods: dict[str, Any] = {}
     linked_avx2_mods: dict[str, Any] = {}
+    linked_swar_rt: dict[str, Any] = {}
+    linked_avx2_rt: dict[str, Any] = {}
     linked_swar_tops: dict[str, Any] = {}
     linked_avx2_tops: dict[str, Any] = {}
     hot_fn_avx2: dict[str, Any] = {}
@@ -490,6 +531,8 @@ def profile_build_dir(build_dir: Path, *, tiers: tuple[str, ...] = TIERS) -> dic
         avx2_raw = measure_tier_binary_symbols(bin_avx2, tier)
         linked_swar_mods.update(swar_raw["modules"])
         linked_avx2_mods.update(avx2_raw["modules"])
+        linked_swar_rt[tier] = swar_raw["runtime_modules"]
+        linked_avx2_rt[tier] = avx2_raw["runtime_modules"]
         linked_swar_tops.update(swar_raw["top_symbols"])
         linked_avx2_tops.update(avx2_raw["top_symbols"])
         hot_fn_avx2.update(profile_hot_functions_for_tier(bin_avx2, tier, avx2_raw.get("_text_syms", [])))
@@ -518,8 +561,16 @@ def profile_build_dir(build_dir: Path, *, tiers: tuple[str, ...] = TIERS) -> dic
     return {
         "rlib_generated": rlib_generated,
         "rlib_runtime": rlib_runtime,
-        "linked_swar": {"modules": linked_swar_mods, "top_symbols": linked_swar_tops},
-        "linked_avx2": {"modules": linked_avx2_mods, "top_symbols": linked_avx2_tops},
+        "linked_swar": {
+            "modules": linked_swar_mods,
+            "runtime_modules": linked_swar_rt,
+            "top_symbols": linked_swar_tops,
+        },
+        "linked_avx2": {
+            "modules": linked_avx2_mods,
+            "runtime_modules": linked_avx2_rt,
+            "top_symbols": linked_avx2_tops,
+        },
         "hot_functions_avx2": hot_fn_avx2,
         "hot_functions_swar": hot_fn_swar,
         "simd_isa_audit": simd_isa_audit,
@@ -545,7 +596,7 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
     lines: list[str] = []
 
     # 1. Linked binary symbol footprint delta (per-tier AVX2+BMI2 binaries)
-    lines.append("### Linked Symbol Footprint Delta (`bench_{table,auto,guided}_avx2`, `nm --print-size`)")
+    lines.append("### Linked Symbol Footprint Delta (`bench_{table,auto}_avx2`, `nm --print-size`)")
     if markdown:
         lines.append("| Module | Base `.T` | Cand `.T` | Delta `.T` | Base Total | Cand Total | Delta Total |")
         lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
@@ -577,10 +628,12 @@ def format_asm_diff(base_doc: dict[str, Any], cand_doc: dict[str, Any], *, markd
 
     # 2. Deep x86_64 hot-function frame profile delta
     lines.append("")
-    lines.append("### Deep x86_64 Function Frame Profile Delta (`bench_{table,auto,guided}_avx2`)")
+    lines.append("### Deep x86_64 Function Frame Profile Delta (`bench_{table,auto}_avx2`)")
     b_fns = base.get("hot_functions_avx2", {})
     c_fns = cand.get("hot_functions_avx2", {})
-    fn_keys = [k for k, _, _, _ in TRACKED_HOT_FUNCTIONS if k in b_fns or k in c_fns]
+    fn_keys = [k for k, _ in TRACKED_RUNTIME_FUNCTIONS if k in b_fns or k in c_fns] + [
+        k for k, _, _, _ in TRACKED_HOT_FUNCTIONS if k in b_fns or k in c_fns
+    ]
     if markdown:
         lines.append("| Function | Size (B) | Frame (B) | Pushes | Calls | Branches | AVX2/BMI2 |")
         lines.append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |")

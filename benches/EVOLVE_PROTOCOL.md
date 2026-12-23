@@ -1,29 +1,31 @@
 # `vasn` Performance Self-Evolution Protocol (`benches/EVOLVE_PROTOCOL.md`, v2)
 
 > Authoritative runbook for autonomous and human-led performance optimization loops (`AGENTS.md §8.3`).
-> Backed by the **v2 LTE Live-Traffic Baseline** (`schema_version = 2`, 47 canonical benchmarks across full-channel LTE-RRC + flattened S1AP + flattened X2AP + 11 `vasn-simd` microkernels).
+> Backed by the **v2 LTE Live-Traffic Baseline** (`schema_version = 2`, **35 canonical benchmarks** across full-channel LTE-RRC + flattened S1AP + flattened X2AP in out-of-the-box `table` & `auto` tiers + 11 `vasn-simd` microkernels).
+> Top-down bottleneck discovery methodology: [`docs/perf-analysis-methodology.md`](../docs/perf-analysis-methodology.md).
 
 ---
 
 ## 1. Core Invariants
 
-1. **Zero External Dependencies**: The entire harness (`bench_tier_driver.rs`, `bench_simd_driver.rs`, `asm_profile.py`, `evolve.py`) uses only Rust `std` + workspace runtime/generated crates and Python 3 stdlib.
-2. **Isolated Builds & Per-Tier Binaries**: All benchmark builds execute under `/tmp/vasn_evolve_build/` (override via `VASN_EVOLVE_DIR` or `--build-dir`), producing separate `bench_{table,auto,guided}_{swar,avx2}` and `bench_simd_{swar,avx2}` binaries to prevent cross-tier `mod 32` uop-cache alignment jitter.
-3. **Zero-Contamination Timing**: Live-traffic corpus loading, 64-byte wire padding, 16 MiB decode arena allocation, 4×64 KiB scratch encode buffers, and pre-decoding of encode inputs occur strictly **outside** timed loops.
-4. **Bit-Exact Verification First**: Every active corpus message (`1 B .. 22,041 B`) verifies `decode_deep -> encode_deep == wire` (and SIMD kernels verify SWAR oracle equivalence) **before** timing begins.
-5. **Statistical Rigor**: Adaptive cycle calibration (`~25 ms/round`) + warmup + **11 timed rounds**, recording `median_ns`, `min_ns`, `max_ns`, `p5_ns`, `p95_ns`, `iqr_pct`, `mpps`, `gbps`, `noisy = iqr_pct > 5.0`, plus observational `peak_arena_bytes` & `avg_arena_bytes`. Noisy benchmarks retry once automatically (`--only`), retaining the lower-IQR measurement.
-6. **No Unverified Keeps**: Every `KEEP` decision requires passing all 4 gates below and recording the hypothesis, ASM diff, metrics delta, conformance status, and rationale in `docs/perf-ledger.md`.
+1. **Zero External Dependencies**: The entire harness (`bench_tier_driver.rs`, `bench_simd_driver.rs`, `asm_profile.py`, `evolve.py`) uses only Rust `std` + workspace crates and Python 3 stdlib.
+2. **Out-of-the-Box Tiers Only (`table` & `auto`)**: Canonical baselines and Pareto gates evaluate strictly **`Pure Table` (`--unroll none`)** and **`Auto-Unroll` (`--unroll auto`)** — never hand-crafted `--hot` benchmark lists. (`--hot` remains an optional user-facing compiler feature outside the canonical baseline.)
+3. **Isolated Builds & Per-Tier Binaries**: All benchmark builds execute under `/tmp/vasn_evolve_build/` (override via `VASN_EVOLVE_DIR` or `--build-dir`), producing separate `bench_{table,auto}_{swar,avx2}` and `bench_simd_{swar,avx2}` binaries to prevent cross-tier `mod 32` uop-cache alignment jitter.
+4. **Zero-Contamination Timing**: Live-traffic corpus loading, 16 MiB decode arena, 4×64 KiB scratch encode buffers, pre-flattened schedule slices, and pre-decoded encode inputs occur strictly **outside** timed loops. Timed encode loops perform **zero `.clone()` calls** and link zero `Clone` symbols (nested container slices are patched in place via 16-byte scoped slice writes). Each replay and drilldown message starts with a fresh `OpenTypeLenPredictor`.
+5. **Bit-Exact Verification First**: Every active corpus message (`1 B .. 22,041 B`) verifies `decode -> encode == wire` (and SIMD kernels verify SWAR oracle equivalence) **before** timing begins.
+6. **Statistical Rigor**: Adaptive cycle calibration (`>= 60 ms/round` & `>= 2 cycles` for replays; `~25 ms/round` for SIMD microkernels) + warmup + **11 timed rounds**, recording `median_ns`, `min_ns`, `max_ns`, `p5_ns`, `p95_ns`, `iqr_pct`, `mpps`, `gbps`, `noisy = iqr_pct > 5.0`. Noisy benchmarks retry once automatically (`--only`), retaining the lower-IQR measurement.
+7. **No Unverified Keeps**: Every `KEEP` decision requires passing all 4 gates below and recording the hypothesis, ASM diff, metrics delta, conformance status, and rationale in `docs/perf-ledger.md`.
 
 ---
 
 ## 2. The 4-Gate Self-Evolution Loop
 
-### Gate 0 — Hypothesis & Target Lock
+### Gate 0 — Top-Down Evidence & Hypothesis Lock (`docs/perf-analysis-methodology.md`)
 Before touching any source file:
-1. Inspect `benches/snapshots/baseline.json` (and run `evolve.py drilldown --tier guided --scene lte_urban_macro` to identify the exact message IDs dominating weighted CPU time, plus `asm_profile.py` hot-function frames).
-2. State a single, falsifiable **Hypothesis** targeting one concrete bottleneck (e.g., `UE-EUTRA-Capability` deep UPER decoding, X.691 `>= 16,384 B` `fragment_open_type_*_cold`, `OpenTypeLenPredictor` hysteresis across `128 B`, flattened APER `ProtocolIE` dispatch, or `vasn-simd` kernel throughput).
-3. Lock the exact `--target` (`bench_key`, prefix, or crate module like `s1ap_guided`, `lte_rrc_table`) and `--goal` (`latency` or `size`).
-4. Ensure git working tree is clean so `REVERT` is atomic.
+1. Run `python3 benches/evolve.py top --scene lte_urban_macro --resume-build --keep-tmp` to rank **APER** (`--outer-only` S1AP/X2AP) and **UPER** (LTE-RRC Uu + inner UPER `full - outer`) TOP streams directly.
+2. Run `python3 benches/evolve.py inspect --msg <key> --tier auto --op <dec|enc> [--outer-only] --resume-build --keep-tmp` to collect 4-way timing ratios, `vasn-tracer-cli` ASN.1 structure/span counts, `valgrind --tool=callgrind` loop-only deterministic function instruction shares, and `valgrind --tool=cachegrind --cache-sim=yes --branch-sim=yes` cache/branch statistics.
+3. Inspect `objdump -d` / `aarch64-linux-gnu-objdump -d` and `llvm-mca` (`sapphirerapids` & `neoverse-n2`) for the top 1–3 hot functions, then verify cross-corpus coverage across all 126 streams to filter out narrow special cases.
+4. State a single, falsifiable **Hypothesis**, lock `--target` and `--goal` (`latency` or `size`), and ensure a clean git working tree.
 
 ### Gate 1 — Primary Gain (Tiered Pareto Judge)
 Evaluated by `python3 benches/evolve.py run`:
@@ -32,12 +34,12 @@ Evaluated by `python3 benches/evolve.py run`:
 - **`--goal size`**:
   - Targeted module's linked `.text` (`.T`) must shrink by **`>= 15.0%`**, **AND** all matching benchmarks for that module must have median latency delta **`<= +1.0%`**.
 
-### Gate 2 — Noise-Aware & 3-Stack Footprint Guardrails
-- **Non-target Latency Guardrail**: Across both `AVX2+BMI2` and `SWAR`, no non-target tracked benchmark (`dec` or `enc` across all 47 keys) may regress by more than:
+### Gate 2 — Noise-Aware & 6-Crate (`table`/`auto`) Footprint Guardrails
+- **Non-target Latency Guardrail**: Across both `AVX2+BMI2` and `SWAR`, no non-target tracked benchmark (`dec` or `enc` across all 35 keys) may regress by more than:
   ```text
   max(2.0%, 1.5 * max(baseline.iqr_pct, candidate.iqr_pct))
   ```
-- **3-Stack Guided Binary Footprint Guardrail**: Linked `.text + .rodata` (`total`) of **each** production `guided` crate (`lte_rrc_guided`, `s1ap_guided`, `x2ap_guided`) must not grow by more than **`+5.0%`**.
+- **6-Crate Production Footprint Guardrail**: Linked `.text + .rodata` (`total`) of **each** out-of-the-box crate (`lte_rrc_table`, `lte_rrc_auto`, `s1ap_table`, `s1ap_auto`, `x2ap_table`, `x2ap_auto`) must not grow by more than **`+5.0%`**.
 
 ### Gate 3 — Full Cross-Arch & Adversarial Conformance Gate
 Enabled by default (`--conformance`; use `--skip-conformance` **only** for rapid local prototyping, never before keeping a change):
@@ -47,37 +49,38 @@ Enabled by default (`--conformance`; use `--skip-conformance` **only** for rapid
 4. `RUSTFLAGS="-C target-feature=+sve" QEMU_CPU=max cargo test -p vasn-simd --target aarch64-unknown-linux-gnu` (`qemu-aarch64` SVE)
 5. `python3 tests/tshark_harness/verify_tshark.py` (Wireshark `tshark` differential oracle)
 
-On hosts without `aarch64-unknown-linux-gnu` / `qemu-aarch64`, pass `--allow-missing-aarch64` explicitly to allow steps 3–4 to be flagged as skipped rather than blocking local runs (still required before final release/merge). Any actual test failure forces an immediate **`REVERT`**.
+Any conformance failure forces an immediate **`REVERT`**.
 
 ---
 
 ## 3. Exact CLI Commands
 
-### Step 1: Capture or Refresh Canonical v2 Baseline
+### Step 1: Capture or Refresh Canonical v2 Baseline (`table` + `auto`, 35 benchmarks)
 ```bash
-python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
+python3 benches/evolve.py baseline --out benches/snapshots/baseline.json --keep-tmp
 ```
 
-### Step 2: Message-Level Drilldown (Root-Cause & Regression Attribution)
+### Step 2: Top-Down APER/UPER Stream Ranking & Single-Stream Deep Inspection
 ```bash
-# Ranked by weighted CPU share in lte_urban_macro (full-depth recursive containers)
-python3 benches/evolve.py drilldown --tier guided --scene lte_urban_macro --out /tmp/drill_base.json
+# 1. Rank APER (--outer-only) & UPER (Uu + inner full-outer) TOP streams directly
+python3 benches/evolve.py top --scene lte_urban_macro --resume-build --keep-tmp
 
-# Outer-only framing attribution (compare against full-depth to separate APER vs inner UPER cost)
-python3 benches/evolve.py drilldown --tier guided --scene lte_urban_macro --outer-only
+# 2. Deep-inspect a single APER or UPER stream (timing ratios + tracer spans + callgrind + cachegrind)
+python3 benches/evolve.py inspect --msg s1ap_init_ctx_setup_apple_flagship --tier auto --op dec --outer-only --resume-build --keep-tmp
+python3 benches/evolve.py inspect --msg lte_rrc_ue_cap_info_apple_flagship --tier auto --op dec --resume-build --keep-tmp
 
-# Diff candidate vs baseline per message ID after spotting a scene regression
-python3 benches/evolve.py drilldown --tier guided --scene lte_urban_macro --compare /tmp/drill_base.json
+# 3. Raw drilldown & regression diff
+python3 benches/evolve.py drilldown --tier auto --scene lte_urban_macro --out /tmp/drill_base.json --resume-build --keep-tmp
+python3 benches/evolve.py drilldown --tier auto --scene lte_urban_macro --compare /tmp/drill_base.json --resume-build --keep-tmp
 ```
 
 ### Step 3: Evaluate a Candidate Optimization
 ```bash
 # Latency-targeted iteration (full 4-gate check including conformance)
 python3 benches/evolve.py run \
-  --target urban_macro_s1ap_guided \
+  --target urban_macro_all_auto \
   --goal latency \
-  --op enc \
-  --hypothesis "Use SIMD bit_copy in fragment_open_type_unaligned_cold and single-pass >=16K framing" \
+  --hypothesis "<concise isolated structural hypothesis>" \
   --baseline benches/snapshots/baseline.json \
   --out benches/snapshots/candidate.json
 
@@ -85,17 +88,9 @@ python3 benches/evolve.py run \
 python3 benches/evolve.py run \
   --target lte_rrc_table \
   --goal size \
-  --hypothesis "Deduplicate TableVm monomorphized helpers in lte_rrc_table" \
+  --hypothesis "<concise size hypothesis>" \
   --baseline benches/snapshots/baseline.json \
   --out benches/snapshots/candidate.json
-
-# Fast local probe (MUST re-run with --conformance before KEEP)
-python3 benches/evolve.py run \
-  --target simd_batch_int_32x10b \
-  --goal latency \
-  --hypothesis "AVX2 unaligned pre-shift fast path for k=10 batch_int" \
-  --skip-conformance \
-  --out benches/snapshots/probe.json
 ```
 
 Exit codes of `evolve.py run`:

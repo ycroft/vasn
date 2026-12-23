@@ -86,13 +86,31 @@ fn percentile_sorted(sorted: &[f64; ROUNDS], p: f64) -> f64 {
     }
 }
 
+const TARGET_ROUND_NS: f64 = 25_000_000.0;
+
 fn measure_ops<F: FnMut()>(
-    warmup_iters: usize,
-    round_iters: usize,
     ops_per_iter: usize,
     wire_bytes: f64,
     mut body: F,
 ) -> TimingStats {
+    // Calibrate iteration count to hit ~25 ms/round regardless of kernel latency
+    let mut probe_iters: usize = 1_024;
+    let mut probe_ns = 0.0f64;
+    while probe_iters <= 4_194_304 {
+        let t0 = Instant::now();
+        for _ in 0..probe_iters {
+            body();
+        }
+        probe_ns = t0.elapsed().as_nanos() as f64;
+        if probe_ns >= 2_000_000.0 {
+            break;
+        }
+        probe_iters *= 4;
+    }
+    let ns_per_iter = (probe_ns / (probe_iters as f64)).max(0.5);
+    let round_iters = ((TARGET_ROUND_NS / ns_per_iter).round() as usize).clamp(1_000, 50_000_000);
+    let warmup_iters = (round_iters / 5).max(500);
+
     for _ in 0..warmup_iters {
         body();
     }
@@ -108,13 +126,8 @@ fn measure_ops<F: FnMut()>(
     TimingStats::from_samples(samples, wire_bytes)
 }
 
-fn measure<F: FnMut()>(
-    warmup_iters: usize,
-    round_iters: usize,
-    wire_bytes: usize,
-    body: F,
-) -> TimingStats {
-    measure_ops(warmup_iters, round_iters, 1, wire_bytes as f64, body)
+fn measure<F: FnMut()>(wire_bytes: usize, body: F) -> TimingStats {
+    measure_ops(1, wire_bytes as f64, body)
 }
 
 struct BenchEntry {
@@ -295,7 +308,6 @@ fn bench_batch_int(
     k: u32,
     start_bit: usize,
     wire_bytes: usize,
-    iters: usize,
 ) {
     if !cfg.should_run(key) {
         return;
@@ -306,7 +318,7 @@ fn bench_batch_int(
     vasn_simd::ops::batch_int::unpack_kbit_u16(&packed, start_bit, k, &mut out).unwrap();
     assert_eq!(&out, samples, "batch_int round-trip mismatch for {key}");
 
-    let dec = measure(iters / 10, iters, wire_bytes, || {
+    let dec = measure(wire_bytes, || {
         vasn_simd::ops::batch_int::unpack_kbit_u16(
             black_box(&packed),
             start_bit,
@@ -316,7 +328,7 @@ fn bench_batch_int(
         .unwrap();
         black_box(out[31]);
     });
-    let enc = measure(iters / 10, iters, wire_bytes, || {
+    let enc = measure(wire_bytes, || {
         vasn_simd::ops::batch_int::pack_kbit_u16(
             black_box(samples),
             k,
@@ -347,13 +359,13 @@ fn main() {
     let samples_16b: [u16; 32] = core::array::from_fn(|i| ((i as u16) * 2029) ^ 0xA55A);
 
     // 1. Batch k-bit integer pack/unpack across aligned (off=0) & unaligned (off=5) offsets
-    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off0", "simd batch_int 32x8b (off=0)", &samples_8b, 8, 0, 32, 600_000);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off5", "simd batch_int 32x8b (off=5)", &samples_8b, 8, 5, 33, 400_000);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off0", "simd batch_int 32x10b (off=0)", &samples_10b, 10, 0, 40, 400_000);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off5", "simd batch_int 32x10b (off=5)", &samples_10b, 10, 5, 41, 400_000);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off0", "simd batch_int 32x12b (off=0)", &samples_12b, 12, 0, 48, 600_000);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off5", "simd batch_int 32x12b (off=5)", &samples_12b, 12, 5, 49, 400_000);
-    bench_batch_int(&mut cfg, "simd_batch_int_32x16b_off0", "simd batch_int 32x16b (off=0)", &samples_16b, 16, 0, 64, 800_000);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off0", "simd batch_int 32x8b (off=0)", &samples_8b, 8, 0, 32);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x8b_off5", "simd batch_int 32x8b (off=5)", &samples_8b, 8, 5, 33);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off0", "simd batch_int 32x10b (off=0)", &samples_10b, 10, 0, 40);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x10b_off5", "simd batch_int 32x10b (off=5)", &samples_10b, 10, 5, 41);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off0", "simd batch_int 32x12b (off=0)", &samples_12b, 12, 0, 48);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x12b_off5", "simd batch_int 32x12b (off=5)", &samples_12b, 12, 5, 49);
+    bench_batch_int(&mut cfg, "simd_batch_int_32x16b_off0", "simd batch_int 32x16b (off=0)", &samples_16b, 16, 0, 64);
 
     // 2. 32-key sparse SimdSoaU16 IOC lookup (6 hits across low/mid/high lanes + 2 misses)
     if cfg.should_run("simd_ioc_u16_32keys") {
@@ -369,8 +381,7 @@ fn main() {
                 "ioc_u16 mismatch for needle={p}"
             );
         }
-        let cycles = 500_000;
-        let dec = measure_ops(cycles / 10, cycles, PROBES.len(), 64.0, || {
+        let dec = measure_ops(PROBES.len(), 64.0, || {
             let mut acc = 0usize;
             for &needle in &PROBES {
                 if let Some(idx) =
@@ -401,8 +412,7 @@ fn main() {
         vasn_simd::ops::bit_copy::swar::copy_bits_unaligned(&src, 3, &mut ref_dst, 5, 512);
         assert_eq!(dst, ref_dst, "bit_copy mismatch vs SWAR oracle");
 
-        let iters = 600_000;
-        let dec = measure(iters / 10, iters, 64, || {
+        let dec = measure(64, || {
             vasn_simd::ops::bit_copy::copy_bits_unaligned(
                 black_box(&src),
                 3,
@@ -432,8 +442,7 @@ fn main() {
         bad[63] = b'@';
         assert!(!vasn_simd::ops::char_str::validate_printable(&bad));
 
-        let iters = 1_200_000;
-        let dec = measure(iters / 10, iters, 64, || {
+        let dec = measure(64, || {
             let ok = vasn_simd::ops::char_str::validate_printable(black_box(ENB_NAME_64B));
             black_box(ok);
         });
@@ -469,12 +478,11 @@ fn main() {
         assert_eq!(got_n, ref_n);
         assert_eq!(&indices[..got_n], &ref_indices[..ref_n]);
 
-        let iters = 1_000_000;
-        let dec = measure(iters / 10, iters, 64, || {
+        let dec = measure(64, || {
             let c = vasn_simd::ops::preamble::popcount_bitmap(black_box(&bitmap), 512);
             black_box(c);
         });
-        let enc = measure(iters / 10, iters / 5, 64, || {
+        let enc = measure(64, || {
             let n = vasn_simd::ops::preamble::extract_set_indices(
                 black_box(&bitmap),
                 512,

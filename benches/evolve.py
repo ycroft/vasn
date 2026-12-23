@@ -2,20 +2,24 @@
 """Automated Performance Self-Evolution Orchestrator & Tiered Pareto Judge for `vasn` (v2).
 
 Pure Python 3 standard library (zero external dependencies). Implements `AGENTS.md §8.3`
-on the LTE Live-Traffic Baseline (`benches/lte-live-traffic/`, 3 scenes × 4 replays × 3 tiers = 36
-benchmarks across full-channel LTE-RRC + flattened S1AP + flattened X2AP) plus the 11 `vasn-simd`
-operator microkernels (47 canonical benchmarks total):
+on the LTE Live-Traffic Baseline (`benches/lte-live-traffic/`, 3 scenes × 4 replays × 2 out-of-the-box
+tiers `table`/`auto` = 24 replays across full-channel LTE-RRC + flattened S1AP + flattened X2AP)
+plus the 11 `vasn-simd` operator microkernels (35 canonical benchmarks total):
 
-  - `baseline`: Isolated multi-ISA build (SWAR, AVX2+BMI2, optional aarch64 NEON/SVE & AVX-512),
-    hash-cached live-traffic corpus generation, per-tier binary execution (`bench_{table,auto,guided}`
+  - `baseline`: Isolated multi-ISA build (SWAR, AVX2+BMI2, aarch64 NEON/SVE & AVX-512),
+    hash-cached live-traffic corpus generation, per-tier binary execution (`bench_{table,auto}`
     + `bench_simd`), 11-round stats with 1x noisy retry, and deep ASM/footprint profiling -> JSON.
   - `run`: Measures a candidate working tree against a baseline snapshot, evaluates the Tiered
-    Pareto Judge (Primary Gain + Noise-Aware Guardrails across all 47 keys + 3-stack `guided`
+    Pareto Judge (Primary Gain + Noise-Aware Guardrails across all 35 keys + 6-crate `table`/`auto`
     footprint guardrails + Full Conformance Gate), and emits `KEEP` (exit 0) / `REVERT` (exit 2).
-  - `compare`: Side-by-side latency, throughput, `AVX2/SWAR` speedup, `BumpArena` telemetry,
-    footprint, and deep ASM comparison between two snapshots.
-  - `drilldown`: Message-level latency, weighted CPU share, size-bucket, and `BumpArena` drilldown
-    (with optional `--compare` regression ranking and `--outer-only` outer-vs-deep attribution).
+  - `compare`: Side-by-side latency, throughput, `AVX2/SWAR` speedup, footprint, and ASM comparison.
+  - `top`: Step-1 Top-Down ranking separated into pure **APER** (`--outer-only` S1AP/X2AP) and
+    **UPER** (LTE-RRC Uu + inner UPER containers `full - outer`), with `ns/B`, CPU share, estimated
+    savings, `Table/Auto`, `AVX2/SWAR`, and separate small/medium (`<= 1 KB`) tables.
+  - `inspect`: Step-2 single-message profiler combining 4-way timing ratios, `vasn-tracer-cli`
+    ASN.1 structure & `SpanRole` bit counts, `valgrind --tool=callgrind` Top functions, and
+    `valgrind --tool=cachegrind --branch-sim=yes` cache/branch statistics.
+  - `drilldown`: Raw per-message latency & weighted CPU share (with `--compare` & `--outer-only`).
   - `append-ledger`: Appends formatted v2 optimization entries into `docs/perf-ledger.md`.
 """
 
@@ -28,9 +32,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -52,7 +58,14 @@ LIVE_TRAFFIC_DIR = SCRIPT_DIR / "lte-live-traffic"
 TIERS: tuple[str, ...] = asm_profile.TIERS
 SCENES: tuple[str, ...] = ("urban_macro", "high_mobility", "endc_anchor")
 IFACES: tuple[str, ...] = ("lte_rrc", "s1ap", "x2ap", "all")
-GUARDED_FOOTPRINT_MODS: tuple[str, ...] = ("lte_rrc_guided", "s1ap_guided", "x2ap_guided")
+GUARDED_FOOTPRINT_MODS: tuple[str, ...] = (
+    "lte_rrc_table",
+    "lte_rrc_auto",
+    "s1ap_table",
+    "s1ap_auto",
+    "x2ap_table",
+    "x2ap_auto",
+)
 
 # Tiered Pareto Judge thresholds
 PRIMARY_LATENCY_GAIN_PCT = 3.0
@@ -60,7 +73,7 @@ PRIMARY_SIZE_SHRINK_PCT = 15.0
 PRIMARY_SIZE_MAX_LATENCY_REGRESSION_PCT = 1.0
 GUARDRAIL_MIN_REGRESSION_FLOOR_PCT = 2.0
 GUARDRAIL_IQR_MULTIPLIER = 1.5
-GUARDRAIL_GUIDED_FOOTPRINT_MAX_GROWTH_PCT = 5.0
+GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT = 5.0
 
 
 def _log(msg: str) -> None:
@@ -420,16 +433,21 @@ def _build_isolated_workspace(
 
     max_workers = min(4, os.cpu_count() or 2)
     gen_todo = [
-        cmd
-        for cmd in gen_jobs
+        (mod_name, cmd)
+        for (mod_name, _, _), cmd in zip(selected_mods, gen_jobs)
         if not (resume_build and Path(cmd[-1]).exists() and Path(cmd[-1]).stat().st_size > 0)
     ]
+    codegen_stats: dict[str, str] = {}
     if gen_todo:
         _log(f"[3/6] Generating {len(gen_todo)}/{len(gen_jobs)} Rust codec modules via .vasn-profile (workers={max_workers})...")
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_run, cmd) for cmd in gen_todo]
+            futs = {pool.submit(_run, cmd): mod_name for mod_name, cmd in gen_todo}
             for f in as_completed(futs):
-                f.result()
+                mod_name = futs[f]
+                proc = f.result()
+                line = (proc.stdout or "").strip().splitlines()
+                if line:
+                    codegen_stats[mod_name] = line[-1].strip()
     else:
         _log(f"[3/6] Reusing {len(gen_jobs)} generated Rust codec modules (--resume-build)...")
 
@@ -500,7 +518,7 @@ def _build_isolated_workspace(
     else:
         _log(f"[4/6] Reusing all {total_rlibs} compiled codec .rlib artifacts (--resume-build)...")
 
-    # Link per-tier drivers (`bench_{table,auto,guided}_{swar,avx2}`) + `bench_simd_{swar,avx2}`
+    # Link per-tier drivers (`bench_{table,auto}_{swar,avx2}`) + `bench_simd_{swar,avx2}`
     link_jobs: list[list[str]] = []
     tier_driver = str(SCRIPT_DIR / "bench_tier_driver.rs")
     simd_driver = str(SCRIPT_DIR / "bench_simd_driver.rs")
@@ -570,7 +588,11 @@ def _build_isolated_workspace(
         for f in as_completed(futs):
             f.result()
 
-    return {"isa_build_status": isa_build_status, "traffic_dir": str(traffic_dir)}
+    return {
+        "isa_build_status": isa_build_status,
+        "traffic_dir": str(traffic_dir),
+        "codegen_stats": codegen_stats,
+    }
 
 
 def _is_entry_noisy(entry: dict[str, Any]) -> bool:
@@ -675,6 +697,7 @@ def collect_snapshot(
         )
         traffic_dir = Path(build_info["traffic_dir"])
         meta["isa_build_status"] = build_info["isa_build_status"]
+        meta["codegen_stats"] = build_info.get("codegen_stats", {})
         meta["tiers"] = list(tiers)
 
         _log("[6/6] Executing 11-round SWAR & AVX2+BMI2 benchmarks + deep ASM profiling...")
@@ -710,7 +733,7 @@ def _resolve_target_bench_keys(all_keys: list[str], target: str, goal: str) -> l
     pref = [k for k in all_keys if k.startswith(target)]
     if pref:
         return pref
-    # Support module-style targets like `s1ap_guided`, `lte_rrc_table`, `x2ap_auto`
+    # Support module-style targets like `s1ap_auto`, `lte_rrc_table`, `x2ap_auto`
     parts = target.rsplit("_", 1)
     if len(parts) == 2 and parts[1] in TIERS:
         proto, tier = parts
@@ -951,7 +974,7 @@ def judge_candidate(
     else:
         raise ValueError(f"Unsupported goal: {goal!r}")
 
-    # Gate 2: Guardrails (Non-Target Regressions + 3-Stack Guided Footprint)
+    # Gate 2: Guardrails (Non-Target Regressions + 6-Crate Table/Auto Footprint)
     regressions: list[dict[str, Any]] = []
     for prof in ("avx2", "swar"):
         b_map = base_benches[prof]
@@ -1000,17 +1023,17 @@ def judge_candidate(
         btot = int(b_mods_g[gmod]["total"])
         ctot = int(c_mods_g[gmod]["total"])
         growth_pct = _pct_change(btot, ctot)
-        ok = growth_pct <= GUARDRAIL_GUIDED_FOOTPRINT_MAX_GROWTH_PCT
+        ok = growth_pct <= GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT
         if not ok:
             all_fp_ok = False
             guardrail_reasons.append(
-                f"{gmod} linked .text+.rodata grew {growth_pct:+.2f}% (> +{GUARDRAIL_GUIDED_FOOTPRINT_MAX_GROWTH_PCT:.1f}%)."
+                f"{gmod} linked .text+.rodata grew {growth_pct:+.2f}% (> +{GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT:.1f}%)."
             )
         footprint_checks[gmod] = {
             "base_total_bytes": btot,
             "cand_total_bytes": ctot,
             "growth_pct": round(growth_pct, 2),
-            "max_allowed_pct": GUARDRAIL_GUIDED_FOOTPRINT_MAX_GROWTH_PCT,
+            "max_allowed_pct": GUARDRAIL_FOOTPRINT_MAX_GROWTH_PCT,
             "passed": ok,
         }
 
@@ -1020,7 +1043,7 @@ def judge_candidate(
     keep = primary_passed and guardrail_passed and conformance_passed
     reasons: list[str] = []
     if keep:
-        reasons.append("Primary goal met, all noise-aware & 3-stack footprint guardrails passed, and conformance green.")
+        reasons.append("Primary goal met, all noise-aware & table/auto footprint guardrails passed, and conformance green.")
     else:
         reasons.extend(primary_reasons)
         reasons.extend(guardrail_reasons)
@@ -1044,7 +1067,7 @@ def judge_candidate(
         "guardrails": {
             "passed": guardrail_passed,
             "non_target_regressions": regressions,
-            "guided_footprints": footprint_checks,
+            "footprints": footprint_checks,
             "reasons": guardrail_reasons,
         },
         "conformance": conformance_result,
@@ -1239,10 +1262,10 @@ def format_baseline_summary(snap: dict[str, Any], *, markdown: bool = False) -> 
                 f"{enc_ns_s:>8} {enc_g_s:>7} | {sp_s:>13} | {iqr:>4.1f}%"
             )
 
-    # Linked footprints (all 9 crates)
+    # Linked footprints (all 6 table/auto crates)
     mods = snap["asm_profile"]["linked_avx2"]["modules"]
     lines.append("")
-    lines.append("### Linked Per-Tier Binary Footprints (`bench_{table,auto,guided}_avx2`, bytes)")
+    lines.append("### Linked Per-Tier Binary Footprints (`bench_{table,auto}_avx2`, bytes)")
     if markdown:
         lines.append("| Crate | `.text` (B) | `.rodata` (B) | Total (B) | Symbols |")
         lines.append("| :--- | ---: | ---: | ---: | ---: |")
@@ -1270,6 +1293,553 @@ def format_baseline_summary(snap: dict[str, Any], *, markdown: bool = False) -> 
         f"AVX-512={isa['x86_64_avx512'].get('avx512_specific_total', 0)} (total vec={isa['x86_64_avx512']['total']})"
     )
     return "\n".join(lines)
+
+
+def _load_corpus_map(traffic_dir: Path) -> dict[str, dict[str, Any]]:
+    """Load `corpus.tsv` rows keyed by message key."""
+    out: dict[str, dict[str, Any]] = {}
+    for line in (traffic_dir / "corpus.tsv").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) < 7:
+            continue
+        out[cols[1]] = {
+            "idx": int(cols[0]),
+            "key": cols[1],
+            "protocol": cols[2],
+            "root_type": cols[3],
+            "size_bucket": cols[4],
+            "ue_profile": cols[5],
+            "hex": cols[6],
+            "wire_bytes": len(cols[6]) // 2,
+        }
+    return out
+
+
+def _run_drilldown_json(
+    bin_path: Path,
+    traffic_dir: Path,
+    tier: str,
+    *,
+    scene: str | None = None,
+    outer_only: bool = False,
+    only_key: str | None = None,
+    filter_sub: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    cmd = [str(bin_path), "--traffic-dir", str(traffic_dir), "--tier", tier, "--drilldown", "--json"]
+    if scene and scene != "all":
+        cmd.extend(["--scene", scene])
+    if outer_only:
+        cmd.append("--outer-only")
+    if only_key:
+        cmd.extend(["--only", only_key])
+    if filter_sub:
+        cmd.extend(["--filter", filter_sub])
+    data = json.loads(_run(cmd).stdout)
+    return {m["key"]: m for m in data.get("messages", [])}
+
+
+def _print_top_table(title: str, rows: list[dict[str, Any]], limit: int) -> None:
+    print(f"\n### {title}")
+    print(
+        "| Message Key | Proto | Hits | Bytes | Auto Dec ns | Dec ns/B | Dec% | "
+        "Auto Enc ns | Enc ns/B | Enc% | Est Save (us) | Table/Auto (D/E) | AVX2/SWAR (D/E) |"
+    )
+    print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |")
+    for r in rows[:limit]:
+        ta_d = f"{r['ta_dec']:.2f}x" if r.get("ta_dec") else "-"
+        ta_e = f"{r['ta_enc']:.2f}x" if r.get("ta_enc") else "-"
+        av_d = f"{r['avx_dec']:.2f}x" if r.get("avx_dec") else "-"
+        av_e = f"{r['avx_enc']:.2f}x" if r.get("avx_enc") else "-"
+        print(
+            f"| `{r['key']}` | `{r['protocol']}` | {r['hits']} | {r['wire_bytes']:,} | "
+            f"{r['dec_ns']:.1f} | {r['dec_ns_b']:.2f} | {r['dec_share_pct']:.1f}% | "
+            f"{r['enc_ns']:.1f} | {r['enc_ns_b']:.2f} | {r['enc_share_pct']:.1f}% | "
+            f"{r['est_save_us']:.1f} | {ta_d} / {ta_e} | {av_d} / {av_e} |"
+        )
+
+
+def run_top(args: argparse.Namespace) -> int:
+    """Step-1 Top-Down ranking separated into pure APER and UPER tracks."""
+    build_dir: Path = args.build_dir
+    ref_ns_b = float(args.ref_ns_per_b)
+    scene = args.scene
+    try:
+        build_info = _build_isolated_workspace(
+            build_dir,
+            tiers=("table", "auto"),
+            include_optional_isa=False,
+            resume_build=args.resume_build,
+            build_simd=False,
+            traffic_cache_dir=args.traffic_cache,
+            force_regen_traffic=args.regen_traffic,
+        )
+        traffic_dir = Path(build_info["traffic_dir"])
+        _log(f"[top] Measuring table/auto × avx2/swar × full/outer-only on scene={scene}...")
+
+        auto_avx_full = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", scene=scene, outer_only=False)
+        auto_avx_outer = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", scene=scene, outer_only=True)
+        tab_avx_full = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", scene=scene, outer_only=False)
+        tab_avx_outer = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", scene=scene, outer_only=True)
+        auto_swar_full = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", scene=scene, outer_only=False)
+        auto_swar_outer = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", scene=scene, outer_only=True)
+
+        def build_rows(
+            keys: list[str],
+            *,
+            mode: str,
+        ) -> list[dict[str, Any]]:
+            # mode == "aper_outer": pure APER outer framing for S1AP/X2AP
+            # mode == "uper_all": LTE-RRC full messages + S1AP/X2AP inner UPER (`full - outer`)
+            raw_rows: list[dict[str, Any]] = []
+            for k in keys:
+                af = auto_avx_full[k]
+                ao = auto_avx_outer[k]
+                tf = tab_avx_full[k]
+                to = tab_avx_outer[k]
+                sf = auto_swar_full[k]
+                so = auto_swar_outer[k]
+                hits = int(af["schedule_hits"])
+                wb = int(af["wire_bytes"])
+                proto = af["protocol"]
+
+                if mode == "aper_outer":
+                    dec_ns = float(ao["dec"]["median_ns"])
+                    enc_ns = float(ao["enc"]["median_ns"])
+                    t_dec = float(to["dec"]["median_ns"])
+                    t_enc = float(to["enc"]["median_ns"])
+                    s_dec = float(so["dec"]["median_ns"])
+                    s_enc = float(so["enc"]["median_ns"])
+                    label_key = k
+                    label_proto = proto
+                else:
+                    if proto == "lte-rrc":
+                        dec_ns = float(af["dec"]["median_ns"])
+                        enc_ns = float(af["enc"]["median_ns"])
+                        t_dec = float(tf["dec"]["median_ns"])
+                        t_enc = float(tf["enc"]["median_ns"])
+                        s_dec = float(sf["dec"]["median_ns"])
+                        s_enc = float(sf["enc"]["median_ns"])
+                        label_key = k
+                        label_proto = "lte-rrc"
+                    else:
+                        dec_ns = max(0.0, float(af["dec"]["median_ns"]) - float(ao["dec"]["median_ns"]))
+                        enc_ns = max(0.0, float(af["enc"]["median_ns"]) - float(ao["enc"]["median_ns"]))
+                        if dec_ns < 50.0 and enc_ns < 50.0:
+                            continue
+                        t_dec = max(0.0, float(tf["dec"]["median_ns"]) - float(to["dec"]["median_ns"]))
+                        t_enc = max(0.0, float(tf["enc"]["median_ns"]) - float(to["enc"]["median_ns"]))
+                        s_dec = max(0.0, float(sf["dec"]["median_ns"]) - float(so["dec"]["median_ns"]))
+                        s_enc = max(0.0, float(sf["enc"]["median_ns"]) - float(so["enc"]["median_ns"]))
+                        label_key = f"{k} [inner-UPER]"
+                        label_proto = f"{proto}->rrc"
+
+                est_save_ns = hits * (
+                    max(0.0, dec_ns - wb * ref_ns_b) + max(0.0, enc_ns - wb * ref_ns_b)
+                )
+                raw_rows.append(
+                    {
+                        "key": label_key,
+                        "raw_key": k,
+                        "protocol": label_proto,
+                        "size_bucket": af["size_bucket"],
+                        "hits": hits,
+                        "wire_bytes": wb,
+                        "dec_ns": dec_ns,
+                        "enc_ns": enc_ns,
+                        "dec_ns_b": (dec_ns / wb) if wb > 0 else 0.0,
+                        "enc_ns_b": (enc_ns / wb) if wb > 0 else 0.0,
+                        "ta_dec": (t_dec / dec_ns) if dec_ns > 0 else 0.0,
+                        "ta_enc": (t_enc / enc_ns) if enc_ns > 0 else 0.0,
+                        "avx_dec": (s_dec / dec_ns) if dec_ns > 0 else 0.0,
+                        "avx_enc": (s_enc / enc_ns) if enc_ns > 0 else 0.0,
+                        "w_dec_ns": hits * dec_ns,
+                        "w_enc_ns": hits * enc_ns,
+                        "est_save_us": est_save_ns / 1000.0,
+                    }
+                )
+
+            tot_d = sum(r["w_dec_ns"] for r in raw_rows)
+            tot_e = sum(r["w_enc_ns"] for r in raw_rows)
+            for r in raw_rows:
+                r["dec_share_pct"] = (r["w_dec_ns"] / tot_d * 100.0) if tot_d > 0 else 0.0
+                r["enc_share_pct"] = (r["w_enc_ns"] / tot_e * 100.0) if tot_e > 0 else 0.0
+            raw_rows.sort(key=lambda r: (-r["est_save_us"], -(r["w_dec_ns"] + r["w_enc_ns"])))
+            return raw_rows
+
+        all_keys = sorted(auto_avx_full.keys())
+        aper_keys = [k for k in all_keys if auto_avx_full[k]["protocol"] in ("s1ap", "x2ap")]
+
+        aper_rows = build_rows(aper_keys, mode="aper_outer")
+        uper_rows = build_rows(all_keys, mode="uper_all")
+
+        aper_small = [r for r in aper_rows if r["wire_bytes"] <= 1024 and r["hits"] >= 1]
+        aper_small.sort(key=lambda r: (-(r["w_dec_ns"] + r["w_enc_ns"]), -r["dec_ns_b"]))
+        uper_small = [r for r in uper_rows if r["protocol"] == "lte-rrc" and r["wire_bytes"] <= 1024 and r["hits"] >= 1]
+        uper_small.sort(key=lambda r: (-(r["w_dec_ns"] + r["w_enc_ns"]), -r["dec_ns_b"]))
+
+        print(f"## Top-Down Stream Ranking (scene=`{scene}`, ref=`{ref_ns_b:.1f} ns/B`, tiers=`table`/`auto`)")
+        _print_top_table("1A. APER TOP Streams (S1AP + X2AP, pure outer framing `--outer-only`)", aper_rows, args.top)
+        _print_top_table("1B. APER Small/Medium (`<= 1 KB`) High-Frequency Streams", aper_small, min(args.top, 8))
+        _print_top_table("2A. UPER TOP Streams (LTE-RRC Uu + S1AP/X2AP inner UPER `full - outer`)", uper_rows, args.top)
+        _print_top_table("2B. UPER Small/Medium (`<= 1 KB`) High-Frequency LTE-RRC Uu Streams", uper_small, min(args.top, 8))
+
+        if args.out:
+            payload = {
+                "scene": scene,
+                "ref_ns_per_b": ref_ns_b,
+                "aper_top": aper_rows,
+                "aper_small": aper_small,
+                "uper_top": uper_rows,
+                "uper_small": uper_small,
+            }
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            _log(f"[top] Saved JSON report to {args.out}")
+        return 0
+    finally:
+        if not args.keep_tmp and build_dir.exists():
+            shutil.rmtree(build_dir, ignore_errors=True)
+
+
+def _parse_valgrind_int(text: str, pattern: str) -> int | None:
+    m = re.search(pattern, text)
+    if not m:
+        return None
+    return int(m.group(1).replace(",", ""))
+
+
+def _summarize_tracer_spans(tracer_cli: Path, msg_info: dict[str, Any]) -> dict[str, Any]:
+    proto = msg_info["protocol"]
+    rule = "uper" if proto == "lte-rrc" else "aper"
+    schema_dir = _resolve_schema_dir(proto)
+    asn_files = sorted(str(p) for p in schema_dir.glob("*.asn"))
+    cmd = [
+        str(tracer_cli),
+        "decode",
+        "--rule",
+        rule,
+        "--type",
+        msg_info["root_type"],
+        "--format",
+        "json-spans",
+        "--hex",
+        msg_info["hex"],
+    ]
+    for f in asn_files:
+        cmd.extend(["--schema", f])
+    proc = _run(cmd, check=False)
+    if proc.returncode != 0:
+        return {"available": False, "error": (proc.stderr or proc.stdout or "").strip()[:300]}
+    doc = json.loads(proc.stdout)
+    spans = doc.get("spans", [])
+    role_bits: dict[str, int] = {}
+    role_cnt: dict[str, int] = {}
+    type_cnt: dict[str, int] = {}
+    type_bits: dict[str, int] = {}
+    for sp in spans:
+        role = str(sp.get("role", "unknown"))
+        blen = int(sp.get("bitLen", 0))
+        ty = str(sp.get("type", "unknown"))
+        role_bits[role] = role_bits.get(role, 0) + blen
+        role_cnt[role] = role_cnt.get(role, 0) + 1
+        type_cnt[ty] = type_cnt.get(ty, 0) + 1
+        type_bits[ty] = type_bits.get(ty, 0) + blen
+    return {
+        "available": True,
+        "total_bits": int(doc.get("totalBits", 0)),
+        "total_spans": len(spans),
+        "role_bits": dict(sorted(role_bits.items(), key=lambda kv: -kv[1])),
+        "role_counts": role_cnt,
+        "top_types_by_count": sorted(type_cnt.items(), key=lambda kv: -kv[1])[:12],
+        "top_types_by_bits": sorted(type_bits.items(), key=lambda kv: -kv[1])[:12],
+    }
+
+
+def _run_callgrind(bin_cmd: list[str], top_n: int) -> dict[str, Any]:
+    if not shutil.which("valgrind") or not shutil.which("callgrind_annotate"):
+        return {"available": False, "error": "valgrind or callgrind_annotate not installed"}
+    with tempfile.TemporaryDirectory(prefix="vasn_cg_") as td:
+        cg_out = Path(td) / "callgrind.out"
+        proc = _run(
+            [
+                "valgrind",
+                "--tool=callgrind",
+                "--collect-atstart=no",
+                "--toggle-collect=*vasn_profile_loop_*",
+                f"--callgrind-out-file={cg_out}",
+                *bin_cmd,
+            ],
+            check=False,
+        )
+        if proc.returncode != 0 or not cg_out.exists():
+            return {"available": False, "error": (proc.stderr or "").strip()[-400:]}
+        stderr = proc.stderr or ""
+        fallback_ir = (
+            _parse_valgrind_int(stderr, r"Collected\s*:\s*([\d,]+)")
+            or _parse_valgrind_int(stderr, r"I\s+refs:\s+([\d,]+)")
+            or 0
+        )
+        total_ir = 0
+        ann = _run(["callgrind_annotate", "--inclusive=no", "--auto=no", str(cg_out)], check=False)
+        rows: list[dict[str, Any]] = []
+        fn_re = re.compile(r"^\s*([\d,]+)\s+\(\s*([\d.]+)%\)\s+(.+)$")
+        for line in (ann.stdout or "").splitlines():
+            m = fn_re.match(line)
+            if not m:
+                continue
+            ir = int(m.group(1).replace(",", ""))
+            pct = float(m.group(2))
+            sym = m.group(3).strip()
+            if sym == "PROGRAM TOTALS":
+                total_ir = ir
+                continue
+            if ":" in sym:
+                sym = sym.split(":", 1)[1]
+            sym = asm_profile.strip_rust_hash(sym)
+            rows.append({"ir": ir, "pct": pct, "symbol": sym})
+            if len(rows) >= top_n:
+                break
+        if total_ir == 0:
+            total_ir = fallback_ir
+        return {"available": True, "total_ir": total_ir, "top_functions": rows}
+
+
+def _run_cachegrind(bin_cmd: list[str]) -> dict[str, Any]:
+    if not shutil.which("valgrind"):
+        return {"available": False, "error": "valgrind not installed"}
+    with tempfile.TemporaryDirectory(prefix="vasn_cacheg_") as td:
+        out_f = Path(td) / "cachegrind.out"
+        proc = _run(
+            [
+                "valgrind",
+                "--tool=cachegrind",
+                "--cache-sim=yes",
+                "--branch-sim=yes",
+                f"--cachegrind-out-file={out_f}",
+                *bin_cmd,
+            ],
+            check=False,
+        )
+        stderr = proc.stderr or ""
+        if proc.returncode != 0:
+            return {"available": False, "error": stderr.strip()[-400:]}
+        i_refs = _parse_valgrind_int(stderr, r"I\s+refs:\s+([\d,]+)") or 0
+        i1_miss = _parse_valgrind_int(stderr, r"I1\s+misses:\s+([\d,]+)") or 0
+        lli_miss = _parse_valgrind_int(stderr, r"LLi\s+misses:\s+([\d,]+)") or 0
+        d_m = re.search(r"D\s+refs:\s+([\d,]+)\s+\(\s*([\d,]+)\s+rd\s+\+\s+([\d,]+)\s+wr\)", stderr)
+        d_refs, d_rd, d_wr = (
+            (int(d_m.group(1).replace(",", "")), int(d_m.group(2).replace(",", "")), int(d_m.group(3).replace(",", "")))
+            if d_m
+            else (0, 0, 0)
+        )
+        d1_m = re.search(r"D1\s+misses:\s+([\d,]+)\s+\(\s*([\d,]+)\s+rd\s+\+\s+([\d,]+)\s+wr\)", stderr)
+        d1_miss, d1_rd, d1_wr = (
+            (int(d1_m.group(1).replace(",", "")), int(d1_m.group(2).replace(",", "")), int(d1_m.group(3).replace(",", "")))
+            if d1_m
+            else (0, 0, 0)
+        )
+        lld_m = re.search(r"LLd\s+misses:\s+([\d,]+)\s+\(\s*([\d,]+)\s+rd\s+\+\s+([\d,]+)\s+wr\)", stderr)
+        lld_miss = int(lld_m.group(1).replace(",", "")) if lld_m else 0
+        br_m = re.search(r"Branches:\s+([\d,]+)\s+\(\s*([\d,]+)\s+cond\s+\+\s+([\d,]+)\s+ind\)", stderr)
+        br_tot, br_cond, br_ind = (
+            (int(br_m.group(1).replace(",", "")), int(br_m.group(2).replace(",", "")), int(br_m.group(3).replace(",", "")))
+            if br_m
+            else (0, 0, 0)
+        )
+        mp_m = re.search(r"Mispredicts:\s+([\d,]+)\s+\(\s*([\d,]+)\s+cond\s+\+\s+([\d,]+)\s+ind\)", stderr)
+        mp_tot, mp_cond, mp_ind = (
+            (int(mp_m.group(1).replace(",", "")), int(mp_m.group(2).replace(",", "")), int(mp_m.group(3).replace(",", "")))
+            if mp_m
+            else (0, 0, 0)
+        )
+        return {
+            "available": True,
+            "i_refs": i_refs,
+            "i1_misses": i1_miss,
+            "lli_misses": lli_miss,
+            "d_refs": d_refs,
+            "d_rd": d_rd,
+            "d_wr": d_wr,
+            "d1_misses": d1_miss,
+            "d1_rd_misses": d1_rd,
+            "d1_wr_misses": d1_wr,
+            "lld_misses": lld_miss,
+            "branches": br_tot,
+            "cond_branches": br_cond,
+            "ind_branches": br_ind,
+            "mispredicts": mp_tot,
+            "cond_mispredicts": mp_cond,
+            "ind_mispredicts": mp_ind,
+        }
+
+
+def run_inspect(args: argparse.Namespace) -> int:
+    """Step-2 single-message deep inspection (4-way timing + tracer spans + callgrind + cachegrind)."""
+    build_dir: Path = args.build_dir
+    msg_key: str = args.msg
+    tier: str = args.tier
+    op: str = args.op
+    try:
+        build_info = _build_isolated_workspace(
+            build_dir,
+            tiers=("table", "auto"),
+            include_optional_isa=False,
+            resume_build=args.resume_build,
+            build_simd=False,
+            traffic_cache_dir=args.traffic_cache,
+            force_regen_traffic=args.regen_traffic,
+        )
+        traffic_dir = Path(build_info["traffic_dir"])
+        corpus_map = _load_corpus_map(traffic_dir)
+        if msg_key not in corpus_map:
+            raise SystemExit(f"Message key {msg_key!r} not found in {traffic_dir / 'corpus.tsv'}")
+        minfo = corpus_map[msg_key]
+        wb = minfo["wire_bytes"]
+
+        # 1. 4-way timing ratios (Table vs Auto, Full vs Outer, SWAR vs AVX2, Dec vs Enc)
+        t_full = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", only_key=msg_key, outer_only=False)[msg_key]
+        t_out = _run_drilldown_json(build_dir / "bench_table_avx2", traffic_dir, "table", only_key=msg_key, outer_only=True)[msg_key]
+        a_full = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", only_key=msg_key, outer_only=False)[msg_key]
+        a_out = _run_drilldown_json(build_dir / "bench_auto_avx2", traffic_dir, "auto", only_key=msg_key, outer_only=True)[msg_key]
+        s_full = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", only_key=msg_key, outer_only=False)[msg_key]
+        s_out = _run_drilldown_json(build_dir / "bench_auto_swar", traffic_dir, "auto", only_key=msg_key, outer_only=True)[msg_key]
+
+        print(
+            f"## Single-Message Inspection: `{msg_key}` (`{minfo['protocol']}` / `{minfo['root_type']}`, "
+            f"{wb:,} B, bucket=`{minfo['size_bucket']}`, tier=`{tier}`, op=`{op}`, outer_only={args.outer_only})"
+        )
+        print("\n### 1. Timing Matrix (`ns` and `ns/B`)")
+        print("| Mode | Dec ns | Dec ns/B | Enc ns | Enc ns/B |")
+        print("| :--- | ---: | ---: | ---: | ---: |")
+        for lbl, rec in (
+            ("Table / AVX2 (full)", t_full),
+            ("Auto  / AVX2 (full)", a_full),
+            ("Auto  / SWAR (full)", s_full),
+            ("Table / AVX2 (outer-only)", t_out),
+            ("Auto  / AVX2 (outer-only)", a_out),
+            ("Auto  / SWAR (outer-only)", s_out),
+        ):
+            dn, en = float(rec["dec"]["median_ns"]), float(rec["enc"]["median_ns"])
+            print(f"| {lbl} | {dn:.1f} | {dn/wb:.2f} | {en:.1f} | {en/wb:.2f} |")
+
+        ref_rec = a_out if args.outer_only else a_full
+        if op == "both":
+            ref_ns = float(ref_rec["dec"]["median_ns"]) + float(ref_rec["enc"]["median_ns"])
+        else:
+            ref_ns = float(ref_rec[op]["median_ns"])
+        if args.iters > 0:
+            iters = args.iters
+        else:
+            # Target ~30ms native codec work -> ~1-2s under Valgrind, ensuring >99% loop purity in cachegrind
+            iters = max(20, min(50_000, int(30_000_000.0 / max(ref_ns, 50.0))))
+
+        # 2. Tracer structural census
+        tracer_cli = build_dir / "target_swar" / "release" / "vasn-tracer-cli"
+        tracer_info = _summarize_tracer_spans(tracer_cli, minfo)
+        print("\n### 2. ASN.1 Wire Structure (`vasn-tracer-cli` outer root)")
+        if tracer_info.get("available"):
+            tb = max(1, tracer_info["total_bits"])
+            print(f"- Total decoded bits: `{tracer_info['total_bits']}` ({tracer_info['total_spans']} spans)")
+            print("| SpanRole | Bits | Share | Count |")
+            print("| :--- | ---: | ---: | ---: |")
+            for role, bits in tracer_info["role_bits"].items():
+                print(f"| `{role}` | {bits:,} | {bits/tb*100.0:.1f}% | {tracer_info['role_counts'][role]:,} |")
+            print("\nTop ASN.1 Types (by span count):")
+            print("| ASN.1 Type | Span Count |")
+            print("| :--- | ---: |")
+            for ty, cnt in tracer_info["top_types_by_count"][:10]:
+                print(f"| `{ty}` | {cnt:,} |")
+        else:
+            print(f"- Tracer unavailable: {tracer_info.get('error')}")
+
+        # 3 & 4. Valgrind Callgrind + Cachegrind on isolated single-msg loop
+        profile_cmd = [
+            str(build_dir / f"bench_{tier}_avx2"),
+            "--traffic-dir",
+            str(traffic_dir),
+            "--tier",
+            tier,
+            "--only-msg",
+            msg_key,
+            "--profile-iters",
+            str(iters),
+            "--op",
+            op,
+        ]
+        if args.outer_only:
+            profile_cmd.append("--outer-only")
+
+        _log(f"[inspect] Running callgrind ({iters} iters, op={op}, outer_only={args.outer_only})...")
+        cg = _run_callgrind(profile_cmd, args.top_fns)
+        print(f"\n### 3. Deterministic Instruction Profile (`callgrind` loop-only, {iters} iters, `bench_{tier}_avx2`, op=`{op}`)")
+        if cg.get("available"):
+            tot_ir = cg["total_ir"]
+            print(f"- Total `Ir`: `{tot_ir:,}` (~`{tot_ir/iters:,.0f} Ir/msg`, ~`{(tot_ir/iters)/wb:.1f} Ir/Byte`)")
+            print("| Self % | Self Ir | Function |")
+            print("| ---: | ---: | :--- |")
+            for row in cg["top_functions"]:
+                print(f"| {row['pct']:.2f}% | {row['ir']:,} | `{row['symbol']}` |")
+        else:
+            print(f"- Callgrind unavailable: {cg.get('error')}")
+
+        _log(f"[inspect] Running cachegrind --cache-sim=yes --branch-sim=yes ({iters} iters)...")
+        cacheg = _run_cachegrind(profile_cmd)
+        print(f"\n### 4. Cache & Branch Simulation (`cachegrind --cache-sim=yes --branch-sim=yes`, {iters} iters)")
+        if cacheg.get("available"):
+            ir = max(1, cacheg["i_refs"])
+            dr = max(1, cacheg["d_refs"])
+            drd = max(1, cacheg["d_rd"])
+            dwr = max(1, cacheg["d_wr"])
+            bc = max(1, cacheg["cond_branches"])
+            bi = max(1, cacheg["ind_branches"])
+            print("| Metric | Total | Per Msg | Rate |")
+            print("| :--- | ---: | ---: | ---: |")
+            print(f"| Instructions (`Ir`) | {cacheg['i_refs']:,} | {cacheg['i_refs']/iters:,.0f} | {(cacheg['i_refs']/iters)/wb:.1f} Ir/B |")
+            print(f"| L1i Misses (`I1mr`) | {cacheg['i1_misses']:,} | {cacheg['i1_misses']/iters:,.1f} | {cacheg['i1_misses']/ir*100.0:.3f}% |")
+            print(f"| LL i-Misses (`LLi`) | {cacheg['lli_misses']:,} | {cacheg['lli_misses']/iters:,.1f} | {cacheg['lli_misses']/ir*100.0:.3f}% |")
+            print(f"| Data Refs (`Dr+Dw`) | {cacheg['d_refs']:,} | {cacheg['d_refs']/iters:,.0f} | {cacheg['d_rd']/dr*100.0:.0f}% rd / {cacheg['d_wr']/dr*100.0:.0f}% wr |")
+            print(f"| L1d Read Miss (`D1mr`) | {cacheg['d1_rd_misses']:,} | {cacheg['d1_rd_misses']/iters:,.1f} | {cacheg['d1_rd_misses']/drd*100.0:.3f}% |")
+            print(f"| L1d Write Miss (`D1mw`) | {cacheg['d1_wr_misses']:,} | {cacheg['d1_wr_misses']/iters:,.1f} | {cacheg['d1_wr_misses']/dwr*100.0:.3f}% |")
+            print(f"| LL Data Miss (`LLd`) | {cacheg['lld_misses']:,} | {cacheg['lld_misses']/iters:,.1f} | {cacheg['lld_misses']/dr*100.0:.3f}% |")
+            print(f"| Cond Branch Mispredict (`Bcm`) | {cacheg['cond_mispredicts']:,} / {cacheg['cond_branches']:,} | {cacheg['cond_mispredicts']/iters:,.1f} | {cacheg['cond_mispredicts']/bc*100.0:.2f}% |")
+            print(f"| Ind Branch Mispredict (`Bim`) | {cacheg['ind_mispredicts']:,} / {cacheg['ind_branches']:,} | {cacheg['ind_mispredicts']/iters:,.1f} | {cacheg['ind_mispredicts']/bi*100.0:.2f}% |")
+        else:
+            print(f"- Cachegrind unavailable: {cacheg.get('error')}")
+
+        if args.out:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(
+                json.dumps(
+                    {
+                        "message": minfo,
+                        "tier": tier,
+                        "op": op,
+                        "outer_only": args.outer_only,
+                        "iters": iters,
+                        "timing": {
+                            "table_full": t_full,
+                            "table_outer": t_out,
+                            "auto_full": a_full,
+                            "auto_outer": a_out,
+                            "swar_full": s_full,
+                            "swar_outer": s_out,
+                        },
+                        "tracer": tracer_info,
+                        "callgrind": cg,
+                        "cachegrind": cacheg,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        return 0
+    finally:
+        if not args.keep_tmp and build_dir.exists():
+            shutil.rmtree(build_dir, ignore_errors=True)
 
 
 def run_drilldown(args: argparse.Namespace) -> int:
@@ -1332,14 +1902,13 @@ def run_drilldown(args: argparse.Namespace) -> int:
                 diffs.append((w_delta_ns, d_dec, d_enc, bm, m))
             diffs.sort(key=lambda x: (-abs(x[0]) if tot_w_dec > 0 else -max(abs(x[1]), abs(x[2]))))
             print(f"### Message-Level Regression Drilldown (`{tier}` / `{isa}` / scene=`{args.scene}`)")
-            print("| Message Key | Bucket | Hits | Bytes | Base Dec | Cand Dec | Dec Δ | Base Enc | Cand Enc | Enc Δ | ArenaKB |")
-            print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            print("| Message Key | Bucket | Hits | Bytes | Base Dec | Cand Dec | Dec Δ | Base Enc | Cand Enc | Enc Δ |")
+            print("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             for _, d_dec, d_enc, bm, m in diffs[: args.top]:
                 print(
                     f"| `{m['key']}` | `{m['size_bucket']}` | {m['schedule_hits']} | {m['wire_bytes']:,} | "
                     f"{bm['dec']['median_ns']:.1f} | {m['dec']['median_ns']:.1f} | {d_dec:+.1f}% | "
-                    f"{bm['enc']['median_ns']:.1f} | {m['enc']['median_ns']:.1f} | {d_enc:+.1f}% | "
-                    f"{m['arena_bytes']/1024.0:.1f} |"
+                    f"{bm['enc']['median_ns']:.1f} | {m['enc']['median_ns']:.1f} | {d_enc:+.1f}% |"
                 )
         else:
             if tot_w_dec > 0:
@@ -1349,13 +1918,14 @@ def run_drilldown(args: argparse.Namespace) -> int:
             print(
                 f"### Message-Level Drilldown (`{tier}` / `{isa}` / scene=`{args.scene}` / deep={not args.outer_only}, total={len(msgs)} msgs)"
             )
-            print("| Message Key | Proto | Bucket | Hits | Bytes | ArenaKB | Dec ns | Dec%CPU | Enc ns | Enc%CPU |")
-            print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+            print("| Message Key | Proto | Bucket | Hits | Bytes | Dec ns | Dec ns/B | Dec%CPU | Enc ns | Enc ns/B | Enc%CPU |")
+            print("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
             for m in msgs_sorted[: args.top]:
+                wb = max(1, m["wire_bytes"])
                 print(
                     f"| `{m['key']}` | `{m['protocol']}` | `{m['size_bucket']}` | {m['schedule_hits']} | "
-                    f"{m['wire_bytes']:,} | {m['arena_bytes']/1024.0:.1f} | {m['dec']['median_ns']:.1f} | "
-                    f"{m['weighted_dec_share_pct']:.2f}% | {m['enc']['median_ns']:.1f} | {m['weighted_enc_share_pct']:.2f}% |"
+                    f"{m['wire_bytes']:,} | {m['dec']['median_ns']:.1f} | {m['dec']['median_ns']/wb:.2f} | "
+                    f"{m['weighted_dec_share_pct']:.2f}% | {m['enc']['median_ns']:.1f} | {m['enc']['median_ns']/wb:.2f} | {m['weighted_enc_share_pct']:.2f}% |"
                 )
         return 0
     finally:
@@ -1397,13 +1967,13 @@ def append_to_ledger(
             ce = candidate["benchmarks"][d0["profile"]]["benchmarks"][d0["key"]][d0["op"]]
             tp_summary = f"`{ce['mpps']:.3f} Mpps / {ce['gbps']:.2f} Gbps`"
     else:
-        um = candidate["benchmarks"]["avx2"]["benchmarks"].get("urban_macro_all_guided")
+        um = candidate["benchmarks"]["avx2"]["benchmarks"].get("urban_macro_all_auto")
         if um:
-            lat_summary = f"`urban_macro_all_guided`: dec `{um['dec']['median_ns']:.1f}ns` / enc `{um['enc']['median_ns']:.1f}ns`"
+            lat_summary = f"`urban_macro_all_auto`: dec `{um['dec']['median_ns']:.1f}ns` / enc `{um['enc']['median_ns']:.1f}ns`"
             tp_summary = f"dec `{um['dec']['gbps']:.2f}` / enc `{um['enc']['gbps']:.2f}` Gbps"
 
     c_mods = candidate["asm_profile"]["linked_avx2"]["modules"]
-    fp_parts = [f"`{m}` {c_mods[m]['total']:,}B" for m in GUARDED_FOOTPRINT_MODS if m in c_mods]
+    fp_parts = [f"`{m}` {c_mods[m]['total']:,}B" for m in ("lte_rrc_auto", "s1ap_auto", "x2ap_auto") if m in c_mods]
     fp_summary = "; ".join(fp_parts)
 
     isa = candidate["asm_profile"]["simd_isa_audit"]
@@ -1434,8 +2004,8 @@ def append_to_ledger(
             "\n---\n\n## v2 Baseline — LTE Live-Traffic (Full-Channel LTE-RRC + Flattened S1AP + Flattened X2AP + `vasn-simd`)\n\n"
             "> Switched from v1 synthetic small-sample corpus (17 payloads, 6B..1.3KB) to 3GPP LTE live-network weighted traffic "
             "(126 payloads, 1B..22KB, Apple/Huawei/Xiaomi/Cat.4 profiles, full-depth recursive container decode/encode, "
-            "per-tier isolated binaries `table`/`auto`/`guided`, `schema_version = 2`). Historical v1 entries `#0–#11` are preserved above.\n\n"
-            "| Date | Commit | Target | Entry & Hypothesis | Latency Delta | Throughput | Guided Footprints (`.T+.R`) | SIMD ISA | Conformance | Decision |\n"
+            "per-tier isolated binaries `table`/`auto`, `schema_version = 2`). Historical v1 entries `#0–#11` are preserved above.\n\n"
+            "| Date | Commit | Target | Entry & Hypothesis | Latency Delta | Throughput | Auto Footprints (`.T+.R`) | SIMD ISA | Conformance | Decision |\n"
             "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
             f"{v2_marker}\n\n"
             "### v2 Detailed Iteration Notes\n"
@@ -1476,9 +2046,9 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--resume-build", action="store_true", help="Reuse up-to-date .rs/.rlib artifacts in --build-dir.")
 
     # 1. baseline
-    p_base = sub.add_parser("baseline", help="Build & measure full canonical v2 baseline snapshot (47 benchmarks).")
+    p_base = sub.add_parser("baseline", help="Build & measure full canonical v2 baseline snapshot (35 benchmarks: table/auto + 11 simd).")
     p_base.add_argument("--out", type=Path, default=DEFAULT_BASELINE_PATH, help="Output JSON snapshot path.")
-    p_base.add_argument("--tiers", default="table,auto,guided", help="Comma-separated tiers to measure.")
+    p_base.add_argument("--tiers", default="table,auto", help="Comma-separated tiers to measure.")
     p_base.add_argument("--skip-optional-isa", action="store_true", help="Skip SVE & AVX-512 ISA audits.")
     add_common_build_args(p_base)
 
@@ -1491,7 +2061,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--op", choices=("dec", "enc", "both"), default="both", help="Primary op for latency gate.")
     p_run.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE_PATH, help="Baseline snapshot JSON.")
     p_run.add_argument("--out", type=Path, help="Optional candidate snapshot JSON output path.")
-    p_run.add_argument("--tiers", default="table,auto,guided", help="Comma-separated tiers to measure.")
+    p_run.add_argument("--tiers", default="table,auto", help="Comma-separated tiers to measure.")
     p_run.add_argument("--skip-optional-isa", action="store_true", help="Skip SVE & AVX-512 ISA audits.")
     p_run.add_argument(
         "--allow-missing-aarch64",
@@ -1510,9 +2080,32 @@ def main(argv: list[str] | None = None) -> int:
     p_cmp.add_argument("--markdown", action="store_true", help="Format tables as GitHub-flavored Markdown.")
     p_cmp.add_argument("--json", action="store_true", help="Output compact comparison summary JSON.")
 
-    # 4. drilldown
-    p_dr = sub.add_parser("drilldown", help="Message-level latency, weighted CPU share & regression locator.")
-    p_dr.add_argument("--tier", choices=TIERS, default="guided", help="Tier binary to drill down.")
+    # 4. top (Step 1: direct APER / UPER TOP stream ranking)
+    p_top = sub.add_parser("top", help="Step-1 Top-Down ranking split into pure APER and UPER TOP streams.")
+    p_top.add_argument(
+        "--scene",
+        default="lte_urban_macro",
+        help="Traffic scene (`lte_urban_macro`, `lte_high_mobility`, `lte_endc_anchor`).",
+    )
+    p_top.add_argument("--ref-ns-per-b", type=float, default=4.0, help="Reference ns/Byte floor for estimated savings ranking.")
+    p_top.add_argument("--top", type=int, default=10, help="Max rows per table.")
+    p_top.add_argument("--out", type=Path, help="Optional JSON output path.")
+    add_common_build_args(p_top)
+
+    # 5. inspect (Step 2: single-message timing + tracer spans + callgrind + cachegrind)
+    p_ins = sub.add_parser("inspect", help="Step-2 single-message deep inspection (ratios + tracer + callgrind + cachegrind).")
+    p_ins.add_argument("--msg", required=True, help="Exact message key from corpus.tsv.")
+    p_ins.add_argument("--tier", choices=TIERS, default="auto", help="Tier binary to profile with Valgrind.")
+    p_ins.add_argument("--op", choices=("dec", "enc"), default="dec", help="Operation to profile (dec or enc).")
+    p_ins.add_argument("--iters", type=int, default=0, help="Fixed profile loop iterations (0 = auto-calibrated).")
+    p_ins.add_argument("--outer-only", action="store_true", help="Profile outer PDU only (pure APER for S1AP/X2AP).")
+    p_ins.add_argument("--top-fns", type=int, default=15, help="Top functions to print from callgrind.")
+    p_ins.add_argument("--out", type=Path, help="Optional JSON output path.")
+    add_common_build_args(p_ins)
+
+    # 6. drilldown
+    p_dr = sub.add_parser("drilldown", help="Raw message-level latency, weighted CPU share & regression locator.")
+    p_dr.add_argument("--tier", choices=TIERS, default="auto", help="Tier binary to drill down.")
     p_dr.add_argument("--profile", choices=("avx2", "swar"), default="avx2", help="ISA profile to drill down.")
     p_dr.add_argument(
         "--scene",
@@ -1526,7 +2119,7 @@ def main(argv: list[str] | None = None) -> int:
     p_dr.add_argument("--compare", type=Path, help="Compare against a baseline drilldown JSON and rank regressions.")
     add_common_build_args(p_dr)
 
-    # 5. append-ledger
+    # 7. append-ledger
     p_led = sub.add_parser("append-ledger", help="Append formatted v2 entry to docs/perf-ledger.md.")
     p_led.add_argument("--baseline", type=Path, required=True, help="Baseline snapshot JSON.")
     p_led.add_argument("--candidate", type=Path, required=True, help="Candidate snapshot JSON.")
@@ -1630,6 +2223,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(format_comparison(base_doc, cand_doc, markdown=args.markdown))
         return 0
+
+    if args.cmd == "top":
+        return run_top(args)
+
+    if args.cmd == "inspect":
+        return run_inspect(args)
 
     if args.cmd == "drilldown":
         return run_drilldown(args)

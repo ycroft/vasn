@@ -2,15 +2,20 @@
 //!
 //! Compiled once per `(tier, isa)` against three matching-tier generated crates:
 //! `--extern lte_rrc=liblte_rrc_<tier>.rlib --extern s1ap=libs1ap_<tier>.rlib --extern x2ap=libx2ap_<tier>.rlib`
-//! producing isolated binaries `bench_{table,auto,guided}_{swar,avx2}` with zero cross-tier
+//! producing isolated binaries `bench_{table,auto}_{swar,avx2}` with zero cross-tier
 //! `mod 32` uop-cache alignment interference.
 //!
 //! Zero-contamination guarantee:
-//! - File loading (`corpus.tsv` / `schedules.tsv`), 64-byte trailing wire padding,
-//!   16 MiB reusable decode arena, 4x64 KiB encode scratch buffers, and 256 MiB persistent
-//!   pre-decoded struct arena (`PreparedMsg`) are ALL initialized strictly BEFORE timing.
-//! - Inside timed rounds: ZERO file I/O, ZERO heap allocation (`malloc`/`Vec::resize`), and
-//!   ZERO extra buffer copies. Arena reset between packets is O(1) (`offset = 0`).
+//! - File loading (`corpus.tsv` / `schedules.tsv`), 16 MiB reusable decode arena, 4x64 KiB
+//!   encode scratch buffers, 256 MiB persistent pre-decoded struct arena, and pre-flattened
+//!   schedule slices are ALL initialized strictly BEFORE timing.
+//! - Inside timed encode loops: ZERO `.clone()` calls, ZERO full-struct copies, ZERO `Clone`
+//!   impls linked into benchmark binaries (nested container slices are patched in place via
+//!   16-byte scoped fat-pointer writes and restored immediately on scope exit).
+//! - Each replay benchmark and each drilldown message starts with a fresh `OpenTypeLenPredictor`
+//!   trained strictly by its own warmup iterations.
+//! - Inside timed decode loops: `m.wire()` passes the exact wire length `&[u8]` (matching
+//!   production APIs); arena reset between packets is O(1) (`offset = 0`, zero memset).
 //!
 //! Container semantics (Real eNodeB full-depth mode):
 //! - S1AP `InitialContextSetupRequest` / `UECapabilityInfoIndication` -> `UERadioAccessCapabilityInformation`
@@ -30,6 +35,7 @@
 use std::env;
 use std::fs;
 use std::hint::black_box;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -44,11 +50,14 @@ const DRILLDOWN_ROUNDS: usize = 7;
 /// IQR noise threshold (`(p75 - p25) / median * 100 > 5.0` flags the benchmark as noisy).
 const NOISY_IQR_PCT: f64 = 5.0;
 
-/// Target wall-clock time per timed round for adaptive cycle calibration (25 ms for replays).
-const TARGET_REPLAY_ROUND_NS: f64 = 25_000_000.0;
+/// Target wall-clock time per timed round for adaptive cycle calibration (60 ms for replays).
+const TARGET_REPLAY_ROUND_NS: f64 = 60_000_000.0;
 
-/// Target wall-clock time per timed round in `--drilldown` mode (4 ms per message).
-const TARGET_DRILLDOWN_ROUND_NS: f64 = 4_000_000.0;
+/// Minimum full cycles per timed round for replays (prevents single-cycle scheduler spikes on ~100 ms scenes).
+const MIN_REPLAY_CYCLES: usize = 2;
+
+/// Target wall-clock time per timed round in `--drilldown` mode (8 ms per message).
+const TARGET_DRILLDOWN_ROUND_NS: f64 = 8_000_000.0;
 
 /// Reusable per-message decode arena slab (16 MiB — generously accommodates 22 KB Apple EN-DC).
 const DECODE_ARENA_BYTES: usize = 16 * 1024 * 1024;
@@ -58,9 +67,6 @@ const PREP_ARENA_BYTES: usize = 256 * 1024 * 1024;
 
 /// Scratch encode buffer capacity per nesting level (64 KiB — handles >=16 KiB X.691 fragmentation).
 const ENCODE_BUF_BYTES: usize = 65_536;
-
-/// Trailing zero-padding bytes appended to every wire buffer (outside `len`).
-const WIRE_PAD_BYTES: usize = 64;
 
 // ============================================================================
 // 1. CLI & Statistics
@@ -128,6 +134,7 @@ fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
 fn measure_adaptive<F: FnMut()>(
     rounds: usize,
     target_round_ns: f64,
+    min_cycles: usize,
     max_cycles: usize,
     ops_per_cycle: usize,
     wire_bytes_per_op: f64,
@@ -138,7 +145,7 @@ fn measure_adaptive<F: FnMut()>(
     body();
     let one_ns = (t0.elapsed().as_nanos() as f64).max(100.0);
 
-    let round_cycles = ((target_round_ns / one_ns).round() as usize).clamp(1, max_cycles);
+    let round_cycles = ((target_round_ns / one_ns).round() as usize).clamp(min_cycles, max_cycles);
     let warmup_cycles = (round_cycles / 5).max(2).min(max_cycles);
 
     for _ in 0..warmup_cycles {
@@ -158,6 +165,13 @@ fn measure_adaptive<F: FnMut()>(
     TimingStats::from_samples(&mut samples, wire_bytes_per_op)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileOp {
+    Dec,
+    Enc,
+    Both,
+}
+
 struct CliArgs {
     traffic_dir: PathBuf,
     tier: String,
@@ -167,18 +181,24 @@ struct CliArgs {
     drilldown: bool,
     scene_filter: Option<String>,
     outer_only: bool,
+    only_msg: Option<String>,
+    profile_iters: usize,
+    profile_op: ProfileOp,
 }
 
 impl CliArgs {
     fn parse() -> Self {
         let mut traffic_dir: Option<PathBuf> = None;
-        let mut tier = "guided".to_owned();
+        let mut tier = "auto".to_owned();
         let mut json_mode = false;
         let mut only_keys = Vec::new();
         let mut filter_substr = None;
         let mut drilldown = false;
         let mut scene_filter = None;
         let mut outer_only = false;
+        let mut only_msg = None;
+        let mut profile_iters = 0usize;
+        let mut profile_op = ProfileOp::Dec;
 
         let mut args = env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -206,10 +226,25 @@ impl CliArgs {
                 "--drilldown" => drilldown = true,
                 "--scene" => scene_filter = args.next(),
                 "--outer-only" => outer_only = true,
+                "--only-msg" => only_msg = args.next(),
+                "--profile-iters" => {
+                    let v = args.next().expect("--profile-iters requires an integer");
+                    profile_iters = v.parse().expect("invalid --profile-iters");
+                }
+                "--op" => {
+                    let v = args.next().expect("--op requires dec|enc|both");
+                    profile_op = match v.as_str() {
+                        "dec" => ProfileOp::Dec,
+                        "enc" => ProfileOp::Enc,
+                        "both" => ProfileOp::Both,
+                        other => panic!("invalid --op {other:?}, expected dec|enc|both"),
+                    };
+                }
                 "-h" | "--help" => {
                     eprintln!(
-                        "Usage: bench_tier --traffic-dir <dir> --tier <table|auto|guided> \
-                         [--json] [--only k1,k2] [--filter substr] [--drilldown] [--scene name] [--outer-only]"
+                        "Usage: bench_tier --traffic-dir <dir> --tier <table|auto> \
+                         [--json] [--only k1,k2] [--filter substr] [--drilldown] [--scene name] [--outer-only] \
+                         [--only-msg <key> --profile-iters <N> --op <dec|enc|both>]"
                     );
                     std::process::exit(0);
                 }
@@ -234,6 +269,9 @@ impl CliArgs {
             drilldown,
             scene_filter,
             outer_only,
+            only_msg,
+            profile_iters,
+            profile_op,
         }
     }
 
@@ -303,15 +341,13 @@ struct CorpusMsg {
     size_bucket: String,
     ue_profile: String,
     kind: MsgKind,
-    /// Pre-padded buffer (`wire.len() == wire_len + WIRE_PAD_BYTES`).
-    padded_wire: Vec<u8>,
-    wire_len: usize,
+    wire_bytes: Vec<u8>,
 }
 
 impl CorpusMsg {
     #[inline]
     fn wire(&self) -> &[u8] {
-        &self.padded_wire[..self.wire_len]
+        &self.wire_bytes
     }
 }
 
@@ -321,17 +357,17 @@ struct TrafficSchedule {
     indices: Vec<usize>,
 }
 
-fn decode_hex_padded(hex: &str) -> (Vec<u8>, usize) {
+fn decode_hex(hex: &str) -> Vec<u8> {
     let bytes = hex.as_bytes();
     assert!(bytes.len() % 2 == 0, "odd hex length");
     let n = bytes.len() / 2;
-    let mut out = vec![0u8; n + WIRE_PAD_BYTES];
+    let mut out = vec![0u8; n];
     for i in 0..n {
         let hi = hex_nibble(bytes[2 * i]);
         let lo = hex_nibble(bytes[2 * i + 1]);
         out[i] = (hi << 4) | lo;
     }
-    (out, n)
+    out
 }
 
 #[inline]
@@ -363,7 +399,7 @@ fn load_corpus_tsv(path: &PathBuf) -> Vec<CorpusMsg> {
         let size_bucket = cols[4].to_owned();
         let ue_profile = cols[5].to_owned();
         let kind = MsgKind::from_proto_root(&protocol, &root_type);
-        let (padded_wire, wire_len) = decode_hex_padded(cols[6]);
+        let wire_bytes = decode_hex(cols[6]);
         out.push(CorpusMsg {
             key,
             protocol,
@@ -371,11 +407,46 @@ fn load_corpus_tsv(path: &PathBuf) -> Vec<CorpusMsg> {
             size_bucket,
             ue_profile,
             kind,
-            padded_wire,
-            wire_len,
+            wire_bytes,
         });
     }
     out
+}
+
+/// Fast single-entry corpus loader for `--only-msg` Valgrind profiling mode.
+/// Avoids hex-decoding the other 125 corpus messages during process startup.
+fn load_single_corpus_msg(path: &PathBuf, target_key: &str) -> CorpusMsg {
+    let text = fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    for (line_no, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let _idx = cols.next().unwrap_or_else(|| panic!("corpus.tsv line {}: missing idx", line_no + 1));
+        let key = cols.next().unwrap_or_else(|| panic!("corpus.tsv line {}: missing key", line_no + 1));
+        if key != target_key {
+            continue;
+        }
+        let protocol = cols.next().expect("protocol").to_owned();
+        let root_type = cols.next().expect("root_type").to_owned();
+        let size_bucket = cols.next().expect("size_bucket").to_owned();
+        let ue_profile = cols.next().expect("ue_profile").to_owned();
+        let hex = cols.next().expect("hex");
+        let kind = MsgKind::from_proto_root(&protocol, &root_type);
+        let wire_bytes = decode_hex(hex);
+        return CorpusMsg {
+            key: key.to_owned(),
+            protocol,
+            root_type,
+            size_bucket,
+            ue_profile,
+            kind,
+            wire_bytes,
+        };
+    }
+    panic!("--only-msg {target_key:?} not found in {}", path.display());
 }
 
 fn load_schedules_tsv(path: &PathBuf) -> Vec<TrafficSchedule> {
@@ -415,7 +486,114 @@ fn short_iface_name(iface: &str) -> &str {
 }
 
 // ============================================================================
-// 3. Full-Depth Real-eNodeB Recursive Decode & Bottom-Up Encode
+// 3. Zero-Clone In-Place Scoped Slice Patching & Pre-Timing Ownership Helpers
+// ============================================================================
+
+/// Bitwise-copies a zero-Drop generated struct ONCE strictly outside timed loops so that
+/// boxed immutable `&'a T` variants inside flattened APER PDUs (`S1apPdu`/`X2apPdu`) can be
+/// owned mutably for zero-clone in-place field patching without linking any `Clone` impls.
+#[inline]
+fn box_no_drop_once<T>(src: &T) -> Box<T> {
+    const {
+        assert!(!core::mem::needs_drop::<T>(), "generated codec types must be zero-Drop");
+    }
+    // SAFETY: `T` is verified `!needs_drop::<T>()` at compile time, contains only POD scalars,
+    // `AsnOpt<...>` values, and arena-borrowed slices/refs valid for `'a`, and `src` is a valid,
+    // properly aligned reference. Performing a single bitwise read produces an independent value
+    // without invoking or instantiating `<T as Clone>::clone`.
+    let val = unsafe { core::ptr::read(src as *const T) };
+    Box::new(val)
+}
+
+/// Temporarily patches a `&'a [T]` field with a shorter-lived `&'s [T]` slice for the duration
+/// of a single `encode_pdu` call, restoring the original `&'a [T]` unconditionally on drop.
+struct ScopedSlicePatch<'a, 's, T> {
+    slot: *mut &'a [T],
+    orig: &'a [T],
+    _pin_src: PhantomData<&'s [T]>,
+}
+
+impl<'a, 's, T> ScopedSlicePatch<'a, 's, T> {
+    #[inline]
+    fn new(slot: &mut &'a [T], temp: &'s [T]) -> Self {
+        let orig = *slot;
+        // SAFETY: `slot` is exclusively borrowed and restored in `Drop` before `'s` ends
+        // (guaranteed by `_pin_src: PhantomData<&'s [T]>`). Callers only read `*slot` during the
+        // guard's lifetime while `temp` remains live and immutable.
+        let temp_ext: &'a [T] = unsafe { core::slice::from_raw_parts(temp.as_ptr(), temp.len()) };
+        *slot = temp_ext;
+        Self {
+            slot: slot as *mut &'a [T],
+            orig,
+            _pin_src: PhantomData,
+        }
+    }
+}
+
+impl<'a, 's, T> Drop for ScopedSlicePatch<'a, 's, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.slot` came from a valid `&mut &'a [T]` and is unaliased when the guard drops.
+        unsafe {
+            *self.slot = self.orig;
+        }
+    }
+}
+
+/// Same scoped patch for `AsnOpt<&'a [u8]>` fields (e.g. `InitialContextSetupRequest::ue_radio_capability`).
+struct ScopedOptBytesPatch<'a, 's> {
+    slot: *mut AsnOpt<&'a [u8]>,
+    orig: AsnOpt<&'a [u8]>,
+    _pin_src: PhantomData<&'s [u8]>,
+}
+
+impl<'a, 's> ScopedOptBytesPatch<'a, 's> {
+    #[inline]
+    fn new(slot: &mut AsnOpt<&'a [u8]>, temp: &'s [u8]) -> Self {
+        let orig = *slot;
+        // SAFETY: `slot` is exclusively borrowed and restored in `Drop` before `'s` ends.
+        let temp_ext: &'a [u8] = unsafe { core::slice::from_raw_parts(temp.as_ptr(), temp.len()) };
+        *slot = AsnOpt::some(temp_ext);
+        Self {
+            slot: slot as *mut AsnOpt<&'a [u8]>,
+            orig,
+            _pin_src: PhantomData,
+        }
+    }
+}
+
+impl<'a, 's> Drop for ScopedOptBytesPatch<'a, 's> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.slot` came from a valid `&mut AsnOpt<&'a [u8]>` and is unaliased on drop.
+        unsafe {
+            *self.slot = self.orig;
+        }
+    }
+}
+
+/// Pre-allocated mutable copy of `UE-CapabilityRAT-ContainerList` (1..8 entries, built once outside timing).
+struct RatListPatchBuf<'a> {
+    items: Vec<lte_rrc::UeCapabilityRatContainer<'a>>,
+    eutra_idx: usize,
+}
+
+impl<'a> RatListPatchBuf<'a> {
+    fn from_slice(orig: &[lte_rrc::UeCapabilityRatContainer<'a>]) -> Option<Self> {
+        let eutra_idx = orig.iter().position(|c| c.rat_type == lte_rrc::RatType::Eutra)?;
+        let mut items = Vec::with_capacity(orig.len());
+        for c in orig {
+            items.push(lte_rrc::UeCapabilityRatContainer {
+                rat_type: c.rat_type,
+                ue_capability_rat_container: c.ue_capability_rat_container,
+            });
+        }
+        Some(Self { items, eutra_idx })
+    }
+}
+
+// ============================================================================
+// 4. Full-Depth Real-eNodeB Recursive Decode & Zero-Clone Bottom-Up Encode
 // ============================================================================
 
 struct EncodeScratch {
@@ -436,68 +614,186 @@ impl EncodeScratch {
     }
 }
 
-/// Decoded inner LTE-RRC container chain stored alongside its outer PDU for zero-alloc bottom-up encode.
-enum InnerPayload<'a> {
+/// Decoded inner LTE-RRC container chain stored alongside its outer PDU (zero heap alloc during decode).
+enum DecodedInner<'a> {
     None,
-    /// `UE-EUTRA-Capability` inside `UE-CapabilityRAT-ContainerList` (UL-DCCH or HandoverPrepInfo).
-    EutraCap(&'a lte_rrc::UeEutraCapability<'a>),
-    /// S1AP `id=74 UERadioCapability`: `UERadioAccessCapabilityInformation` -> `UECapabilityInformation` -> `UE-EUTRA-Capability`.
+    EutraCap(&'a mut lte_rrc::UeEutraCapability<'a>),
     S1UeRadioCap {
-        radio_cap: &'a lte_rrc::UeRadioAccessCapabilityInformation<'a>,
-        cap_info: &'a lte_rrc::UeCapabilityInformation<'a>,
-        eutra_cap: Option<&'a lte_rrc::UeEutraCapability<'a>>,
+        radio_cap: &'a mut lte_rrc::UeRadioAccessCapabilityInformation<'a>,
+        cap_info: &'a mut lte_rrc::UeCapabilityInformation<'a>,
+        eutra_cap: Option<&'a mut lte_rrc::UeEutraCapability<'a>>,
     },
-    /// S1AP `SourceeNB-ToTargeteNB-TransparentContainer` -> `HandoverPreparationInformation` -> `UE-EUTRA-Capability`.
     S1SrcToTgt {
-        src_tgt: &'a s1ap::SourceeNbToTargeteNbTransparentContainer<'a>,
-        ho_prep: &'a lte_rrc::HandoverPreparationInformation<'a>,
-        eutra_cap: Option<&'a lte_rrc::UeEutraCapability<'a>>,
+        src_tgt: &'a mut s1ap::SourceeNbToTargeteNbTransparentContainer<'a>,
+        ho_prep: &'a mut lte_rrc::HandoverPreparationInformation<'a>,
+        eutra_cap: Option<&'a mut lte_rrc::UeEutraCapability<'a>>,
     },
-    /// S1AP `TargeteNB-ToSourceeNB-TransparentContainer` -> `HandoverCommand` -> `DL-DCCH-Message`.
     S1TgtToSrc {
-        tgt_src: &'a s1ap::TargeteNbToSourceeNbTransparentContainer<'a>,
-        ho_cmd: &'a lte_rrc::HandoverCommand<'a>,
-        dl_dcch: &'a lte_rrc::DlDcchMessage<'a>,
+        tgt_src: &'a mut s1ap::TargeteNbToSourceeNbTransparentContainer<'a>,
+        ho_cmd: &'a mut lte_rrc::HandoverCommand<'a>,
+        dl_dcch: &'a mut lte_rrc::DlDcchMessage<'a>,
     },
-    /// X2AP `rRC-Context` -> `HandoverPreparationInformation` -> `UE-EUTRA-Capability`.
     X2HoPrep {
-        ho_prep: &'a lte_rrc::HandoverPreparationInformation<'a>,
-        eutra_cap: Option<&'a lte_rrc::UeEutraCapability<'a>>,
+        ho_prep: &'a mut lte_rrc::HandoverPreparationInformation<'a>,
+        eutra_cap: Option<&'a mut lte_rrc::UeEutraCapability<'a>>,
     },
-    /// X2AP `TargeteNBtoSourceeNBTransparentContainer` -> `HandoverCommand` -> `DL-DCCH-Message`.
     X2HoCmd {
-        ho_cmd: &'a lte_rrc::HandoverCommand<'a>,
-        dl_dcch: &'a lte_rrc::DlDcchMessage<'a>,
+        ho_cmd: &'a mut lte_rrc::HandoverCommand<'a>,
+        dl_dcch: &'a mut lte_rrc::DlDcchMessage<'a>,
     },
 }
 
 enum OuterPdu<'a> {
-    LteBcchBch(&'a lte_rrc::BcchBchMessage),
-    LteBcchDlSch(&'a lte_rrc::BcchDlSchMessage<'a>),
-    LtePcch(&'a lte_rrc::PcchMessage<'a>),
-    LteUlCcch(&'a lte_rrc::UlCcchMessage<'a>),
-    LteDlCcch(&'a lte_rrc::DlCcchMessage<'a>),
-    LteUlDcch(&'a lte_rrc::UlDcchMessage<'a>),
-    LteDlDcch(&'a lte_rrc::DlDcchMessage<'a>),
-    LteUeEutraCap(&'a lte_rrc::UeEutraCapability<'a>),
-    LteUeCapInfo(&'a lte_rrc::UeCapabilityInformation<'a>),
-    LteUeRadioAccessCapInfo(&'a lte_rrc::UeRadioAccessCapabilityInformation<'a>),
-    LteHoPrepInfo(&'a lte_rrc::HandoverPreparationInformation<'a>),
-    LteHoCmd(&'a lte_rrc::HandoverCommand<'a>),
-    S1ap(&'a s1ap::S1apPdu<'a>),
-    X2ap(&'a x2ap::X2apPdu<'a>),
+    LteBcchBch(&'a mut lte_rrc::BcchBchMessage),
+    LteBcchDlSch(&'a mut lte_rrc::BcchDlSchMessage<'a>),
+    LtePcch(&'a mut lte_rrc::PcchMessage<'a>),
+    LteUlCcch(&'a mut lte_rrc::UlCcchMessage<'a>),
+    LteDlCcch(&'a mut lte_rrc::DlCcchMessage<'a>),
+    LteUlDcch(&'a mut lte_rrc::UlDcchMessage<'a>),
+    LteDlDcch(&'a mut lte_rrc::DlDcchMessage<'a>),
+    LteUeEutraCap(&'a mut lte_rrc::UeEutraCapability<'a>),
+    LteUeCapInfo(&'a mut lte_rrc::UeCapabilityInformation<'a>),
+    LteUeRadioAccessCapInfo(&'a mut lte_rrc::UeRadioAccessCapabilityInformation<'a>),
+    LteHoPrepInfo(&'a mut lte_rrc::HandoverPreparationInformation<'a>),
+    LteHoCmd(&'a mut lte_rrc::HandoverCommand<'a>),
+    S1ap(&'a mut s1ap::S1apPdu<'a>),
+    X2ap(&'a mut x2ap::X2apPdu<'a>),
 }
 
 struct DecodedMsg<'a> {
     outer: OuterPdu<'a>,
-    inner: InnerPayload<'a>,
+    inner: DecodedInner<'a>,
+}
+
+/// Pre-prepared mutable encode handle built strictly outside timing (zero `.clone()` in timed encode).
+enum PreparedOuterPatch<'a> {
+    None,
+    S1InitCtxSetup(Box<s1ap::InitialContextSetupRequest<'a>>),
+    S1UeCapInfoInd(Box<s1ap::UeCapabilityInfoIndication<'a>>),
+    S1HoRequired(Box<s1ap::HandoverRequired<'a>>),
+    S1HoRequest(Box<s1ap::HandoverRequest<'a>>),
+    S1HoReqAck(Box<s1ap::HandoverRequestAcknowledge<'a>>),
+    S1HoCommand(Box<s1ap::HandoverCommand<'a>>),
+    X2HoRequest(Box<x2ap::HandoverRequest<'a>>),
+    X2HoReqAck(Box<x2ap::HandoverRequestAcknowledge<'a>>),
+}
+
+struct PreparedMsg<'a> {
+    decoded: DecodedMsg<'a>,
+    rat_buf: Option<RatListPatchBuf<'a>>,
+    outer_patch: PreparedOuterPatch<'a>,
+}
+
+impl<'a> PreparedMsg<'a> {
+    /// Builds pre-timing mutable patch buffers once per corpus message without touching `Clone`.
+    fn from_decoded(decoded: DecodedMsg<'a>) -> Self {
+        let rat_buf = match (&decoded.outer, &decoded.inner) {
+            (OuterPdu::LteUlDcch(pdu), DecodedInner::EutraCap(_)) => {
+                if let lte_rrc::UlDcchMessageType::C1(lte_rrc::UlDcchMessageTypeC1::UeCapabilityInformation(info)) =
+                    &pdu.message
+                {
+                    if let lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
+                        lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8),
+                    ) = &info.critical_extensions
+                    {
+                        RatListPatchBuf::from_slice(r8.ue_capability_rat_container_list)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            (OuterPdu::LteHoPrepInfo(ho_prep), DecodedInner::EutraCap(_)) => {
+                if let lte_rrc::HandoverPreparationInformationCriticalExtensions::C1(
+                    lte_rrc::HandoverPreparationInformationCriticalExtensionsC1::HandoverPreparationInformationR8(r8),
+                ) = &ho_prep.critical_extensions
+                {
+                    RatListPatchBuf::from_slice(r8.ue_radio_access_capability_info)
+                } else {
+                    None
+                }
+            }
+            (_, DecodedInner::S1UeRadioCap { cap_info, eutra_cap: Some(_), .. }) => {
+                if let lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
+                    lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8),
+                ) = &cap_info.critical_extensions
+                {
+                    RatListPatchBuf::from_slice(r8.ue_capability_rat_container_list)
+                } else {
+                    None
+                }
+            }
+            (_, DecodedInner::S1SrcToTgt { ho_prep, eutra_cap: Some(_), .. })
+            | (_, DecodedInner::X2HoPrep { ho_prep, eutra_cap: Some(_), .. }) => {
+                if let lte_rrc::HandoverPreparationInformationCriticalExtensions::C1(
+                    lte_rrc::HandoverPreparationInformationCriticalExtensionsC1::HandoverPreparationInformationR8(r8),
+                ) = &ho_prep.critical_extensions
+                {
+                    RatListPatchBuf::from_slice(r8.ue_radio_access_capability_info)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let outer_patch = match (&decoded.outer, &decoded.inner) {
+            (OuterPdu::S1ap(pdu), DecodedInner::S1UeRadioCap { .. }) => match &**pdu {
+                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::InitialContextSetupRequest(req)) => {
+                    PreparedOuterPatch::S1InitCtxSetup(box_no_drop_once(*req))
+                }
+                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::UeCapabilityInfoIndication(ind)) => {
+                    PreparedOuterPatch::S1UeCapInfoInd(box_no_drop_once(*ind))
+                }
+                _ => PreparedOuterPatch::None,
+            },
+            (OuterPdu::S1ap(pdu), DecodedInner::S1SrcToTgt { .. }) => match &**pdu {
+                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequired(req)) => {
+                    PreparedOuterPatch::S1HoRequired(box_no_drop_once(*req))
+                }
+                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequest(req)) => {
+                    PreparedOuterPatch::S1HoRequest(box_no_drop_once(*req))
+                }
+                _ => PreparedOuterPatch::None,
+            },
+            (OuterPdu::S1ap(pdu), DecodedInner::S1TgtToSrc { .. }) => match &**pdu {
+                s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverRequestAcknowledge(ack)) => {
+                    PreparedOuterPatch::S1HoReqAck(box_no_drop_once(*ack))
+                }
+                s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverCommand(cmd)) => {
+                    PreparedOuterPatch::S1HoCommand(box_no_drop_once(*cmd))
+                }
+                _ => PreparedOuterPatch::None,
+            },
+            (OuterPdu::X2ap(pdu), DecodedInner::X2HoPrep { .. }) => match &**pdu {
+                x2ap::X2apPdu::InitiatingMessage(x2ap::InitiatingMessage::HandoverRequest(req)) => {
+                    PreparedOuterPatch::X2HoRequest(box_no_drop_once(*req))
+                }
+                _ => PreparedOuterPatch::None,
+            },
+            (OuterPdu::X2ap(pdu), DecodedInner::X2HoCmd { .. }) => match &**pdu {
+                x2ap::X2apPdu::SuccessfulOutcome(x2ap::SuccessfulOutcome::HandoverRequestAcknowledge(ack)) => {
+                    PreparedOuterPatch::X2HoReqAck(box_no_drop_once(*ack))
+                }
+                _ => PreparedOuterPatch::None,
+            },
+            _ => PreparedOuterPatch::None,
+        };
+
+        Self {
+            decoded,
+            rat_buf,
+            outer_patch,
+        }
+    }
 }
 
 #[inline]
 fn decode_eutra_in_rat_list<'a>(
     list: &[lte_rrc::UeCapabilityRatContainer<'a>],
     arena: &mut BumpArena<'a>,
-) -> Option<&'a lte_rrc::UeEutraCapability<'a>> {
+) -> Option<&'a mut lte_rrc::UeEutraCapability<'a>> {
     for item in list {
         if item.rat_type == lte_rrc::RatType::Eutra {
             let cap = lte_rrc::UeEutraCapability::decode_pdu(item.ue_capability_rat_container, arena)
@@ -512,7 +808,7 @@ fn decode_eutra_in_rat_list<'a>(
 fn decode_ho_prep_deep<'a>(
     bytes: &'a [u8],
     arena: &mut BumpArena<'a>,
-) -> (&'a lte_rrc::HandoverPreparationInformation<'a>, Option<&'a lte_rrc::UeEutraCapability<'a>>) {
+) -> (&'a mut lte_rrc::HandoverPreparationInformation<'a>, Option<&'a mut lte_rrc::UeEutraCapability<'a>>) {
     let ho_prep = lte_rrc::HandoverPreparationInformation::decode_pdu(bytes, arena)
         .expect("decode HandoverPreparationInformation");
     let eutra_cap = match &ho_prep.critical_extensions {
@@ -528,7 +824,7 @@ fn decode_ho_prep_deep<'a>(
 fn decode_ho_cmd_deep<'a>(
     bytes: &'a [u8],
     arena: &mut BumpArena<'a>,
-) -> (&'a lte_rrc::HandoverCommand<'a>, &'a lte_rrc::DlDcchMessage<'a>) {
+) -> (&'a mut lte_rrc::HandoverCommand<'a>, &'a mut lte_rrc::DlDcchMessage<'a>) {
     let ho_cmd = lte_rrc::HandoverCommand::decode_pdu(bytes, arena).expect("decode HandoverCommand");
     let dl_dcch = match &ho_cmd.critical_extensions {
         lte_rrc::HandoverCommandCriticalExtensions::C1(
@@ -544,7 +840,7 @@ fn decode_ho_cmd_deep<'a>(
 fn decode_s1_ue_radio_cap_deep<'a>(
     bytes: &'a [u8],
     arena: &mut BumpArena<'a>,
-) -> InnerPayload<'a> {
+) -> DecodedInner<'a> {
     let radio_cap = lte_rrc::UeRadioAccessCapabilityInformation::decode_pdu(bytes, arena)
         .expect("decode UERadioAccessCapabilityInformation");
     let cap_info_bytes = match &radio_cap.critical_extensions {
@@ -561,7 +857,7 @@ fn decode_s1_ue_radio_cap_deep<'a>(
         ) => decode_eutra_in_rat_list(r8.ue_capability_rat_container_list, arena),
         _ => None,
     };
-    InnerPayload::S1UeRadioCap { radio_cap, cap_info, eutra_cap }
+    DecodedInner::S1UeRadioCap { radio_cap, cap_info, eutra_cap }
 }
 
 /// Decodes a single corpus message (optionally descending recursively into all embedded LTE-RRC containers).
@@ -575,27 +871,27 @@ fn decode_msg<'a>(
     match kind {
         MsgKind::LteBcchBch => DecodedMsg {
             outer: OuterPdu::LteBcchBch(lte_rrc::BcchBchMessage::decode_pdu(wire, arena).expect("decode BCCH-BCH")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteBcchDlSch => DecodedMsg {
             outer: OuterPdu::LteBcchDlSch(lte_rrc::BcchDlSchMessage::decode_pdu(wire, arena).expect("decode BCCH-DL-SCH")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LtePcch => DecodedMsg {
             outer: OuterPdu::LtePcch(lte_rrc::PcchMessage::decode_pdu(wire, arena).expect("decode PCCH")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteUlCcch => DecodedMsg {
             outer: OuterPdu::LteUlCcch(lte_rrc::UlCcchMessage::decode_pdu(wire, arena).expect("decode UL-CCCH")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteDlCcch => DecodedMsg {
             outer: OuterPdu::LteDlCcch(lte_rrc::DlCcchMessage::decode_pdu(wire, arena).expect("decode DL-CCCH")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteDlDcch => DecodedMsg {
             outer: OuterPdu::LteDlDcch(lte_rrc::DlDcchMessage::decode_pdu(wire, arena).expect("decode DL-DCCH")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteUlDcch => {
             let pdu = lte_rrc::UlDcchMessage::decode_pdu(wire, arena).expect("decode UL-DCCH");
@@ -606,30 +902,30 @@ fn decode_msg<'a>(
                             lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
                                 lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8),
                             ) => decode_eutra_in_rat_list(r8.ue_capability_rat_container_list, arena)
-                                .map_or(InnerPayload::None, InnerPayload::EutraCap),
-                            _ => InnerPayload::None,
+                                .map_or(DecodedInner::None, DecodedInner::EutraCap),
+                            _ => DecodedInner::None,
                         }
                     }
-                    _ => InnerPayload::None,
+                    _ => DecodedInner::None,
                 }
             } else {
-                InnerPayload::None
+                DecodedInner::None
             };
             DecodedMsg { outer: OuterPdu::LteUlDcch(pdu), inner }
         }
         MsgKind::LteUeEutraCap => DecodedMsg {
             outer: OuterPdu::LteUeEutraCap(lte_rrc::UeEutraCapability::decode_pdu(wire, arena).expect("decode UE-EUTRA-Cap")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteUeCapInfo => DecodedMsg {
             outer: OuterPdu::LteUeCapInfo(lte_rrc::UeCapabilityInformation::decode_pdu(wire, arena).expect("decode UECapInfo")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteUeRadioAccessCapInfo => DecodedMsg {
             outer: OuterPdu::LteUeRadioAccessCapInfo(
                 lte_rrc::UeRadioAccessCapabilityInformation::decode_pdu(wire, arena).expect("decode UERadioAccessCapInfo"),
             ),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::LteHoPrepInfo => {
             let ho_prep = lte_rrc::HandoverPreparationInformation::decode_pdu(wire, arena).expect("decode HoPrepInfo");
@@ -638,17 +934,17 @@ fn decode_msg<'a>(
                     lte_rrc::HandoverPreparationInformationCriticalExtensions::C1(
                         lte_rrc::HandoverPreparationInformationCriticalExtensionsC1::HandoverPreparationInformationR8(r8),
                     ) => decode_eutra_in_rat_list(r8.ue_radio_access_capability_info, arena)
-                        .map_or(InnerPayload::None, InnerPayload::EutraCap),
-                    _ => InnerPayload::None,
+                        .map_or(DecodedInner::None, DecodedInner::EutraCap),
+                    _ => DecodedInner::None,
                 }
             } else {
-                InnerPayload::None
+                DecodedInner::None
             };
             DecodedMsg { outer: OuterPdu::LteHoPrepInfo(ho_prep), inner }
         }
         MsgKind::LteHoCmd => DecodedMsg {
             outer: OuterPdu::LteHoCmd(lte_rrc::HandoverCommand::decode_pdu(wire, arena).expect("decode HoCmd")),
-            inner: InnerPayload::None,
+            inner: DecodedInner::None,
         },
         MsgKind::S1apPdu => {
             let pdu = s1ap::S1apPdu::decode_pdu(wire, arena).expect("decode S1AP-PDU");
@@ -657,7 +953,7 @@ fn decode_msg<'a>(
                     s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::InitialContextSetupRequest(req)) => {
                         match req.ue_radio_capability {
                             AsnOpt::Some(cap_bytes) => decode_s1_ue_radio_cap_deep(cap_bytes, arena),
-                            AsnOpt::None => InnerPayload::None,
+                            AsnOpt::None => DecodedInner::None,
                         }
                     }
                     s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::UeCapabilityInfoIndication(ind)) => {
@@ -670,7 +966,7 @@ fn decode_msg<'a>(
                         )
                         .expect("decode S1AP SourceToTarget");
                         let (ho_prep, eutra_cap) = decode_ho_prep_deep(src_tgt.rrc_container, arena);
-                        InnerPayload::S1SrcToTgt { src_tgt, ho_prep, eutra_cap }
+                        DecodedInner::S1SrcToTgt { src_tgt, ho_prep, eutra_cap }
                     }
                     s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequest(req)) => {
                         let src_tgt = s1ap::SourceeNbToTargeteNbTransparentContainer::decode_pdu(
@@ -679,7 +975,7 @@ fn decode_msg<'a>(
                         )
                         .expect("decode S1AP SourceToTarget");
                         let (ho_prep, eutra_cap) = decode_ho_prep_deep(src_tgt.rrc_container, arena);
-                        InnerPayload::S1SrcToTgt { src_tgt, ho_prep, eutra_cap }
+                        DecodedInner::S1SrcToTgt { src_tgt, ho_prep, eutra_cap }
                     }
                     s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverRequestAcknowledge(ack)) => {
                         let tgt_src = s1ap::TargeteNbToSourceeNbTransparentContainer::decode_pdu(
@@ -688,7 +984,7 @@ fn decode_msg<'a>(
                         )
                         .expect("decode S1AP TargetToSource");
                         let (ho_cmd, dl_dcch) = decode_ho_cmd_deep(tgt_src.rrc_container, arena);
-                        InnerPayload::S1TgtToSrc { tgt_src, ho_cmd, dl_dcch }
+                        DecodedInner::S1TgtToSrc { tgt_src, ho_cmd, dl_dcch }
                     }
                     s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverCommand(cmd)) => {
                         let tgt_src = s1ap::TargeteNbToSourceeNbTransparentContainer::decode_pdu(
@@ -697,12 +993,12 @@ fn decode_msg<'a>(
                         )
                         .expect("decode S1AP TargetToSource");
                         let (ho_cmd, dl_dcch) = decode_ho_cmd_deep(tgt_src.rrc_container, arena);
-                        InnerPayload::S1TgtToSrc { tgt_src, ho_cmd, dl_dcch }
+                        DecodedInner::S1TgtToSrc { tgt_src, ho_cmd, dl_dcch }
                     }
-                    _ => InnerPayload::None,
+                    _ => DecodedInner::None,
                 }
             } else {
-                InnerPayload::None
+                DecodedInner::None
             };
             DecodedMsg { outer: OuterPdu::S1ap(pdu), inner }
         }
@@ -712,17 +1008,17 @@ fn decode_msg<'a>(
                 match &*pdu {
                     x2ap::X2apPdu::InitiatingMessage(x2ap::InitiatingMessage::HandoverRequest(req)) => {
                         let (ho_prep, eutra_cap) = decode_ho_prep_deep(req.ue_context_information.rrc_context, arena);
-                        InnerPayload::X2HoPrep { ho_prep, eutra_cap }
+                        DecodedInner::X2HoPrep { ho_prep, eutra_cap }
                     }
                     x2ap::X2apPdu::SuccessfulOutcome(x2ap::SuccessfulOutcome::HandoverRequestAcknowledge(ack)) => {
                         let (ho_cmd, dl_dcch) =
                             decode_ho_cmd_deep(ack.targete_n_bto_source_enb_transparent_container, arena);
-                        InnerPayload::X2HoCmd { ho_cmd, dl_dcch }
+                        DecodedInner::X2HoCmd { ho_cmd, dl_dcch }
                     }
-                    _ => InnerPayload::None,
+                    _ => DecodedInner::None,
                 }
             } else {
-                InnerPayload::None
+                DecodedInner::None
             };
             DecodedMsg { outer: OuterPdu::X2ap(pdu), inner }
         }
@@ -730,58 +1026,28 @@ fn decode_msg<'a>(
     }
 }
 
-/// Replaces the `RatType::Eutra` container slice in a small stack buffer (max 8 RATs per TS 36.331).
-#[inline]
-fn patch_rat_list<'b>(
-    orig: &[lte_rrc::UeCapabilityRatContainer<'b>],
-    eutra_bytes: &'b [u8],
-    rat_buf: &mut [lte_rrc::UeCapabilityRatContainer<'b>; 8],
-) -> usize {
-    let n = orig.len();
-    debug_assert!(n <= 8);
-    for i in 0..n {
-        let mut c = orig[i].clone();
-        if c.rat_type == lte_rrc::RatType::Eutra {
-            c.ue_capability_rat_container = eutra_bytes;
-        }
-        rat_buf[i] = c;
-    }
-    n
-}
-
 #[inline]
 fn encode_ho_prep_with_eutra<'a, 'out>(
-    ho_prep: &lte_rrc::HandoverPreparationInformation<'a>,
+    ho_prep: &mut lte_rrc::HandoverPreparationInformation<'a>,
     eutra_cap: Option<&lte_rrc::UeEutraCapability<'a>>,
+    rat_buf: Option<&mut RatListPatchBuf<'a>>,
     buf_eutra: &mut [u8],
     buf_out: &'out mut [u8],
     pred: &mut OpenTypeLenPredictor,
 ) -> &'out [u8] {
-    if let Some(cap) = eutra_cap {
+    if let (Some(cap), Some(rb)) = (eutra_cap, rat_buf) {
         let eutra_bytes = cap.encode_pdu(buf_eutra, pred).expect("encode inner UE-EUTRA-Cap");
-        let mut rat_buf = [
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-        ];
-        if let lte_rrc::HandoverPreparationInformationCriticalExtensions::C1(
-            lte_rrc::HandoverPreparationInformationCriticalExtensionsC1::HandoverPreparationInformationR8(r8),
-        ) = &ho_prep.critical_extensions
-        {
-            let n = patch_rat_list(r8.ue_radio_access_capability_info, eutra_bytes, &mut rat_buf);
-            let mut r8_c = r8.clone();
-            r8_c.ue_radio_access_capability_info = &rat_buf[..n];
-            let patched = lte_rrc::HandoverPreparationInformation {
-                critical_extensions: lte_rrc::HandoverPreparationInformationCriticalExtensions::C1(
-                    lte_rrc::HandoverPreparationInformationCriticalExtensionsC1::HandoverPreparationInformationR8(r8_c),
-                ),
-            };
-            return patched.encode_pdu(buf_out, pred).expect("encode patched HandoverPreparationInformation");
+        let _g_entry = ScopedSlicePatch::new(&mut rb.items[rb.eutra_idx].ue_capability_rat_container, eutra_bytes);
+        let rat_slice: &[lte_rrc::UeCapabilityRatContainer<'a>] = &rb.items;
+        let slot = match &mut ho_prep.critical_extensions {
+            lte_rrc::HandoverPreparationInformationCriticalExtensions::C1(
+                lte_rrc::HandoverPreparationInformationCriticalExtensionsC1::HandoverPreparationInformationR8(r8),
+            ) => Some(&mut r8.ue_radio_access_capability_info),
+            _ => None,
+        };
+        if let Some(list_slot) = slot {
+            let _g_list = ScopedSlicePatch::new(list_slot, rat_slice);
+            return ho_prep.encode_pdu(buf_out, pred).expect("encode patched HandoverPreparationInformation");
         }
     }
     ho_prep.encode_pdu(buf_out, pred).expect("encode HandoverPreparationInformation")
@@ -789,65 +1055,50 @@ fn encode_ho_prep_with_eutra<'a, 'out>(
 
 #[inline]
 fn encode_ho_cmd_with_dldcch<'a, 'out>(
-    ho_cmd: &lte_rrc::HandoverCommand<'a>,
+    ho_cmd: &mut lte_rrc::HandoverCommand<'a>,
     dl_dcch: &lte_rrc::DlDcchMessage<'a>,
     buf_dl: &mut [u8],
     buf_out: &'out mut [u8],
     pred: &mut OpenTypeLenPredictor,
 ) -> &'out [u8] {
     let dl_bytes = dl_dcch.encode_pdu(buf_dl, pred).expect("encode inner HandoverCommand DL-DCCH");
-    if let lte_rrc::HandoverCommandCriticalExtensions::C1(
-        lte_rrc::HandoverCommandCriticalExtensionsC1::HandoverCommandR8(r8),
-    ) = &ho_cmd.critical_extensions
-    {
-        let mut r8_c = r8.clone();
-        r8_c.handover_command_message = dl_bytes;
-        let patched = lte_rrc::HandoverCommand {
-            critical_extensions: lte_rrc::HandoverCommandCriticalExtensions::C1(
-                lte_rrc::HandoverCommandCriticalExtensionsC1::HandoverCommandR8(r8_c),
-            ),
-        };
-        return patched.encode_pdu(buf_out, pred).expect("encode patched HandoverCommand");
+    let slot = match &mut ho_cmd.critical_extensions {
+        lte_rrc::HandoverCommandCriticalExtensions::C1(
+            lte_rrc::HandoverCommandCriticalExtensionsC1::HandoverCommandR8(r8),
+        ) => Some(&mut r8.handover_command_message),
+        _ => None,
+    };
+    if let Some(msg_slot) = slot {
+        let _g = ScopedSlicePatch::new(msg_slot, dl_bytes);
+        return ho_cmd.encode_pdu(buf_out, pred).expect("encode patched HandoverCommand");
     }
     ho_cmd.encode_pdu(buf_out, pred).expect("encode HandoverCommand")
 }
 
 #[inline]
 fn encode_s1_ue_radio_cap<'a, 'out>(
-    radio_cap: &lte_rrc::UeRadioAccessCapabilityInformation<'a>,
-    cap_info: &lte_rrc::UeCapabilityInformation<'a>,
+    radio_cap: &mut lte_rrc::UeRadioAccessCapabilityInformation<'a>,
+    cap_info: &mut lte_rrc::UeCapabilityInformation<'a>,
     eutra_cap: Option<&lte_rrc::UeEutraCapability<'a>>,
+    rat_buf: Option<&mut RatListPatchBuf<'a>>,
     buf_l3: &mut [u8],
     buf_l2: &mut [u8],
     buf_l1: &'out mut [u8],
     pred: &mut OpenTypeLenPredictor,
 ) -> &'out [u8] {
-    let cap_info_bytes = if let Some(cap) = eutra_cap {
+    let cap_info_bytes = if let (Some(cap), Some(rb)) = (eutra_cap, rat_buf) {
         let eutra_bytes = cap.encode_pdu(buf_l3, pred).expect("encode inner UE-EUTRA-Cap");
-        let mut rat_buf = [
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-        ];
-        if let lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
-            lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8),
-        ) = &cap_info.critical_extensions
-        {
-            let n = patch_rat_list(r8.ue_capability_rat_container_list, eutra_bytes, &mut rat_buf);
-            let mut r8_c = r8.clone();
-            r8_c.ue_capability_rat_container_list = &rat_buf[..n];
-            let patched_info = lte_rrc::UeCapabilityInformation {
-                rrc_transaction_identifier: cap_info.rrc_transaction_identifier,
-                critical_extensions: lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
-                    lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8_c),
-                ),
-            };
-            patched_info.encode_pdu(buf_l2, pred).expect("encode UECapabilityInformation")
+        let _g_entry = ScopedSlicePatch::new(&mut rb.items[rb.eutra_idx].ue_capability_rat_container, eutra_bytes);
+        let rat_slice: &[lte_rrc::UeCapabilityRatContainer<'a>] = &rb.items;
+        let slot = match &mut cap_info.critical_extensions {
+            lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
+                lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8),
+            ) => Some(&mut r8.ue_capability_rat_container_list),
+            _ => None,
+        };
+        if let Some(list_slot) = slot {
+            let _g_list = ScopedSlicePatch::new(list_slot, rat_slice);
+            cap_info.encode_pdu(buf_l2, pred).expect("encode UECapabilityInformation")
         } else {
             cap_info.encode_pdu(buf_l2, pred).expect("encode UECapabilityInformation")
         }
@@ -855,32 +1106,29 @@ fn encode_s1_ue_radio_cap<'a, 'out>(
         cap_info.encode_pdu(buf_l2, pred).expect("encode UECapabilityInformation")
     };
 
-    if let lte_rrc::UeRadioAccessCapabilityInformationCriticalExtensions::C1(
-        lte_rrc::UeRadioAccessCapabilityInformationCriticalExtensionsC1::UeRadioAccessCapabilityInformationR8(r8),
-    ) = &radio_cap.critical_extensions
-    {
-        let mut r8_c = r8.clone();
-        r8_c.ue_radio_access_capability_info = cap_info_bytes;
-        let patched_radio = lte_rrc::UeRadioAccessCapabilityInformation {
-            critical_extensions: lte_rrc::UeRadioAccessCapabilityInformationCriticalExtensions::C1(
-                lte_rrc::UeRadioAccessCapabilityInformationCriticalExtensionsC1::UeRadioAccessCapabilityInformationR8(r8_c),
-            ),
-        };
-        return patched_radio.encode_pdu(buf_l1, pred).expect("encode UERadioAccessCapabilityInformation");
+    let radio_slot = match &mut radio_cap.critical_extensions {
+        lte_rrc::UeRadioAccessCapabilityInformationCriticalExtensions::C1(
+            lte_rrc::UeRadioAccessCapabilityInformationCriticalExtensionsC1::UeRadioAccessCapabilityInformationR8(r8),
+        ) => Some(&mut r8.ue_radio_access_capability_info),
+        _ => None,
+    };
+    if let Some(slot) = radio_slot {
+        let _g = ScopedSlicePatch::new(slot, cap_info_bytes);
+        return radio_cap.encode_pdu(buf_l1, pred).expect("encode UERadioAccessCapabilityInformation");
     }
     radio_cap.encode_pdu(buf_l1, pred).expect("encode UERadioAccessCapabilityInformation")
 }
 
-/// Bottom-up zero-allocation encoding of a pre-decoded message into `scratch.buf_outer`.
+/// Bottom-up zero-allocation, zero-clone encoding of a pre-decoded message into `scratch.buf_outer`.
 #[inline]
-fn encode_msg<'s>(
-    msg: &DecodedMsg<'_>,
+fn encode_prepared<'s>(
+    msg: &mut PreparedMsg<'_>,
     scratch: &'s mut EncodeScratch,
     pred: &mut OpenTypeLenPredictor,
     deep: bool,
 ) -> &'s [u8] {
     if !deep {
-        return match msg.outer {
+        return match &msg.decoded.outer {
             OuterPdu::LteBcchBch(p) => p.encode_pdu(&mut scratch.buf_outer, pred).expect("enc"),
             OuterPdu::LteBcchDlSch(p) => p.encode_pdu(&mut scratch.buf_outer, pred).expect("enc"),
             OuterPdu::LtePcch(p) => p.encode_pdu(&mut scratch.buf_outer, pred).expect("enc"),
@@ -898,153 +1146,146 @@ fn encode_msg<'s>(
         };
     }
 
-    match (&msg.outer, &msg.inner) {
-        (OuterPdu::LteUlDcch(pdu), InnerPayload::EutraCap(cap)) => {
-            let eutra_bytes = cap.encode_pdu(&mut scratch.buf_l3, pred).expect("enc UE-EUTRA-Cap");
-            let mut rat_buf = [
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-                lte_rrc::UeCapabilityRatContainer { rat_type: lte_rrc::RatType::Eutra, ue_capability_rat_container: &[] },
-            ];
-            if let lte_rrc::UlDcchMessageType::C1(lte_rrc::UlDcchMessageTypeC1::UeCapabilityInformation(info)) = &pdu.message {
-                if let lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
-                    lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8),
-                ) = &info.critical_extensions
-                {
-                    let n = patch_rat_list(r8.ue_capability_rat_container_list, eutra_bytes, &mut rat_buf);
-                    let mut r8_c = r8.clone();
-                    r8_c.ue_capability_rat_container_list = &rat_buf[..n];
-                    let patched = lte_rrc::UlDcchMessage {
-                        message: lte_rrc::UlDcchMessageType::C1(
-                            lte_rrc::UlDcchMessageTypeC1::UeCapabilityInformation(
-                                lte_rrc::UeCapabilityInformation {
-                                    rrc_transaction_identifier: info.rrc_transaction_identifier,
-                                    critical_extensions: lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
-                                        lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8_c),
-                                    ),
-                                },
-                            ),
-                        ),
-                    };
-                    return patched.encode_pdu(&mut scratch.buf_outer, pred).expect("enc UL-DCCH");
+    let rat_buf = msg.rat_buf.as_mut();
+    let outer_patch = &mut msg.outer_patch;
+    match (&mut msg.decoded.outer, &mut msg.decoded.inner) {
+        (OuterPdu::LteUlDcch(pdu), DecodedInner::EutraCap(cap)) => {
+            if let Some(rb) = rat_buf {
+                let eutra_bytes = cap.encode_pdu(&mut scratch.buf_l3, pred).expect("enc UE-EUTRA-Cap");
+                let _g_entry = ScopedSlicePatch::new(&mut rb.items[rb.eutra_idx].ue_capability_rat_container, eutra_bytes);
+                let rat_slice: &[lte_rrc::UeCapabilityRatContainer<'_>] = &rb.items;
+                let slot = match &mut pdu.message {
+                    lte_rrc::UlDcchMessageType::C1(lte_rrc::UlDcchMessageTypeC1::UeCapabilityInformation(info)) => {
+                        match &mut info.critical_extensions {
+                            lte_rrc::UeCapabilityInformationCriticalExtensions::C1(
+                                lte_rrc::UeCapabilityInformationCriticalExtensionsC1::UeCapabilityInformationR8(r8),
+                            ) => Some(&mut r8.ue_capability_rat_container_list),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(list_slot) = slot {
+                    let _g_list = ScopedSlicePatch::new(list_slot, rat_slice);
+                    return pdu.encode_pdu(&mut scratch.buf_outer, pred).expect("enc UL-DCCH");
                 }
             }
             pdu.encode_pdu(&mut scratch.buf_outer, pred).expect("enc UL-DCCH")
         }
-        (OuterPdu::LteHoPrepInfo(ho_prep), InnerPayload::EutraCap(cap)) => {
-            encode_ho_prep_with_eutra(ho_prep, Some(cap), &mut scratch.buf_l3, &mut scratch.buf_outer, pred)
-        }
-        (OuterPdu::S1ap(pdu), InnerPayload::S1UeRadioCap { radio_cap, cap_info, eutra_cap }) => {
+        (OuterPdu::LteHoPrepInfo(ho_prep), DecodedInner::EutraCap(cap)) => encode_ho_prep_with_eutra(
+            ho_prep,
+            Some(&**cap),
+            rat_buf,
+            &mut scratch.buf_l3,
+            &mut scratch.buf_outer,
+            pred,
+        ),
+        (OuterPdu::S1ap(pdu), DecodedInner::S1UeRadioCap { radio_cap, cap_info, eutra_cap }) => {
             let s1_cap_bytes = encode_s1_ue_radio_cap(
                 radio_cap,
                 cap_info,
-                *eutra_cap,
+                eutra_cap.as_deref(),
+                rat_buf,
                 &mut scratch.buf_l3,
                 &mut scratch.buf_l2,
                 &mut scratch.buf_l1,
                 pred,
             );
-            match *pdu {
-                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::InitialContextSetupRequest(req)) => {
-                    let mut req_c = (*req).clone();
-                    req_c.ue_radio_capability = AsnOpt::some(s1_cap_bytes);
+            match outer_patch {
+                PreparedOuterPatch::S1InitCtxSetup(req_owned) => {
+                    let _g = ScopedOptBytesPatch::new(&mut req_owned.ue_radio_capability, s1_cap_bytes);
                     let outer = s1ap::S1apPdu::InitiatingMessage(
-                        s1ap::InitiatingMessage::InitialContextSetupRequest(&req_c),
+                        s1ap::InitiatingMessage::InitialContextSetupRequest(&**req_owned),
                     );
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP InitCtxSetup")
                 }
-                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::UeCapabilityInfoIndication(ind)) => {
-                    let mut ind_c = (*ind).clone();
-                    ind_c.ue_radio_capability = s1_cap_bytes;
+                PreparedOuterPatch::S1UeCapInfoInd(ind_owned) => {
+                    let _g = ScopedSlicePatch::new(&mut ind_owned.ue_radio_capability, s1_cap_bytes);
                     let outer = s1ap::S1apPdu::InitiatingMessage(
-                        s1ap::InitiatingMessage::UeCapabilityInfoIndication(&ind_c),
+                        s1ap::InitiatingMessage::UeCapabilityInfoIndication(&**ind_owned),
                     );
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP UECapInfoInd")
                 }
                 _ => pdu.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP"),
             }
         }
-        (OuterPdu::S1ap(pdu), InnerPayload::S1SrcToTgt { src_tgt, ho_prep, eutra_cap }) => {
+        (OuterPdu::S1ap(pdu), DecodedInner::S1SrcToTgt { src_tgt, ho_prep, eutra_cap }) => {
             let ho_prep_bytes = encode_ho_prep_with_eutra(
                 ho_prep,
-                *eutra_cap,
+                eutra_cap.as_deref(),
+                rat_buf,
                 &mut scratch.buf_l3,
                 &mut scratch.buf_l2,
                 pred,
             );
-            let mut st_c = (*src_tgt).clone();
-            st_c.rrc_container = ho_prep_bytes;
-            let src_tgt_bytes = st_c.encode_pdu(&mut scratch.buf_l1, pred).expect("enc S1AP SourceToTarget");
-            match *pdu {
-                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequired(req)) => {
-                    let mut req_c = (*req).clone();
-                    req_c.source_to_target_transparent_container = src_tgt_bytes;
-                    let outer = s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequired(&req_c));
+            let src_tgt_bytes = {
+                let _g_st = ScopedSlicePatch::new(&mut src_tgt.rrc_container, ho_prep_bytes);
+                src_tgt.encode_pdu(&mut scratch.buf_l1, pred).expect("enc S1AP SourceToTarget")
+            };
+            match outer_patch {
+                PreparedOuterPatch::S1HoRequired(req_owned) => {
+                    let _g = ScopedSlicePatch::new(&mut req_owned.source_to_target_transparent_container, src_tgt_bytes);
+                    let outer = s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequired(&**req_owned));
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP HORequired")
                 }
-                s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequest(req)) => {
-                    let mut req_c = (*req).clone();
-                    req_c.source_to_target_transparent_container = src_tgt_bytes;
-                    let outer = s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequest(&req_c));
+                PreparedOuterPatch::S1HoRequest(req_owned) => {
+                    let _g = ScopedSlicePatch::new(&mut req_owned.source_to_target_transparent_container, src_tgt_bytes);
+                    let outer = s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::HandoverRequest(&**req_owned));
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP HORequest")
                 }
                 _ => pdu.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP"),
             }
         }
-        (OuterPdu::S1ap(pdu), InnerPayload::S1TgtToSrc { tgt_src, ho_cmd, dl_dcch }) => {
+        (OuterPdu::S1ap(pdu), DecodedInner::S1TgtToSrc { tgt_src, ho_cmd, dl_dcch }) => {
             let ho_cmd_bytes = encode_ho_cmd_with_dldcch(ho_cmd, dl_dcch, &mut scratch.buf_l3, &mut scratch.buf_l2, pred);
-            let mut ts_c = (*tgt_src).clone();
-            ts_c.rrc_container = ho_cmd_bytes;
-            let tgt_src_bytes = ts_c.encode_pdu(&mut scratch.buf_l1, pred).expect("enc S1AP TargetToSource");
-            match *pdu {
-                s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverRequestAcknowledge(ack)) => {
-                    let mut ack_c = (*ack).clone();
-                    ack_c.target_to_source_transparent_container = tgt_src_bytes;
+            let tgt_src_bytes = {
+                let _g_ts = ScopedSlicePatch::new(&mut tgt_src.rrc_container, ho_cmd_bytes);
+                tgt_src.encode_pdu(&mut scratch.buf_l1, pred).expect("enc S1AP TargetToSource")
+            };
+            match outer_patch {
+                PreparedOuterPatch::S1HoReqAck(ack_owned) => {
+                    let _g = ScopedSlicePatch::new(&mut ack_owned.target_to_source_transparent_container, tgt_src_bytes);
                     let outer = s1ap::S1apPdu::SuccessfulOutcome(
-                        s1ap::SuccessfulOutcome::HandoverRequestAcknowledge(&ack_c),
+                        s1ap::SuccessfulOutcome::HandoverRequestAcknowledge(&**ack_owned),
                     );
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP HOReqAck")
                 }
-                s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverCommand(cmd)) => {
-                    let mut cmd_c = (*cmd).clone();
-                    cmd_c.target_to_source_transparent_container = tgt_src_bytes;
-                    let outer = s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverCommand(&cmd_c));
+                PreparedOuterPatch::S1HoCommand(cmd_owned) => {
+                    let _g = ScopedSlicePatch::new(&mut cmd_owned.target_to_source_transparent_container, tgt_src_bytes);
+                    let outer = s1ap::S1apPdu::SuccessfulOutcome(s1ap::SuccessfulOutcome::HandoverCommand(&**cmd_owned));
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP HOCommand")
                 }
                 _ => pdu.encode_pdu(&mut scratch.buf_outer, pred).expect("enc S1AP"),
             }
         }
-        (OuterPdu::X2ap(pdu), InnerPayload::X2HoPrep { ho_prep, eutra_cap }) => {
+        (OuterPdu::X2ap(pdu), DecodedInner::X2HoPrep { ho_prep, eutra_cap }) => {
             let ho_prep_bytes = encode_ho_prep_with_eutra(
                 ho_prep,
-                *eutra_cap,
+                eutra_cap.as_deref(),
+                rat_buf,
                 &mut scratch.buf_l3,
                 &mut scratch.buf_l1,
                 pred,
             );
-            match *pdu {
-                x2ap::X2apPdu::InitiatingMessage(x2ap::InitiatingMessage::HandoverRequest(req)) => {
-                    let mut req_c = (*req).clone();
-                    req_c.ue_context_information.rrc_context = ho_prep_bytes;
-                    let outer = x2ap::X2apPdu::InitiatingMessage(x2ap::InitiatingMessage::HandoverRequest(&req_c));
+            match outer_patch {
+                PreparedOuterPatch::X2HoRequest(req_owned) => {
+                    let _g = ScopedSlicePatch::new(&mut req_owned.ue_context_information.rrc_context, ho_prep_bytes);
+                    let outer = x2ap::X2apPdu::InitiatingMessage(x2ap::InitiatingMessage::HandoverRequest(&**req_owned));
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc X2AP HOReq")
                 }
                 _ => pdu.encode_pdu(&mut scratch.buf_outer, pred).expect("enc X2AP"),
             }
         }
-        (OuterPdu::X2ap(pdu), InnerPayload::X2HoCmd { ho_cmd, dl_dcch }) => {
+        (OuterPdu::X2ap(pdu), DecodedInner::X2HoCmd { ho_cmd, dl_dcch }) => {
             let ho_cmd_bytes = encode_ho_cmd_with_dldcch(ho_cmd, dl_dcch, &mut scratch.buf_l3, &mut scratch.buf_l1, pred);
-            match *pdu {
-                x2ap::X2apPdu::SuccessfulOutcome(x2ap::SuccessfulOutcome::HandoverRequestAcknowledge(ack)) => {
-                    let mut ack_c = (*ack).clone();
-                    ack_c.targete_n_bto_source_enb_transparent_container = ho_cmd_bytes;
+            match outer_patch {
+                PreparedOuterPatch::X2HoReqAck(ack_owned) => {
+                    let _g = ScopedSlicePatch::new(
+                        &mut ack_owned.targete_n_bto_source_enb_transparent_container,
+                        ho_cmd_bytes,
+                    );
                     let outer = x2ap::X2apPdu::SuccessfulOutcome(
-                        x2ap::SuccessfulOutcome::HandoverRequestAcknowledge(&ack_c),
+                        x2ap::SuccessfulOutcome::HandoverRequestAcknowledge(&**ack_owned),
                     );
                     outer.encode_pdu(&mut scratch.buf_outer, pred).expect("enc X2AP HOReqAck")
                 }
@@ -1070,7 +1311,7 @@ fn encode_msg<'s>(
 }
 
 // ============================================================================
-// 4. JSON Output Helpers
+// 5. JSON Output Helpers
 // ============================================================================
 
 fn json_escape(s: &str) -> String {
@@ -1124,20 +1365,87 @@ struct DrilldownEntry {
 }
 
 // ============================================================================
-// 5. Main Execution (Replay Mode & Drilldown Mode)
+// 6. Main Execution (Profile Mode, Replay Mode & Drilldown Mode)
 // ============================================================================
+
+#[inline(never)]
+fn vasn_profile_loop_decode(
+    kind: MsgKind,
+    wire: &[u8],
+    decode_arena_mem: &mut [u8],
+    deep: bool,
+    iters: usize,
+) {
+    for _ in 0..iters {
+        let mut arena = BumpArena::new(decode_arena_mem);
+        let res = decode_msg(kind, black_box(wire), &mut arena, deep);
+        black_box(&res);
+    }
+}
+
+#[inline(never)]
+fn vasn_profile_loop_encode(
+    prep: &mut PreparedMsg<'_>,
+    scratch: &mut EncodeScratch,
+    pred: &mut OpenTypeLenPredictor,
+    deep: bool,
+    iters: usize,
+) {
+    for _ in 0..iters {
+        let out = encode_prepared(black_box(prep), scratch, pred, deep);
+        black_box(out.len());
+        black_box(out.as_ptr());
+    }
+}
 
 fn main() {
     let args = CliArgs::parse();
-    let corpus = load_corpus_tsv(&args.traffic_dir.join("corpus.tsv"));
-    let schedules = load_schedules_tsv(&args.traffic_dir.join("schedules.tsv"));
     let deep = !args.outer_only;
+
+    // Fast single-message profiling mode (for callgrind / cachegrind without full-corpus startup noise)
+    if let Some(ref target_msg) = args.only_msg {
+        let m = load_single_corpus_msg(&args.traffic_dir.join("corpus.tsv"), target_msg);
+        assert!(m.kind != MsgKind::UnsupportedNr, "unsupported NR message {target_msg}");
+        let mut decode_arena_mem = vec![0u8; DECODE_ARENA_BYTES];
+        let mut prep_arena_mem = vec![0u8; DECODE_ARENA_BYTES];
+        let mut scratch = EncodeScratch::new();
+        let iters = args.profile_iters.max(1);
+        let mut prep_arena = BumpArena::new(&mut prep_arena_mem);
+        let mut prep = PreparedMsg::from_decoded(decode_msg(m.kind, m.wire(), &mut prep_arena, deep));
+
+        // Verify bit-exact roundtrip and prime decode arena pages before profiling
+        let mut verify_pred = OpenTypeLenPredictor::new();
+        let reenc = encode_prepared(&mut prep, &mut scratch, &mut verify_pred, deep);
+        assert_eq!(reenc, m.wire(), "bit-exact roundtrip mismatch for {}", m.key);
+        {
+            let mut prime_arena = BumpArena::new(&mut decode_arena_mem);
+            let res = decode_msg(m.kind, black_box(m.wire()), &mut prime_arena, deep);
+            black_box(&res);
+        }
+
+        if matches!(args.profile_op, ProfileOp::Dec | ProfileOp::Both) {
+            vasn_profile_loop_decode(m.kind, m.wire(), &mut decode_arena_mem, deep, iters);
+        }
+        if matches!(args.profile_op, ProfileOp::Enc | ProfileOp::Both) {
+            let mut pred = OpenTypeLenPredictor::new();
+            // 2 priming passes so predictor is in steady state
+            for _ in 0..2 {
+                let out = encode_prepared(&mut prep, &mut scratch, &mut pred, deep);
+                black_box(out.len());
+            }
+            vasn_profile_loop_encode(&mut prep, &mut scratch, &mut pred, deep, iters);
+        }
+        return;
+    }
+
+    let corpus = load_corpus_tsv(&args.traffic_dir.join("corpus.tsv"));
 
     // Pre-allocate all reusable slabs strictly outside timed regions
     let mut decode_arena_mem = vec![0u8; DECODE_ARENA_BYTES];
     let mut prep_arena_mem = vec![0u8; PREP_ARENA_BYTES];
     let mut scratch = EncodeScratch::new();
-    let mut pred = OpenTypeLenPredictor::new();
+
+    let schedules = load_schedules_tsv(&args.traffic_dir.join("schedules.tsv"));
 
     // Determine which corpus indices are needed for this invocation
     let mut active_mask = vec![false; corpus.len()];
@@ -1173,22 +1481,24 @@ fn main() {
         }
     }
 
-    // Pre-timing verification + BumpArena measurement + persistent pre-decode into `prep_arena`
+    // Pre-timing verification + BumpArena measurement + dense persistent pre-decode into `prep_arena`
     let mut msg_arena_bytes = vec![0usize; corpus.len()];
-    let mut prepared: Vec<Option<DecodedMsg<'_>>> = Vec::with_capacity(corpus.len());
+    let mut corpus_to_dense = vec![usize::MAX; corpus.len()];
+    let mut prepared_dense: Vec<PreparedMsg<'_>> = Vec::new();
     let mut prep_arena = BumpArena::new(&mut prep_arena_mem);
 
     for (idx, m) in corpus.iter().enumerate() {
         if !active_mask[idx] || m.kind == MsgKind::UnsupportedNr {
-            prepared.push(None);
             continue;
         }
         // 1. Measure exact single-message decode arena usage & verify bit-exact roundtrip
         {
             let mut verify_arena = BumpArena::new(&mut decode_arena_mem);
+            let mut verify_pred = OpenTypeLenPredictor::new();
             let dec = decode_msg(m.kind, m.wire(), &mut verify_arena, deep);
             msg_arena_bytes[idx] = verify_arena.used();
-            let reenc = encode_msg(&dec, &mut scratch, &mut pred, deep);
+            let mut verify_prep = PreparedMsg::from_decoded(dec);
+            let reenc = encode_prepared(&mut verify_prep, &mut scratch, &mut verify_pred, deep);
             assert_eq!(
                 reenc,
                 m.wire(),
@@ -1198,9 +1508,10 @@ fn main() {
                 args.tier
             );
         }
-        // 2. Decode into persistent `prep_arena` for zero-allocation encode timing
+        // 2. Decode into persistent `prep_arena` for zero-alloc, zero-clone encode timing
         let prep_dec = decode_msg(m.kind, m.wire(), &mut prep_arena, deep);
-        prepared.push(Some(prep_dec));
+        corpus_to_dense[idx] = prepared_dense.len();
+        prepared_dense.push(PreparedMsg::from_decoded(prep_dec));
     }
 
     if args.drilldown {
@@ -1208,11 +1519,11 @@ fn main() {
             &args,
             &corpus,
             &schedules,
-            &prepared,
+            &corpus_to_dense,
+            &mut prepared_dense,
             &msg_arena_bytes,
             &mut decode_arena_mem,
             &mut scratch,
-            &mut pred,
             deep,
         );
     } else {
@@ -1220,11 +1531,11 @@ fn main() {
             &args,
             &corpus,
             &schedules,
-            &prepared,
+            &corpus_to_dense,
+            &mut prepared_dense,
             &msg_arena_bytes,
             &mut decode_arena_mem,
             &mut scratch,
-            &mut pred,
             deep,
         );
     }
@@ -1235,11 +1546,11 @@ fn run_replays(
     args: &CliArgs,
     corpus: &[CorpusMsg],
     schedules: &[TrafficSchedule],
-    prepared: &[Option<DecodedMsg<'_>>],
+    corpus_to_dense: &[usize],
+    prepared_dense: &mut [PreparedMsg<'_>],
     msg_arena_bytes: &[usize],
     decode_arena_mem: &mut [u8],
     scratch: &mut EncodeScratch,
-    pred: &mut OpenTypeLenPredictor,
     deep: bool,
 ) {
     let mut entries = Vec::new();
@@ -1267,38 +1578,61 @@ fn run_replays(
             continue;
         }
         let n_ops = sched.indices.len();
-        let total_wire_bytes: usize = sched.indices.iter().map(|&i| corpus[i].wire_len).sum();
+        let total_wire_bytes: usize = sched.indices.iter().map(|&i| corpus[i].wire_bytes.len()).sum();
         let avg_wire_bytes = (total_wire_bytes as f64) / (n_ops as f64);
         let peak_arena = sched.indices.iter().map(|&i| msg_arena_bytes[i]).max().unwrap_or(0);
         let sum_arena: usize = sched.indices.iter().map(|&i| msg_arena_bytes[i]).sum();
         let avg_arena = (sum_arena as f64) / (n_ops as f64);
 
+        // Pre-flatten schedule into contiguous slices outside timing (zero Option/expect in hot loop)
+        let dec_items: Vec<(MsgKind, &[u8])> = sched
+            .indices
+            .iter()
+            .map(|&idx| {
+                let m = &corpus[idx];
+                (m.kind, m.wire())
+            })
+            .collect();
+        let enc_slots: Vec<usize> = sched
+            .indices
+            .iter()
+            .map(|&idx| {
+                let slot = corpus_to_dense[idx];
+                assert!(slot < prepared_dense.len(), "missing prepared entry for corpus idx {idx}");
+                slot
+            })
+            .collect();
+
         let dec_stats = measure_adaptive(
             ROUNDS,
             TARGET_REPLAY_ROUND_NS,
+            MIN_REPLAY_CYCLES,
             200,
             n_ops,
             avg_wire_bytes,
             || {
-                for &idx in &sched.indices {
-                    let m = &corpus[idx];
+                for &(kind, wire) in &dec_items {
                     let mut arena = BumpArena::new(decode_arena_mem);
-                    let res = decode_msg(m.kind, black_box(m.wire()), &mut arena, deep);
+                    let res = decode_msg(kind, black_box(wire), &mut arena, deep);
                     black_box(&res);
                 }
             },
         );
 
+        // Fresh predictor per replay so prior scenes never bias OpenType length predictions
+        let mut pred = OpenTypeLenPredictor::new();
         let enc_stats = measure_adaptive(
             ROUNDS,
             TARGET_REPLAY_ROUND_NS,
+            MIN_REPLAY_CYCLES,
             200,
             n_ops,
             avg_wire_bytes,
             || {
-                for &idx in &sched.indices {
-                    let msg = prepared[idx].as_ref().expect("pre-decoded msg");
-                    let out = encode_msg(black_box(msg), scratch, pred, deep);
+                for &slot in &enc_slots {
+                    // SAFETY: every `slot` was asserted `< prepared_dense.len()` above before timing.
+                    let msg = unsafe { prepared_dense.get_unchecked_mut(slot) };
+                    let out = encode_prepared(black_box(msg), scratch, &mut pred, deep);
                     black_box(out.len());
                     black_box(out.as_ptr());
                 }
@@ -1386,11 +1720,11 @@ fn run_drilldown(
     args: &CliArgs,
     corpus: &[CorpusMsg],
     schedules: &[TrafficSchedule],
-    prepared: &[Option<DecodedMsg<'_>>],
+    corpus_to_dense: &[usize],
+    prepared_dense: &mut [PreparedMsg<'_>],
     msg_arena_bytes: &[usize],
     decode_arena_mem: &mut [u8],
     scratch: &mut EncodeScratch,
-    pred: &mut OpenTypeLenPredictor,
     deep: bool,
 ) {
     let mut hits = vec![0usize; corpus.len()];
@@ -1406,32 +1740,39 @@ fn run_drilldown(
 
     let mut rows = Vec::new();
     for (idx, m) in corpus.iter().enumerate() {
-        let Some(ref prep) = prepared[idx] else {
+        let slot = corpus_to_dense[idx];
+        if slot == usize::MAX {
             continue;
-        };
+        }
         if !args.should_run(&m.key) {
             continue;
         }
+        let wire_len = m.wire_bytes.len();
         let dec = measure_adaptive(
             DRILLDOWN_ROUNDS,
             TARGET_DRILLDOWN_ROUND_NS,
+            1,
             50_000,
             1,
-            m.wire_len as f64,
+            wire_len as f64,
             || {
                 let mut arena = BumpArena::new(decode_arena_mem);
                 let res = decode_msg(m.kind, black_box(m.wire()), &mut arena, deep);
                 black_box(&res);
             },
         );
+        // Fresh predictor per message for isolated measurement
+        let mut pred = OpenTypeLenPredictor::new();
+        let prep = &mut prepared_dense[slot];
         let enc = measure_adaptive(
             DRILLDOWN_ROUNDS,
             TARGET_DRILLDOWN_ROUND_NS,
+            1,
             50_000,
             1,
-            m.wire_len as f64,
+            wire_len as f64,
             || {
-                let out = encode_msg(black_box(prep), scratch, pred, deep);
+                let out = encode_prepared(black_box(prep), scratch, &mut pred, deep);
                 black_box(out.len());
                 black_box(out.as_ptr());
             },
@@ -1442,7 +1783,7 @@ fn run_drilldown(
             root_type: m.root_type.clone(),
             size_bucket: m.size_bucket.clone(),
             ue_profile: m.ue_profile.clone(),
-            wire_bytes: m.wire_len,
+            wire_bytes: wire_len,
             arena_bytes: msg_arena_bytes[idx],
             schedule_hits: hits[idx],
             dec,

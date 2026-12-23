@@ -906,9 +906,9 @@ Baseline: 1e57b06 (2026-12-18T18:10:27Z)  vs  Candidate: 4f145bd (2026-12-18T19:
 
 ## v2 Baseline — LTE Live-Traffic (Full-Channel LTE-RRC + Flattened S1AP + Flattened X2AP + `vasn-simd`)
 
-> Switched from v1 synthetic small-sample corpus (17 payloads, 6B..1.3KB) to 3GPP LTE live-network weighted traffic (126 payloads, 1B..22KB, Apple/Huawei/Xiaomi/Cat.4 profiles, full-depth recursive container decode/encode, per-tier isolated binaries `table`/`auto`/`guided`, `schema_version = 2`). Historical v1 entries `#0–#11` are preserved above.
+> Switched from v1 synthetic small-sample corpus (17 payloads, 6B..1.3KB) to 3GPP LTE live-network weighted traffic (126 payloads, 1B..22KB, Apple/Huawei/Xiaomi/Cat.4 profiles, full-depth recursive container decode/encode, `schema_version = 2`). Starting from `v0.6.0` (clean zero-`.clone()` driver), canonical v2 baselines and Pareto gates evaluate strictly out-of-the-box **`table` / `auto`** tiers (**35 benchmarks** = 24 replays + 11 SIMD microkernels); historical v1 entries `#0–#11` and initial v2 entry `v2-#0` (`table`/`auto`/`guided`) are preserved verbatim.
 
-| Date | Commit | Target | Entry & Hypothesis | Latency Delta | Throughput | Guided Footprints (`.T+.R`) | SIMD ISA | Conformance | Decision |
+| Date | Commit | Target | Entry & Hypothesis | Latency Delta | Throughput | Primary Footprints (`.T+.R`) | SIMD ISA | Conformance | Decision |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-22 | `367d42d` | LTE Live-Traffic (3 scenes × 4 replays × 3 tiers) + 11 vasn-simd | **v2-#0**: Establish clean v2 live-network baseline (1B..22KB, full-depth recursive containers, per-tier isolated binaries, schema_version=2) | `urban_macro_all_guided`: dec `29296.7ns` / enc `23115.0ns` | dec `0.18` / enc `0.23` Gbps | `lte_rrc_guided` 883,560B; `s1ap_guided` 102,270B; `x2ap_guided` 95,903B | AVX2=1934, NEON=0, SVE=0, AVX512=1140 | PASS | **Baseline** |
 <!-- V2_LEDGER_TABLE_END -->
