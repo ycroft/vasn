@@ -185,8 +185,10 @@ pub fn emit_uper_rust(
             EmittedImplKind::KeyedOpenType => {
                 emit_open_type_codec(&mut out, &ctx, imp.tid);
             }
-            EmittedImplKind::FlatTable(_) => {
-                unreachable!("FlatTable codecs are APER-only")
+            EmittedImplKind::FlatTable(_)
+            | EmittedImplKind::FlatIeContainerCodegen
+            | EmittedImplKind::FlatPduEnvelopeCodegen => {
+                unreachable!("FlatTable/FlatIe codecs are APER-only")
             }
         }
     }

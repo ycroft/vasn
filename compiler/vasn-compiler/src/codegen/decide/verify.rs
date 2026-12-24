@@ -121,21 +121,38 @@ fn verify_type_plan_alignment(
             | LogicalType::Alias { .. },
             TypePlanKind::Leaf,
         ) => Ok(()),
-        (
-            LogicalType::FlatIeContainer(_)
-            | LogicalType::FlatChoiceExt(_)
-            | LogicalType::FlatPduEnvelope(_),
-            TypePlanKind::FlatTable,
-        ) => {
+        (LogicalType::FlatChoiceExt(_), TypePlanKind::FlatTable) => {
             if dec.tier != ExecTier::TableVm {
                 return Err(CodegenError::InvalidIr(format!(
-                    "Phase 2 invariant violated: FlatTable TypeId({}) assigned non-TableVm tier {:?}",
+                    "Phase 2 invariant violated: FlatChoiceExt TypeId({}) assigned non-TableVm tier {:?}",
                     tid.as_u32(),
                     dec.tier
                 )));
             }
             Ok(())
         }
+        (LogicalType::FlatIeContainer(c), TypePlanKind::FlatTable) => {
+            let unroll_allowed = !c.is_ext_container && c.entries.len() <= 64;
+            match dec.tier {
+                ExecTier::TableVm => Ok(()),
+                ExecTier::Unrolled if unroll_allowed => Ok(()),
+                other => Err(CodegenError::InvalidIr(format!(
+                    "Phase 2 invariant violated: FlatIeContainer TypeId({}) assigned invalid tier {:?} (is_ext={}, entries={})",
+                    tid.as_u32(),
+                    other,
+                    c.is_ext_container,
+                    c.entries.len()
+                ))),
+            }
+        }
+        (LogicalType::FlatPduEnvelope(_), TypePlanKind::FlatTable) => match dec.tier {
+            ExecTier::TableVm | ExecTier::Unrolled => Ok(()),
+            other => Err(CodegenError::InvalidIr(format!(
+                "Phase 2 invariant violated: FlatPduEnvelope TypeId({}) assigned invalid tier {:?}",
+                tid.as_u32(),
+                other
+            ))),
+        },
         _ => Err(CodegenError::InvalidIr(format!(
             "Phase 2 invariant violated: TypeId({}) TypePlanKind mismatches LogicalType",
             tid.as_u32()

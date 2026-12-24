@@ -5,6 +5,7 @@
 //! `vasn_codec_aper::*` and `vasn_ir::*`.
 
 mod expr;
+mod flat_ie_emit;
 mod table_emit;
 
 use std::fmt::Write as _;
@@ -15,7 +16,7 @@ use crate::codegen::EmitOptions;
 use crate::codegen::decide::CodecDecisions;
 use crate::codegen::ir_view::RuleIrView;
 use crate::codegen::lower::{EmittedImplKind, FlatTableKind, LoweredCodec};
-use crate::codegen::model::DataModel;
+use crate::codegen::model::{DataModel, LogicalType};
 use crate::codegen::profile::{CodegenError, CodegenRule, GeneratedCode};
 use crate::codegen::rust_common::{
     NameRegistry, SharedEmitHooks, compute_stats, emit_alias_root_helpers, emit_arena_slice_helper,
@@ -137,6 +138,17 @@ pub fn emit_aper_rust(
     // 4. Emit static Table-engine `AperTableSchema` tables & index-dispatched custom codecs.
     table_emit::emit_aper_table_schema(&mut out, &ctx);
 
+    let needs_unk_ie_helper = lowered.emitted_impls.iter().any(|imp| {
+        matches!(imp.kind, EmittedImplKind::FlatIeContainerCodegen)
+            && matches!(
+                model.logical_type(imp.tid),
+                Some(LogicalType::FlatIeContainer(c)) if c.extensible
+            )
+    });
+    if needs_unk_ie_helper {
+        flat_ie_emit::emit_push_unknown_ie_helper(&mut out);
+    }
+
     // 5. Emit codec `impl` blocks in pre-filtered Phase 3 dependency order.
     for imp in &lowered.emitted_impls {
         match imp.kind {
@@ -160,6 +172,12 @@ pub fn emit_aper_rust(
             }
             EmittedImplKind::FlatTable(kind) => {
                 emit_flat_table_codec(&mut out, &ctx, imp.tid, imp.export_pub, kind);
+            }
+            EmittedImplKind::FlatIeContainerCodegen => {
+                flat_ie_emit::emit_flat_ie_container_codegen(&mut out, &ctx, imp.tid, imp.export_pub);
+            }
+            EmittedImplKind::FlatPduEnvelopeCodegen => {
+                flat_ie_emit::emit_flat_pdu_envelope_codegen(&mut out, &ctx, imp.tid, imp.export_pub);
             }
         }
     }

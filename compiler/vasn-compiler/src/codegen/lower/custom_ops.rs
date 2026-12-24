@@ -617,8 +617,14 @@ impl CustomOpBuilder {
             );
         }
 
-        // 3. Direct composite types (`Struct`, `Choice`, `SeqOf`).
+        // 3. Direct composite types (`FlatIeContainer`/`FlatPduEnvelope` unrolled, `Struct`, `Choice`, `SeqOf`).
         match model.logical_type(concrete) {
+            Some(LogicalType::FlatIeContainer(_) | LogicalType::FlatPduEnvelope(_)) => {
+                return (
+                    CustomDecodeOp::UnrolledNominal { tid: concrete },
+                    CustomDecodeKey::UnrolledNominal { tid: concrete },
+                );
+            }
             Some(LogicalType::Struct(_)) => {
                 if let Some(&sidx) = image.struct_indices.get(&concrete) {
                     let rec = model.is_recursive(concrete);
@@ -743,10 +749,17 @@ impl CustomOpBuilder {
                             },
                         );
                     }
-                    if matches!(
-                        model.logical_type(so.elem_concrete),
-                        Some(LogicalType::Struct(_) | LogicalType::Choice(_))
-                    ) {
+                    let is_unrolled_nominal = match model.logical_type(so.elem_concrete) {
+                        Some(LogicalType::Struct(_) | LogicalType::Choice(_)) => true,
+                        Some(LogicalType::FlatIeContainer(_)) => {
+                            !image.flat_container_indices.contains_key(&so.elem_concrete)
+                        }
+                        Some(LogicalType::FlatPduEnvelope(_)) => {
+                            !image.flat_pdu_env_indices.contains_key(&so.elem_concrete)
+                        }
+                        _ => false,
+                    };
+                    if is_unrolled_nominal {
                         return (
                             CustomDecodeOp::SeqOfUnrolledNominalSlice {
                                 seq_of_tid: concrete,

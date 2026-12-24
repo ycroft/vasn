@@ -1426,5 +1426,362 @@ fn e2e_aper_flatten_protocol_ie_s1ap_x2ap_ngap() {
     }
 }
 
+#[test]
+fn e2e_m9_aper_flat_ie_unroll_edge_cases_and_table_parity() {
+    let asn = r#"
+        M9FlatE2eMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        ProtocolIE-ID ::= INTEGER (0..65535)
+        ProcedureCode ::= INTEGER (0..255)
+        Criticality ::= ENUMERATED { reject, ignore, notify }
+        Presence ::= ENUMERATED { optional, conditional, mandatory }
+
+        MINI-IES ::= CLASS {
+            &id          ProtocolIE-ID UNIQUE,
+            &criticality Criticality,
+            &Value,
+            &presence    Presence
+        } WITH SYNTAX {
+            ID          &id
+            CRITICALITY &criticality
+            TYPE        &Value
+            PRESENCE    &presence
+        }
+
+        MINI-PROC ::= CLASS {
+            &InitiatingMessage,
+            &procedureCode ProcedureCode UNIQUE,
+            &criticality   Criticality DEFAULT ignore
+        } WITH SYNTAX {
+            INITIATING MESSAGE &InitiatingMessage
+            PROCEDURE CODE     &procedureCode
+            [CRITICALITY       &criticality]
+        }
+
+        ProtocolIE-Container { MINI-IES : SetParam } ::=
+            SEQUENCE (SIZE (0..65535)) OF ProtocolIE-Field {{ SetParam }}
+
+        ProtocolIE-Field { MINI-IES : SetParam } ::= SEQUENCE {
+            id          MINI-IES.&id          ({SetParam}),
+            criticality MINI-IES.&criticality ({SetParam}{@id}),
+            value       MINI-IES.&Value       ({SetParam}{@id})
+        }
+
+        SmallId ::= INTEGER (0..255)
+        BigStruct ::= SEQUENCE {
+            a INTEGER (0..65535),
+            b OCTET STRING (SIZE(8)),
+            c OCTET STRING (SIZE(8)),
+            d BOOLEAN
+        }
+
+        ExtMsg ::= SEQUENCE {
+            protocolIEs ProtocolIE-Container {{ ExtMsgIEs }},
+            ...
+        }
+        ExtMsgIEs MINI-IES ::= {
+            { ID 10 CRITICALITY reject TYPE SmallId   PRESENCE mandatory } |
+            { ID 20 CRITICALITY ignore TYPE SmallId   PRESENCE optional } |
+            { ID 30 CRITICALITY notify TYPE BigStruct PRESENCE optional } |
+            { ID 40 CRITICALITY ignore TYPE NULL      PRESENCE optional },
+            ...
+        }
+
+        StrictMsg ::= SEQUENCE {
+            protocolIEs ProtocolIE-Container {{ StrictMsgIEs }}
+        }
+        StrictMsgIEs MINI-IES ::= {
+            { ID 1 CRITICALITY reject TYPE SmallId PRESENCE mandatory }
+        }
+
+        MiniProcs MINI-PROC ::= {
+            { INITIATING MESSAGE ExtMsg    PROCEDURE CODE 7  CRITICALITY reject } |
+            { INITIATING MESSAGE StrictMsg PROCEDURE CODE 9  CRITICALITY ignore } |
+            { INITIATING MESSAGE NULL      PROCEDURE CODE 11 CRITICALITY notify },
+            ...
+        }
+
+        InitiatingMessage ::= SEQUENCE {
+            procedureCode MINI-PROC.&procedureCode     ({MiniProcs}),
+            criticality   MINI-PROC.&criticality       ({MiniProcs}{@procedureCode}),
+            value         MINI-PROC.&InitiatingMessage ({MiniProcs}{@procedureCode})
+        }
+
+        Mini-PDU ::= CHOICE {
+            initiatingMessage InitiatingMessage,
+            ...
+        }
+        END
+    "#;
+
+    let schema = compile_sources(&[("m9_e2e.asn", asn)], &CompilerConfig::default())
+        .expect("compile m9_e2e");
+    let view = schema.tables.as_view();
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("m9_flat_e2e");
+
+    let cfg_tbl = CodegenConfig {
+        rule: CodegenRule::Aper,
+        roots: vec!["Mini-PDU".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::None,
+            api_export: ApiExportPolicy::Roots,
+            flatten_protocol_ie: true,
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let cfg_auto = CodegenConfig {
+        rule: CodegenRule::Aper,
+        roots: vec!["Mini-PDU".to_owned()],
+        profile: CodegenProfile {
+            unroll: UnrollPolicy::Auto,
+            api_export: ApiExportPolicy::Roots,
+            flatten_protocol_ie: true,
+            ..CodegenProfile::default()
+        },
+        no_std_header: true,
+    };
+    let gen_tbl = generate_rust(&view, &cfg_tbl).expect("generate table");
+    let gen_auto = generate_rust(&view, &cfg_auto).expect("generate auto");
+
+    assert!(
+        gen_auto.source.contains("fn __vasn_push_unknown_ie")
+            && gen_auto.source.contains("match __wire_id")
+            && !gen_auto.source.contains("APER_FLAT_CONTAINERS")
+            && !gen_auto.source.contains("APER_FLAT_PDU_ENVELOPES")
+            && !gen_auto.source.contains("APER_FLAT_IE_OPS")
+            && !gen_auto.source.contains("write_bytes"),
+        "Auto M9 must emit unrolled FlatIe codecs, prune all APER_FLAT_* tables, and avoid memset"
+    );
+
+    let lib_tbl = compile_generated_lib(&tmp.path, "m9_tbl", &gen_tbl.source, CodegenRule::Aper, &rlib_dir);
+    let lib_auto = compile_generated_lib(&tmp.path, "m9_auto", &gen_auto.source, CodegenRule::Aper, &rlib_dir);
+
+    let harness = r#"
+use vasn_codec_aper::{
+    AsnOpt, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor, RawProtocolIe,
+    encode_bool, encode_constrained_int, encode_length_constrained, encode_open_type_empty,
+    encode_open_type_raw, finish_aper_pdu,
+};
+
+fn build_pdu_envelope(proc_code: u8, crit: u8, payload: &[u8]) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    let mut w = BitWriter::new(&mut out);
+    // Mini-PDU CHOICE: ext=0, root_idx=0 (0 bits since 1 root arm)
+    encode_bool(&mut w, false).unwrap();
+    encode_constrained_int(&mut w, proc_code as i64, 0, 256).unwrap();
+    encode_constrained_int(&mut w, crit as i64, 0, 3).unwrap();
+    encode_open_type_raw(&mut w, payload).unwrap();
+    let _ = finish_aper_pdu(&mut w).unwrap();
+    out
+}
+
+fn encode_pdu_envelope_vec(proc_code: u8, crit: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = [0u8; 512];
+    let mut w = BitWriter::new(&mut out);
+    encode_bool(&mut w, false).unwrap();
+    encode_constrained_int(&mut w, proc_code as i64, 0, 256).unwrap();
+    encode_constrained_int(&mut w, crit as i64, 0, 3).unwrap();
+    encode_open_type_raw(&mut w, payload).unwrap();
+    finish_aper_pdu(&mut w).unwrap().to_vec()
+}
+
+fn encode_ext_msg_raw(has_outer_ext: bool, ies: &[(u16, u8, &[u8])], add_outer_ext_bytes: bool) -> Vec<u8> {
+    let mut out = [0u8; 512];
+    let mut w = BitWriter::new(&mut out);
+    encode_bool(&mut w, has_outer_ext).unwrap();
+    encode_length_constrained(&mut w, ies.len() as u32, 0, 65535).unwrap();
+    for &(id, crit, val) in ies {
+        encode_constrained_int(&mut w, id as i64, 0, 65536).unwrap();
+        encode_constrained_int(&mut w, crit as i64, 0, 3).unwrap();
+        if val.is_empty() {
+            encode_open_type_empty(&mut w).unwrap();
+        } else {
+            encode_open_type_raw(&mut w, val).unwrap();
+        }
+    }
+    if add_outer_ext_bytes {
+        // 1 extension addition present (normally small length = 1 -> 0 + 000000), bitmap = 1, open type [0xAB]
+        w.write_bits(0b0_000000_1, 8).unwrap();
+        encode_open_type_raw(&mut w, &[0xAB]).unwrap();
+    }
+    finish_aper_pdu(&mut w).unwrap().to_vec()
+}
+
+fn main() {
+    let mut pred = OpenTypeLenPredictor::new();
+    let _ = build_pdu_envelope;
+
+    // 1. Out-of-order optional IEs + 5 unknown IEs (exceeds initial cap 4 -> exercises geometric spill)
+    //    + NULL optional IE + outer sequence extension skip.
+    let big_val = {
+        // BigStruct { a: 0x1234, b: [1..9], c: [9..17], d: true }
+        let mut b = [0u8; 64];
+        let mut w = BitWriter::new(&mut b);
+        encode_constrained_int(&mut w, 0x1234, 0, 65536).unwrap();
+        for x in 1u8..=8 { w.write_bits(x as u64, 8).unwrap(); }
+        for x in 9u8..=16 { w.write_bits(x as u64, 8).unwrap(); }
+        encode_bool(&mut w, true).unwrap();
+        finish_aper_pdu(&mut w).unwrap().to_vec()
+    };
+    let body_ooo = encode_ext_msg_raw(
+        true,
+        &[
+            (901, 1, &[0x11]),
+            (40, 1, &[]),        // NULL optional
+            (30, 2, &big_val),   // ArenaRef optional
+            (902, 2, &[0x22, 0x33]),
+            (10, 0, &[42]),      // Mandatory SmallId out of order!
+            (903, 0, &[0x44]),
+            (904, 1, &[0x55]),
+            (905, 2, &[0x66]),
+        ],
+        true,
+    );
+    let pdu_ooo = encode_pdu_envelope_vec(7, 0, &body_ooo);
+
+    let mut mem_t = [0u8; 4096];
+    let mut a_t = BumpArena::new(&mut mem_t);
+    let dec_t = m9_tbl::MiniPdu::decode_pdu(&pdu_ooo, &mut a_t).unwrap();
+    let mut enc_t_buf = [0u8; 512];
+    let enc_t = dec_t.encode_pdu(&mut enc_t_buf, &mut pred).unwrap();
+
+    let mut mem_a = [0u8; 4096];
+    let mut a_a = BumpArena::new(&mut mem_a);
+    let dec_a = m9_auto::MiniPdu::decode_pdu(&pdu_ooo, &mut a_a).unwrap();
+    let mut enc_a_buf = [0u8; 512];
+    let enc_a = dec_a.encode_pdu(&mut enc_a_buf, &mut pred).unwrap();
+
+    assert_eq!(enc_t, enc_a, "Table vs Auto wire mismatch on OOO + 5 unknown IEs + outer ext");
+
+    // Verify unknown_ies exact order preservation in Auto decoded struct.
+    if let m9_auto::MiniPdu::InitiatingMessage(m9_auto::InitiatingMessage::ExtMsg(msg)) = dec_a {
+        assert_eq!(msg.small_id, 42);
+        assert_eq!(msg.small_id_1, AsnOpt::None);
+        assert!(msg.big_struct.is_some());
+        assert_eq!(msg.ext_msg_protocol_ies_item_value, AsnOpt::Some(()));
+        let ids: Vec<u16> = msg.unknown_ies.iter().map(|u| u.id).collect();
+        assert_eq!(ids, vec![901, 902, 903, 904, 905]);
+    } else {
+        panic!("expected ExtMsg variant");
+    }
+
+    // Re-decode canonical re-encoded bytes and assert bit-exact roundtrip.
+    let mut mem_a2 = [0u8; 4096];
+    let mut a_a2 = BumpArena::new(&mut mem_a2);
+    let dec_a2 = m9_auto::MiniPdu::decode_pdu(enc_a, &mut a_a2).unwrap();
+    assert_eq!(dec_a2, dec_a);
+
+    // 2. Duplicate IE -> DuplicateIe (matching TableVm).
+    let body_dup = encode_ext_msg_raw(false, &[(10, 0, &[1]), (10, 0, &[2])], false);
+    let pdu_dup = encode_pdu_envelope_vec(7, 0, &body_dup);
+    let mut mem = [0u8; 1024];
+    assert_eq!(
+        m9_auto::MiniPdu::decode_pdu(&pdu_dup, &mut BumpArena::new(&mut mem)),
+        Err(CodecError::DuplicateIe)
+    );
+    assert_eq!(
+        m9_tbl::MiniPdu::decode_pdu(&pdu_dup, &mut BumpArena::new(&mut mem)),
+        Err(CodecError::DuplicateIe)
+    );
+
+    // 3. Missing mandatory IE -> MissingMandatoryIe (matching TableVm).
+    let body_miss = encode_ext_msg_raw(false, &[(20, 1, &[7])], false);
+    let pdu_miss = encode_pdu_envelope_vec(7, 0, &body_miss);
+    assert_eq!(
+        m9_auto::MiniPdu::decode_pdu(&pdu_miss, &mut BumpArena::new(&mut mem)),
+        Err(CodecError::MissingMandatoryIe)
+    );
+    assert_eq!(
+        m9_tbl::MiniPdu::decode_pdu(&pdu_miss, &mut BumpArena::new(&mut mem)),
+        Err(CodecError::MissingMandatoryIe)
+    );
+
+    // 4. Invalid criticality == 3 (2-bit ENUMERATED(3) out of range) -> InvalidConstraint.
+    let mut bad_crit_body = [0u8; 32];
+    {
+        let mut w = BitWriter::new(&mut bad_crit_body);
+        encode_bool(&mut w, false).unwrap();
+        encode_length_constrained(&mut w, 1, 0, 65535).unwrap();
+        encode_constrained_int(&mut w, 10, 0, 65536).unwrap();
+        w.write_bits(3, 2).unwrap(); // criticality == 3 (invalid!)
+        encode_open_type_raw(&mut w, &[1]).unwrap();
+        let bytes = finish_aper_pdu(&mut w).unwrap().to_vec();
+        let pdu_bad_crit = encode_pdu_envelope_vec(7, 0, &bytes);
+        assert_eq!(
+            m9_auto::MiniPdu::decode_pdu(&pdu_bad_crit, &mut BumpArena::new(&mut mem)),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            m9_tbl::MiniPdu::decode_pdu(&pdu_bad_crit, &mut BumpArena::new(&mut mem)),
+            Err(CodecError::InvalidConstraint)
+        );
+    }
+
+    // 5. Non-extensible container (StrictMsg, procCode 9) receiving unknown IE -> UnknownNonExtensibleKey.
+    let mut strict_unk = [0u8; 64];
+    {
+        let mut w = BitWriter::new(&mut strict_unk);
+        encode_length_constrained(&mut w, 2, 0, 65535).unwrap();
+        encode_constrained_int(&mut w, 1, 0, 65536).unwrap();
+        encode_constrained_int(&mut w, 0, 0, 3).unwrap();
+        encode_open_type_raw(&mut w, &[9]).unwrap();
+        encode_constrained_int(&mut w, 999, 0, 65536).unwrap();
+        encode_constrained_int(&mut w, 1, 0, 3).unwrap();
+        encode_open_type_raw(&mut w, &[0xFF]).unwrap();
+        let bytes = finish_aper_pdu(&mut w).unwrap().to_vec();
+        let pdu_unk = encode_pdu_envelope_vec(9, 1, &bytes);
+        assert_eq!(
+            m9_auto::MiniPdu::decode_pdu(&pdu_unk, &mut BumpArena::new(&mut mem)),
+            Err(CodecError::UnknownNonExtensibleKey)
+        );
+        assert_eq!(
+            m9_tbl::MiniPdu::decode_pdu(&pdu_unk, &mut BumpArena::new(&mut mem)),
+            Err(CodecError::UnknownNonExtensibleKey)
+        );
+    }
+
+    // 6. FlatPduEnvelope NULL variant (procCode 11) and Unknown(RawProtocolIe) (procCode 77) round-trip.
+    let pdu_null = encode_pdu_envelope_vec(11, 2, &[]);
+    let mut mem_n = [0u8; 512];
+    let mut a_n = BumpArena::new(&mut mem_n);
+    let dec_n = m9_auto::MiniPdu::decode_pdu(&pdu_null, &mut a_n).unwrap();
+    let mut enc_n_buf = [0u8; 64];
+    let enc_n = dec_n.encode_pdu(&mut enc_n_buf, &mut pred).unwrap();
+    let mut mem_nt = [0u8; 512];
+    let dec_nt = m9_tbl::MiniPdu::decode_pdu(&pdu_null, &mut BumpArena::new(&mut mem_nt)).unwrap();
+    let mut enc_nt_buf = [0u8; 64];
+    let enc_nt = dec_nt.encode_pdu(&mut enc_nt_buf, &mut pred).unwrap();
+    assert_eq!(enc_n, enc_nt);
+
+    let pdu_unk_proc = encode_pdu_envelope_vec(77, 2, &[0xDE, 0xAD, 0xBE, 0xEF]);
+    let mut mem_u = [0u8; 512];
+    let mut a_u = BumpArena::new(&mut mem_u);
+    let dec_u = m9_auto::MiniPdu::decode_pdu(&pdu_unk_proc, &mut a_u).unwrap();
+    assert_eq!(
+        *dec_u,
+        m9_auto::MiniPdu::InitiatingMessage(m9_auto::InitiatingMessage::Unknown(RawProtocolIe {
+            id: 77,
+            criticality: 2,
+            value: &[0xDE, 0xAD, 0xBE, 0xEF],
+        }))
+    );
+    let mut enc_u_buf = [0u8; 64];
+    let enc_u = dec_u.encode_pdu(&mut enc_u_buf, &mut pred).unwrap();
+    assert_eq!(enc_u, pdu_unk_proc.as_slice());
+}
+"#;
+
+    compile_and_run_driver(
+        &tmp.path,
+        "m9_flat_e2e_harness",
+        harness,
+        CodegenRule::Aper,
+        &rlib_dir,
+        &[("m9_tbl", lib_tbl.as_path()), ("m9_auto", lib_auto.as_path())],
+    );
+}
+
+
 
 

@@ -81,7 +81,10 @@ pub(crate) fn build_table_image(
     // Index registration pass: iterate active types in ascending `model.reachable` order.
     for (tid, ltype) in model.active_types() {
         match ltype {
-            LogicalType::FlatIeContainer(_) if ir.rule() == CodegenRule::Aper => {
+            LogicalType::FlatIeContainer(_)
+                if ir.rule() == CodegenRule::Aper
+                    && decisions.tier_of(tid) == ExecTier::TableVm =>
+            {
                 let idx = lowerer.flat_containers.len() as u32;
                 lowerer.image.flat_container_indices.insert(tid, idx);
                 lowerer.flat_containers.push(tid);
@@ -97,7 +100,10 @@ pub(crate) fn build_table_image(
                 lowerer.image.flat_choice_ext_indices.insert(tid, idx);
                 lowerer.flat_choice_exts.push(tid);
             }
-            LogicalType::FlatPduEnvelope(_) if ir.rule() == CodegenRule::Aper => {
+            LogicalType::FlatPduEnvelope(_)
+                if ir.rule() == CodegenRule::Aper
+                    && decisions.tier_of(tid) == ExecTier::TableVm =>
+            {
                 let idx = lowerer.flat_pdu_envs.len() as u32;
                 lowerer.image.flat_pdu_env_indices.insert(tid, idx);
                 lowerer.flat_pdu_envs.push(tid);

@@ -58,6 +58,10 @@ pub struct CostModel {
     /// Maximum root field count for compact `SEQUENCE`/`SET` structs promoted along a P6 root
     /// envelope or as direct inline root arms of a P5 unrolled `CHOICE`. Default: `12`.
     pub max_auto_root_struct_fields: usize,
+    /// Maximum entry count for automatic APER M9 unrolling of non-extension `FlatIeContainer`s
+    /// (`0` disables automatic unrolling for both `FlatPduEnvelope` and `FlatIeContainer`).
+    /// Default: `12`.
+    pub max_auto_flat_ie_entries: usize,
 }
 
 impl Default for CostModel {
@@ -79,12 +83,13 @@ impl Default for CostModel {
             max_auto_choice_arms: 16,
             max_auto_root_envelope_depth: 6,
             max_auto_root_struct_fields: 12,
+            max_auto_flat_ie_entries: 12,
         }
     }
 }
 
 impl CostModel {
-    /// Validates all 15 heuristic thresholds against their allowed compiler bounds.
+    /// Validates all 16 heuristic thresholds against their allowed compiler bounds.
     ///
     /// Called both by `.vasn-profile` / CLI `--cost` parsing and unconditionally at the start of
     /// Phase 2 (`decide_codegen`) so invalid API-constructed cost models cannot trigger division
@@ -165,6 +170,12 @@ impl CostModel {
             0,
             64,
         )?;
+        check_usize_range(
+            "max_auto_flat_ie_entries",
+            self.max_auto_flat_ie_entries,
+            0,
+            64,
+        )?;
         Ok(())
     }
 
@@ -236,9 +247,12 @@ impl CostModel {
             "max_auto_root_struct_fields" => {
                 next.max_auto_root_struct_fields = parse_cost_usize(field, val)?;
             }
+            "max_auto_flat_ie_entries" => {
+                next.max_auto_flat_ie_entries = parse_cost_usize(field, val)?;
+            }
             other => {
                 return Err(format!(
-                    "unknown `cost.*` field `{other}` (expected max_cold_unroll_root_fields, min_bit_window_saved_reads, min_bit_window_coverage_ratio, min_sparse_preamble_run, max_hot_ioc_propagation_entries, max_inline_always_seq_fields, max_inline_always_choice_arms, max_cross_layer_fuse_depth, max_sroa_analysis_depth, max_sroa_wrapper_depth, max_auto_seq_of_elem_fields, max_auto_seq_of_child_depth, max_auto_choice_arms, max_auto_root_envelope_depth, or max_auto_root_struct_fields)"
+                    "unknown `cost.*` field `{other}` (expected max_cold_unroll_root_fields, min_bit_window_saved_reads, min_bit_window_coverage_ratio, min_sparse_preamble_run, max_hot_ioc_propagation_entries, max_inline_always_seq_fields, max_inline_always_choice_arms, max_cross_layer_fuse_depth, max_sroa_analysis_depth, max_sroa_wrapper_depth, max_auto_seq_of_elem_fields, max_auto_seq_of_child_depth, max_auto_choice_arms, max_auto_root_envelope_depth, max_auto_root_struct_fields, or max_auto_flat_ie_entries)"
                 ));
             }
         }
@@ -308,6 +322,7 @@ mod tests {
             ("max_auto_choice_arms", "8"),
             ("max_auto_root_envelope_depth", "5"),
             ("max_auto_root_struct_fields", "10"),
+            ("max_auto_flat_ie_entries", "16"),
         ] {
             c.set_field(k, v).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
         }
@@ -326,6 +341,7 @@ mod tests {
         assert_eq!(c.max_auto_choice_arms, 8);
         assert_eq!(c.max_auto_root_envelope_depth, 5);
         assert_eq!(c.max_auto_root_struct_fields, 10);
+        assert_eq!(c.max_auto_flat_ie_entries, 16);
     }
 
     #[test]
@@ -345,6 +361,7 @@ mod tests {
         assert!(c.set_field("max_auto_choice_arms", "65").is_err());
         assert!(c.set_field("max_auto_root_envelope_depth", "13").is_err());
         assert!(c.set_field("max_auto_root_struct_fields", "65").is_err());
+        assert!(c.set_field("max_auto_flat_ie_entries", "65").is_err());
         assert!(c.set_field("unknown_knob", "1").is_err());
         assert_eq!(c, CostModel::default());
     }

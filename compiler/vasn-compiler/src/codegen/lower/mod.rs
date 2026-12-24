@@ -243,4 +243,220 @@ mod tests {
         lowered.table_image.fields[0].op = FieldStorageOp::BitWindowRun { run_idx: 999 };
         assert!(verify_lowered(&model, &decisions, &lowered).is_err());
     }
+
+    #[test]
+    fn m9_flat_ie_auto_unroll_respects_threshold_ext_container_api_roots_and_prunes_rodata() {
+        let big_entries = (1..=14)
+            .map(|i| {
+                format!("            {{ ID {i} CRITICALITY ignore TYPE SmallInt PRESENCE optional }}")
+            })
+            .collect::<Vec<_>>()
+            .join(" |\n");
+        let asn = format!(
+            r#"
+        M9FlatLowerMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        ProtocolIE-ID ::= INTEGER (0..65535)
+        ProcedureCode ::= INTEGER (0..255)
+        Criticality ::= ENUMERATED {{ reject, ignore, notify }}
+        Presence ::= ENUMERATED {{ optional, conditional, mandatory }}
+
+        MINI-IES ::= CLASS {{
+            &id          ProtocolIE-ID UNIQUE,
+            &criticality Criticality,
+            &Value,
+            &presence    Presence
+        }} WITH SYNTAX {{
+            ID          &id
+            CRITICALITY &criticality
+            TYPE        &Value
+            PRESENCE    &presence
+        }}
+
+        MINI-EXT-IES ::= CLASS {{
+            &id          ProtocolIE-ID UNIQUE,
+            &criticality Criticality,
+            &Extension,
+            &presence    Presence
+        }} WITH SYNTAX {{
+            ID          &id
+            CRITICALITY &criticality
+            EXTENSION   &Extension
+            PRESENCE    &presence
+        }}
+
+        MINI-PROC ::= CLASS {{
+            &InitiatingMessage,
+            &procedureCode ProcedureCode UNIQUE,
+            &criticality   Criticality DEFAULT ignore
+        }} WITH SYNTAX {{
+            INITIATING MESSAGE &InitiatingMessage
+            PROCEDURE CODE     &procedureCode
+            [CRITICALITY       &criticality]
+        }}
+
+        ProtocolIE-Container {{ MINI-IES : SetParam }} ::=
+            SEQUENCE (SIZE (0..65535)) OF ProtocolIE-Field {{{{ SetParam }}}}
+
+        ProtocolIE-Field {{ MINI-IES : SetParam }} ::= SEQUENCE {{
+            id          MINI-IES.&id          ({{SetParam}}),
+            criticality MINI-IES.&criticality ({{SetParam}}{{@id}}),
+            value       MINI-IES.&Value       ({{SetParam}}{{@id}})
+        }}
+
+        ProtocolExtensionContainer {{ MINI-EXT-IES : ExtSetParam }} ::=
+            SEQUENCE (SIZE (1..65535)) OF ProtocolExtensionField {{{{ ExtSetParam }}}}
+
+        ProtocolExtensionField {{ MINI-EXT-IES : ExtSetParam }} ::= SEQUENCE {{
+            id             MINI-EXT-IES.&id          ({{ExtSetParam}}),
+            criticality    MINI-EXT-IES.&criticality ({{ExtSetParam}}{{@id}}),
+            extensionValue MINI-EXT-IES.&Extension   ({{ExtSetParam}}{{@id}})
+        }}
+
+        SmallInt ::= INTEGER (0..255)
+        InnerPayload ::= SEQUENCE {{
+            x SmallInt,
+            exts ProtocolExtensionContainer {{{{ InnerExts }}}} OPTIONAL
+        }}
+        InnerExts MINI-EXT-IES ::= {{
+            {{ ID 100 CRITICALITY ignore EXTENSION SmallInt PRESENCE optional }},
+            ...
+        }}
+
+        SmallMsg ::= SEQUENCE {{
+            protocolIEs ProtocolIE-Container {{{{ SmallMsgIEs }}}},
+            ...
+        }}
+        SmallMsgIEs MINI-IES ::= {{
+            {{ ID 1 CRITICALITY reject TYPE SmallInt PRESENCE mandatory }} |
+            {{ ID 2 CRITICALITY ignore TYPE InnerPayload PRESENCE optional }},
+            ...
+        }}
+
+        BigMsg ::= SEQUENCE {{
+            protocolIEs ProtocolIE-Container {{{{ BigMsgIEs }}}},
+            ...
+        }}
+        BigMsgIEs MINI-IES ::= {{
+{big_entries},
+            ...
+        }}
+
+        MiniProcs MINI-PROC ::= {{
+            {{ INITIATING MESSAGE SmallMsg PROCEDURE CODE 1 CRITICALITY reject }} |
+            {{ INITIATING MESSAGE BigMsg   PROCEDURE CODE 2 CRITICALITY ignore }},
+            ...
+        }}
+
+        InitiatingMessage ::= SEQUENCE {{
+            procedureCode MINI-PROC.&procedureCode ({{MiniProcs}}),
+            criticality   MINI-PROC.&criticality   ({{MiniProcs}}{{@procedureCode}}),
+            value         MINI-PROC.&InitiatingMessage ({{MiniProcs}}{{@procedureCode}})
+        }}
+
+        Mini-PDU ::= CHOICE {{
+            initiatingMessage InitiatingMessage,
+            ...
+        }}
+        END
+        "#
+        );
+
+        let compiled = compile_sources(&[("m9_lower.asn", &asn)], &CompilerConfig::default())
+            .expect("compile m9_lower");
+        let tables = compiled.tables.as_view();
+        let mcfg = ModelConfig {
+            rule: CodegenRule::Aper,
+            roots: vec!["Mini-PDU".into()],
+            flatten_protocol_ie: true,
+        };
+        let model = build_data_model(&tables, &mcfg).expect("build flat model");
+        let ir = RuleIrView::new(&tables, CodegenRule::Aper);
+
+        let find_tid = |name: &str| {
+            model
+                .active_types()
+                .find_map(|(tid, _)| (ir.type_name(tid) == Some(name)).then_some(tid))
+                .unwrap_or_else(|| panic!("missing active type {name}"))
+        };
+        let env_tid = find_tid("InitiatingMessage");
+        let small_tid = find_tid("SmallMsg");
+        let big_tid = find_tid("BigMsg");
+        let inner_tid = find_tid("InnerPayload");
+        let ext_cont_tid = model
+            .active_types()
+            .find_map(|(tid, lt)| {
+                matches!(lt, crate::codegen::model::LogicalType::FlatIeContainer(c) if c.is_ext_container)
+                    .then_some(tid)
+            })
+            .expect("expected active IS_EXT_CONTAINER FlatIeContainer");
+
+        // 1. Auto-Unroll (`max_auto_flat_ie_entries = 12`, `--api=roots`):
+        //    - InitiatingMessage (FlatPduEnvelope) & SmallMsg (2 <= 12) unroll + InlineHint::Never
+        //      and are pruned from TableImage;
+        //    - BigMsg (14 > 12) and IS_EXT_CONTAINER remain in TableVm;
+        //    - InnerPayload (referenced by unrolled SmallMsg) stays in `emitted_impls`.
+        let dcfg_auto = DecisionConfig {
+            unroll: UnrollPolicy::Auto,
+            hot_types: Vec::new(),
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: CostModel::default(),
+        };
+        let decs_auto = decide_codegen(&model, &ir, &dcfg_auto).expect("decide auto");
+        let lowered_auto = lower_codec(&model, &ir, &decs_auto).expect("lower auto");
+
+        assert_eq!(decs_auto.tier_of(env_tid), crate::codegen::decide::ExecTier::Unrolled);
+        assert_eq!(decs_auto.tier_of(small_tid), crate::codegen::decide::ExecTier::Unrolled);
+        assert_eq!(
+            decs_auto.decision(env_tid).unwrap().decode_inline,
+            crate::codegen::decide::InlineHint::Never
+        );
+        assert_eq!(
+            decs_auto.decision(small_tid).unwrap().encode_inline,
+            crate::codegen::decide::InlineHint::Never
+        );
+        assert_eq!(decs_auto.tier_of(big_tid), crate::codegen::decide::ExecTier::TableVm);
+        assert_eq!(
+            decs_auto.tier_of(ext_cont_tid),
+            crate::codegen::decide::ExecTier::TableVm
+        );
+
+        assert!(!lowered_auto.table_image.flat_pdu_env_indices.contains_key(&env_tid));
+        assert!(!lowered_auto.table_image.flat_container_indices.contains_key(&small_tid));
+        assert!(lowered_auto.table_image.flat_container_indices.contains_key(&big_tid));
+        assert!(lowered_auto.table_image.flat_container_indices.contains_key(&ext_cont_tid));
+
+        assert!(lowered_auto.emitted_impls.iter().any(|e| {
+            e.tid == env_tid && e.kind == EmittedImplKind::FlatPduEnvelopeCodegen
+        }));
+        assert!(lowered_auto.emitted_impls.iter().any(|e| {
+            e.tid == small_tid && e.kind == EmittedImplKind::FlatIeContainerCodegen
+        }));
+        assert!(lowered_auto.emitted_impls.iter().any(|e| e.tid == inner_tid));
+
+        // 2. `max_auto_flat_ie_entries = 0` disables BOTH FlatPduEnvelope & FlatIeContainer unrolling.
+        let dcfg_zero = DecisionConfig {
+            cost: CostModel {
+                max_auto_flat_ie_entries: 0,
+                ..CostModel::default()
+            },
+            ..dcfg_auto.clone()
+        };
+        let decs_zero = decide_codegen(&model, &ir, &dcfg_zero).expect("decide zero");
+        let lowered_zero = lower_codec(&model, &ir, &decs_zero).expect("lower zero");
+        assert_eq!(decs_zero.tier_of(env_tid), crate::codegen::decide::ExecTier::TableVm);
+        assert_eq!(decs_zero.tier_of(small_tid), crate::codegen::decide::ExecTier::TableVm);
+        assert!(lowered_zero.table_image.flat_pdu_env_indices.contains_key(&env_tid));
+        assert!(lowered_zero.table_image.flat_container_indices.contains_key(&small_tid));
+
+        // 3. Pure Table (`unroll = None`) keeps everything in TableVm.
+        let dcfg_tbl = DecisionConfig {
+            unroll: UnrollPolicy::None,
+            ..dcfg_auto
+        };
+        let decs_tbl = decide_codegen(&model, &ir, &dcfg_tbl).expect("decide table");
+        assert_eq!(decs_tbl.tier_of(env_tid), crate::codegen::decide::ExecTier::TableVm);
+        assert_eq!(decs_tbl.tier_of(small_tid), crate::codegen::decide::ExecTier::TableVm);
+    }
 }
+

@@ -143,9 +143,25 @@ fn analyze_candidates(
 
     for (tid, ltype) in model.active_types() {
         match ltype {
-            LogicalType::FlatIeContainer(_)
-            | LogicalType::FlatChoiceExt(_)
-            | LogicalType::FlatPduEnvelope(_) => record_flat_table_only(&mut s1, tid),
+            LogicalType::FlatChoiceExt(_) => record_flat_table_only(&mut s1, tid),
+            LogicalType::FlatIeContainer(c) => {
+                if config.cost.max_auto_flat_ie_entries == 0
+                    || c.is_ext_container
+                    || c.entries.len() > config.cost.max_auto_flat_ie_entries
+                    || c.entries.len() > 64
+                {
+                    record_flat_table_only(&mut s1, tid);
+                } else {
+                    record_auto_flat_unroll(&mut s1, tid);
+                }
+            }
+            LogicalType::FlatPduEnvelope(_) => {
+                if config.cost.max_auto_flat_ie_entries == 0 {
+                    record_flat_table_only(&mut s1, tid);
+                } else {
+                    record_auto_flat_unroll(&mut s1, tid);
+                }
+            }
             LogicalType::Struct(s) => analyze_struct_candidates(&mut s1, model, ir, config, tid, s),
             LogicalType::Choice(c) => analyze_choice_candidates(&mut s1, model, ir, config, tid, c),
             LogicalType::SeqOf(so) => {
@@ -172,6 +188,25 @@ fn record_flat_table_only(s1: &mut Stage1, tid: TypeId) {
         passes_cold_gain_gate: false,
         activated: true,
         kind: OptDiagnosticKind::FlatProtocolIe,
+    });
+}
+
+fn record_auto_flat_unroll(s1: &mut Stage1, tid: TypeId) {
+    let diag_idx = s1.diagnostics.len();
+    s1.diagnostics.push(OptDiagnostic {
+        anchor: tid,
+        delivery: OptDelivery::CodegenOnly,
+        required_unroll: vec![tid],
+        passes_cold_gain_gate: true,
+        activated: false,
+        kind: OptDiagnosticKind::FlatProtocolIe,
+    });
+    s1.promoted_diags.push((tid, diag_idx));
+    s1.edges.push(PromotionEdge {
+        anchor: tid,
+        required: vec![tid],
+        passes_cold_gate: true,
+        strict_children: false,
     });
 }
 
@@ -672,9 +707,14 @@ fn assign_tiers_and_mirror_aliases(
     for (tid, ltype) in model.active_types() {
         let is_unrolled = promoted_unrolled.get(&tid).copied().unwrap_or(false);
         let tier = match ltype {
-            LogicalType::FlatIeContainer(_)
-            | LogicalType::FlatChoiceExt(_)
-            | LogicalType::FlatPduEnvelope(_) => ExecTier::TableVm,
+            LogicalType::FlatChoiceExt(_) => ExecTier::TableVm,
+            LogicalType::FlatIeContainer(_) | LogicalType::FlatPduEnvelope(_) => {
+                if is_unrolled {
+                    ExecTier::Unrolled
+                } else {
+                    ExecTier::TableVm
+                }
+            }
             LogicalType::Struct(_) if is_unrolled => ExecTier::Unrolled,
             LogicalType::Struct(_) if s1.naturally_non_table_seqs.contains(&tid) => {
                 ExecTier::ColdGen
@@ -1151,7 +1191,11 @@ fn finalize_decisions(
             LogicalType::FlatIeContainer(_)
             | LogicalType::FlatChoiceExt(_)
             | LogicalType::FlatPduEnvelope(_) => {
-                let hint = ctx.table_inline_hint(tid);
+                let hint = if tier == ExecTier::TableVm {
+                    ctx.table_inline_hint(tid)
+                } else {
+                    InlineHint::Never
+                };
                 (hint, hint, TypePlanKind::FlatTable)
             }
             LogicalType::Enum(e) => {

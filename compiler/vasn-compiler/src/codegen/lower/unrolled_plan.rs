@@ -54,6 +54,10 @@ pub enum EmittedImplKind {
     KeyedOpenType,
     /// APER flattened ProtocolIE Table wrapper (`Container`, `ChoiceExt`, or `PduEnvelope`).
     FlatTable(FlatTableKind),
+    /// Specialized APER unrolled `FlatIeContainer` codec (M9).
+    FlatIeContainerCodegen,
+    /// Specialized APER unrolled `FlatPduEnvelope` codec (M9).
+    FlatPduEnvelopeCodegen,
 }
 
 /// One nominal `impl` block to emit in Phase 4, already filtered by API export & dep closure.
@@ -90,18 +94,24 @@ pub(crate) fn build_emitted_impls(
         let emit_codec = export_pub || needed_internal.contains(&tid);
 
         let kind = match ltype {
-            LogicalType::FlatIeContainer(_) if emit_codec => image
-                .flat_container_indices
-                .get(&tid)
-                .map(|&idx| EmittedImplKind::FlatTable(FlatTableKind::Container(idx))),
+            LogicalType::FlatIeContainer(_) if emit_codec => {
+                if let Some(&idx) = image.flat_container_indices.get(&tid) {
+                    Some(EmittedImplKind::FlatTable(FlatTableKind::Container(idx)))
+                } else {
+                    Some(EmittedImplKind::FlatIeContainerCodegen)
+                }
+            }
             LogicalType::FlatChoiceExt(_) if emit_codec => image
                 .flat_choice_ext_indices
                 .get(&tid)
                 .map(|&idx| EmittedImplKind::FlatTable(FlatTableKind::ChoiceExt(idx))),
-            LogicalType::FlatPduEnvelope(_) if emit_codec => image
-                .flat_pdu_env_indices
-                .get(&tid)
-                .map(|&idx| EmittedImplKind::FlatTable(FlatTableKind::PduEnvelope(idx))),
+            LogicalType::FlatPduEnvelope(_) if emit_codec => {
+                if let Some(&idx) = image.flat_pdu_env_indices.get(&tid) {
+                    Some(EmittedImplKind::FlatTable(FlatTableKind::PduEnvelope(idx)))
+                } else {
+                    Some(EmittedImplKind::FlatPduEnvelopeCodegen)
+                }
+            }
             LogicalType::Enum(_) if emit_codec => Some(EmittedImplKind::Enum),
             LogicalType::Struct(_) if emit_codec => {
                 if let Some(&struct_idx) = image.struct_indices.get(&tid) {
@@ -158,6 +168,18 @@ fn collect_internal_codec_deps(
         }
 
         match ltype {
+            LogicalType::FlatIeContainer(c) if decisions.tier_of(tid) != ExecTier::TableVm => {
+                needed.insert(tid);
+                for entry in &c.entries {
+                    mark_internal_codec_dep(model, ir, &mut needed, entry.target_tid);
+                }
+            }
+            LogicalType::FlatPduEnvelope(env) if decisions.tier_of(tid) != ExecTier::TableVm => {
+                needed.insert(tid);
+                for entry in &env.entries {
+                    mark_internal_codec_dep(model, ir, &mut needed, entry.target_tid);
+                }
+            }
             LogicalType::Struct(s) if decisions.tier_of(tid) != ExecTier::TableVm => {
                 needed.insert(tid);
                 for f in s.all_fields() {

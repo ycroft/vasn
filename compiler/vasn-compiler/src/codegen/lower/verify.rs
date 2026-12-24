@@ -403,6 +403,8 @@ pub fn verify_lowered(
             CustomDecodeOp::SeqOfUnrolledNominalSlice { elem_concrete, .. } => {
                 if img.struct_indices.contains_key(&elem_concrete)
                     || img.choice_indices.contains_key(&elem_concrete)
+                    || img.flat_container_indices.contains_key(&elem_concrete)
+                    || img.flat_pdu_env_indices.contains_key(&elem_concrete)
                 {
                     return Err(CodegenError::InvalidIr(format!(
                         "Phase 3 invariant violated: custom_ops[{i}] SeqOfUnrolledNominalSlice targets TableVm TypeId({})",
@@ -506,6 +508,26 @@ pub fn verify_lowered(
                     )?;
                 }
             },
+            EmittedImplKind::FlatIeContainerCodegen => {
+                if decisions.tier_of(imp.tid) != ExecTier::Unrolled
+                    || img.flat_container_indices.contains_key(&imp.tid)
+                {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 3 invariant violated: emitted_impls[{i}] FlatIeContainerCodegen TypeId({}) must be Unrolled and absent from TableImage",
+                        imp.tid.as_u32()
+                    )));
+                }
+            }
+            EmittedImplKind::FlatPduEnvelopeCodegen => {
+                if decisions.tier_of(imp.tid) != ExecTier::Unrolled
+                    || img.flat_pdu_env_indices.contains_key(&imp.tid)
+                {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 3 invariant violated: emitted_impls[{i}] FlatPduEnvelopeCodegen TypeId({}) must be Unrolled and absent from TableImage",
+                        imp.tid.as_u32()
+                    )));
+                }
+            }
             EmittedImplKind::Enum | EmittedImplKind::KeyedOpenType => {}
         }
     }
