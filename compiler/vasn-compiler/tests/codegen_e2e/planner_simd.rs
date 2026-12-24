@@ -1295,8 +1295,51 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
             None,
             "{suffix}: Ext64OptSeq (64 optionals) must NOT fuse ext+preamble"
         );
+        // P6 RootEnvelope promotes exported root CHOICE `ExtChoiceParity` (5 arms <= 16) in `Auto`,
+        // activating its 4-bit fused ext(0)+idx header directly without requiring `--hot` or `All`.
+        assert_eq!(
+            auto_plan.decisions.tier_of(ch_tid),
+            ExecTier::Unrolled,
+            "{suffix}: exported root CHOICE ExtChoiceParity must be auto-promoted via P6 RootEnvelope"
+        );
         assert!(
             auto_plan.decisions.diagnostics().iter().any(|d| {
+                d.anchor == ch_tid
+                    && d.delivery == OptDelivery::CodegenOnly
+                    && d.activated
+                    && matches!(
+                        d.kind,
+                        vasn_compiler::codegen::decide::OptDiagnosticKind::ChoiceHeaderFusion {
+                            total_bits: 4
+                        }
+                    )
+            }),
+            "{suffix}: ExtChoiceParity (5 root arms) must activate 4-bit ChoiceHeaderFusion under auto"
+        );
+        assert_eq!(
+            auto_plan
+                .decisions
+                .decision(ch_tid)
+                .and_then(|d| d.header_fusion_bits()),
+            Some(4),
+            "{suffix}: Auto-promoted ExtChoiceParity must activate 4-bit fused ext(0)+idx"
+        );
+
+        // 2. Generate Pure Table and Full Unroll and verify emitted idioms.
+        let tbl_cfg = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile::pure_table(),
+            no_std_header: true,
+        };
+        let tbl_plan = plan_codegen(&view, &tbl_cfg).expect("plan pure table");
+        assert_eq!(
+            tbl_plan.decisions.tier_of(ch_tid),
+            ExecTier::TableVm,
+            "{suffix}: Pure Table must keep ExtChoiceParity in TableVm"
+        );
+        assert!(
+            tbl_plan.decisions.diagnostics().iter().any(|d| {
                 d.anchor == ch_tid
                     && d.delivery == OptDelivery::CodegenOnly
                     && !d.activated
@@ -1307,16 +1350,8 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
                         }
                     )
             }),
-            "{suffix}: ExtChoiceParity (5 root arms) must recognize 4-bit ChoiceHeaderFusion candidate"
+            "{suffix}: Pure Table must recognize 4-bit ChoiceHeaderFusion without activating it"
         );
-
-        // 2. Generate Pure Table and Full Unroll and verify emitted idioms.
-        let tbl_cfg = CodegenConfig {
-            rule,
-            roots: roots.clone(),
-            profile: CodegenProfile::pure_table(),
-            no_std_header: true,
-        };
         let unr_cfg = CodegenConfig {
             rule,
             roots: roots.clone(),

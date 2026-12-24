@@ -9,6 +9,7 @@
 //!    [`TypeDecision`]s (with canonical [`SeqRootSegment`] streams) followed by [`verify_decisions`].
 
 pub mod bit_window;
+pub mod choice_root;
 pub mod cost_model;
 pub mod hot_path;
 pub mod preamble;
@@ -74,6 +75,9 @@ struct Stage1 {
     batch_structs: BTreeMap<TypeId, (BatchStructPlan, usize)>,
     loop_body_diags: Vec<(TypeId, usize)>,
     loop_body_tids: BTreeSet<TypeId>,
+    auto_choice_diags: Vec<(TypeId, usize)>,
+    root_envelope_diags: Vec<(TypeId, usize)>,
+    root_envelope_tids: BTreeSet<TypeId>,
 }
 
 struct TierSchedule {
@@ -144,7 +148,7 @@ fn analyze_candidates(
             | LogicalType::FlatChoiceExt(_)
             | LogicalType::FlatPduEnvelope(_) => record_flat_table_only(&mut s1, tid),
             LogicalType::Struct(s) => analyze_struct_candidates(&mut s1, model, ir, config, tid, s),
-            LogicalType::Choice(c) => analyze_choice_candidates(&mut s1, ir, tid, c),
+            LogicalType::Choice(c) => analyze_choice_candidates(&mut s1, model, ir, config, tid, c),
             LogicalType::SeqOf(so) => {
                 analyze_seq_of_candidates(&mut s1, model, ir, config, tid, so);
             }
@@ -154,6 +158,8 @@ fn analyze_candidates(
             _ => {}
         }
     }
+
+    analyze_root_envelope_and_flat_choices(&mut s1, model, ir, config);
 
     s1
 }
@@ -187,6 +193,18 @@ fn analyze_struct_candidates(
     analyze_struct_table_bit_window(s1, model, ir, &config.cost, tid, s);
     analyze_struct_sparse_preamble(s1, &config.cost, tid, s, &claimed);
     analyze_struct_header_fusion(s1, ir, tid, s);
+
+    // P5: When this struct is promoted to `Unrolled` in `Auto`, cascade to its direct inline
+    // non-extension `CHOICE` fields so unrolled code never bounces back into `TableVm`.
+    let child_choices = choice_root::collect_struct_child_choices(model, &config.cost, s);
+    if !child_choices.is_empty() {
+        s1.edges.push(PromotionEdge {
+            anchor: tid,
+            required: child_choices,
+            passes_cold_gate: false,
+            strict_children: false,
+        });
+    }
 }
 
 fn analyze_struct_fixed_bit_window(
@@ -327,7 +345,14 @@ fn analyze_struct_header_fusion(
     }
 }
 
-fn analyze_choice_candidates(s1: &mut Stage1, ir: &RuleIrView<'_>, tid: TypeId, c: &ChoiceModel) {
+fn analyze_choice_candidates(
+    s1: &mut Stage1,
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+    tid: TypeId,
+    c: &ChoiceModel,
+) {
     if !c.root_arms.is_empty() && c.root_arms.len() + c.ext_arms.len() < usize::from(u16::MAX) {
         s1.table_eligible_choices.insert(tid);
     }
@@ -342,6 +367,18 @@ fn analyze_choice_candidates(s1: &mut Stage1, ir: &RuleIrView<'_>, tid: TypeId, 
             kind: OptDiagnosticKind::ChoiceHeaderFusion { total_bits },
         });
         s1.choice_headers.insert(tid, (total_bits, diag_idx));
+    }
+
+    // P5: When this `CHOICE` is promoted in `Auto`, cascade to its direct inline root-arm
+    // `CHOICE`s and compact `SEQUENCE`/`SET`s so arms don't immediately bounce back to `TableVm`.
+    let cascade_children = choice_root::collect_choice_cascade_children(model, &config.cost, c);
+    if !cascade_children.is_empty() {
+        s1.edges.push(PromotionEdge {
+            anchor: tid,
+            required: cascade_children,
+            passes_cold_gate: false,
+            strict_children: false,
+        });
     }
 }
 
@@ -455,6 +492,62 @@ fn record_seq_of_loop_body(s1: &mut Stage1, anchor: TypeId, lb: SeqOfLoopBodyPla
         strict_children: false,
     });
     s1.loop_body_diags.push((lb.elem_tid, diag_idx));
+}
+
+fn analyze_root_envelope_and_flat_choices(
+    s1: &mut Stage1,
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+) {
+    // P6: Bounded PDU root-envelope auto-unrolling (UPER & APER).
+    for plan in choice_root::analyze_root_envelopes(model, ir, &config.cost) {
+        let diag_idx = s1.diagnostics.len();
+        s1.diagnostics.push(OptDiagnostic {
+            anchor: plan.root_tid,
+            delivery: OptDelivery::CodegenOnly,
+            required_unroll: plan.promoted.clone(),
+            passes_cold_gain_gate: true,
+            activated: false,
+            kind: OptDiagnosticKind::RootEnvelope {
+                choice_count: plan.choice_count,
+                struct_count: plan.struct_count,
+            },
+        });
+        s1.root_envelope_tids.extend(plan.promoted.iter().copied());
+        s1.edges.push(PromotionEdge {
+            anchor: plan.root_tid,
+            required: plan.promoted,
+            passes_cold_gate: true,
+            strict_children: false,
+        });
+        s1.root_envelope_diags.push((plan.root_tid, diag_idx));
+    }
+
+    // P5 (APER FlatIeContainer): Promote small non-recursive `CHOICE`s directly referenced by
+    // flattened ProtocolIE containers (e.g. `Cause`) so they avoid `decode_choice_into_trusted`.
+    for choice_tid in choice_root::collect_flat_container_small_choices(model, ir, &config.cost) {
+        let root_arms = match model.logical_type(choice_tid) {
+            Some(LogicalType::Choice(c)) => c.root_arms.len(),
+            _ => continue,
+        };
+        let diag_idx = s1.diagnostics.len();
+        s1.diagnostics.push(OptDiagnostic {
+            anchor: choice_tid,
+            delivery: OptDelivery::CodegenOnly,
+            required_unroll: vec![choice_tid],
+            passes_cold_gain_gate: true,
+            activated: false,
+            kind: OptDiagnosticKind::AutoChoice { root_arms },
+        });
+        s1.edges.push(PromotionEdge {
+            anchor: choice_tid,
+            required: vec![choice_tid],
+            passes_cold_gate: true,
+            strict_children: false,
+        });
+        s1.auto_choice_diags.push((choice_tid, diag_idx));
+    }
 }
 
 fn resolve_tier_fixpoint(
@@ -624,6 +717,26 @@ fn finalize_decisions(
                 s1.diagnostics[diag_idx].activated = true;
             }
         }
+        for (root_tid, diag_idx) in core::mem::take(&mut s1.root_envelope_diags) {
+            if schedule
+                .promoted_unrolled
+                .get(&root_tid)
+                .copied()
+                .unwrap_or(false)
+            {
+                s1.diagnostics[diag_idx].activated = true;
+            }
+        }
+        for (choice_tid, diag_idx) in core::mem::take(&mut s1.auto_choice_diags) {
+            if schedule
+                .promoted_unrolled
+                .get(&choice_tid)
+                .copied()
+                .unwrap_or(false)
+            {
+                s1.diagnostics[diag_idx].activated = true;
+            }
+        }
     }
 
     // UPER SROA analysis over frozen tiers.
@@ -749,8 +862,11 @@ fn finalize_decisions(
                             SeqRootSegment::FusedBitWindow(_) | SeqRootSegment::SparsePreamble(_)
                         )
                     });
-                    let is_loop_body_only =
-                        !is_hot && !has_fbw_or_sparse && s1.loop_body_tids.contains(&tid);
+                    let is_auto_non_simd = !is_hot
+                        && !has_fbw_or_sparse
+                        && (s1.loop_body_tids.contains(&tid)
+                            || s1.root_envelope_tids.contains(&tid)
+                            || r.is_auto());
                     let non_unit_enum_fields = s
                         .root_fields
                         .iter()
@@ -775,8 +891,8 @@ fn finalize_decisions(
                     let is_heavy_auto_struct = !is_hot
                         && (s.root_fields.len() > 12
                             || !s.ext_items.is_empty()
-                            || (is_loop_body_only
-                                && (non_unit_enum_fields > 4 || has_nested_container)));
+                            || (is_auto_non_simd
+                                && (is_root || non_unit_enum_fields > 4 || has_nested_container)));
                     let (dec_hint, enc_hint) = if tier == ExecTier::ColdGen || is_heavy_auto_struct {
                         (InlineHint::Never, InlineHint::Never)
                     } else {
@@ -837,25 +953,31 @@ fn finalize_decisions(
                         &schedule.reasons,
                     );
                     let sroa_split_arms = sroa_choices.get(&tid).cloned();
-                    let (dec_hint, enc_hint) = if tier == ExecTier::ColdGen {
-                        (InlineHint::Never, InlineHint::Never)
-                    } else {
-                        let dec_h = if is_hot
-                            && !is_recursive
-                            && c.root_arms.len() <= config.cost.max_inline_always_choice_arms
-                            && c.ext_arms.is_empty()
-                        {
-                            InlineHint::Always
+                    let is_heavy_auto_choice = !is_hot
+                        && (is_root
+                            || is_recursive
+                            || c.root_arms.len() > 2
+                            || !c.ext_arms.is_empty());
+                    let (dec_hint, enc_hint) =
+                        if tier == ExecTier::ColdGen || is_heavy_auto_choice {
+                            (InlineHint::Never, InlineHint::Never)
                         } else {
-                            InlineHint::Normal
+                            let dec_h = if is_hot
+                                && !is_recursive
+                                && c.root_arms.len() <= config.cost.max_inline_always_choice_arms
+                                && c.ext_arms.is_empty()
+                            {
+                                InlineHint::Always
+                            } else {
+                                InlineHint::Normal
+                            };
+                            let enc_h = if ir.rule() == CodegenRule::Aper {
+                                dec_h
+                            } else {
+                                InlineHint::Normal
+                            };
+                            (dec_h, enc_h)
                         };
-                        let enc_h = if ir.rule() == CodegenRule::Aper {
-                            dec_h
-                        } else {
-                            InlineHint::Normal
-                        };
-                        (dec_h, enc_h)
-                    };
                     (
                         dec_hint,
                         enc_hint,

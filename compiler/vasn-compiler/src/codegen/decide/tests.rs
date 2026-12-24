@@ -808,3 +808,215 @@ fn seq_of_loop_body_promotes_small_optional_elem_and_bounded_children() {
     );
 }
 
+#[test]
+fn root_envelope_and_auto_choice_promote_envelopes_without_tail_bloat() {
+    let asn = r#"
+        EnvMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            TinySetupArm ::= SEQUENCE {
+                param1 INTEGER (0..7),
+                param2 BOOLEAN
+            }
+            TooLargeBodyArm ::= SEQUENCE {
+                f1 INTEGER (0..7) OPTIONAL, f2 INTEGER (0..7) OPTIONAL,
+                f3 INTEGER (0..7) OPTIONAL, f4 INTEGER (0..7) OPTIONAL,
+                s1 OCTET STRING,
+                f5 INTEGER (0..7) OPTIONAL, f6 INTEGER (0..7) OPTIONAL,
+                f7 INTEGER (0..7) OPTIONAL, f8 INTEGER (0..7) OPTIONAL,
+                s2 OCTET STRING,
+                f9 INTEGER (0..7) OPTIONAL, f10 INTEGER (0..7) OPTIONAL,
+                f11 INTEGER (0..7) OPTIONAL
+            }
+            SetupChoice ::= CHOICE {
+                release NULL,
+                setup   TinySetupArm,
+                hugeArm TooLargeBodyArm
+            }
+            ReleaseTailV10 ::= SEQUENCE {
+                v10Flag BOOLEAN OPTIONAL
+            }
+            ReleaseTailV9 ::= SEQUENCE {
+                v9Flag BOOLEAN OPTIONAL,
+                tail   ReleaseTailV10 OPTIONAL
+            }
+            MsgBody ::= SEQUENCE {
+                rrcId  INTEGER (0..3),
+                cfg    SetupChoice OPTIONAL,
+                nonCrit ReleaseTailV9 OPTIONAL
+            }
+            InnerChoice ::= CHOICE {
+                msgBody MsgBody,
+                spare   NULL
+            }
+            OuterChoice ::= CHOICE {
+                c1 InnerChoice,
+                spare NULL
+            }
+            WrapperPdu ::= SEQUENCE {
+                message OuterChoice
+            }
+            DirectChoicePdu ::= CHOICE {
+                initMsg TinySetupArm,
+                succMsg BOOLEAN
+            }
+            ExtOnlyArm ::= SEQUENCE {
+                a INTEGER (0..7),
+                ...,
+                ext1 INTEGER (0..7) OPTIONAL
+            }
+            LoopChoice ::= CHOICE {
+                tiny TinySetupArm,
+                ext  ExtOnlyArm
+            }
+            LoopElem ::= SEQUENCE {
+                flag BOOLEAN OPTIONAL,
+                ch   LoopChoice OPTIONAL
+            }
+            LoopList ::= SEQUENCE (SIZE(1..8)) OF LoopElem
+            PlainRoot ::= SEQUENCE {
+                x     OCTET STRING,
+                y     OCTET STRING OPTIONAL,
+                items LoopList OPTIONAL
+            }
+        END
+    "#;
+
+    for rule in [CodegenRule::Uper, CodegenRule::Aper] {
+        let (compiled, model, decs) = compile_and_decide(
+            asn,
+            rule,
+            &["WrapperPdu", "DirectChoicePdu", "PlainRoot"],
+            false,
+            UnrollPolicy::Auto,
+            &[],
+        );
+        let tables = compiled.tables.as_view();
+        let ir = RuleIrView::new(&tables, rule);
+
+        let wrapper_tid = find_tid(&ir, &model, "WrapperPdu");
+        let outer_tid = find_tid(&ir, &model, "OuterChoice");
+        let inner_tid = find_tid(&ir, &model, "InnerChoice");
+        let body_tid = find_tid(&ir, &model, "MsgBody");
+        let setup_choice_tid = find_tid(&ir, &model, "SetupChoice");
+        let tiny_arm_tid = find_tid(&ir, &model, "TinySetupArm");
+        let huge_arm_tid = find_tid(&ir, &model, "TooLargeBodyArm");
+        let tail_v9_tid = find_tid(&ir, &model, "ReleaseTailV9");
+        let tail_v10_tid = find_tid(&ir, &model, "ReleaseTailV10");
+        let direct_tid = find_tid(&ir, &model, "DirectChoicePdu");
+        let plain_tid = find_tid(&ir, &model, "PlainRoot");
+        let loop_elem_tid = find_tid(&ir, &model, "LoopElem");
+        let loop_choice_tid = find_tid(&ir, &model, "LoopChoice");
+        let ext_only_tid = find_tid(&ir, &model, "ExtOnlyArm");
+
+        // P6 promotes wrapper + envelope choices + compact body + root choice;
+        // P5 cascades MsgBody -> SetupChoice -> TinySetupArm and LoopElem -> LoopChoice -> TinySetupArm.
+        assert_eq!(decs.tier_of(wrapper_tid), ExecTier::Unrolled, "{rule:?}: WrapperPdu");
+        assert_eq!(decs.tier_of(outer_tid), ExecTier::Unrolled, "{rule:?}: OuterChoice");
+        assert_eq!(decs.tier_of(inner_tid), ExecTier::Unrolled, "{rule:?}: InnerChoice");
+        assert_eq!(decs.tier_of(body_tid), ExecTier::Unrolled, "{rule:?}: MsgBody");
+        assert_eq!(decs.tier_of(setup_choice_tid), ExecTier::Unrolled, "{rule:?}: SetupChoice");
+        assert_eq!(decs.tier_of(tiny_arm_tid), ExecTier::Unrolled, "{rule:?}: TinySetupArm");
+        assert_eq!(decs.tier_of(direct_tid), ExecTier::Unrolled, "{rule:?}: DirectChoicePdu");
+        assert_eq!(decs.tier_of(loop_elem_tid), ExecTier::Unrolled, "{rule:?}: LoopElem");
+        assert_eq!(decs.tier_of(loop_choice_tid), ExecTier::Unrolled, "{rule:?}: LoopChoice");
+
+        // Anti-bloat gates:
+        // - P6 skips >12-root-field arm struct (`TooLargeBodyArm`) and chained all-optional release tails;
+        // - P5 standalone CHOICE cascade skips extensible arm structs (`ExtOnlyArm`);
+        // - Non-envelope `PlainRoot` stays in `TableVm`.
+        assert_eq!(decs.tier_of(huge_arm_tid), ExecTier::TableVm, "{rule:?}: TooLargeBodyArm");
+        assert_eq!(decs.tier_of(ext_only_tid), ExecTier::TableVm, "{rule:?}: ExtOnlyArm");
+        assert_eq!(decs.tier_of(tail_v9_tid), ExecTier::TableVm, "{rule:?}: ReleaseTailV9");
+        assert_eq!(decs.tier_of(tail_v10_tid), ExecTier::TableVm, "{rule:?}: ReleaseTailV10");
+        assert_eq!(decs.tier_of(plain_tid), ExecTier::TableVm, "{rule:?}: PlainRoot");
+
+        assert!(
+            decs.diagnostics.iter().any(|d| {
+                d.anchor == wrapper_tid
+                    && d.activated
+                    && matches!(d.kind, OptDiagnosticKind::RootEnvelope { .. })
+            }),
+            "{rule:?}: expected activated RootEnvelope diagnostic for WrapperPdu"
+        );
+        assert!(
+            decs.diagnostics.iter().any(|d| {
+                d.anchor == direct_tid
+                    && d.activated
+                    && matches!(d.kind, OptDiagnosticKind::RootEnvelope { .. })
+            }),
+            "{rule:?}: expected activated RootEnvelope diagnostic for DirectChoicePdu"
+        );
+    }
+
+    // Pure Table promotes nothing.
+    let (compiled_pt, model_pt, decs_pt) = compile_and_decide(
+        asn,
+        CodegenRule::Uper,
+        &["WrapperPdu", "DirectChoicePdu"],
+        false,
+        UnrollPolicy::None,
+        &[],
+    );
+    let tables_pt = compiled_pt.tables.as_view();
+    let ir_pt = RuleIrView::new(&tables_pt, CodegenRule::Uper);
+    assert_eq!(decs_pt.tier_of(find_tid(&ir_pt, &model_pt, "WrapperPdu")), ExecTier::TableVm);
+    assert_eq!(decs_pt.tier_of(find_tid(&ir_pt, &model_pt, "DirectChoicePdu")), ExecTier::TableVm);
+
+    // `max_auto_root_envelope_depth = 0` cleanly disables P6 while preserving `Auto`.
+    let compiled_off = compile_sources(&[("env.asn", asn)], &CompilerConfig::default()).unwrap();
+    let tables_off = compiled_off.tables.as_view();
+    let model_off = build_data_model(
+        &tables_off,
+        &ModelConfig {
+            rule: CodegenRule::Uper,
+            roots: vec!["WrapperPdu".to_owned(), "DirectChoicePdu".to_owned()],
+            flatten_protocol_ie: false,
+        },
+    )
+    .unwrap();
+    let ir_off = RuleIrView::new(&tables_off, CodegenRule::Uper);
+    let decs_off = decide_codegen(
+        &model_off,
+        &ir_off,
+        &DecisionConfig {
+            unroll: UnrollPolicy::Auto,
+            hot_types: Vec::new(),
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: CostModel {
+                max_auto_root_envelope_depth: 0,
+                ..CostModel::default()
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(decs_off.tier_of(find_tid(&ir_off, &model_off, "WrapperPdu")), ExecTier::TableVm);
+    assert_eq!(
+        decs_off.tier_of(find_tid(&ir_off, &model_off, "DirectChoicePdu")),
+        ExecTier::TableVm
+    );
+
+    // `max_auto_choice_arms = 0` cleanly disables both P5 and P6.
+    let decs_no_choice = decide_codegen(
+        &model_off,
+        &ir_off,
+        &DecisionConfig {
+            unroll: UnrollPolicy::Auto,
+            hot_types: Vec::new(),
+            hot_depth: 4,
+            api_export: ApiExportPolicy::Roots,
+            cost: CostModel {
+                max_auto_choice_arms: 0,
+                ..CostModel::default()
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        decs_no_choice.tier_of(find_tid(&ir_off, &model_off, "OuterChoice")),
+        ExecTier::TableVm
+    );
+    assert_eq!(
+        decs_no_choice.tier_of(find_tid(&ir_off, &model_off, "DirectChoicePdu")),
+        ExecTier::TableVm
+    );
+}

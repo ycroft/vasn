@@ -201,6 +201,18 @@ pub enum OptDiagnosticKind {
         /// Total fused header bit width (`idx_bits + 1`).
         total_bits: u32,
     },
+    /// P5 automatic small/hot `CHOICE` unrolling (`CodegenOnly`).
+    AutoChoice {
+        /// Root alternative count of the promoted `CHOICE`.
+        root_arms: usize,
+    },
+    /// P6 bounded PDU root-envelope auto-unrolling (`CodegenOnly`).
+    RootEnvelope {
+        /// Number of `CHOICE` types promoted along the root envelope.
+        choice_count: usize,
+        /// Number of `SEQUENCE`/`SET` types promoted along the root envelope.
+        struct_count: usize,
+    },
     /// 3GPP `--flatten-protocol-ie` structural flattening (`TableDriven`).
     FlatProtocolIe,
 }
