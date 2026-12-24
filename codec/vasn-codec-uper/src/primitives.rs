@@ -2506,6 +2506,120 @@ where
     Ok(())
 }
 
+/// Decodes `count` variable-width small `SEQUENCE`/`SET` elements (`MIN_BITS..=MAX_BITS` fast-path
+/// wire bits per element, `1 <= MIN_BITS <= MAX_BITS <= 56`) directly into `arena` while hoisting
+/// `reader`'s `(bit_buf, bits_left)` accumulator into local registers across the loop.
+///
+/// Pre-validates `count * MIN_BITS <= reader.remaining_bits()` before bumping `arena` so truncated
+/// inputs with large length determinants fail immediately without over-allocating.
+///
+/// # Safety
+/// `decode_elem` must fully initialize the `*mut T` slot it receives whenever it returns `Ok(())`.
+#[inline]
+pub unsafe fn decode_reg_window_struct_slice<'a, T, const MAX_BITS: i32, const MIN_BITS: usize, F>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    mut decode_elem: F,
+) -> Result<&'a [T], CodecError>
+where
+    F: FnMut(
+        &mut BitReader<'a>,
+        &mut BumpArena<'a>,
+        *mut T,
+        &mut u64,
+        &mut i32,
+    ) -> Result<(), CodecError>,
+{
+    debug_assert!((1..=56).contains(&MAX_BITS) && MIN_BITS >= 1 && MIN_BITS <= MAX_BITS as usize);
+    if count == 0 {
+        return Ok(&[]);
+    }
+    let min_total_bits = count
+        .checked_mul(MIN_BITS)
+        .ok_or(CodecError::UnexpectedEof)?;
+    if min_total_bits > reader.remaining_bits() {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let elem_size = core::mem::size_of::<T>();
+    let total_size = count.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;
+    let align = core::mem::align_of::<T>();
+    let raw = if total_size == 0 {
+        core::ptr::NonNull::<T>::dangling().as_ptr()
+    } else {
+        arena.alloc_raw(total_size, align)?.cast::<T>()
+    };
+    let mut guard = SliceInitGuard {
+        ptr: raw,
+        initialized: 0,
+    };
+
+    let (mut buf, left_u) = reader.snapshot_window();
+    let mut left = left_u as i32;
+    for i in 0..count {
+        if left < MAX_BITS {
+            if left < 0 {
+                return Err(CodecError::UnexpectedEof);
+            }
+            reader.commit_window(buf, left as u32);
+            reader.refill_window_slow();
+            let (nb, nl) = reader.snapshot_window();
+            buf = nb;
+            left = nl as i32;
+        }
+        // SAFETY: `alloc_raw` reserved `count` aligned slots for `T` strictly before subsequent
+        // `decode_elem` bumps, and `i < count`.
+        let slot = unsafe { raw.add(i) };
+        decode_elem(reader, arena, slot, &mut buf, &mut left)?;
+        guard.initialized = i + 1;
+    }
+    if left < 0 {
+        return Err(CodecError::UnexpectedEof);
+    }
+    reader.commit_window(buf, left as u32);
+    core::mem::forget(guard);
+    // SAFETY: Caller contract guarantees every slot `0..count` was initialized by `decode_elem`.
+    Ok(unsafe { core::slice::from_raw_parts(raw, count) })
+}
+
+/// Encodes `values` (small variable-width `SEQUENCE`/`SET` elements, `<= MAX_BITS <= 32` fast-path
+/// wire bits per element) using a loop-local 64-bit bit accumulator `(acc_w, acc_n)` seeded with
+/// any caller-provided leading bits (e.g., struct header + list length determinant, satisfying
+/// `acc_n <= 63 - MAX_BITS`).
+#[inline]
+pub fn encode_reg_window_struct_slice<T, const MAX_BITS: u32, F>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    values: &[T],
+    mut acc_w: u64,
+    mut acc_n: u32,
+    mut encode_elem: F,
+) -> Result<(), CodecError>
+where
+    F: FnMut(
+        &T,
+        &mut BitWriter<'_>,
+        &mut OpenTypeLenPredictor,
+        &mut u64,
+        &mut u32,
+    ) -> Result<(), CodecError>,
+{
+    debug_assert!((1..=32).contains(&MAX_BITS) && acc_n <= 63 - MAX_BITS);
+    let flush_at = 63 - MAX_BITS;
+    for item in values {
+        encode_elem(item, writer, predictor, &mut acc_w, &mut acc_n)?;
+        if acc_n > flush_at {
+            writer.write_bits_flush_cold(acc_w, acc_n)?;
+            acc_w = 0;
+            acc_n = 0;
+        }
+    }
+    if acc_n != 0 {
+        writer.write_bits(acc_w, acc_n)?;
+    }
+    Ok(())
+}
+
 // ===========================================================================
 // 8. Restricted Character Strings (X.691 §30.5 & §30.6)
 // ===========================================================================
@@ -3676,5 +3790,268 @@ mod batch_int_tests {
         assert_eq!(zdec.len(), 10);
         assert_eq!(z_arena.used(), 0);
         assert_eq!(dec_vals, (1..=10).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn reg_window_struct_slice_roundtrip_cold_resync_eof_and_drop_safety() {
+        use core::cell::Cell;
+
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct VarElem {
+            flag: bool,
+            opt_a: Option<u8>,   // 3 bits if present
+            cold_b: Option<u16>, // 12 bits decoded/encoded via cold re-sync
+        }
+
+        // Fast path consumes 3 (preamble) + 3 (opt_a) = 6 bits max, 3 bits min (`flag + has_a + has_b`).
+        let encode_elem = |e: &VarElem,
+                           writer: &mut BitWriter<'_>,
+                           _pred: &mut OpenTypeLenPredictor,
+                           w_ref: &mut u64,
+                           n_ref: &mut u32|
+         -> Result<(), CodecError> {
+            let mut w = *w_ref;
+            let mut n = *n_ref;
+            let hdr = ((e.flag as u64) << 2)
+                | ((e.opt_a.is_some() as u64) << 1)
+                | (e.cold_b.is_some() as u64);
+            w = (w << 3) | hdr;
+            n += 3;
+            if let Some(a) = e.opt_a {
+                w = (w << 3) | ((a as u64) & 7);
+                n += 3;
+            }
+            if let Some(b) = e.cold_b {
+                if n != 0 {
+                    writer.write_bits_flush_cold(w, n)?;
+                    w = 0;
+                    n = 0;
+                }
+                writer.write_bits(b as u64, 12)?;
+            }
+            *w_ref = w;
+            *n_ref = n;
+            Ok(())
+        };
+
+        let decode_elem = |reader: &mut BitReader<'_>,
+                           _arena: &mut BumpArena<'_>,
+                           slot: *mut VarElem,
+                           buf_ref: &mut u64,
+                           left_ref: &mut i32|
+         -> Result<(), CodecError> {
+            let mut buf = *buf_ref;
+            let mut left = *left_ref;
+            let hdr = buf >> 61;
+            buf <<= 3;
+            left -= 3;
+            let flag = ((hdr >> 2) & 1) != 0;
+            let opt_a = if ((hdr >> 1) & 1) != 0 {
+                let v = (buf >> 61) as u8;
+                buf <<= 3;
+                left -= 3;
+                Some(v)
+            } else {
+                None
+            };
+            let cold_b = if (hdr & 1) != 0 {
+                if left < 0 {
+                    return Err(CodecError::UnexpectedEof);
+                }
+                reader.commit_window(buf, left as u32);
+                let v = reader.read_bits(12)? as u16;
+                let (nb, nl) = reader.snapshot_window();
+                buf = nb;
+                left = nl as i32;
+                Some(v)
+            } else {
+                None
+            };
+            // SAFETY: `slot` is aligned and writable for `VarElem`.
+            unsafe {
+                slot.write(VarElem {
+                    flag,
+                    opt_a,
+                    cold_b,
+                });
+            }
+            *buf_ref = buf;
+            *left_ref = left;
+            Ok(())
+        };
+
+        // 1. Round-trip across counts 0, 1, 2, 7, 16, 64, seeded leading bits, and mid-loop cold resyncs.
+        let mut pred = OpenTypeLenPredictor::new();
+        for &(count, seed_bits) in &[
+            (0usize, 0u32),
+            (0, 11),
+            (1, 0),
+            (1, 6),
+            (2, 13),
+            (7, 5),
+            (16, 20),
+            (64, 6),
+        ] {
+            let items: Vec<VarElem> = (0..count)
+                .map(|i| VarElem {
+                    flag: (i & 1) != 0,
+                    opt_a: if i % 3 == 0 { Some((i % 8) as u8) } else { None },
+                    cold_b: if i % 11 == 5 {
+                        Some(((i * 137) & 0xFFF) as u16)
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            let seed_val = if seed_bits == 0 {
+                0
+            } else {
+                0xA5A5_A5A5u64 & ((1u64 << seed_bits) - 1)
+            };
+
+            let mut enc_buf = [0u8; 512];
+            let mut w = BitWriter::new(&mut enc_buf);
+            encode_reg_window_struct_slice::<VarElem, 6, _>(
+                &mut w,
+                &mut pred,
+                &items,
+                seed_val,
+                seed_bits,
+                encode_elem,
+            )
+            .unwrap();
+            let (wire, total_bits) = w.finish_bit_len().unwrap();
+
+            // Reference bit-by-bit encoding must match byte-for-byte & bit-length.
+            let mut ref_buf = [0u8; 512];
+            let mut wr = BitWriter::new(&mut ref_buf);
+            if seed_bits > 0 {
+                wr.write_bits(seed_val, seed_bits).unwrap();
+            }
+            for e in &items {
+                wr.write_bit(e.flag).unwrap();
+                wr.write_bit(e.opt_a.is_some()).unwrap();
+                wr.write_bit(e.cold_b.is_some()).unwrap();
+                if let Some(a) = e.opt_a {
+                    wr.write_bits(a as u64, 3).unwrap();
+                }
+                if let Some(b) = e.cold_b {
+                    wr.write_bits(b as u64, 12).unwrap();
+                }
+            }
+            let (ref_wire, ref_bits) = wr.finish_bit_len().unwrap();
+            assert_eq!((wire, total_bits), (ref_wire, ref_bits));
+
+            // Decode via `decode_reg_window_struct_slice` from exact bit-slice (no trailing padding).
+            let mut abuf = [0u8; 4096];
+            let mut arena = BumpArena::new(&mut abuf);
+            let mut r = BitReader::from_bit_slice(BitSlice::from_bytes(wire, total_bits as u32));
+            if seed_bits > 0 {
+                assert_eq!(r.read_bits(seed_bits).unwrap(), seed_val);
+            }
+            // SAFETY: `decode_elem` initializes `slot` on `Ok(())`.
+            let got = unsafe {
+                decode_reg_window_struct_slice::<VarElem, 6, 3, _>(
+                    &mut r,
+                    &mut arena,
+                    count,
+                    decode_elem,
+                )
+            }
+            .unwrap();
+            assert_eq!(got, items.as_slice());
+            assert_eq!(r.remaining_bits(), 0);
+        }
+
+        // 2. DoS precheck rejects `count * MIN_BITS > remaining_bits()` before bumping `BumpArena`.
+        let mut abuf = [0u8; 256];
+        let mut arena = BumpArena::new(&mut abuf);
+        let mut r_short = BitReader::from_bit_slice(BitSlice::from_bytes(&[0xFFu8], 5));
+        // SAFETY: closure initializes slot on `Ok(())`.
+        let res = unsafe {
+            decode_reg_window_struct_slice::<VarElem, 6, 3, _>(&mut r_short, &mut arena, 2, decode_elem)
+        };
+        assert_eq!(res, Err(CodecError::UnexpectedEof));
+        assert_eq!(arena.used(), 0);
+        // Overflowing `count * MIN_BITS` must also fail before bumping.
+        // SAFETY: closure initializes slot on `Ok(())`.
+        let res_ovf = unsafe {
+            decode_reg_window_struct_slice::<VarElem, 6, 3, _>(
+                &mut r_short,
+                &mut arena,
+                usize::MAX,
+                decode_elem,
+            )
+        };
+        assert_eq!(res_ovf, Err(CodecError::UnexpectedEof));
+        assert_eq!(arena.used(), 0);
+
+        // 3. Mid-loop & end-of-loop truncation (`count * MIN_BITS <= remaining_bits` passes, but
+        // optional payload pushes `left < 0` on the last element).
+        // 2 elements: elem 0 = `010_111` (6 bits), elem 1 = `010_...` (needs 6 bits, only 5 left = 11 total >= 2*3=6).
+        let trunc_bytes = [0b0101_1101_u8, 0b0000_0000_u8];
+        let mut r_tr = BitReader::from_bit_slice(BitSlice::from_bytes(&trunc_bytes, 11));
+        let mut arena2 = BumpArena::new(&mut abuf);
+        // SAFETY: closure initializes slot on `Ok(())`.
+        let res_tr = unsafe {
+            decode_reg_window_struct_slice::<VarElem, 6, 3, _>(&mut r_tr, &mut arena2, 2, decode_elem)
+        };
+        assert_eq!(res_tr, Err(CodecError::UnexpectedEof));
+
+        // 4. Mid-loop error drops all already-initialized `Drop` elements cleanly.
+        struct DropTracker<'c>(&'c Cell<usize>);
+        impl Drop for DropTracker<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let drops = Cell::new(0usize);
+        let wire = [0u8; 32];
+        let mut rd = BitReader::new(&wire);
+        let mut a_drop_buf = [0u8; 512];
+        let mut a_drop = BumpArena::new(&mut a_drop_buf);
+        let mut seen = 0usize;
+        // SAFETY: initializes `slot` whenever returning `Ok(())`.
+        let drop_res: Result<&[DropTracker<'_>], CodecError> = unsafe {
+            decode_reg_window_struct_slice::<DropTracker<'_>, 4, 4, _>(
+                &mut rd,
+                &mut a_drop,
+                10,
+                |_r, _a, slot, buf, left| {
+                    *buf <<= 4;
+                    *left -= 4;
+                    if seen == 4 {
+                        return Err(CodecError::InvalidConstraint);
+                    }
+                    seen += 1;
+                    slot.write(DropTracker(&drops));
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(drop_res.err(), Some(CodecError::InvalidConstraint));
+        assert_eq!(drops.get(), 4);
+
+        // 5. ZST (`T = ()`) decode allocates zero bytes from `BumpArena`.
+        let mut z_abuf = [0u8; 16];
+        let mut z_arena = BumpArena::new(&mut z_abuf);
+        let mut rz = BitReader::new(&[0xAAu8; 8]);
+        // SAFETY: `()` is zero-sized.
+        let zdec = unsafe {
+            decode_reg_window_struct_slice::<(), 4, 4, _>(
+                &mut rz,
+                &mut z_arena,
+                8,
+                |_r, _a, slot, buf, left| {
+                    *buf <<= 4;
+                    *left -= 4;
+                    slot.write(());
+                    Ok(())
+                },
+            )
+        }
+        .unwrap();
+        assert_eq!(zdec.len(), 8);
+        assert_eq!(z_arena.used(), 0);
     }
 }

@@ -21,13 +21,17 @@ use std::collections::BTreeMap;
 use vasn_ir::{NO_PAYLOAD, TypeId, TypeKind, UperRegime};
 
 use crate::codegen::decide::SeqRootSegment;
+use crate::codegen::decide::seq_window::{
+    ColdOptOutlinePlan, MAX_REG_WINDOW_ELEM_BITS, NestedLeafPlan, UperDecodeWindowPlan,
+    analyze_nested_leaf, plan_cold_opt_outline, plan_uper_decode_window,
+};
 use crate::codegen::ir_view::{IntScalar, RuleIrView};
 use crate::codegen::model::{DataModel, EdgeStorage, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
 
 /// Exact UPER constrained bit-width `ceil(log2(range))` per ITU-T X.691 §11.5.6.
 #[inline]
-const fn uper_bit_width(range: u64) -> u32 {
+pub(super) const fn uper_bit_width(range: u64) -> u32 {
     if range <= 1 {
         0
     } else {
@@ -88,7 +92,7 @@ pub enum UperSeqHdrKind {
 }
 
 impl UperSeqHdrKind {
-    fn from_struct(
+    pub(super) fn from_struct(
         s: &StructModel,
         header_fusion_bits: Option<u32>,
         max_hdr_bits: u32,
@@ -127,7 +131,7 @@ impl UperSeqHdrKind {
 }
 
 /// One packed leading field inside a **2C** [`UperEncodePackPlan`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EncodePackItem {
     /// Absorbed `SeqRootSegment::FusedBitWindow` at `seg_idx`.
     FusedWindow {
@@ -183,19 +187,29 @@ pub enum EncodePackItem {
         /// Fixed bit length (`1..=56`).
         bits: u32,
     },
+    /// Mandatory or optional inline non-extensible small leaf `SEQUENCE`/`SET` (`depth <= 2`).
+    NestedLeaf {
+        /// Root member offset inside the enclosing struct.
+        m_idx: usize,
+        /// `true` if the field is optional/default.
+        is_opt: bool,
+        /// Self-contained leaf encode plan (`1..=32` bits).
+        leaf: Box<NestedLeafPlan>,
+    },
 }
 
 impl EncodePackItem {
     /// Returns the root `member_offset` for single-member items (`None` for `FusedWindow`).
     #[inline]
     pub const fn member_offset(&self) -> Option<usize> {
-        match *self {
+        match self {
             Self::FusedWindow { .. } => None,
             Self::Bool { m_idx, .. }
             | Self::NonExtEnum { m_idx, .. }
             | Self::ExtEnum { m_idx, .. }
             | Self::ConstrainedInt { m_idx, .. }
-            | Self::FixedBitString { m_idx, .. } => Some(m_idx),
+            | Self::FixedBitString { m_idx, .. }
+            | Self::NestedLeaf { m_idx, .. } => Some(*m_idx),
         }
     }
 }
@@ -356,28 +370,34 @@ pub struct UperDecodePrefixPlan {
     pub consumed_segs: usize,
 }
 
-/// Aggregate Phase 2 structural optimization plan (`2A / 2B / 2C / 2D`) attached to
-/// [`crate::codegen::decide::StructBodyPlan::Codegen`].
+/// Aggregate Phase 2 structural optimization plan (`2A / 2B / 2C / 2D / 2E / ColdOptOutline`)
+/// attached to [`crate::codegen::decide::StructBodyPlan::Codegen`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeqCodegenOptPlan {
     /// **2A**: Root optional/default zero-wire-bit fields (`NULL` / 1-variant `ENUMERATED`).
     pub zero_bit_opts: ZeroBitOptSet,
     /// **2B**: All-optional `(preamble & payload_mask) == 0` fast-skip plan, when eligible.
     pub all_opt_fast_skip: Option<AllOptFastSkipPlan>,
-    /// **2C**: UPER local-register encode bit-packing plan (`<= 63` bits).
+    /// **#2B**: Outlined trailing heavy optional fields on compact all-optional UPER structs.
+    pub cold_opt_outline: Option<ColdOptOutlinePlan>,
+    /// **2C**: UPER local-register encode bit-packing plan (`<= 63` bits, incl. nested leaf structs).
     pub uper_encode_pack: Option<UperEncodePackPlan>,
     /// **2D**: UPER single-read header + mandatory prefix decode fusion plan (`<= 56` bits).
     pub uper_decode_prefix: Option<UperDecodePrefixPlan>,
+    /// **2E**: UPER single-refill register-window decode plan (`<= 56` max bits, supports
+    /// optional fields, extensible enums, and nested leaf structs; mutually exclusive with 2D).
+    pub uper_decode_window: Option<UperDecodeWindowPlan>,
 }
 
-/// Computes the complete Phase 2 `2A / 2B / 2C / 2D` structural optimization plan for a codegen
-/// `SEQUENCE`/`SET` struct.
+/// Computes the complete Phase 2 `2A / 2B / 2C / 2D / 2E / ColdOptOutline` structural
+/// optimization plan for a codegen `SEQUENCE`/`SET` struct.
 pub(crate) fn plan_seq_codegen_opts(
     model: &DataModel,
     ir: &RuleIrView<'_>,
     s: &StructModel,
     segments: &[SeqRootSegment],
     header_fusion_bits: Option<u32>,
+    prefer_reg_window: bool,
 ) -> SeqCodegenOptPlan {
     let mut opt_pos_map = BTreeMap::new();
     let mut opt_pos = 0usize;
@@ -390,6 +410,8 @@ pub(crate) fn plan_seq_codegen_opts(
 
     let zero_bit_opts = collect_zero_bit_opts(model, s);
     let all_opt_fast_skip = plan_all_opt_fast_skip(s, segments, &opt_pos_map, &zero_bit_opts);
+    let cold_opt_outline =
+        plan_cold_opt_outline(model, ir, s, segments, &opt_pos_map, &zero_bit_opts);
     let all_opt_mask = all_opt_fast_skip.map(|p| p.payload_mask);
     let uper_encode_pack = plan_uper_encode_pack(
         model,
@@ -400,8 +422,9 @@ pub(crate) fn plan_seq_codegen_opts(
         &opt_pos_map,
         &zero_bit_opts,
         all_opt_mask,
+        cold_opt_outline.as_ref(),
     );
-    let uper_decode_prefix = plan_uper_decode_prefix(
+    let mut uper_decode_prefix = plan_uper_decode_prefix(
         model,
         ir,
         s,
@@ -409,17 +432,61 @@ pub(crate) fn plan_seq_codegen_opts(
         header_fusion_bits,
         &zero_bit_opts,
     );
+    let win_cand = plan_uper_decode_window(
+        model,
+        ir,
+        s,
+        segments,
+        header_fusion_bits,
+        &opt_pos_map,
+        &zero_bit_opts,
+        all_opt_mask,
+        cold_opt_outline.as_ref(),
+    );
+
+    let pref_read_ops = uper_decode_prefix.as_ref().map_or(0, |p| {
+        usize::from(p.hdr.bits() > 0)
+            + p.items
+                .iter()
+                .filter(|it| {
+                    !matches!(
+                        it,
+                        DecodePrefixItem::ZeroBitOpt { .. } | DecodePrefixItem::UnitVal { .. }
+                    )
+                })
+                .count()
+            + usize::from(p.tail.is_some())
+    });
+
+    let uper_decode_window = match win_cand {
+        Some(win)
+            if cold_opt_outline.is_some()
+                || uper_decode_prefix.is_none()
+                || win.read_ops > pref_read_ops
+                || (prefer_reg_window
+                    && win.consumed_segs == segments.len()
+                    && win.tail_seq_of.is_none()
+                    && win.min_bits >= 1
+                    && win.max_bits <= MAX_REG_WINDOW_ELEM_BITS) =>
+        {
+            uper_decode_prefix = None;
+            Some(win)
+        }
+        _ => None,
+    };
 
     SeqCodegenOptPlan {
         zero_bit_opts,
         all_opt_fast_skip,
+        cold_opt_outline,
         uper_encode_pack,
         uper_decode_prefix,
+        uper_decode_window,
     }
 }
 
 /// **2A**: Classifies whether `f` is an inline root optional/default field with zero wire bits.
-fn classify_zero_bit_opt(model: &DataModel, f: &FieldModel) -> Option<ZeroBitOptKind> {
+pub(super) fn classify_zero_bit_opt(model: &DataModel, f: &FieldModel) -> Option<ZeroBitOptKind> {
     if !f.has_preamble_bit || f.storage != EdgeStorage::Inline || f.keyed_open_type.is_some() {
         return None;
     }
@@ -480,7 +547,8 @@ fn plan_all_opt_fast_skip(
 }
 
 /// **2C**: Plans UPER local-register bit packing when at least 2 `BitWriter::write_bits` calls
-/// can be collapsed into 1 inline flush (`<= 63` bits total).
+/// can be collapsed into 1 inline flush (`<= 63` bits total), or when a compact all-optional
+/// struct with [`ColdOptOutlinePlan`] fits in `<= 28` bits for loop-level register hoisting.
 #[allow(clippy::too_many_arguments)]
 fn plan_uper_encode_pack(
     model: &DataModel,
@@ -491,6 +559,7 @@ fn plan_uper_encode_pack(
     opt_pos_map: &BTreeMap<usize, usize>,
     zero_bit_opts: &ZeroBitOptSet,
     all_opt_mask: Option<u64>,
+    cold_opt_outline: Option<&ColdOptOutlinePlan>,
 ) -> Option<UperEncodePackPlan> {
     if ir.rule() != CodegenRule::Uper {
         return None;
@@ -523,6 +592,12 @@ fn plan_uper_encode_pack(
                 let m_idx = *m_idx;
                 let f = &s.root_fields[m_idx];
                 if zero_bit_opts.contains(m_idx) {
+                    consumed_segs += 1;
+                    continue;
+                }
+                if let Some(cold) = cold_opt_outline
+                    && cold.is_cold_member(m_idx)
+                {
                     consumed_segs += 1;
                     continue;
                 }
@@ -642,6 +717,24 @@ fn plan_uper_encode_pack(
                             break;
                         }
                     }
+                    Some(LogicalType::Struct(_)) => {
+                        let Some(leaf) = analyze_nested_leaf(model, ir, f.concrete_tid) else {
+                            break;
+                        };
+                        if acc_max_bits + leaf.max_bits <= 63 {
+                            acc_max_bits += leaf.max_bits;
+                            merged_writes += 1;
+                            dynamic_n |= f.has_preamble_bit || leaf.dynamic_bits;
+                            items.push(EncodePackItem::NestedLeaf {
+                                m_idx,
+                                is_opt: f.has_preamble_bit,
+                                leaf: Box::new(leaf),
+                            });
+                            consumed_segs += 1;
+                        } else {
+                            break;
+                        }
+                    }
                     Some(LogicalType::SeqOf(so)) if !f.has_preamble_bit => {
                         if !so.size_extensible
                             && let Some(ub) = so.size_ub
@@ -672,10 +765,15 @@ fn plan_uper_encode_pack(
         }
     }
 
-    if merged_writes < 2 {
+    let allow_single_write = cold_opt_outline.is_some()
+        && consumed_segs == segments.len()
+        && acc_max_bits > 0
+        && acc_max_bits <= MAX_REG_WINDOW_ELEM_BITS;
+    if merged_writes < 2 && !allow_single_write {
         return None;
     }
 
+    let cold_mask = cold_opt_outline.map_or(0, |c| c.cold_opt_mask);
     let (prefix_payload_mask, rest_payload_mask) = if let Some(full_mask) = all_opt_mask {
         let mut pmask = 0u64;
         for item in &items {
@@ -684,7 +782,7 @@ fn plan_uper_encode_pack(
                 pmask |= 1u64 << (s.opt_root_count - 1 - opt_pos);
             }
         }
-        (pmask, full_mask & !pmask)
+        (pmask, full_mask & !pmask & !cold_mask)
     } else {
         (0, 0)
     };

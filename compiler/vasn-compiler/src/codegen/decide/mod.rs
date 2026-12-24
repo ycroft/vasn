@@ -15,6 +15,7 @@ pub mod hot_path;
 pub mod preamble;
 pub mod seq_of;
 pub mod seq_opt;
+pub mod seq_window;
 pub mod sroa;
 pub mod types;
 pub mod verify;
@@ -45,6 +46,10 @@ pub use seq_opt::{
     AllOptFastSkipPlan, DecodePrefixItem, DecodePrefixTail, EncodePackItem, EncodePackSeqOfTail,
     SeqCodegenOptPlan, UperDecodePrefixPlan, UperEncodePackPlan, UperSeqHdrKind, ZeroBitOptKind,
     ZeroBitOptSet,
+};
+pub use seq_window::{
+    ColdOptOutlinePlan, DecodeWindowSeqOfTail, MAX_REG_WINDOW_ELEM_BITS, NestedLeafPlan,
+    RegWindowElemInfo, RegWindowItem, UperDecodeWindowPlan,
 };
 pub use types::{
     ChoicePlan, CodecDecisions, DecisionConfig, EnumPlan, ExecTier, InlineHint, OpenTypeDispatch,
@@ -731,6 +736,7 @@ struct FinalizeCtx<'a> {
     schedule: &'a TierSchedule,
     sroa_choices: BTreeMap<TypeId, Vec<usize>>,
     root_set: BTreeSet<TypeId>,
+    reg_window_seq_of_elems: BTreeSet<TypeId>,
 }
 
 impl FinalizeCtx<'_> {
@@ -854,6 +860,7 @@ fn build_struct_codegen_segments(
     segments
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_struct_inline_hints(
     ctx: &FinalizeCtx<'_>,
     s1: &Stage1,
@@ -862,6 +869,7 @@ fn compute_struct_inline_hints(
     tier: ExecTier,
     r: UnrollReason,
     segments: &[SeqRootSegment],
+    seq_opt: &SeqCodegenOptPlan,
 ) -> (InlineHint, InlineHint) {
     let is_hot = r.is_hot();
     let is_root = ctx.root_set.contains(&tid);
@@ -877,26 +885,34 @@ fn compute_struct_inline_hints(
         && (s1.loop_body_tids.contains(&tid)
             || s1.root_envelope_tids.contains(&tid)
             || r.is_auto());
+    let is_outlined_cold = |m_idx: usize| {
+        seq_opt
+            .cold_opt_outline
+            .as_ref()
+            .is_some_and(|c| c.is_cold_member(m_idx))
+    };
     let non_unit_enum_fields = s
         .root_fields
         .iter()
         .filter(|f| {
-            !matches!(
-                ctx.model.logical_type(f.concrete_tid),
-                Some(LogicalType::Enum(e)) if !e.extensible && e.root_count == 1
-            )
+            !is_outlined_cold(f.member_offset)
+                && !matches!(
+                    ctx.model.logical_type(f.concrete_tid),
+                    Some(LogicalType::Enum(e)) if !e.extensible && e.root_count == 1
+                )
         })
         .count();
     let has_nested_container = s.root_fields.iter().any(|f| {
-        matches!(
-            ctx.model.logical_type(f.concrete_tid),
-            Some(
-                LogicalType::SeqOf(_)
-                    | LogicalType::FlatSingleIeList(_)
-                    | LogicalType::Choice(_)
-                    | LogicalType::FlatIeContainer(_)
+        !is_outlined_cold(f.member_offset)
+            && matches!(
+                ctx.model.logical_type(f.concrete_tid),
+                Some(
+                    LogicalType::SeqOf(_)
+                        | LogicalType::FlatSingleIeList(_)
+                        | LogicalType::Choice(_)
+                        | LogicalType::FlatIeContainer(_)
+                )
             )
-        )
     });
     let cost = &ctx.config.cost;
     let is_heavy_auto_struct = !is_hot
@@ -939,6 +955,43 @@ fn compute_struct_inline_hints(
     (dec_h, enc_h)
 }
 
+fn compute_reg_window_elem_info(
+    ctx: &FinalizeCtx<'_>,
+    tid: TypeId,
+    s: &StructModel,
+    tier: ExecTier,
+    segments: &[SeqRootSegment],
+    seq_opt: &SeqCodegenOptPlan,
+) -> Option<RegWindowElemInfo> {
+    if ctx.ir.rule() != CodegenRule::Uper
+        || tier != ExecTier::Unrolled
+        || ctx.model.is_recursive(tid)
+        || s.extensible
+        || !s.ext_items.is_empty()
+        || !ctx.reg_window_seq_of_elems.contains(&tid)
+    {
+        return None;
+    }
+    let win = seq_opt.uper_decode_window.as_ref()?;
+    let pack = seq_opt.uper_encode_pack.as_ref()?;
+    if win.consumed_segs != segments.len()
+        || win.tail_seq_of.is_some()
+        || pack.consumed_segs != segments.len()
+        || pack.tail_seq_of.is_some()
+        || win.min_bits == 0
+    {
+        return None;
+    }
+    let max_bits = win.max_bits.max(pack.max_total_bits);
+    if max_bits == 0 || max_bits > MAX_REG_WINDOW_ELEM_BITS {
+        return None;
+    }
+    Some(RegWindowElemInfo {
+        max_bits,
+        min_bits: win.min_bits as usize,
+    })
+}
+
 fn build_struct_decision(
     ctx: &FinalizeCtx<'_>,
     s1: &mut Stage1,
@@ -964,19 +1017,26 @@ fn build_struct_decision(
                 header_fusion_bits,
                 body: StructBodyPlan::TableVm { table_bit_windows },
                 emit_bit_window_methods,
+                emit_reg_window_methods: None,
             }),
         );
     }
 
     let opt_active = ctx.codegen_opt_active(s1, tid);
     let segments = build_struct_codegen_segments(s, tid, opt_active, s1);
+    let prefer_reg_window = ctx.ir.rule() == CodegenRule::Uper
+        && tier == ExecTier::Unrolled
+        && ctx.reg_window_seq_of_elems.contains(&tid);
     let seq_opt = seq_opt::plan_seq_codegen_opts(
         ctx.model,
         ctx.ir,
         s,
         &segments,
         header_fusion_bits,
+        prefer_reg_window,
     );
+    let emit_reg_window_methods =
+        compute_reg_window_elem_info(ctx, tid, s, tier, &segments, &seq_opt);
     let outline_extensions = hot_path::should_outline_struct_extensions(
         s,
         tier,
@@ -991,7 +1051,8 @@ fn build_struct_decision(
         &ctx.config.cost,
         tid,
     );
-    let (dec_hint, enc_hint) = compute_struct_inline_hints(ctx, s1, tid, s, tier, r, &segments);
+    let (dec_hint, enc_hint) =
+        compute_struct_inline_hints(ctx, s1, tid, s, tier, r, &segments, &seq_opt);
     (
         dec_hint,
         enc_hint,
@@ -1004,6 +1065,7 @@ fn build_struct_decision(
                 seq_opt: Box::new(seq_opt),
             },
             emit_bit_window_methods,
+            emit_reg_window_methods,
         }),
     )
 }
@@ -1147,6 +1209,19 @@ fn finalize_decisions(
         root_set.insert(r);
         root_set.insert(ir.resolve_alias(r));
     }
+    let mut reg_window_seq_of_elems: BTreeSet<TypeId> = BTreeSet::new();
+    if ir.rule() == CodegenRule::Uper && !config.is_pure_table() {
+        for (tid, ltype) in model.active_types() {
+            if let LogicalType::SeqOf(so) = ltype
+                && !active_seq_ofs.contains_key(&tid)
+                && so.static_cap == 0
+                && so.elem_storage == EdgeStorage::Inline
+                && schedule.tiers.get(&so.elem_concrete) == Some(&ExecTier::Unrolled)
+            {
+                reg_window_seq_of_elems.insert(so.elem_concrete);
+            }
+        }
+    }
     let ctx = FinalizeCtx {
         model,
         ir,
@@ -1154,6 +1229,7 @@ fn finalize_decisions(
         schedule,
         sroa_choices,
         root_set,
+        reg_window_seq_of_elems,
     };
 
     let mut types: BTreeMap<TypeId, TypeDecision> = BTreeMap::new();

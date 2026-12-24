@@ -1815,15 +1815,16 @@ fn e2e_unrolled_seq_structural_opt_2a_2b_2c_2d_bit_exact() {
         // Verify 2A & 2B fire on both APER and UPER.
         let fs_impl = extract_impl_block(&gen_unr.source, "FeatureSetLike");
         assert!(
-            fs_impl.contains("AsnOpt::write_flag_at")
+            fs_impl.contains("AsnOpt::write_zero_enum_flag_at")
                 && fs_impl.contains("if (preamble & 0x3u64) == 0"),
-            "FeatureSetLike ({rule:?}) must use 2A write_flag_at + 2B fast-skip:\n{fs_impl}"
+            "FeatureSetLike ({rule:?}) must use 2A write_zero_enum_flag_at + 2B fast-skip:\n{fs_impl}"
         );
         let sp_impl = extract_impl_block(&gen_unr.source, "SparseExtLike");
         assert!(
-            sp_impl.contains("AsnOpt::write_flag_at")
+            sp_impl.contains("AsnOpt::write_zero_enum_flag_at")
+                && sp_impl.contains("AsnOpt::write_flag_at")
                 && sp_impl.contains("if (preamble & 0x3u64) == 0"),
-            "SparseExtLike ({rule:?}) must use 2A write_flag_at (enum + NULL) + 2B fast-skip masking off ext bit:\n{sp_impl}"
+            "SparseExtLike ({rule:?}) must use 2A write_zero_enum_flag_at (enum) + write_flag_at (NULL) + 2B fast-skip masking off ext bit:\n{sp_impl}"
         );
 
         // Verify 2C & 2D fire specifically on UPER.
@@ -1835,17 +1836,18 @@ fn e2e_unrolled_seq_structural_opt_2a_2b_2c_2d_bit_exact() {
             );
             let cm_impl = extract_impl_block(&gen_unr.source, "CaMimoLike");
             assert!(
-                cm_impl.contains("reader.read_prefix_and_ext_zero_bits(2, 3)?")
+                cm_impl.contains("reader.refill_for_window(13);")
+                    && cm_impl.contains("decode_reg_window_struct_slice::<FeatureSetLike, 7, 3, _>")
                     && cm_impl.contains(".__root_index()")
-                    && cm_impl.contains("writer.write_bits(__w, __n)?"),
-                "CaMimoLike (Uper) must use 2D read_prefix_and_ext_zero_bits + 2C packed ext-enum & SeqOf len:\n{cm_impl}"
+                    && cm_impl.contains("encode_reg_window_struct_slice::<_, 7, _>"),
+                "CaMimoLike (Uper) must use 2E refill_for_window(13) + RegWindowStruct slice decode/encode:\n{cm_impl}"
             );
             let cmf_impl = extract_impl_block(&gen_unr.source, "CaMimoFastLike");
             assert!(
-                cmf_impl.contains("reader.read_prefix_and_ext_zero_bits(1, 3)?")
+                cmf_impl.contains("reader.refill_for_window(7);")
                     && cmf_impl.contains(".cast::<u16>().write(__r as u16)")
                     && cmf_impl.contains(".__root_index()"),
-                "CaMimoFastLike (Uper) must use zero-jump-table fast_ext_enum u16 discriminant write:\n{cmf_impl}"
+                "CaMimoFastLike (Uper) must use 2E refill_for_window(7) + zero-jump-table fast_ext_enum u16 discriminant write:\n{cmf_impl}"
             );
             let bc_impl = extract_impl_block(&gen_unr.source, "BandCombLike");
             assert!(
@@ -2057,5 +2059,268 @@ fn main() {{
             ],
         );
     }
+}
+
+#[test]
+fn e2e_uper_2e_nested_leaf_cold_outline_and_reg_window_loop_bit_exact() {
+    let asn = r#"
+        Win2ABMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            FlagSup ::= ENUMERATED { supported }
+            NonExt3 ::= ENUMERATED { v0, v1, v2 }
+            NonExt4 ::= ENUMERATED { a, b, c, d }
+            InnerTm ::= SEQUENCE {
+                csi-np FlagSup OPTIONAL,
+                csi-adv FlagSup OPTIONAL
+            }
+            MidMimo ::= SEQUENCE {
+                tm9 InnerTm OPTIONAL,
+                tm10 InnerTm OPTIONAL
+            }
+            HeavyItem ::= SEQUENCE {
+                id INTEGER (0..255),
+                payload OCTET STRING (SIZE(1..8))
+            }
+            HeavyList ::= SEQUENCE (SIZE(1..16)) OF HeavyItem
+            BandParam1430Like ::= SEQUENCE {
+                dl-mimo MidMimo OPTIONAL,
+                ul-256qam FlagSup OPTIONAL,
+                cold-a HeavyList OPTIONAL,
+                cold-b HeavyList OPTIONAL
+            }
+            BandParam1530Like ::= SEQUENCE {
+                f0 FlagSup OPTIONAL,
+                f1 FlagSup OPTIONAL,
+                f2 FlagSup OPTIONAL,
+                f3 FlagSup OPTIONAL,
+                f4 FlagSup OPTIONAL,
+                f5 FlagSup OPTIONAL,
+                cold-tail HeavyList OPTIONAL
+            }
+            EnumElemLike ::= SEQUENCE {
+                e3 NonExt3 OPTIONAL,
+                e4 NonExt4
+            }
+            WinComb ::= SEQUENCE {
+                list1430 SEQUENCE (SIZE(1..64)) OF BandParam1430Like OPTIONAL,
+                list1530 SEQUENCE (SIZE(1..64)) OF BandParam1530Like OPTIONAL,
+                enums    SEQUENCE (SIZE(1..32)) OF EnumElemLike OPTIONAL
+            }
+            WinRoot ::= SEQUENCE {
+                combs SEQUENCE (SIZE(1..8)) OF WinComb
+            }
+        END
+    "#;
+
+    let compiled = compile_sources(&[("win2ab.asn", asn)], &CompilerConfig::default())
+        .expect("compile Win2ABMod");
+    let view = compiled.tables.as_view();
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("e2e_win2ab");
+
+    let tbl_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["WinRoot".to_owned()],
+        profile: CodegenProfile::pure_table(),
+        no_std_header: true,
+    };
+    let auto_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["WinRoot".to_owned()],
+        profile: CodegenProfile::auto_unroll(),
+        no_std_header: true,
+    };
+    let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
+    let gen_auto = generate_rust(&view, &auto_cfg).expect("generate auto");
+
+    let bp14_impl = extract_impl_block(&gen_auto.source, "BandParam1430Like");
+    assert!(
+        bp14_impl.contains("__decode_reg_window")
+            && bp14_impl.contains("__encode_reg_window")
+            && bp14_impl.contains("__decode_cold_opts")
+            && bp14_impl.contains("__encode_cold_opts")
+            && bp14_impl.contains("AsnOpt::write_zero_enum_flag_at"),
+        "BandParam1430Like must emit reg-window + cold-outline + 16-bit flag write:\n{bp14_impl}"
+    );
+    let bp15_impl = extract_impl_block(&gen_auto.source, "BandParam1530Like");
+    assert!(
+        bp15_impl.contains("__decode_reg_window")
+            && bp15_impl.contains("__encode_reg_window")
+            && bp15_impl.contains("__decode_cold_opts")
+            && bp15_impl.contains("__encode_cold_opts")
+            && bp15_impl.contains("AsnOpt::write_zero_enum_flag_at"),
+        "BandParam1530Like must emit reg-window + cold-outline + 16-bit flag write:\n{bp15_impl}"
+    );
+    let enum_impl = extract_impl_block(&gen_auto.source, "EnumElemLike");
+    assert!(
+        enum_impl.contains("__decode_reg_window")
+            && enum_impl.contains(".cast::<u8>().write(__raw as u8)")
+            && !enum_impl.contains("match __raw"),
+        "EnumElemLike must emit direct #[repr(u8)] NonExtEnum write without jump-table match:\n{enum_impl}"
+    );
+    let comb_impl = extract_impl_block(&gen_auto.source, "WinComb");
+    assert!(
+        comb_impl.contains("decode_reg_window_struct_slice::<BandParam1430Like<'a>, 10, 4, _>")
+            && comb_impl.contains("decode_reg_window_struct_slice::<BandParam1530Like<'a>, 7, 7, _>")
+            && comb_impl.contains("decode_reg_window_struct_slice::<EnumElemLike, 5, 3, _>")
+            && comb_impl.contains("encode_reg_window_struct_slice::<_, 10, _>")
+            && comb_impl.contains("encode_reg_window_struct_slice::<_, 7, _>")
+            && comb_impl.contains("encode_reg_window_struct_slice::<_, 5, _>"),
+        "WinComb must dispatch all 3 SeqOfs to reg-window struct slice helpers:\n{comb_impl}"
+    );
+
+    let lib_tbl = compile_generated_lib(&tmp.path, "win2ab_tbl", &gen_tbl.source, CodegenRule::Uper, &rlib_dir);
+    let lib_auto = compile_generated_lib(&tmp.path, "win2ab_auto", &gen_auto.source, CodegenRule::Uper, &rlib_dir);
+
+    let harness = r#"
+extern crate vasn_codec_uper;
+extern crate win2ab_tbl;
+extern crate win2ab_auto;
+
+use vasn_codec_uper::{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor};
+
+fn roundtrip_check(msg: &win2ab_auto::WinRoot<'_>) -> Vec<u8> {
+    let mut pred = OpenTypeLenPredictor::new();
+    let mut buf_a = [0u8; 4096];
+    let enc_a = msg.encode_pdu(&mut buf_a, &mut pred).expect("auto encode");
+
+    let mut mem_t = [0u8; 32768];
+    let mut a_t = BumpArena::new(&mut mem_t);
+    let dec_t = win2ab_tbl::WinRoot::decode_pdu(enc_a, &mut a_t).expect("table decode");
+    let mut buf_t = [0u8; 4096];
+    let enc_t = dec_t.encode_pdu(&mut buf_t, &mut pred).expect("table encode");
+    assert_eq!(enc_a, enc_t, "auto vs table wire mismatch");
+
+    let mut mem_a = [0u8; 32768];
+    let mut a_a = BumpArena::new(&mut mem_a);
+    let dec_a = win2ab_auto::WinRoot::decode_pdu(enc_t, &mut a_a).expect("auto decode");
+    assert_eq!(dec_a, msg, "auto roundtrip mismatch");
+    enc_a.to_vec()
+}
+
+fn main() {
+    let heavy_a = [
+        win2ab_auto::HeavyItem { id: 7, payload: b"abc" },
+        win2ab_auto::HeavyItem { id: 255, payload: b"z" },
+    ];
+    let heavy_b = [
+        win2ab_auto::HeavyItem { id: 0, payload: b"12345678" },
+    ];
+
+    // 1. Multi-element 32-item lists spanning multiple 64-bit refills/flushes,
+    //    exercising depth-2 NestedLeaf combinations + cold-absent AND cold-present mid-loop & at tail.
+    let mut l14 = Vec::new();
+    for i in 0..32usize {
+        let tm9 = if (i & 1) != 0 {
+            AsnOpt::Some(win2ab_auto::InnerTm {
+                csi_np: if (i & 2) != 0 { AsnOpt::Some(win2ab_auto::FlagSup::Supported) } else { AsnOpt::None },
+                csi_adv: if (i & 4) != 0 { AsnOpt::Some(win2ab_auto::FlagSup::Supported) } else { AsnOpt::None },
+            })
+        } else {
+            AsnOpt::None
+        };
+        let tm10 = if (i & 8) != 0 {
+            AsnOpt::Some(win2ab_auto::InnerTm {
+                csi_np: AsnOpt::Some(win2ab_auto::FlagSup::Supported),
+                csi_adv: AsnOpt::None,
+            })
+        } else {
+            AsnOpt::None
+        };
+        let dl_mimo = if i % 3 != 0 {
+            AsnOpt::Some(win2ab_auto::MidMimo { tm9, tm10 })
+        } else {
+            AsnOpt::None
+        };
+        l14.push(win2ab_auto::BandParam1430Like {
+            dl_mimo,
+            ul_256qam: if (i & 4) != 0 { AsnOpt::Some(win2ab_auto::FlagSup::Supported) } else { AsnOpt::None },
+            cold_a: if i == 11 || i == 31 { AsnOpt::Some(&heavy_a) } else { AsnOpt::None },
+            cold_b: if i == 19 || i == 31 { AsnOpt::Some(&heavy_b) } else { AsnOpt::None },
+        });
+    }
+
+    let mut l15 = Vec::new();
+    for i in 0..25usize {
+        let f = |bit: usize| {
+            if ((i >> bit) & 1) != 0 {
+                AsnOpt::Some(win2ab_auto::FlagSup::Supported)
+            } else {
+                AsnOpt::None
+            }
+        };
+        l15.push(win2ab_auto::BandParam1530Like {
+            f0: f(0), f1: f(1), f2: f(2), f3: f(3), f4: f(4), f5: f(0),
+            cold_tail: if i == 0 || i == 13 || i == 24 { AsnOpt::Some(&heavy_a) } else { AsnOpt::None },
+        });
+    }
+
+    let enums = [
+        win2ab_auto::EnumElemLike { e3: AsnOpt::None, e4: win2ab_auto::NonExt4::A },
+        win2ab_auto::EnumElemLike { e3: AsnOpt::Some(win2ab_auto::NonExt3::V0), e4: win2ab_auto::NonExt4::B },
+        win2ab_auto::EnumElemLike { e3: AsnOpt::Some(win2ab_auto::NonExt3::V1), e4: win2ab_auto::NonExt4::C },
+        win2ab_auto::EnumElemLike { e3: AsnOpt::Some(win2ab_auto::NonExt3::V2), e4: win2ab_auto::NonExt4::D },
+    ];
+
+    let combs_full = [
+        win2ab_auto::WinComb {
+            list1430: AsnOpt::Some(&l14),
+            list1530: AsnOpt::Some(&l15),
+            enums: AsnOpt::Some(&enums),
+        },
+        win2ab_auto::WinComb {
+            list1430: AsnOpt::None,
+            list1530: AsnOpt::None,
+            enums: AsnOpt::None,
+        },
+        win2ab_auto::WinComb {
+            list1430: AsnOpt::Some(&l14[..1]),
+            list1530: AsnOpt::Some(&l15[1..2]),
+            enums: AsnOpt::Some(&enums[..1]),
+        },
+    ];
+    let full_wire = roundtrip_check(&win2ab_auto::WinRoot { combs: &combs_full });
+
+    // 2. Invalid 3-variant NonExt3 wire index (`0b11 == 3`) must return `InvalidEnumIndex`.
+    // Root combs len `000` (1 comb), comb preamble `001` (only `enums` present), enums len `00000` (1 elem),
+    // elem `1` (e3 present), `11` (invalid!), `00` (e4=A) -> `000_001_00000_1_11_00` = `[0b0000_0100, 0b0001_1100]`
+    let bad_enum_wire = [0b0000_0100u8, 0b0001_1100u8];
+    let mut mem_e = [0u8; 4096];
+    let mut a_e = BumpArena::new(&mut mem_e);
+    assert_eq!(
+        win2ab_auto::WinRoot::decode_pdu(&bad_enum_wire, &mut a_e),
+        Err(CodecError::InvalidEnumIndex)
+    );
+
+    // 3. Truncated buffers must return `UnexpectedEof` (matching table decoder).
+    for trunc_len in 0..full_wire.len().min(40) {
+        let mut mem1 = [0u8; 32768];
+        let mut a1 = BumpArena::new(&mut mem1);
+        let mut mem2 = [0u8; 32768];
+        let mut a2 = BumpArena::new(&mut mem2);
+        let r_auto = win2ab_auto::WinRoot::decode_pdu(&full_wire[..trunc_len], &mut a1);
+        let r_tbl = win2ab_tbl::WinRoot::decode_pdu(&full_wire[..trunc_len], &mut a2);
+        assert_eq!(
+            r_auto.is_err(),
+            r_tbl.is_err(),
+            "trunc_len={trunc_len}: auto={r_auto:?} vs tbl={r_tbl:?}"
+        );
+        if let Err(e) = r_auto {
+            assert_eq!(e, CodecError::UnexpectedEof, "trunc_len={trunc_len} expected UnexpectedEof");
+        }
+    }
+}
+"#;
+
+    compile_and_run_driver(
+        &tmp.path,
+        "win2ab_harness",
+        harness,
+        CodegenRule::Uper,
+        &rlib_dir,
+        &[
+            ("win2ab_tbl", lib_tbl.as_path()),
+            ("win2ab_auto", lib_auto.as_path()),
+        ],
+    );
 }
 

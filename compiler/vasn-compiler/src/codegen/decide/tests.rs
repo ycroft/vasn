@@ -1179,3 +1179,162 @@ fn seq_opt_phase2_plans_2a_2b_2c_2d_and_verify_decisions_guards_bounds() {
     }
 }
 
+#[test]
+fn seq_window_2e_nested_leaf_cold_opt_and_reg_window_planning_and_verify() {
+    let asn = r#"
+        TestMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            FlagSup ::= ENUMERATED { supported }
+            InnerTm ::= SEQUENCE {
+                csi-np FlagSup OPTIONAL,
+                csi-adv FlagSup OPTIONAL
+            }
+            MidMimo ::= SEQUENCE {
+                tm9 InnerTm OPTIONAL,
+                tm10 InnerTm OPTIONAL
+            }
+            HeavyItem ::= SEQUENCE {
+                a INTEGER (0..255),
+                b OCTET STRING (SIZE(1..8))
+            }
+            HeavyList ::= SEQUENCE (SIZE(1..16)) OF HeavyItem
+            BandParam1430Like ::= SEQUENCE {
+                dl-mimo MidMimo OPTIONAL,
+                ul-256qam FlagSup OPTIONAL,
+                cold-a HeavyList OPTIONAL,
+                cold-b HeavyList OPTIONAL
+            }
+            BandParam1530Like ::= SEQUENCE {
+                f0 FlagSup OPTIONAL,
+                f1 FlagSup OPTIONAL,
+                f2 FlagSup OPTIONAL,
+                f3 FlagSup OPTIONAL,
+                f4 FlagSup OPTIONAL,
+                f5 FlagSup OPTIONAL,
+                cold-tail HeavyList OPTIONAL
+            }
+            Root ::= SEQUENCE {
+                list1430 SEQUENCE (SIZE(1..64)) OF BandParam1430Like OPTIONAL,
+                list1530 SEQUENCE (SIZE(1..64)) OF BandParam1530Like OPTIONAL
+            }
+        END
+    "#;
+    let (compiled, model, decs) = compile_and_decide(
+        asn,
+        CodegenRule::Uper,
+        &["Root"],
+        false,
+        UnrollPolicy::Auto,
+        &[],
+    );
+    let tables = compiled.tables.as_view();
+    let ir = RuleIrView::new(&tables, CodegenRule::Uper);
+
+    let bp14_tid = find_tid(&ir, &model, "BandParam1430Like");
+    let bp15_tid = find_tid(&ir, &model, "BandParam1530Like");
+
+    // 1. BandParam1430Like: depth-2 NestedLeaf + ColdOptOutline + 2E + 2C + RegWindowElemInfo + InlineHint::Normal.
+    let bp14_dec = decs.decision(bp14_tid).unwrap();
+    assert_eq!(bp14_dec.tier, ExecTier::Unrolled);
+    assert_eq!(bp14_dec.decode_inline, InlineHint::Normal);
+    assert_eq!(bp14_dec.encode_inline, InlineHint::Normal);
+    let bp14_sp = bp14_dec.struct_plan().unwrap();
+    assert_eq!(
+        bp14_sp.emit_reg_window_methods,
+        Some(RegWindowElemInfo {
+            max_bits: 10, // 4 preamble + 2 MidMimo + 2 tm9 + 2 tm10
+            min_bits: 4,
+        })
+    );
+    let StructBodyPlan::Codegen {
+        seq_opt: bp14_opt, ..
+    } = &bp14_sp.body
+    else {
+        panic!("BandParam1430Like must be Codegen");
+    };
+    let cold14 = bp14_opt
+        .cold_opt_outline
+        .as_ref()
+        .expect("BandParam1430Like must plan ColdOptOutlinePlan");
+    assert_eq!(cold14.first_cold_member, 2);
+    assert_eq!(cold14.cold_members, vec![2, 3]);
+    assert_eq!(cold14.cold_opt_mask, 0b0011);
+    assert!(
+        bp14_opt.uper_decode_prefix.is_none(),
+        "2D must be mutually exclusive with 2E"
+    );
+    let win14 = bp14_opt
+        .uper_decode_window
+        .as_ref()
+        .expect("BandParam1430Like must plan 2E UperDecodeWindowPlan");
+    assert_eq!(win14.max_bits, 10);
+    assert_eq!(win14.min_bits, 4);
+    assert!(matches!(
+        win14.items.first(),
+        Some(RegWindowItem::NestedLeaf { m_idx: 0, is_opt: true, leaf })
+            if leaf.max_bits == 6 && leaf.items.len() == 2
+    ));
+    let pack14 = bp14_opt
+        .uper_encode_pack
+        .as_ref()
+        .expect("BandParam1430Like must plan 2C with NestedLeaf");
+    assert_eq!(pack14.max_total_bits, 10);
+    assert!(matches!(
+        pack14.items.first(),
+        Some(EncodePackItem::NestedLeaf { m_idx: 0, is_opt: true, .. })
+    ));
+
+    // 2. BandParam1530Like: 6 zero-bit flags + 1 cold heavy tail -> 7-bit RegWindowElemInfo.
+    let bp15_dec = decs.decision(bp15_tid).unwrap();
+    assert_eq!(bp15_dec.tier, ExecTier::Unrolled);
+    assert_eq!(bp15_dec.decode_inline, InlineHint::Normal);
+    let bp15_sp = bp15_dec.struct_plan().unwrap();
+    assert_eq!(
+        bp15_sp.emit_reg_window_methods,
+        Some(RegWindowElemInfo {
+            max_bits: 7,
+            min_bits: 7,
+        })
+    );
+    let StructBodyPlan::Codegen {
+        seq_opt: bp15_opt, ..
+    } = &bp15_sp.body
+    else {
+        panic!("BandParam1530Like must be Codegen");
+    };
+    assert_eq!(
+        bp15_opt.cold_opt_outline.as_ref().unwrap().cold_opt_mask,
+        0b000_0001
+    );
+    assert_eq!(bp15_opt.uper_decode_window.as_ref().unwrap().max_bits, 7);
+
+    // 3. `verify_decisions` catches corrupted 2E / ColdOptOutline / emit_reg_window_methods invariants.
+    {
+        let mut bad = decs.clone();
+        if let TypePlanKind::Struct(sp) = &mut bad.types.get_mut(&bp14_tid).unwrap().plan
+            && let StructBodyPlan::Codegen { seq_opt, .. } = &mut sp.body
+        {
+            seq_opt.uper_decode_window.as_mut().unwrap().max_bits = 57;
+        }
+        assert!(verify_decisions(&model, &bad).is_err());
+    }
+    {
+        let mut bad = decs.clone();
+        if let TypePlanKind::Struct(sp) = &mut bad.types.get_mut(&bp14_tid).unwrap().plan
+            && let StructBodyPlan::Codegen { seq_opt, .. } = &mut sp.body
+        {
+            seq_opt.cold_opt_outline.as_mut().unwrap().first_cold_member = 0;
+        }
+        assert!(verify_decisions(&model, &bad).is_err());
+    }
+    {
+        let mut bad = decs.clone();
+        if let TypePlanKind::Struct(sp) = &mut bad.types.get_mut(&bp14_tid).unwrap().plan {
+            sp.emit_reg_window_methods = Some(RegWindowElemInfo {
+                max_bits: MAX_REG_WINDOW_ELEM_BITS + 1,
+                min_bits: 4,
+            });
+        }
+        assert!(verify_decisions(&model, &bad).is_err());
+    }
+}
+

@@ -8,8 +8,8 @@ use vasn_ir::TypeId;
 
 use crate::codegen::decide::{
     ChoicePlan, CodecDecisions, DecodePrefixItem, DecodePrefixTail, EncodePackItem, ExecTier,
-    SeqCodegenOptPlan, SeqOfDecision, SeqRootSegment, StructBodyPlan, TypeDecision, TypePlanKind,
-    UnrollReason,
+    MAX_REG_WINDOW_ELEM_BITS, RegWindowItem, SeqCodegenOptPlan, SeqOfDecision, SeqRootSegment,
+    StructBodyPlan, TypeDecision, TypePlanKind, UnrollReason,
 };
 use crate::codegen::model::{DataModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenError;
@@ -137,10 +137,10 @@ fn verify_seq_codegen_opts(
             )));
         }
         for item in &pack.items {
-            match *item {
+            match item {
                 EncodePackItem::FusedWindow { seg_idx, .. } => {
-                    if seg_idx >= pack.consumed_segs
-                        || !matches!(segments[seg_idx], SeqRootSegment::FusedBitWindow(_))
+                    if *seg_idx >= pack.consumed_segs
+                        || !matches!(segments[*seg_idx], SeqRootSegment::FusedBitWindow(_))
                     {
                         return Err(CodegenError::InvalidIr(format!(
                             "Phase 2 invariant violated: EncodePackItem::FusedWindow seg_idx={seg_idx} invalid on TypeId({})",
@@ -167,6 +167,59 @@ fn verify_seq_codegen_opts(
                 tid.as_u32()
             )));
         }
+    }
+
+    // ColdOptOutline: all-optional non-extensible struct with tail-only heavy optional fields.
+    if let Some(cold) = &seq_opt.cold_opt_outline {
+        let opt_cnt = s.opt_root_count;
+        if s.extensible
+            || !s.ext_items.is_empty()
+            || opt_cnt != root_cnt
+            || !(2..=32).contains(&opt_cnt)
+            || cold.cold_members.is_empty()
+            || cold.first_cold_member == 0
+            || cold.first_cold_member != cold.cold_members[0]
+        {
+            return Err(CodegenError::InvalidIr(format!(
+                "Phase 2 invariant violated: ColdOptOutlinePlan header invalid on TypeId({})",
+                tid.as_u32()
+            )));
+        }
+        let mut expected_mask = 0u64;
+        for (idx, &m_idx) in cold.cold_members.iter().enumerate() {
+            if m_idx >= root_cnt
+                || seq_opt.zero_bit_opts.contains(m_idx)
+                || (idx > 0 && m_idx <= cold.cold_members[idx - 1])
+            {
+                return Err(CodegenError::InvalidIr(format!(
+                    "Phase 2 invariant violated: ColdOptOutlinePlan member {m_idx} invalid on TypeId({})",
+                    tid.as_u32()
+                )));
+            }
+            expected_mask |= 1u64 << (opt_cnt - 1 - m_idx);
+        }
+        if expected_mask != cold.cold_opt_mask {
+            return Err(CodegenError::InvalidIr(format!(
+                "Phase 2 invariant violated: ColdOptOutlinePlan mask mismatch on TypeId({})",
+                tid.as_u32()
+            )));
+        }
+        for m_idx in cold.first_cold_member..root_cnt {
+            if !cold.is_cold_member(m_idx) && !seq_opt.zero_bit_opts.contains(m_idx) {
+                return Err(CodegenError::InvalidIr(format!(
+                    "Phase 2 invariant violated: non-2A light member {m_idx} follows cold tail on TypeId({})",
+                    tid.as_u32()
+                )));
+            }
+        }
+    }
+
+    // 2D vs 2E mutual exclusion.
+    if seq_opt.uper_decode_prefix.is_some() && seq_opt.uper_decode_window.is_some() {
+        return Err(CodegenError::InvalidIr(format!(
+            "Phase 2 invariant violated: both 2D uper_decode_prefix and 2E uper_decode_window active on TypeId({})",
+            tid.as_u32()
+        )));
     }
 
     // 2D: UPER decode prefix bounds (`consumed_segs <= segments.len()`, `1..=56` bits).
@@ -232,6 +285,54 @@ fn verify_seq_codegen_opts(
         }
     }
 
+    // 2E: UPER single-refill register-window decode bounds (`1..=56` max_bits).
+    if let Some(win) = &seq_opt.uper_decode_window {
+        if win.consumed_segs > segments.len()
+            || win.max_bits == 0
+            || win.max_bits > 56
+            || win.min_bits > win.max_bits
+        {
+            return Err(CodegenError::InvalidIr(format!(
+                "Phase 2 invariant violated: UperDecodeWindowPlan invalid (consumed_segs={}/{}, bits={}..={}) on TypeId({})",
+                win.consumed_segs,
+                segments.len(),
+                win.min_bits,
+                win.max_bits,
+                tid.as_u32()
+            )));
+        }
+        for item in &win.items {
+            match item {
+                RegWindowItem::FusedWindow { seg_idx, .. } => {
+                    if *seg_idx >= win.consumed_segs
+                        || !matches!(segments[*seg_idx], SeqRootSegment::FusedBitWindow(_))
+                    {
+                        return Err(CodegenError::InvalidIr(format!(
+                            "Phase 2 invariant violated: RegWindowItem::FusedWindow seg_idx={seg_idx} invalid on TypeId({})",
+                            tid.as_u32()
+                        )));
+                    }
+                }
+                other => {
+                    if other.member_offset().is_none_or(|m| m >= root_cnt) {
+                        return Err(CodegenError::InvalidIr(format!(
+                            "Phase 2 invariant violated: RegWindowItem member offset out of bounds on TypeId({})",
+                            tid.as_u32()
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(tail) = &win.tail_seq_of
+            && (tail.m_idx >= root_cnt || tail.len_bits == 0 || tail.len_bits > win.max_bits)
+        {
+            return Err(CodegenError::InvalidIr(format!(
+                "Phase 2 invariant violated: DecodeWindowSeqOfTail invalid on TypeId({})",
+                tid.as_u32()
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -242,7 +343,15 @@ fn verify_type_plan_alignment(
 ) -> Result<(), CodegenError> {
     match (ltype, &dec.plan) {
         (LogicalType::Struct(s), TypePlanKind::Struct(sp)) => match (&dec.tier, &sp.body) {
-            (ExecTier::TableVm, StructBodyPlan::TableVm { .. }) => Ok(()),
+            (ExecTier::TableVm, StructBodyPlan::TableVm { .. }) => {
+                if sp.emit_reg_window_methods.is_some() {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 2 invariant violated: TableVm Struct TypeId({}) carries emit_reg_window_methods",
+                        tid.as_u32()
+                    )));
+                }
+                Ok(())
+            }
             (
                 ExecTier::ColdGen | ExecTier::Unrolled,
                 StructBodyPlan::Codegen {
@@ -250,7 +359,30 @@ fn verify_type_plan_alignment(
                 },
             ) => {
                 verify_struct_segments(tid, s, segments)?;
-                verify_seq_codegen_opts(tid, s, segments, seq_opt)
+                verify_seq_codegen_opts(tid, s, segments, seq_opt)?;
+                if let Some(info) = sp.emit_reg_window_methods {
+                    let valid = dec.tier == ExecTier::Unrolled
+                        && !s.extensible
+                        && s.ext_items.is_empty()
+                        && info.min_bits >= 1
+                        && info.max_bits <= MAX_REG_WINDOW_ELEM_BITS
+                        && (info.min_bits as u32) <= info.max_bits
+                        && seq_opt
+                            .uper_decode_window
+                            .as_ref()
+                            .is_some_and(|w| w.consumed_segs == segments.len() && w.tail_seq_of.is_none())
+                        && seq_opt
+                            .uper_encode_pack
+                            .as_ref()
+                            .is_some_and(|p| p.consumed_segs == segments.len() && p.tail_seq_of.is_none());
+                    if !valid {
+                        return Err(CodegenError::InvalidIr(format!(
+                            "Phase 2 invariant violated: invalid emit_reg_window_methods on TypeId({})",
+                            tid.as_u32()
+                        )));
+                    }
+                }
+                Ok(())
             }
             _ => Err(CodegenError::InvalidIr(format!(
                 "Phase 2 invariant violated: Struct TypeId({}) tier {:?} mismatches StructBodyPlan",

@@ -10,6 +10,7 @@ use crate::codegen::decide::cost_model::CostModel;
 use crate::codegen::decide::preamble::SparsePreambleRun;
 use crate::codegen::decide::seq_of::{BatchBoolPlan, BatchIntPlan, SeqOfDecision};
 use crate::codegen::decide::seq_opt::SeqCodegenOptPlan;
+use crate::codegen::decide::seq_window::RegWindowElemInfo;
 use crate::codegen::ir_view::RuleIrView;
 use crate::codegen::profile::{ApiExportPolicy, CodegenConfig, UnrollPolicy};
 
@@ -315,6 +316,9 @@ pub struct StructPlan {
     /// Orthogonal `BatchStruct` element capability (`(stride_bits, fields)` -> emit
     /// `__from_bit_window` / `__to_bit_window` on this element `SEQUENCE`/`SET`).
     pub emit_bit_window_methods: Option<(u32, Vec<FusedBitField>)>,
+    /// Orthogonal UPER loop-level register-window element capability (`__decode_reg_window` /
+    /// `__encode_reg_window` for parent `SEQUENCE OF` register hoisting).
+    pub emit_reg_window_methods: Option<RegWindowElemInfo>,
 }
 
 /// Execution-tier-specific optimization plan for a `LogicalType::Choice`.

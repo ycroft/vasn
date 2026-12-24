@@ -11,13 +11,17 @@ use std::fmt::Write as _;
 use vasn_ir::TypeId;
 
 use crate::codegen::decide::{
-    FusedBitField, SeqCodegenOptPlan, SeqRootSegment, StructBodyPlan, ZeroBitOptSet,
+    FusedBitField, RegWindowElemInfo, SeqCodegenOptPlan, SeqRootSegment, StructBodyPlan,
+    ZeroBitOptSet,
 };
 use crate::codegen::model::{EdgeStorage, ExtItemModel, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::emit_seq_opt::{
     emit_ext_presence_binding, emit_u64_preamble_binding, emit_uper_decode_fused_prefix,
-    emit_uper_encode_packed_prefix, opt_pres_cond, render_zero_bit_val,
+    emit_uper_encode_packed_prefix, emit_zero_bit_opt_write, opt_pres_cond, render_zero_bit_val,
+};
+use crate::codegen::rust_common::emit_seq_window::{
+    emit_uper_decode_window, emit_uper_encode_reg_window_body,
 };
 use crate::codegen::rust_common::{
     SharedEmitHooks, emit_decode_pdu_methods, emit_fused_decode_value, emit_fused_field_decode,
@@ -122,6 +126,7 @@ pub fn emit_seq_codec(
         outline_ext: *outline_extensions,
         has_sparse,
         header_fusion_bits: sp.header_fusion_bits,
+        reg_window_elem: sp.emit_reg_window_methods,
     };
 
     if !export_pub {
@@ -151,6 +156,7 @@ struct SeqEmitMeta<'a> {
     outline_ext: bool,
     has_sparse: bool,
     header_fusion_bits: Option<u32>,
+    reg_window_elem: Option<RegWindowElemInfo>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,46 +253,144 @@ fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
     let s = meta.s;
     let opt_count = meta.opt_root_offsets.len();
     let uper_dec_prefix = meta.seq_opt.uper_decode_prefix.as_ref();
+    let uper_dec_window = meta.seq_opt.uper_decode_window.as_ref();
+    let cold_opt = meta.seq_opt.cold_opt_outline.as_ref();
+    let lt_gen = if meta.has_lt { "" } else { "<'a>" };
 
     // --- PRIMARY ZERO-COPY IN-PLACE `__decode_into` ---
     let _ = writeln!(out, "    #[allow(dead_code)]");
     let _ = writeln!(out, "    {}", meta.dec_inline_attr);
     let _ = writeln!(out, "    {} {{", meta.dec_into_sig);
-    if meta.is_recursive {
-        let _ = writeln!(out, "        reader.enter_depth()?;");
-        let _ = writeln!(out, "        let __res: Result<(), CodecError> = (|| {{");
-    }
-    let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
+    if let Some(info) = meta.reg_window_elem {
+        let _ = writeln!(out, "        reader.refill_for_window({});", info.max_bits);
+        let _ = writeln!(out, "        let (mut __buf, __left_u) = reader.snapshot_window();");
+        let _ = writeln!(out, "        let mut __left: i32 = __left_u as i32;");
+        let _ = writeln!(
+            out,
+            "        unsafe {{ Self::__decode_reg_window(reader, arena, dst, &mut __buf, &mut __left)?; }}"
+        );
+        let _ = writeln!(
+            out,
+            "        if __left < 0 {{ return Err(CodecError::UnexpectedEof); }}"
+        );
+        let _ = writeln!(out, "        reader.commit_window(__buf, __left as u32);");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
 
-    let dec_start_seg = if let Some(plan) = uper_dec_prefix {
-        emit_uper_decode_fused_prefix(
+        // Loop-hoisted register-window element decoder (`__decode_reg_window`).
+        let win = uper_dec_window.expect("verified reg_window_elem has uper_decode_window");
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(
+            out,
+            "    unsafe fn __decode_reg_window{lt_gen}(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self, __buf_ref: &mut u64, __left_ref: &mut i32) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
+        let _ = writeln!(out, "        let mut __buf: u64 = *__buf_ref;");
+        let _ = writeln!(out, "        let mut __left: i32 = *__left_ref;");
+        emit_uper_decode_window(
             out,
             ctx,
             s,
             meta.segments,
             meta.field_names,
             &meta.opt_pos_map,
-            plan,
+            win,
+            cold_opt,
+            "__buf",
+            "__left",
+            false,
         );
-        plan.consumed_segs
+        let _ = writeln!(out, "        *__buf_ref = __buf;");
+        let _ = writeln!(out, "        *__left_ref = __left;");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
     } else {
-        emit_seq_decode_header(
-            out,
-            s.extensible,
-            opt_count,
-            meta.has_sparse,
-            meta.header_fusion_bits,
-        );
-        0
-    };
+        if meta.is_recursive {
+            let _ = writeln!(out, "        reader.enter_depth()?;");
+            let _ = writeln!(out, "        let __res: Result<(), CodecError> = (|| {{");
+        }
+        let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
 
-    if dec_start_seg == 0
-        && let Some(fast_skip) = meta.seq_opt.all_opt_fast_skip
-    {
-        emit_seq_all_opt_fast_skip_decode(out, ctx, meta, opt_count, fast_skip.payload_mask);
-    } else {
-        for seg in &meta.segments[dec_start_seg..] {
-            emit_seq_decode_segment(
+        let dec_start_seg = if let Some(win) = uper_dec_window {
+            emit_uper_decode_window(
+                out,
+                ctx,
+                s,
+                meta.segments,
+                meta.field_names,
+                &meta.opt_pos_map,
+                win,
+                cold_opt,
+                "__buf",
+                "__left",
+                true,
+            );
+            win.consumed_segs
+        } else if let Some(plan) = uper_dec_prefix {
+            emit_uper_decode_fused_prefix(
+                out,
+                ctx,
+                s,
+                meta.segments,
+                meta.field_names,
+                &meta.opt_pos_map,
+                plan,
+            );
+            plan.consumed_segs
+        } else {
+            emit_seq_decode_header(
+                out,
+                s.extensible,
+                opt_count,
+                meta.has_sparse,
+                meta.header_fusion_bits,
+            );
+            0
+        };
+
+        if dec_start_seg == 0
+            && let Some(fast_skip) = meta.seq_opt.all_opt_fast_skip
+        {
+            emit_seq_all_opt_fast_skip_decode(out, ctx, meta, opt_count, fast_skip.payload_mask);
+        } else {
+            for seg in &meta.segments[dec_start_seg..] {
+                emit_seq_decode_segment(
+                    out,
+                    ctx,
+                    s,
+                    meta.field_names,
+                    &meta.opt_pos_map,
+                    opt_count,
+                    &meta.seq_opt.zero_bit_opts,
+                    seg,
+                );
+            }
+        }
+
+        emit_seq_ext_slots_init_and_decode(out, ctx, meta);
+
+        if meta.is_recursive {
+            let _ = writeln!(out, "        Ok(())");
+            let _ = writeln!(out, "        }})();");
+            let _ = writeln!(out, "        reader.exit_depth();");
+            let _ = writeln!(out, "        __res");
+        } else {
+            let _ = writeln!(out, "        Ok(())");
+        }
+        let _ = writeln!(out, "    }}\n");
+    }
+
+    if let Some(cold) = cold_opt {
+        let _ = writeln!(out, "    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(
+            out,
+            "    unsafe fn __decode_cold_opts{lt_gen}(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self, preamble: u64) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "        let _ = (&reader, &arena, dst, preamble);");
+        for &m_idx in &cold.cold_members {
+            emit_single_member_decode(
                 out,
                 ctx,
                 s,
@@ -294,27 +398,17 @@ fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
                 &meta.opt_pos_map,
                 opt_count,
                 &meta.seq_opt.zero_bit_opts,
-                seg,
+                m_idx,
+                "        ",
             );
         }
-    }
-
-    emit_seq_ext_slots_init_and_decode(out, ctx, meta);
-
-    if meta.is_recursive {
         let _ = writeln!(out, "        Ok(())");
-        let _ = writeln!(out, "        }})();");
-        let _ = writeln!(out, "        reader.exit_depth();");
-        let _ = writeln!(out, "        __res");
-    } else {
-        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
     }
-    let _ = writeln!(out, "    }}\n");
 
     if meta.outline_ext && s.extensible && !s.ext_items.is_empty() {
         let _ = writeln!(out, "    #[cold]");
         let _ = writeln!(out, "    #[inline(never)]");
-        let lt_gen = if meta.has_lt { "" } else { "<'a>" };
         let _ = writeln!(
             out,
             "    unsafe fn __decode_extensions_cold{lt_gen}(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError> {{"
@@ -340,11 +434,7 @@ fn emit_seq_all_opt_fast_skip_decode(
         if let Some(kind) = zero_bit_opts.get(i) {
             let fname = &meta.field_names[i];
             let pres = opt_pres_cond(opt_count, &meta.opt_pos_map, i);
-            let unit_val = render_zero_bit_val(ctx, kind);
-            let _ = writeln!(
-                out,
-                "        /* SAFETY: `dst` is aligned and writable; branchless 0-bit optional init. */ unsafe {{ AsnOpt::write_flag_at(core::ptr::addr_of_mut!((*dst).{fname}), {pres}, {unit_val}); }}"
-            );
+            emit_zero_bit_opt_write(out, "dst", fname, &pres, kind, "        ");
         }
     }
     let _ = writeln!(
@@ -462,6 +552,7 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
     let s = meta.s;
     let opt_count = meta.opt_root_offsets.len();
     let uper_enc_pack = meta.seq_opt.uper_encode_pack.as_ref();
+    let cold_opt = meta.seq_opt.cold_opt_outline.as_ref();
 
     // --- ENCODE ---
     let _ = writeln!(out, "    {}", meta.enc_inline_attr);
@@ -470,44 +561,138 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
         "    {}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{",
         meta.vis
     );
-    let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+    if meta.reg_window_elem.is_some() {
+        let _ = writeln!(out, "        let mut __w: u64 = 0;");
+        let _ = writeln!(out, "        let mut __n: u32 = 0;");
+        let _ = writeln!(
+            out,
+            "        self.__encode_reg_window(writer, predictor, &mut __w, &mut __n)?;"
+        );
+        let _ = writeln!(out, "        if __n != 0 {{");
+        let _ = writeln!(out, "            writer.write_bits(__w, __n)?;");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
 
-    let (enc_start_seg, enc_rest_guard_mask) = if let Some(plan) = uper_enc_pack {
-        emit_uper_encode_packed_prefix(
+        let pack = uper_enc_pack.expect("verified reg_window_elem has uper_encode_pack");
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(
+            out,
+            "    fn __encode_reg_window(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, __w_ref: &mut u64, __n_ref: &mut u32) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+        let _ = writeln!(out, "        let mut __w: u64 = *__w_ref;");
+        let _ = writeln!(out, "        let mut __n: u32 = *__n_ref;");
+        emit_uper_encode_reg_window_body(
             out,
             ctx,
             s,
             meta.segments,
             meta.field_names,
             &meta.opt_root_offsets,
-            plan,
+            pack,
+            cold_opt,
         );
-        let guard = if plan.rest_payload_mask.count_ones() >= 2 {
-            Some(plan.rest_payload_mask)
-        } else {
-            None
-        };
-        (plan.consumed_segs, guard)
+        let _ = writeln!(out, "        *__w_ref = __w;");
+        let _ = writeln!(out, "        *__n_ref = __n;");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}");
     } else {
-        emit_seq_encode_header(
-            out,
-            s,
-            meta.field_names,
-            &meta.opt_root_offsets,
-            meta.has_sparse,
-            meta.header_fusion_bits,
-        );
-        (0, meta.seq_opt.all_opt_fast_skip.map(|p| p.payload_mask))
-    };
+        let _ = writeln!(out, "        let _ = (&writer, &predictor);");
 
-    if enc_start_seg < meta.segments.len() {
-        let seg_indent = if let Some(mask) = enc_rest_guard_mask {
-            let _ = writeln!(out, "        if (preamble & 0x{mask:x}u64) != 0 {{");
-            "            "
+        let (enc_start_seg, enc_rest_guard_mask) = if let Some(plan) = uper_enc_pack {
+            emit_uper_encode_packed_prefix(
+                out,
+                ctx,
+                s,
+                meta.segments,
+                meta.field_names,
+                &meta.opt_root_offsets,
+                plan,
+            );
+            let guard = if plan.rest_payload_mask.count_ones() >= 2 {
+                Some(plan.rest_payload_mask)
+            } else {
+                None
+            };
+            (plan.consumed_segs, guard)
         } else {
-            "        "
+            emit_seq_encode_header(
+                out,
+                s,
+                meta.field_names,
+                &meta.opt_root_offsets,
+                meta.has_sparse,
+                meta.header_fusion_bits,
+            );
+            (0, meta.seq_opt.all_opt_fast_skip.map(|p| p.payload_mask))
         };
-        for seg in &meta.segments[enc_start_seg..] {
+
+        if let Some(cold) = cold_opt {
+            let _ = writeln!(
+                out,
+                "        if (preamble & 0x{:x}u64) != 0 {{",
+                cold.cold_opt_mask
+            );
+            let _ = writeln!(out, "            self.__encode_cold_opts(writer, predictor)?;");
+            let _ = writeln!(out, "        }}");
+        }
+
+        if enc_start_seg < meta.segments.len() {
+            let seg_indent = if let Some(mask) = enc_rest_guard_mask {
+                let _ = writeln!(out, "        if (preamble & 0x{mask:x}u64) != 0 {{");
+                "            "
+            } else {
+                "        "
+            };
+            for seg in &meta.segments[enc_start_seg..] {
+                emit_seq_encode_segment(
+                    out,
+                    ctx,
+                    s,
+                    meta.field_names,
+                    opt_count,
+                    &meta.seq_opt.zero_bit_opts,
+                    seg,
+                    seg_indent,
+                );
+            }
+            if enc_rest_guard_mask.is_some() {
+                let _ = writeln!(out, "        }}");
+            }
+        }
+
+        // Encode present extension additions (X.691 §19.7–§19.9).
+        if s.extensible && !s.ext_items.is_empty() {
+            if meta.outline_ext {
+                let _ = writeln!(out, "        if has_extensions {{");
+                let _ = writeln!(
+                    out,
+                    "            self.__encode_extensions_cold(writer, predictor)?;"
+                );
+                let _ = writeln!(out, "        }}");
+            } else {
+                let _ = writeln!(out, "        if has_extensions {{");
+                emit_seq_extensions_encode_body(out, ctx, meta.tid, s, "            ");
+                let _ = writeln!(out, "        }}");
+            }
+        }
+
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}");
+    }
+
+    if let Some(cold) = cold_opt {
+        let _ = writeln!(out, "\n    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(
+            out,
+            "    fn __encode_cold_opts(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+        for &m_idx in &cold.cold_members {
+            let seg = SeqRootSegment::SingleMember(m_idx);
             emit_seq_encode_segment(
                 out,
                 ctx,
@@ -515,33 +700,13 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
                 meta.field_names,
                 opt_count,
                 &meta.seq_opt.zero_bit_opts,
-                seg,
-                seg_indent,
+                &seg,
+                "        ",
             );
         }
-        if enc_rest_guard_mask.is_some() {
-            let _ = writeln!(out, "        }}");
-        }
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}");
     }
-
-    // Encode present extension additions (X.691 §19.7–§19.9).
-    if s.extensible && !s.ext_items.is_empty() {
-        if meta.outline_ext {
-            let _ = writeln!(out, "        if has_extensions {{");
-            let _ = writeln!(
-                out,
-                "            self.__encode_extensions_cold(writer, predictor)?;"
-            );
-            let _ = writeln!(out, "        }}");
-        } else {
-            let _ = writeln!(out, "        if has_extensions {{");
-            emit_seq_extensions_encode_body(out, ctx, meta.tid, s, "            ");
-            let _ = writeln!(out, "        }}");
-        }
-    }
-
-    let _ = writeln!(out, "        Ok(())");
-    let _ = writeln!(out, "    }}");
 
     if meta.outline_ext && s.extensible && !s.ext_items.is_empty() {
         let _ = writeln!(out, "\n    #[cold]");
@@ -812,14 +977,10 @@ fn emit_single_member_decode(
     let f = &s.root_fields[i];
     let fname = &field_names[i];
 
-    // 2A: zero-wire-bit optional unit-enum / NULL -> branchless `AsnOpt::write_flag_at`.
+    // 2A: zero-wire-bit optional unit-enum / NULL -> branchless `AsnOpt::write_zero_enum_flag_at` / `write_flag_at`.
     if let Some(kind) = zero_bit_opts.get(i) {
         let pres_cond = opt_pres_cond(opt_count, opt_pos_map, i);
-        let unit_val = render_zero_bit_val(ctx, kind);
-        let _ = writeln!(
-            out,
-            "{indent}/* SAFETY: `dst` is aligned and writable; branchless 0-bit optional init. */ unsafe {{ AsnOpt::write_flag_at(core::ptr::addr_of_mut!((*dst).{fname}), {pres_cond}, {unit_val}); }}"
-        );
+        emit_zero_bit_opt_write(out, "dst", fname, &pres_cond, kind, indent);
         return;
     }
 

@@ -4,6 +4,7 @@
 
 pub mod emit_seq;
 mod emit_seq_opt;
+mod emit_seq_window;
 pub mod emit_shared;
 pub mod naming;
 pub mod runtime_ir;

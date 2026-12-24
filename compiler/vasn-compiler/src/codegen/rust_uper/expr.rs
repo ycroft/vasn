@@ -339,6 +339,34 @@ pub(super) fn uper_seq_of_len_decode_expr(
     }
 }
 
+fn reg_window_elem_info(
+    ctx: &UperEmitter<'_>,
+    so: &crate::codegen::model::SeqOfModel,
+    seq_dec: &SeqOfDecision,
+) -> Option<(TypeId, crate::codegen::decide::RegWindowElemInfo)> {
+    if !matches!(seq_dec, SeqOfDecision::Standard)
+        || so.static_cap > 0
+        || so.elem_storage != EdgeStorage::Inline
+    {
+        return None;
+    }
+    let info = ctx
+        .decisions
+        .decision(so.elem_concrete)?
+        .struct_plan()?
+        .emit_reg_window_methods?;
+    Some((so.elem_concrete, info))
+}
+
+const fn uper_len_bit_width(lb: u32, ub: u32) -> u32 {
+    let range = (ub as u64) - (lb as u64) + 1;
+    if range <= 1 {
+        0
+    } else {
+        64 - (range - 1).leading_zeros()
+    }
+}
+
 pub(super) fn emit_decode_uper_seq_of_body_with_len_into(
     ctx: &UperEmitter<'_>,
     tid: TypeId,
@@ -402,6 +430,15 @@ pub(super) fn emit_decode_uper_seq_of_body_with_len_into(
         );
     }
 
+    if let Some((elem_concrete, info)) = reg_window_elem_info(ctx, so, seq_dec) {
+        let elem_name = ctx.names.type_name(elem_concrete);
+        let max_b = info.max_bits;
+        let min_b = info.min_bits;
+        return format!(
+            "{{ let __v = /* SAFETY: `{elem_name}::__decode_reg_window` initializes every slot on `Ok(())`. */ unsafe {{ decode_reg_window_struct_slice::<{elem_ty}, {max_b}, {min_b}, _>({reader}, {arena}, {len_expr}, |r, a, s, b, l| {elem_name}::__decode_reg_window(r, a, s, b, l))? }}; /* SAFETY: `{dst_ptr}` is aligned and writable. */ unsafe {{ ({dst_ptr}).write(__v); }} }}"
+        );
+    }
+
     if is_static_cap {
         let elem_stmt =
             emit_decode_into_stmt(ctx, elem_tid, elem_boxed, "__elem_slot", reader, arena);
@@ -432,8 +469,9 @@ pub(super) fn emit_decode_uper_seq_of(
     let cap = so.static_cap;
     let elem_ty = rust_type_expr(ctx.ir, ctx.model, ctx.names, elem_tid, elem_boxed, "'a");
     let len_decode = uper_seq_of_len_decode_expr(ctx, tid, reader);
+    let seq_dec = ctx.decisions.seq_of_decision(ctx.ir, tid);
 
-    match ctx.decisions.seq_of_decision(ctx.ir, tid) {
+    match seq_dec {
         SeqOfDecision::BatchBool(bb) => {
             return if bb.direct_bool {
                 format!(
@@ -475,6 +513,15 @@ pub(super) fn emit_decode_uper_seq_of(
             );
         }
         _ => {}
+    }
+
+    if let Some((elem_concrete, info)) = reg_window_elem_info(ctx, so, seq_dec) {
+        let elem_name = ctx.names.type_name(elem_concrete);
+        let max_b = info.max_bits;
+        let min_b = info.min_bits;
+        return format!(
+            "{{ let __cnt = {len_decode}; /* SAFETY: `{elem_name}::__decode_reg_window` initializes every slot on `Ok(())`. */ unsafe {{ decode_reg_window_struct_slice::<{elem_ty}, {max_b}, {min_b}, _>({reader}, {arena}, __cnt, |r, a, s, b, l| {elem_name}::__decode_reg_window(r, a, s, b, l))? }} }}"
+        );
     }
 
     if is_static_cap {
@@ -753,10 +800,18 @@ pub(super) fn emit_encode_uper_seq_of_body_slice(
                 "encode_batch_fixed_struct::<{elem_name}, {stride}, _>({writer}, {sub_slice}, {elem_name}::__to_bit_window)?;"
             )
         }
-        _ => {
-            let elem_stmt =
-                emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
-            format!("for __item in {sub_slice} {{ {elem_stmt} }}")
+        seq_dec => {
+            if let Some((elem_concrete, info)) = reg_window_elem_info(ctx, so, seq_dec) {
+                let elem_name = ctx.names.type_name(elem_concrete);
+                format!(
+                    "encode_reg_window_struct_slice::<_, {}, _>({writer}, {predictor}, {sub_slice}, 0, 0, {elem_name}::__encode_reg_window)?;",
+                    info.max_bits
+                )
+            } else {
+                let elem_stmt =
+                    emit_encode_value_stmt(ctx, elem_tid, elem_boxed, "__item", writer, predictor);
+                format!("for __item in {sub_slice} {{ {elem_stmt} }}")
+            }
         }
     }
 }
@@ -778,6 +833,8 @@ pub(super) fn emit_encode_uper_seq_of(
     } else {
         format!("*{val_ref}")
     };
+    let seq_dec = ctx.decisions.seq_of_decision(ctx.ir, tid);
+    let reg_win_elem = reg_window_elem_info(ctx, so, seq_dec);
 
     let frag_body = emit_encode_uper_seq_of_body_slice(
         ctx,
@@ -803,6 +860,18 @@ pub(super) fn emit_encode_uper_seq_of(
         Some(u) if u < 65536 => {
             let root_encode = if lb == u {
                 full_body
+            } else if let Some((elem_concrete, info)) = reg_win_elem {
+                let len_bits = uper_len_bit_width(lb, u);
+                let elem_name = ctx.names.type_name(elem_concrete);
+                let len_seed = if lb == 0 {
+                    "__sl.len() as u64".to_owned()
+                } else {
+                    format!("(__sl.len() - {lb}) as u64")
+                };
+                format!(
+                    "encode_reg_window_struct_slice::<_, {}, _>({writer}, {predictor}, __sl, {len_seed}, {len_bits}, {elem_name}::__encode_reg_window)?;",
+                    info.max_bits
+                )
             } else {
                 format!(
                     "encode_length_constrained({writer}, {lb}, {u}, __sl.len())?; {full_body}"

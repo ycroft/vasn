@@ -1408,6 +1408,118 @@ mod tests {
         let mut r0 = BitReader::from_bit_slice(BitSlice::from_bytes(&bytes0, 5));
         assert_eq!(r0.read_prefix_and_ext_zero_bits(2, 3), Err(CodecError::UnexpectedEof));
     }
+
+    #[test]
+    fn asn_opt_write_zero_enum_flag_at_initializes_both_bytes() {
+        #[repr(u8)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        enum SupportedFlag {
+            Supported = 0,
+        }
+
+        let mut slot = core::mem::MaybeUninit::<AsnOpt<SupportedFlag>>::uninit();
+        // SAFETY: `SupportedFlag` is a 1-variant `#[repr(u8)]` enum with discriminant `0`.
+        unsafe {
+            core::ptr::write_bytes(slot.as_mut_ptr().cast::<u8>(), 0xFF, 2);
+            AsnOpt::write_zero_enum_flag_at(slot.as_mut_ptr(), false);
+            assert_eq!(slot.assume_init(), AsnOpt::None);
+            assert_eq!(slot.as_ptr().cast::<[u8; 2]>().read(), [0u8, 0u8]);
+
+            core::ptr::write_bytes(slot.as_mut_ptr().cast::<u8>(), 0xAA, 2);
+            AsnOpt::write_zero_enum_flag_at(slot.as_mut_ptr(), true);
+            assert_eq!(slot.assume_init(), AsnOpt::Some(SupportedFlag::Supported));
+            assert_eq!(slot.as_ptr().cast::<[u8; 2]>().read(), [1u8, 0u8]);
+        }
+    }
+
+    #[test]
+    fn bitreader_window_refill_snapshot_commit_and_writer_flush_cold() {
+        // Test across lead bit offsets 0..64, window widths, and padded/unpadded/bit-slice readers.
+        let mut raw_buf = [0u8; 40];
+        for (i, b) in raw_buf.iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(73)).wrapping_add(0x1D);
+        }
+        for lead in [0u32, 1, 5, 7, 8, 13, 31, 55, 56, 57, 63] {
+            for win_bits in [1u32, 7, 13, 28, 40, 56] {
+                let mut padded = [0u8; 48];
+                padded[..32].copy_from_slice(&raw_buf[..32]);
+
+                let mut r_unp = BitReader::new(&raw_buf[..32]);
+                let mut r_pad = BitReader::from_padded(PaddedSlice::from_padded(&padded, 32).unwrap());
+                if lead > 0 {
+                    let v1 = r_unp.read_bits(lead).unwrap();
+                    let v2 = r_pad.read_bits(lead).unwrap();
+                    assert_eq!(v1, v2);
+                }
+
+                for r in [&mut r_unp, &mut r_pad] {
+                    r.refill_for_window(win_bits);
+                    let (mut buf, left_u) = r.snapshot_window();
+                    assert!(left_u >= win_bits, "lead={lead} win_bits={win_bits} left={left_u}");
+                    let got = buf >> (64 - win_bits);
+                    buf <<= win_bits;
+                    r.commit_window(buf, left_u - win_bits);
+                    // Verify zero bits below `bits_left`.
+                    let (cb, cl) = r.snapshot_window();
+                    if cl == 0 {
+                        assert_eq!(cb, 0);
+                    } else if cl < 64 {
+                        assert_eq!(cb & ((1u64 << (64 - cl)) - 1), 0);
+                    }
+                    // Compare against reference `BitReader` at exact same position.
+                    let mut check = BitReader::new(&raw_buf[..32]);
+                    if lead > 0 {
+                        check.read_bits(lead).unwrap();
+                    }
+                    assert_eq!(got, check.read_bits(win_bits).unwrap());
+                    assert_eq!(r.read_bits(11).unwrap(), check.read_bits(11).unwrap());
+                }
+            }
+        }
+
+        // Exact EOF & short non-byte-aligned BitSlice boundaries (1..=65 bits).
+        for total_bits in 1u32..=65 {
+            let byte_len = (total_bits as usize).div_ceil(8);
+            let mut r = BitReader::from_bit_slice(BitSlice::from_bytes(&raw_buf[..byte_len], total_bits));
+            r.refill_for_window(56);
+            let (mut buf, left_u) = r.snapshot_window();
+            let expect_avail = total_bits.min(64);
+            assert!(left_u >= total_bits.min(56) && left_u <= expect_avail);
+            // If `total_bits <= 56`, all bits must be loaded and zero-padded below `left_u`.
+            if total_bits <= 56 {
+                assert_eq!(left_u, total_bits);
+                if left_u < 64 {
+                    assert_eq!(buf & ((1u64 << (64 - left_u)) - 1), 0);
+                }
+                let val = buf >> (64 - total_bits);
+                buf <<= total_bits;
+                r.commit_window(buf, 0);
+                assert_eq!(r.remaining_bits(), 0);
+                let mut ref_r = BitReader::from_bit_slice(BitSlice::from_bytes(&raw_buf[..byte_len], total_bits));
+                assert_eq!(val, ref_r.read_bits(total_bits).unwrap());
+            }
+        }
+
+        // `BitWriter::write_bits_flush_cold` parity against `write_bits` + tight buffer error.
+        for lead in [0u32, 3, 7, 19, 57, 63] {
+            for n in [1u32, 7, 28, 35, 56, 63, 64] {
+                let val = 0xDEAD_BEEF_CAFE_BABEu64;
+                let mut b1 = [0u8; 24];
+                let mut b2 = [0u8; 24];
+                let mut w1 = BitWriter::new(&mut b1);
+                let mut w2 = BitWriter::new(&mut b2);
+                w1.write_bits(0x5555_5555_5555_5555, lead).unwrap();
+                w2.write_bits(0x5555_5555_5555_5555, lead).unwrap();
+                w1.write_bits(val, n).unwrap();
+                w2.write_bits_flush_cold(val, n).unwrap();
+                assert_eq!(w1.finish_bit_len().unwrap(), w2.finish_bit_len().unwrap());
+            }
+        }
+        let mut tiny = [0u8; 4];
+        let mut wt = BitWriter::new(&mut tiny);
+        wt.write_bits_flush_cold(0xFFFF_FFFF, 32).unwrap();
+        assert_eq!(wt.write_bits_flush_cold(1, 33), Err(CodecError::BufferTooSmall));
+    }
 }
 
 

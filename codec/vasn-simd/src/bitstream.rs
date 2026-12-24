@@ -240,6 +240,71 @@ impl<'a> BitReader<'a> {
         self.refill_inline_fast();
     }
 
+    /// Ensures `self.bits_left >= min_bits` (`1..=56`) whenever `self.remaining_bits() >= min_bits`,
+    /// or loads all remaining stream bits (zero-padded below `self.bits_left`) when near EOF.
+    #[inline(always)]
+    pub fn refill_for_window(&mut self, min_bits: u32) {
+        debug_assert!((1..=56).contains(&min_bits));
+        if self.bits_left < min_bits {
+            self.refill_window_slow();
+        }
+    }
+
+    /// Cold out-of-line refill backing [`Self::refill_for_window`] and register-window `SeqOf`
+    /// decode loops: fills `self.bit_buf` to `57..=64` bits in steady state (`avail >= 9`), or
+    /// tail-calls [`Self::refill_window_tail_cold`] near EOF.
+    #[cold]
+    #[inline(never)]
+    pub fn refill_window_slow(&mut self) {
+        if self.bits_left > 56 {
+            return;
+        }
+        let avail = self.data_len - self.byte_pos;
+        if avail >= 9 {
+            let free_bytes = ((64 - self.bits_left) >> 3) as usize;
+            // SAFETY: `avail = data_len - byte_pos >= 9 > 8 >= free_bytes >= 1`, so 8 bytes at
+            // `byte_pos` lie strictly within `self.buf`, and `new_byte_pos < data_len` guarantees
+            // `new_byte_pos * 8 <= (data_len - 1) * 8 < total_bits`.
+            let raw = u64::from_be(unsafe {
+                core::ptr::read_unaligned(self.buf.as_ptr().add(self.byte_pos).cast::<u64>())
+            });
+            let take_bits = (free_bytes as u32) * 8;
+            let shift = 64 - take_bits;
+            let word = (raw >> shift) << shift;
+            self.bit_buf |= word >> self.bits_left;
+            self.bits_left += take_bits;
+            let new_byte_pos = self.byte_pos + free_bytes;
+            self.byte_pos = new_byte_pos;
+            self.loaded_bits = new_byte_pos * 8;
+            return;
+        }
+        self.refill_window_tail_cold();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refill_window_tail_cold(&mut self) {
+        self.refill_inline_fast();
+    }
+
+    /// Snapshots `(bit_buf, bits_left)` into local registers for single-refill window decoding.
+    #[inline(always)]
+    pub const fn snapshot_window(&self) -> (u64, u32) {
+        (self.bit_buf, self.bits_left)
+    }
+
+    /// Commits updated `(bit_buf, bits_left)` back to `self` after register-window extraction.
+    ///
+    /// Caller invariant: `bits_left <= previous self.bits_left`, `bit_buf` was advanced by
+    /// `previous - bits_left` MSB-first bits, and all bits below `bits_left` remain zero.
+    #[inline(always)]
+    pub fn commit_window(&mut self, bit_buf: u64, bits_left: u32) {
+        debug_assert!(bits_left <= self.bits_left);
+        debug_assert!(bits_left > 0 || bit_buf == 0);
+        self.bit_buf = bit_buf;
+        self.bits_left = bits_left;
+    }
+
     /// Reads a single bit (`true` for `1`, `false` for `0`).
     #[inline(always)]
     pub fn read_bit(&mut self) -> Result<bool, CodecError> {
@@ -990,6 +1055,16 @@ impl<'a> BitWriter<'a> {
             self.bits_free = next_free;
         }
         Ok(())
+    }
+
+    /// Out-of-line flush helper for loop-level local bit accumulators (`acc_n > 63 - MAX_BITS`).
+    ///
+    /// Keeping this out-of-line avoids duplicating the 64-bit word flush inside tight `SEQUENCE OF`
+    /// encoding loops when most lists fit in a single 64-bit accumulator word.
+    #[cold]
+    #[inline(never)]
+    pub fn write_bits_flush_cold(&mut self, val: u64, n: u32) -> Result<(), CodecError> {
+        self.write_bits(val, n)
     }
 
     /// Writes the low `n` (`0..=128`) bits of `val` in MSB-first order.
