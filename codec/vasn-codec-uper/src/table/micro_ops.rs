@@ -473,32 +473,70 @@ pub(super) unsafe fn decode_seq_of_table_struct<'a>(
     }
 
     let mut res = Ok(());
-    for i in 0..count {
-        // SAFETY: `i * elem_size < total_bytes` (or `elem_size == 0`, so offset is 0);
-        // `raw_ptr` is aligned to `elem_align` and valid for `total_bytes` bytes in `'a`.
-        let elem_dst = unsafe { raw_ptr.add(i * elem_size) };
-        let step = if is_choice {
-            if trusted {
-                // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
-                unsafe {
-                    decode_choice_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1)
-                }
+    let elem_depth = depth + 1;
+    if !is_choice {
+        if trusted {
+            if elem_depth >= MAX_NESTING_DEPTH as usize {
+                res = Err(CodecError::DepthExceeded);
             } else {
-                // SAFETY: `elem_dst` spans `elem_size` bytes aligned to `elem_align`.
-                unsafe { decode_choice_into(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
-            }
-        } else if trusted {
-            // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
-            unsafe {
-                decode_struct_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1)
+                // SAFETY: `elem_idx` was bounds-checked above (`schema.structs.get(elem_idx)`).
+                let layout = unsafe { schema.structs.get_unchecked(elem_idx) };
+                let mut elem_dst = raw_ptr;
+                for _ in 0..count {
+                    // SAFETY: Caller of `*_trusted` guarantees schema agreement for `layout`,
+                    // `elem_depth < MAX_NESTING_DEPTH`, and `elem_dst` spans `elem_size` bytes.
+                    if let Err(e) = unsafe {
+                        decode_struct_layout_trusted(reader, arena, schema, layout, elem_dst, elem_depth)
+                    } {
+                        res = Err(e);
+                        break;
+                    }
+                    // SAFETY: Advancing by `elem_size` stays within the `total_bytes` allocation.
+                    elem_dst = unsafe { elem_dst.add(elem_size) };
+                }
             }
         } else {
+            let mut elem_dst = raw_ptr;
+            for _ in 0..count {
+                // SAFETY: `elem_dst` spans `elem_size` bytes aligned to `elem_align`.
+                let step = unsafe {
+                    decode_struct_into(reader, arena, schema, elem_idx, elem_dst, elem_depth)
+                };
+                if let Err(e) = step {
+                    res = Err(e);
+                    break;
+                }
+                // SAFETY: Advancing by `elem_size` stays within the `total_bytes` allocation.
+                elem_dst = unsafe { elem_dst.add(elem_size) };
+            }
+        }
+    } else if trusted {
+        let mut elem_dst = raw_ptr;
+        for _ in 0..count {
+            // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
+            let step = unsafe {
+                decode_choice_into_trusted(reader, arena, schema, elem_idx, elem_dst, elem_depth)
+            };
+            if let Err(e) = step {
+                res = Err(e);
+                break;
+            }
+            // SAFETY: Advancing by `elem_size` stays within the `total_bytes` allocation.
+            elem_dst = unsafe { elem_dst.add(elem_size) };
+        }
+    } else {
+        let mut elem_dst = raw_ptr;
+        for _ in 0..count {
             // SAFETY: `elem_dst` spans `elem_size` bytes aligned to `elem_align`.
-            unsafe { decode_struct_into(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
-        };
-        if let Err(e) = step {
-            res = Err(e);
-            break;
+            let step = unsafe {
+                decode_choice_into(reader, arena, schema, elem_idx, elem_dst, elem_depth)
+            };
+            if let Err(e) = step {
+                res = Err(e);
+                break;
+            }
+            // SAFETY: Advancing by `elem_size` stays within the `total_bytes` allocation.
+            elem_dst = unsafe { elem_dst.add(elem_size) };
         }
     }
 
@@ -567,6 +605,93 @@ pub(super) unsafe fn encode_seq_of_table_struct(
         desc.ub < 65536
     };
 
+    let elem_depth = depth + 1;
+    if use_constrained {
+        encode_length_constrained(writer, desc.lb as usize, desc.ub as usize, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        if !is_choice {
+            if trusted {
+                if elem_depth >= MAX_NESTING_DEPTH as usize {
+                    return Err(CodecError::DepthExceeded);
+                }
+                // SAFETY: `elem_idx` was bounds-checked above (`schema.structs.get(elem_idx)`).
+                let layout = unsafe { schema.structs.get_unchecked(elem_idx) };
+                let mut elem_src = data_ptr;
+                for _ in 0..len {
+                    // SAFETY: Caller guarantees `elem_src` points to an initialized struct matching `layout`.
+                    unsafe {
+                        encode_struct_layout_trusted(
+                            writer, predictor, schema, elem_idx, layout, elem_src, elem_depth,
+                        )?;
+                        elem_src = elem_src.add(elem_size);
+                    }
+                }
+            } else {
+                let mut elem_src = data_ptr;
+                for _ in 0..len {
+                    // SAFETY: `elem_src` points to an initialized struct matching `elem_idx`.
+                    unsafe {
+                        encode_struct_from(writer, predictor, schema, elem_idx, elem_src, elem_depth)?;
+                        elem_src = elem_src.add(elem_size);
+                    }
+                }
+            }
+        } else if trusted {
+            let mut elem_src = data_ptr;
+            for _ in 0..len {
+                // SAFETY: Caller guarantees schema agreement for `elem_idx` (`Choice`).
+                unsafe {
+                    encode_choice_from_trusted(
+                        writer, predictor, schema, elem_idx, elem_src, elem_depth,
+                    )?;
+                    elem_src = elem_src.add(elem_size);
+                }
+            }
+        } else {
+            let mut elem_src = data_ptr;
+            for _ in 0..len {
+                // SAFETY: `elem_src` points to an initialized `Choice` matching `elem_idx`.
+                unsafe {
+                    encode_choice_from(writer, predictor, schema, elem_idx, elem_src, elem_depth)?;
+                    elem_src = elem_src.add(elem_size);
+                }
+            }
+        }
+    } else {
+        // SAFETY: `data_ptr` points to `len` initialized elements matching `elem_idx` / `is_choice`.
+        unsafe {
+            encode_seq_of_table_struct_unconstrained_cold(
+                writer, predictor, schema, elem_idx, elem_size, data_ptr, len, is_choice, trusted,
+                elem_depth,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Cold unconstrained / fragmented encoder for `SEQUENCE OF <TableStruct | Choice>`.
+///
+/// # Safety
+/// `data_ptr` must point to `len` initialized contiguous elements of size `elem_size` matching
+/// `elem_idx` (`Choice` if `is_choice`, `Struct` otherwise).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_seq_of_table_struct_unconstrained_cold(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &UperTableSchema<'_>,
+    elem_idx: usize,
+    elem_size: usize,
+    data_ptr: *const u8,
+    len: usize,
+    is_choice: bool,
+    trusted: bool,
+    elem_depth: usize,
+) -> Result<(), CodecError> {
     let encode_elem = |w: &mut BitWriter<'_>,
                        p: &mut OpenTypeLenPredictor,
                        elem_src: *const u8|
@@ -574,53 +699,43 @@ pub(super) unsafe fn encode_seq_of_table_struct(
         if is_choice {
             if trusted {
                 // SAFETY: Caller guarantees schema agreement for `elem_idx` (`Choice`).
-                unsafe { encode_choice_from_trusted(w, p, schema, elem_idx, elem_src, depth + 1) }
+                unsafe { encode_choice_from_trusted(w, p, schema, elem_idx, elem_src, elem_depth) }
             } else {
                 // SAFETY: `elem_src` points to an initialized `Choice` matching `elem_idx`.
-                unsafe { encode_choice_from(w, p, schema, elem_idx, elem_src, depth + 1) }
+                unsafe { encode_choice_from(w, p, schema, elem_idx, elem_src, elem_depth) }
             }
         } else if trusted {
             // SAFETY: Caller guarantees schema agreement for `elem_idx` (`Struct`).
-            unsafe { encode_struct_from_trusted(w, p, schema, elem_idx, elem_src, depth + 1) }
+            unsafe { encode_struct_from_trusted(w, p, schema, elem_idx, elem_src, elem_depth) }
         } else {
             // SAFETY: `elem_src` points to an initialized struct matching `elem_idx`.
-            unsafe { encode_struct_from(w, p, schema, elem_idx, elem_src, depth + 1) }
+            unsafe { encode_struct_from(w, p, schema, elem_idx, elem_src, elem_depth) }
         }
     };
 
-    if use_constrained {
-        encode_length_constrained(writer, desc.lb as usize, desc.ub as usize, len)?;
-        for i in 0..len {
-            // SAFETY: `i < len`, so `data_ptr.add(i * elem_size)` points to initialized element `i`.
-            let elem_src = unsafe { data_ptr.add(i * elem_size) };
-            encode_elem(writer, predictor, elem_src)?;
-        }
-    } else {
-        let mut idx = 0usize;
-        loop {
-            let remaining = len - idx;
-            match encode_length_unconstrained(writer, remaining)? {
-                LengthDeterminant::Complete(n) => {
-                    for _ in 0..n {
-                        // SAFETY: `idx < len`, so element `idx` is initialized.
-                        let elem_src = unsafe { data_ptr.add(idx * elem_size) };
-                        encode_elem(writer, predictor, elem_src)?;
-                        idx += 1;
-                    }
-                    break;
+    let mut idx = 0usize;
+    loop {
+        let remaining = len - idx;
+        match encode_length_unconstrained(writer, remaining)? {
+            LengthDeterminant::Complete(n) => {
+                for _ in 0..n {
+                    // SAFETY: `idx < len`, so element `idx` is initialized.
+                    let elem_src = unsafe { data_ptr.add(idx * elem_size) };
+                    encode_elem(writer, predictor, elem_src)?;
+                    idx += 1;
                 }
-                LengthDeterminant::Fragment(n) => {
-                    for _ in 0..n {
-                        // SAFETY: `idx < len`, so element `idx` is initialized.
-                        let elem_src = unsafe { data_ptr.add(idx * elem_size) };
-                        encode_elem(writer, predictor, elem_src)?;
-                        idx += 1;
-                    }
+                break;
+            }
+            LengthDeterminant::Fragment(n) => {
+                for _ in 0..n {
+                    // SAFETY: `idx < len`, so element `idx` is initialized.
+                    let elem_src = unsafe { data_ptr.add(idx * elem_size) };
+                    encode_elem(writer, predictor, elem_src)?;
+                    idx += 1;
                 }
             }
         }
     }
-
     Ok(())
 }
 

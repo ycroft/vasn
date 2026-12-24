@@ -1073,3 +1073,434 @@ fn stage3a_uper_trusted_fast_primitives_bit_window_seq_of_and_batch_int() {
     assert_eq!(oom_res, Err(CodecError::ArenaOom));
 }
 
+#[test]
+fn issue15_pr1_large_preamble_all_opt_zero_bit_enum_and_seq_of_hoisting() {
+    use core::mem::{MaybeUninit, align_of, offset_of, size_of};
+    use crate::table::{
+        FieldLayoutEntry, FieldStorageKind, NO_EXT_DESC, SeqOfTableDesc, SeqOfTableFlags,
+        StructLayout, StructLayoutFlags, UperTableSchema, decode_struct,
+        decode_struct_into_trusted, decode_struct_trusted, encode_struct,
+        encode_struct_from_trusted, encode_struct_trusted,
+    };
+    use vasn_ir::{IrTables, NO_PAYLOAD, TypeId, TypeKind, UperTypeDesc};
+    use vasn_simd::MAX_NESTING_DEPTH;
+
+    // 1. All-optional struct mixing 0-bit single-variant `FastRootEnumU8(aux=1)` with multi-variant
+    //    enum and constrained int — exercises Fast Path 2a (bitmap==0), 2c (all-opt bitmap!=0),
+    //    inline 0-bit enum fast path, and folded single-table `decode/encode_field_trusted`.
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct AllOptZeroBit {
+        z0: AsnOpt<u8>,   // FastRootEnumU8(aux=1) -> 0 wire bits
+        z1: AsnOpt<u8>,   // FastRootEnumU8(aux=1) -> 0 wire bits
+        e3: AsnOpt<u8>,   // FastRootEnumU8(aux=3) -> 2 wire bits
+        ci: AsnOpt<u16>,  // FastConstrainedU16(lb=1, range=32) -> 5 wire bits
+    }
+
+    // 2. Mixed mandatory + optional struct with BOTH mandatory & optional 0-bit single-variant enums.
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct MixedZeroBit {
+        mand_z: u8,        // FastRootEnumU8(aux=1) mandatory -> 0 wire bits
+        opt_z: AsnOpt<u8>, // FastRootEnumU8(aux=1) optional -> 0 wire bits
+        mand_v: u8,        // FastConstrainedU8(lb=0, range=16) -> 4 wire bits
+    }
+
+    // 3. Large preamble struct (70 optional fields >= 64) exercising cold large-preamble decode/encode.
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct LargePreamble70 {
+        opts: [AsnOpt<u8>; 70],
+    }
+
+    // 4. Container holding `SEQUENCE OF MixedZeroBit` to exercise hoisted `SeqOfTableStruct`
+    //    layout lookup & `MAX_NESTING_DEPTH` rejection.
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    struct SeqOfMixed<'a> {
+        items: &'a [MixedZeroBit],
+    }
+
+    let ir_types = [
+        UperTypeDesc {
+            lb_or_aux: 0,
+            payload_start: NO_PAYLOAD,
+            range_or_ub: 0,
+            fixed_bit_width: 0,
+            static_cap: 0,
+            payload_count: 0,
+            ext_count: 0,
+            kind: TypeKind::Sequence.as_u8(),
+            flags: 0,
+            uper_regime: 0,
+            bit_width: 0,
+            _reserved: [0; 2],
+            storage_repr: 0,
+            preamble_bits: 4,
+        },
+        UperTypeDesc {
+            lb_or_aux: 0,
+            payload_start: NO_PAYLOAD,
+            range_or_ub: 0,
+            fixed_bit_width: 0,
+            static_cap: 0,
+            payload_count: 0,
+            ext_count: 0,
+            kind: TypeKind::Sequence.as_u8(),
+            flags: 0,
+            uper_regime: 0,
+            bit_width: 0,
+            _reserved: [0; 2],
+            storage_repr: 0,
+            preamble_bits: 1,
+        },
+        UperTypeDesc {
+            lb_or_aux: 0,
+            payload_start: NO_PAYLOAD,
+            range_or_ub: 0,
+            fixed_bit_width: 0,
+            static_cap: 0,
+            payload_count: 0,
+            ext_count: 0,
+            kind: TypeKind::Sequence.as_u8(),
+            flags: 0,
+            uper_regime: 0,
+            bit_width: 0,
+            _reserved: [0; 2],
+            storage_repr: 0,
+            preamble_bits: 70,
+        },
+        UperTypeDesc {
+            lb_or_aux: 0,
+            payload_start: NO_PAYLOAD,
+            range_or_ub: 0,
+            fixed_bit_width: 0,
+            static_cap: 0,
+            payload_count: 0,
+            ext_count: 0,
+            kind: TypeKind::Sequence.as_u8(),
+            flags: 0,
+            uper_regime: 0,
+            bit_width: 0,
+            _reserved: [0; 2],
+            storage_repr: 0,
+            preamble_bits: 0,
+        },
+    ];
+
+    let mut fields: Vec<FieldLayoutEntry> = Vec::new();
+    // Struct 0: AllOptZeroBit (fields 0..4)
+    fields.push(FieldLayoutEntry::optional(
+        offset_of!(AllOptZeroBit, z0),
+        AsnOpt::<u8>::VALUE_OFFSET,
+        TypeId::INVALID,
+        FieldStorageKind::FastRootEnumU8,
+        align_of::<AsnOpt<u8>>(),
+        1,
+    ));
+    fields.push(FieldLayoutEntry::optional(
+        offset_of!(AllOptZeroBit, z1),
+        AsnOpt::<u8>::VALUE_OFFSET,
+        TypeId::INVALID,
+        FieldStorageKind::FastRootEnumU8,
+        align_of::<AsnOpt<u8>>(),
+        1,
+    ));
+    fields.push(FieldLayoutEntry::optional(
+        offset_of!(AllOptZeroBit, e3),
+        AsnOpt::<u8>::VALUE_OFFSET,
+        TypeId::INVALID,
+        FieldStorageKind::FastRootEnumU8,
+        align_of::<AsnOpt<u8>>(),
+        3,
+    ));
+    fields.push(FieldLayoutEntry::optional(
+        offset_of!(AllOptZeroBit, ci),
+        AsnOpt::<u16>::VALUE_OFFSET,
+        TypeId(32),
+        FieldStorageKind::FastConstrainedU16,
+        align_of::<AsnOpt<u16>>(),
+        1u16,
+    ));
+
+    // Struct 1: MixedZeroBit (fields 4..7)
+    let s1_start = fields.len() as u32;
+    fields.push(FieldLayoutEntry::mandatory(
+        offset_of!(MixedZeroBit, mand_z),
+        TypeId::INVALID,
+        FieldStorageKind::FastRootEnumU8,
+        align_of::<u8>(),
+        1,
+    ));
+    fields.push(FieldLayoutEntry::optional(
+        offset_of!(MixedZeroBit, opt_z),
+        AsnOpt::<u8>::VALUE_OFFSET,
+        TypeId::INVALID,
+        FieldStorageKind::FastRootEnumU8,
+        align_of::<AsnOpt<u8>>(),
+        1,
+    ));
+    fields.push(FieldLayoutEntry::mandatory(
+        offset_of!(MixedZeroBit, mand_v),
+        TypeId(16),
+        FieldStorageKind::FastConstrainedU8,
+        align_of::<u8>(),
+        0,
+    ));
+
+    // Struct 2: LargePreamble70 (fields 7..77)
+    let s2_start = fields.len() as u32;
+    let elem_stride = size_of::<AsnOpt<u8>>();
+    for i in 0..70usize {
+        fields.push(FieldLayoutEntry::optional(
+            i * elem_stride,
+            AsnOpt::<u8>::VALUE_OFFSET,
+            TypeId(8),
+            FieldStorageKind::FastConstrainedU8,
+            align_of::<AsnOpt<u8>>(),
+            0,
+        ));
+    }
+
+    // Struct 3: SeqOfMixed (fields 77..78)
+    let s3_start = fields.len() as u32;
+    fields.push(FieldLayoutEntry::mandatory(
+        offset_of!(SeqOfMixed<'_>, items),
+        TypeId::INVALID,
+        FieldStorageKind::SeqOfTableStruct,
+        align_of::<&[MixedZeroBit]>(),
+        0,
+    ));
+
+    let seq_of_tables = [SeqOfTableDesc {
+        elem_struct_idx: 1,
+        flags: SeqOfTableFlags::NONE,
+        _pad: 0,
+        lb: 0,
+        ub: 16,
+    }];
+    let structs = [
+        StructLayout {
+            type_id: TypeId(0),
+            fields_start: 0,
+            root_field_count: 4,
+            preamble_bits: 4,
+            struct_size: size_of::<AllOptZeroBit>() as u16,
+            struct_align: align_of::<AllOptZeroBit>() as u8,
+            flags: StructLayoutFlags::NONE,
+            ext_desc_idx: NO_EXT_DESC,
+            _pad: 0,
+        },
+        StructLayout {
+            type_id: TypeId(1),
+            fields_start: s1_start,
+            root_field_count: 3,
+            preamble_bits: 1,
+            struct_size: size_of::<MixedZeroBit>() as u16,
+            struct_align: align_of::<MixedZeroBit>() as u8,
+            flags: StructLayoutFlags::NONE,
+            ext_desc_idx: NO_EXT_DESC,
+            _pad: 0,
+        },
+        StructLayout {
+            type_id: TypeId(2),
+            fields_start: s2_start,
+            root_field_count: 70,
+            preamble_bits: 70,
+            struct_size: size_of::<LargePreamble70>() as u16,
+            struct_align: align_of::<LargePreamble70>() as u8,
+            flags: StructLayoutFlags::EXTENSIBLE,
+            ext_desc_idx: NO_EXT_DESC,
+            _pad: 0,
+        },
+        StructLayout {
+            type_id: TypeId(3),
+            fields_start: s3_start,
+            root_field_count: 1,
+            preamble_bits: 0,
+            struct_size: size_of::<SeqOfMixed<'_>>() as u16,
+            struct_align: align_of::<SeqOfMixed<'_>>() as u8,
+            flags: StructLayoutFlags::NONE,
+            ext_desc_idx: NO_EXT_DESC,
+            _pad: 0,
+        },
+    ];
+
+    let schema = UperTableSchema {
+        ir: IrTables {
+            uper_types: &ir_types,
+            ..IrTables::empty()
+        },
+        structs: &structs,
+        fields: &fields,
+        custom_meta: &[],
+        custom_decode_dispatch: None,
+        custom_encode_dispatch: None,
+        bit_window_runs: &[],
+        bit_window_slots: &[],
+        seq_of_tables: &seq_of_tables,
+        batch_ints: &[],
+        struct_exts: &[],
+        ext_items: &[],
+        choices: &[],
+        ioc_tables: &[],
+        ioc_keys_u16: &[],
+        ioc_keys_i64: &[],
+    };
+    let mut pred = OpenTypeLenPredictor::new();
+    let mut arena_mem = [0u8; 4096];
+
+    // Check 1: AllOptZeroBit across all-absent, zero-bit-only, partial, and all-present.
+    for sample in [
+        AllOptZeroBit {
+            z0: AsnOpt::none(),
+            z1: AsnOpt::none(),
+            e3: AsnOpt::none(),
+            ci: AsnOpt::none(),
+        },
+        AllOptZeroBit {
+            z0: AsnOpt::some(0),
+            z1: AsnOpt::some(0),
+            e3: AsnOpt::none(),
+            ci: AsnOpt::none(),
+        },
+        AllOptZeroBit {
+            z0: AsnOpt::none(),
+            z1: AsnOpt::some(0),
+            e3: AsnOpt::some(2),
+            ci: AsnOpt::some(19),
+        },
+        AllOptZeroBit {
+            z0: AsnOpt::some(0),
+            z1: AsnOpt::some(0),
+            e3: AsnOpt::some(1),
+            ci: AsnOpt::some(32),
+        },
+    ] {
+        let mut bc = [0u8; 32];
+        let mut bt = [0u8; 32];
+        let mut wc = BitWriter::new(&mut bc);
+        let mut wt = BitWriter::new(&mut bt);
+        // SAFETY: `schema.structs[0]` matches `AllOptZeroBit`.
+        unsafe {
+            encode_struct(&mut wc, &mut pred, &schema, 0, &sample).unwrap();
+            encode_struct_trusted(&mut wt, &mut pred, &schema, 0, &sample).unwrap();
+        }
+        let (ec, bits_c) = wc.finish_bit_len().unwrap();
+        let (et, bits_t) = wt.finish_bit_len().unwrap();
+        assert_eq!((bits_c, ec), (bits_t, et));
+
+        // Decode into dirty uninit memory to prove 0-bit enum payload byte is explicitly written 0!
+        let mut dirty = MaybeUninit::<AllOptZeroBit>::uninit();
+        let mut arena = BumpArena::new(&mut arena_mem);
+        // SAFETY: `dirty` has exact layout of `AllOptZeroBit`.
+        let dec: AllOptZeroBit = unsafe {
+            let p = dirty.as_mut_ptr().cast::<u8>();
+            core::ptr::write_bytes(p, 0xCC, size_of::<AllOptZeroBit>());
+            decode_struct_into_trusted(&mut BitReader::new(et), &mut arena, &schema, 0, p, 0)
+                .unwrap();
+            dirty.assume_init()
+        };
+        assert_eq!(dec, sample);
+        // SAFETY: `schema.structs[0]` matches `AllOptZeroBit`.
+        let dec_checked: AllOptZeroBit =
+            unsafe { decode_struct(&mut BitReader::new(ec), &mut arena, &schema, 0).unwrap() };
+        assert_eq!(dec_checked, sample);
+    }
+
+    // Check 2: MixedZeroBit + SeqOfMixed (empty & populated) + depth-exceeded guard.
+    let mixed_items = [
+        MixedZeroBit {
+            mand_z: 0,
+            opt_z: AsnOpt::none(),
+            mand_v: 5,
+        },
+        MixedZeroBit {
+            mand_z: 0,
+            opt_z: AsnOpt::some(0),
+            mand_v: 15,
+        },
+    ];
+    for slice in [&mixed_items[..0], &mixed_items[..]] {
+        let sample = SeqOfMixed { items: slice };
+        let mut bc = [0u8; 32];
+        let mut bt = [0u8; 32];
+        let mut wc = BitWriter::new(&mut bc);
+        let mut wt = BitWriter::new(&mut bt);
+        // SAFETY: `schema.structs[3]` matches `SeqOfMixed`.
+        unsafe {
+            encode_struct(&mut wc, &mut pred, &schema, 3, &sample).unwrap();
+            encode_struct_trusted(&mut wt, &mut pred, &schema, 3, &sample).unwrap();
+        }
+        let (ec, bits_c) = wc.finish_bit_len().unwrap();
+        let (et, bits_t) = wt.finish_bit_len().unwrap();
+        assert_eq!((bits_c, ec), (bits_t, et));
+
+        let mut arena = BumpArena::new(&mut arena_mem);
+        // SAFETY: `schema.structs[3]` matches `SeqOfMixed`.
+        let dec_t: SeqOfMixed<'_> = unsafe {
+            decode_struct_trusted(&mut BitReader::new(et), &mut arena, &schema, 3).unwrap()
+        };
+        assert_eq!(dec_t, sample);
+
+        if !slice.is_empty() {
+            // Depth guard inside hoisted `SeqOfTableStruct` must reject `depth == MAX_NESTING_DEPTH - 1`.
+            let mut slot = MaybeUninit::<SeqOfMixed<'_>>::uninit();
+            // SAFETY: `slot` matches `SeqOfMixed`.
+            let err_d = unsafe {
+                decode_struct_into_trusted(
+                    &mut BitReader::new(et),
+                    &mut arena,
+                    &schema,
+                    3,
+                    slot.as_mut_ptr().cast::<u8>(),
+                    (MAX_NESTING_DEPTH as usize) - 1,
+                )
+            };
+            assert_eq!(err_d, Err(CodecError::DepthExceeded));
+
+            let mut eb = [0u8; 32];
+            // SAFETY: `sample` is initialized `SeqOfMixed`.
+            let err_e = unsafe {
+                encode_struct_from_trusted(
+                    &mut BitWriter::new(&mut eb),
+                    &mut pred,
+                    &schema,
+                    3,
+                    core::ptr::from_ref(&sample).cast::<u8>(),
+                    (MAX_NESTING_DEPTH as usize) - 1,
+                )
+            };
+            assert_eq!(err_e, Err(CodecError::DepthExceeded));
+        }
+    }
+
+    // Check 3: LargePreamble70 (extensible, 70 >= 64 optional fields) exercises cold decode/encode.
+    let mut lp = LargePreamble70 {
+        opts: [AsnOpt::none(); 70],
+    };
+    for &idx in &[0usize, 1, 7, 8, 31, 63, 64, 69] {
+        lp.opts[idx] = AsnOpt::some((idx % 8) as u8);
+    }
+    let mut bc = [0u8; 64];
+    let mut bt = [0u8; 64];
+    let mut wc = BitWriter::new(&mut bc);
+    let mut wt = BitWriter::new(&mut bt);
+    // SAFETY: `schema.structs[2]` matches `LargePreamble70`.
+    unsafe {
+        encode_struct(&mut wc, &mut pred, &schema, 2, &lp).unwrap();
+        encode_struct_trusted(&mut wt, &mut pred, &schema, 2, &lp).unwrap();
+    }
+    let (ec, bits_c) = wc.finish_bit_len().unwrap();
+    let (et, bits_t) = wt.finish_bit_len().unwrap();
+    assert_eq!((bits_c, ec), (bits_t, et));
+    // 1 ext bit + 70 preamble bits + 8 * 3 payload bits = 95 bits!
+    assert_eq!(bits_t, 95);
+
+    let mut arena = BumpArena::new(&mut arena_mem);
+    // SAFETY: `schema.structs[2]` matches `LargePreamble70`.
+    let dec_lp: LargePreamble70 =
+        unsafe { decode_struct_trusted(&mut BitReader::new(et), &mut arena, &schema, 2).unwrap() };
+    assert_eq!(dec_lp, lp);
+}
+

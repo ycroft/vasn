@@ -89,7 +89,7 @@ pub(super) unsafe fn decode_field_trusted<'a>(
         | FieldStorageKind::FastConstrainedI32
         | FieldStorageKind::FastExtEnum => {
             // SAFETY: Caller guarantees `dst` is aligned and writable for `kind`.
-            unsafe { decode_fast_primitive(reader, field, kind, dst) }
+            unsafe { decode_fast_primitive_inline(reader, field, kind, dst) }
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `dst` and all slots in `bit_window_runs[aux_idx]` are valid.
@@ -135,16 +135,16 @@ pub(super) unsafe fn decode_field_trusted<'a>(
             }
         }
         FieldStorageKind::NestedStruct => {
-            // SAFETY: Caller guarantees `dst` matches `schema.structs[field.aux_idx]`.
+            let next_depth = depth + 1;
+            if next_depth >= MAX_NESTING_DEPTH as usize {
+                return Err(CodecError::DepthExceeded);
+            }
+            let idx = field.aux_idx as usize;
+            debug_assert!(idx < schema.structs.len());
+            // SAFETY: Caller guarantees `idx < schema.structs.len()` and `dst` matches `layout`.
             unsafe {
-                decode_struct_into_trusted(
-                    reader,
-                    arena,
-                    schema,
-                    field.aux_idx as usize,
-                    dst,
-                    depth + 1,
-                )
+                let layout = schema.structs.get_unchecked(idx);
+                decode_struct_layout_trusted(reader, arena, schema, layout, dst, next_depth)
             }
         }
         FieldStorageKind::Custom => {
@@ -207,7 +207,7 @@ pub(super) unsafe fn encode_field_trusted(
         | FieldStorageKind::FastConstrainedI32
         | FieldStorageKind::FastExtEnum => {
             // SAFETY: Caller guarantees `src` points to an initialized value for `kind`.
-            unsafe { encode_fast_primitive(writer, field, kind, src) }
+            unsafe { encode_fast_primitive_inline(writer, field, kind, src) }
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `src` and all slots in `bit_window_runs[aux_idx]` are valid.
@@ -251,16 +251,16 @@ pub(super) unsafe fn encode_field_trusted(
             }
         }
         FieldStorageKind::NestedStruct => {
-            // SAFETY: Caller guarantees `src` matches `schema.structs[field.aux_idx]`.
+            let next_depth = depth + 1;
+            if next_depth >= MAX_NESTING_DEPTH as usize {
+                return Err(CodecError::DepthExceeded);
+            }
+            let idx = field.aux_idx as usize;
+            debug_assert!(idx < schema.structs.len());
+            // SAFETY: Caller guarantees `idx < schema.structs.len()` and `src` matches `layout`.
             unsafe {
-                encode_struct_from_trusted(
-                    writer,
-                    predictor,
-                    schema,
-                    field.aux_idx as usize,
-                    src,
-                    depth + 1,
-                )
+                let layout = schema.structs.get_unchecked(idx);
+                encode_struct_layout_trusted(writer, predictor, schema, idx, layout, src, next_depth)
             }
         }
         FieldStorageKind::Custom => {
@@ -319,162 +319,134 @@ pub(super) fn encode_fast_constrained_i64(
     writer.write_bits(off, bits)
 }
 
-/// Decodes a pre-baked fast primitive (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`)
-/// with ZERO IR table lookups.
+/// Family-folded fast-primitive decoder (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`,
+/// `FastExtEnum`) inlined into [`decode_field_trusted`] so all trusted fields dispatch through a
+/// single jump table (eliminating secondary call + indirect branch mispredicts).
 ///
 /// # Safety
 /// `dst` must be aligned and writable for the scalar type corresponding to `kind`.
-// Kept out-of-line so `decode_field_trusted` stays small & tail-calls it with full `read_bits` inline budget.
-pub(super) unsafe fn decode_fast_primitive(
+#[inline(always)]
+unsafe fn decode_fast_primitive_inline(
     reader: &mut BitReader<'_>,
     field: &FieldLayoutEntry,
     kind: FieldStorageKind,
     dst: *mut u8,
 ) -> Result<(), CodecError> {
     match kind {
-        FieldStorageKind::FastRootEnumU8 => {
-            let root_count = field.aux_idx as u32;
-            if root_count == 1 {
+        FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32 => {
+            let root_count =
+                if matches!(kind, FieldStorageKind::FastRootEnumU32) && field.aux_idx == 0 {
+                    field.type_id.0
+                } else {
+                    field.aux_idx as u32
+                };
+            let v = if root_count == 1 {
                 // X.691 §14.2: Single-variant non-extensible ENUMERATED occupies 0 bits on wire.
-                // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
-                unsafe { dst.cast::<u8>().write(0u8) };
-                return Ok(());
-            }
-            let EnumIndex::Root(v) = decode_enumerated(reader, root_count, false)? else {
-                return Err(CodecError::InvalidEnumIndex);
-            };
-            let v = u8::try_from(v).map_err(|_| CodecError::InvalidEnumIndex)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
-            unsafe { dst.cast::<u8>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastRootEnumU16 => {
-            let root_count = field.aux_idx as u32;
-            let EnumIndex::Root(v) = decode_enumerated(reader, root_count, false)? else {
-                return Err(CodecError::InvalidEnumIndex);
-            };
-            let v = u16::try_from(v).map_err(|_| CodecError::InvalidEnumIndex)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
-            unsafe { dst.cast::<u16>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastRootEnumU32 => {
-            let root_count = if field.aux_idx != 0 {
-                field.aux_idx as u32
+                0u32
             } else {
-                field.type_id.0
+                let EnumIndex::Root(r) = decode_enumerated(reader, root_count, false)? else {
+                    return Err(CodecError::InvalidEnumIndex);
+                };
+                r
             };
-            let EnumIndex::Root(v) = decode_enumerated(reader, root_count, false)? else {
-                return Err(CodecError::InvalidEnumIndex);
+            match kind {
+                FieldStorageKind::FastRootEnumU8 => {
+                    let b = u8::try_from(v).map_err(|_| CodecError::InvalidEnumIndex)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
+                    unsafe { dst.cast::<u8>().write(b) };
+                }
+                FieldStorageKind::FastRootEnumU16 => {
+                    let w = u16::try_from(v).map_err(|_| CodecError::InvalidEnumIndex)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
+                    unsafe { dst.cast::<u16>().write(w) };
+                }
+                _ => {
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
+                    unsafe { dst.cast::<u32>().write(v) };
+                }
+            }
+            Ok(())
+        }
+        FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64 => {
+            let n = field.aux_idx as u32;
+            let max_bits = match kind {
+                FieldStorageKind::FastFixedBitsU8 => 8u32,
+                FieldStorageKind::FastFixedBitsU16 => 16,
+                FieldStorageKind::FastFixedBitsU32 => 32,
+                _ => 64,
             };
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
-            unsafe { dst.cast::<u32>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastFixedBitsU8 => {
-            let n = field.aux_idx as u32;
-            if n > 8 {
-                return Err(CodecError::InvalidConstraint);
-            }
-            let v = decode_bit_string_fixed_u64(reader, n)? as u8;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
-            unsafe { dst.cast::<u8>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastFixedBitsU16 => {
-            let n = field.aux_idx as u32;
-            if n > 16 {
-                return Err(CodecError::InvalidConstraint);
-            }
-            let v = decode_bit_string_fixed_u64(reader, n)? as u16;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
-            unsafe { dst.cast::<u16>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastFixedBitsU32 => {
-            let n = field.aux_idx as u32;
-            if n > 32 {
-                return Err(CodecError::InvalidConstraint);
-            }
-            let v = decode_bit_string_fixed_u64(reader, n)? as u32;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
-            unsafe { dst.cast::<u32>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastFixedBitsU64 => {
-            let n = field.aux_idx as u32;
-            if n > 64 {
+            if n > max_bits {
                 return Err(CodecError::InvalidConstraint);
             }
             let v = decode_bit_string_fixed_u64(reader, n)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u64`.
-            unsafe { dst.cast::<u64>().write(v) };
+            match kind {
+                FieldStorageKind::FastFixedBitsU8 => {
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
+                    unsafe { dst.cast::<u8>().write(v as u8) };
+                }
+                FieldStorageKind::FastFixedBitsU16 => {
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
+                    unsafe { dst.cast::<u16>().write(v as u16) };
+                }
+                FieldStorageKind::FastFixedBitsU32 => {
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
+                    unsafe { dst.cast::<u32>().write(v as u32) };
+                }
+                _ => {
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u64`.
+                    unsafe { dst.cast::<u64>().write(v) };
+                }
+            }
             Ok(())
         }
-        FieldStorageKind::FastConstrainedU8 => {
+        FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32 => {
             let v = decode_fast_constrained_i64(
                 reader,
                 field.aux_idx as i16 as i64,
                 field.type_id.0 as u64,
             )?;
-            let v = u8::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
-            unsafe { dst.cast::<u8>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastConstrainedU16 => {
-            let v = decode_fast_constrained_i64(
-                reader,
-                field.aux_idx as i16 as i64,
-                field.type_id.0 as u64,
-            )?;
-            let v = u16::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
-            unsafe { dst.cast::<u16>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastConstrainedU32 => {
-            let v = decode_fast_constrained_i64(
-                reader,
-                field.aux_idx as i16 as i64,
-                field.type_id.0 as u64,
-            )?;
-            let v = u32::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
-            unsafe { dst.cast::<u32>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastConstrainedI8 => {
-            let v = decode_fast_constrained_i64(
-                reader,
-                field.aux_idx as i16 as i64,
-                field.type_id.0 as u64,
-            )?;
-            let v = i8::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `i8`.
-            unsafe { dst.cast::<i8>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastConstrainedI16 => {
-            let v = decode_fast_constrained_i64(
-                reader,
-                field.aux_idx as i16 as i64,
-                field.type_id.0 as u64,
-            )?;
-            let v = i16::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `i16`.
-            unsafe { dst.cast::<i16>().write(v) };
-            Ok(())
-        }
-        FieldStorageKind::FastConstrainedI32 => {
-            let v = decode_fast_constrained_i64(
-                reader,
-                field.aux_idx as i16 as i64,
-                field.type_id.0 as u64,
-            )?;
-            let v = i32::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
-            // SAFETY: Caller guarantees `dst` is aligned and writable for `i32`.
-            unsafe { dst.cast::<i32>().write(v) };
+            match kind {
+                FieldStorageKind::FastConstrainedU8 => {
+                    let x = u8::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u8`.
+                    unsafe { dst.cast::<u8>().write(x) };
+                }
+                FieldStorageKind::FastConstrainedU16 => {
+                    let x = u16::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u16`.
+                    unsafe { dst.cast::<u16>().write(x) };
+                }
+                FieldStorageKind::FastConstrainedU32 => {
+                    let x = u32::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `u32`.
+                    unsafe { dst.cast::<u32>().write(x) };
+                }
+                FieldStorageKind::FastConstrainedI8 => {
+                    let x = i8::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `i8`.
+                    unsafe { dst.cast::<i8>().write(x) };
+                }
+                FieldStorageKind::FastConstrainedI16 => {
+                    let x = i16::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `i16`.
+                    unsafe { dst.cast::<i16>().write(x) };
+                }
+                _ => {
+                    let x = i32::try_from(v).map_err(|_| CodecError::InvalidConstraint)?;
+                    // SAFETY: Caller guarantees `dst` is aligned and writable for `i32`.
+                    unsafe { dst.cast::<i32>().write(x) };
+                }
+            }
             Ok(())
         }
         FieldStorageKind::FastExtEnum => {
@@ -498,108 +470,129 @@ pub(super) unsafe fn decode_fast_primitive(
     }
 }
 
-/// Encodes a pre-baked fast primitive (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`)
-/// with ZERO IR table lookups.
+/// Outlined fast-primitive decoder entry for checked (`fields_ir`) callers.
+///
+/// # Safety
+/// `dst` must be aligned and writable for the scalar type corresponding to `kind`.
+#[inline(never)]
+pub(super) unsafe fn decode_fast_primitive(
+    reader: &mut BitReader<'_>,
+    field: &FieldLayoutEntry,
+    kind: FieldStorageKind,
+    dst: *mut u8,
+) -> Result<(), CodecError> {
+    // SAFETY: Caller upholds all alignment and writability preconditions for `kind`.
+    unsafe { decode_fast_primitive_inline(reader, field, kind, dst) }
+}
+
+/// Family-folded fast-primitive encoder (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`,
+/// `FastExtEnum`) inlined into [`encode_field_trusted`] for single-level jump-table dispatch.
 ///
 /// # Safety
 /// `src` must point to an initialized, aligned scalar corresponding to `kind`.
-// Kept out-of-line so `encode_field_trusted` stays small & tail-calls it with full `write_bits` inline budget.
-pub(super) unsafe fn encode_fast_primitive(
+#[inline(always)]
+unsafe fn encode_fast_primitive_inline(
     writer: &mut BitWriter<'_>,
     field: &FieldLayoutEntry,
     kind: FieldStorageKind,
     src: *const u8,
 ) -> Result<(), CodecError> {
     match kind {
-        FieldStorageKind::FastRootEnumU8 => {
-            if field.aux_idx == 1 {
+        FieldStorageKind::FastRootEnumU8
+        | FieldStorageKind::FastRootEnumU16
+        | FieldStorageKind::FastRootEnumU32 => {
+            let root_count =
+                if matches!(kind, FieldStorageKind::FastRootEnumU32) && field.aux_idx == 0 {
+                    field.type_id.0
+                } else {
+                    field.aux_idx as u32
+                };
+            if root_count == 1 {
                 // X.691 §14.2: Single-variant non-extensible ENUMERATED encodes 0 bits on wire.
                 return Ok(());
             }
-            // SAFETY: Caller guarantees `src` points to an initialized `u8`.
-            let v = unsafe { src.cast::<u8>().read() } as u32;
-            encode_enumerated(writer, field.aux_idx as u32, false, EnumIndex::Root(v))
-        }
-        FieldStorageKind::FastRootEnumU16 => {
-            // SAFETY: Caller guarantees `src` points to an initialized `u16`.
-            let v = unsafe { src.cast::<u16>().read() } as u32;
-            encode_enumerated(writer, field.aux_idx as u32, false, EnumIndex::Root(v))
-        }
-        FieldStorageKind::FastRootEnumU32 => {
-            let root_count = if field.aux_idx != 0 {
-                field.aux_idx as u32
-            } else {
-                field.type_id.0
+            let v = match kind {
+                FieldStorageKind::FastRootEnumU8 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u8`.
+                    unsafe { src.cast::<u8>().read() as u32 }
+                }
+                FieldStorageKind::FastRootEnumU16 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u16`.
+                    unsafe { src.cast::<u16>().read() as u32 }
+                }
+                _ => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u32`.
+                    unsafe { src.cast::<u32>().read() }
+                }
             };
-            // SAFETY: Caller guarantees `src` points to an initialized `u32`.
-            let v = unsafe { src.cast::<u32>().read() };
             encode_enumerated(writer, root_count, false, EnumIndex::Root(v))
         }
-        FieldStorageKind::FastFixedBitsU8 => {
+        FieldStorageKind::FastFixedBitsU8
+        | FieldStorageKind::FastFixedBitsU16
+        | FieldStorageKind::FastFixedBitsU32
+        | FieldStorageKind::FastFixedBitsU64 => {
             let n = field.aux_idx as u32;
-            if n > 8 {
+            let (max_bits, v) = match kind {
+                FieldStorageKind::FastFixedBitsU8 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u8`.
+                    (8u32, unsafe { src.cast::<u8>().read() as u64 })
+                }
+                FieldStorageKind::FastFixedBitsU16 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u16`.
+                    (16u32, unsafe { src.cast::<u16>().read() as u64 })
+                }
+                FieldStorageKind::FastFixedBitsU32 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u32`.
+                    (32u32, unsafe { src.cast::<u32>().read() as u64 })
+                }
+                _ => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u64`.
+                    (64u32, unsafe { src.cast::<u64>().read() })
+                }
+            };
+            if n > max_bits {
                 return Err(CodecError::InvalidConstraint);
             }
-            // SAFETY: Caller guarantees `src` points to an initialized `u8`.
-            let v = unsafe { src.cast::<u8>().read() } as u64;
             encode_bit_string_fixed_u64(writer, n, v)
         }
-        FieldStorageKind::FastFixedBitsU16 => {
-            let n = field.aux_idx as u32;
-            if n > 16 {
-                return Err(CodecError::InvalidConstraint);
-            }
-            // SAFETY: Caller guarantees `src` points to an initialized `u16`.
-            let v = unsafe { src.cast::<u16>().read() } as u64;
-            encode_bit_string_fixed_u64(writer, n, v)
-        }
-        FieldStorageKind::FastFixedBitsU32 => {
-            let n = field.aux_idx as u32;
-            if n > 32 {
-                return Err(CodecError::InvalidConstraint);
-            }
-            // SAFETY: Caller guarantees `src` points to an initialized `u32`.
-            let v = unsafe { src.cast::<u32>().read() } as u64;
-            encode_bit_string_fixed_u64(writer, n, v)
-        }
-        FieldStorageKind::FastFixedBitsU64 => {
-            let n = field.aux_idx as u32;
-            if n > 64 {
-                return Err(CodecError::InvalidConstraint);
-            }
-            // SAFETY: Caller guarantees `src` points to an initialized `u64`.
-            let v = unsafe { src.cast::<u64>().read() };
-            encode_bit_string_fixed_u64(writer, n, v)
-        }
-        FieldStorageKind::FastConstrainedU8 => {
-            // SAFETY: Caller guarantees `src` points to an initialized `u8`.
-            let v = unsafe { src.cast::<u8>().read() } as i64;
-            encode_fast_constrained_i64(writer, field.aux_idx as i16 as i64, field.type_id.0 as u64, v)
-        }
-        FieldStorageKind::FastConstrainedU16 => {
-            // SAFETY: Caller guarantees `src` points to an initialized `u16`.
-            let v = unsafe { src.cast::<u16>().read() } as i64;
-            encode_fast_constrained_i64(writer, field.aux_idx as i16 as i64, field.type_id.0 as u64, v)
-        }
-        FieldStorageKind::FastConstrainedU32 => {
-            // SAFETY: Caller guarantees `src` points to an initialized `u32`.
-            let v = unsafe { src.cast::<u32>().read() } as i64;
-            encode_fast_constrained_i64(writer, field.aux_idx as i16 as i64, field.type_id.0 as u64, v)
-        }
-        FieldStorageKind::FastConstrainedI8 => {
-            // SAFETY: Caller guarantees `src` points to an initialized `i8`.
-            let v = unsafe { src.cast::<i8>().read() } as i64;
-            encode_fast_constrained_i64(writer, field.aux_idx as i16 as i64, field.type_id.0 as u64, v)
-        }
-        FieldStorageKind::FastConstrainedI16 => {
-            // SAFETY: Caller guarantees `src` points to an initialized `i16`.
-            let v = unsafe { src.cast::<i16>().read() } as i64;
-            encode_fast_constrained_i64(writer, field.aux_idx as i16 as i64, field.type_id.0 as u64, v)
-        }
-        FieldStorageKind::FastConstrainedI32 => {
-            // SAFETY: Caller guarantees `src` points to an initialized `i32`.
-            let v = unsafe { src.cast::<i32>().read() } as i64;
-            encode_fast_constrained_i64(writer, field.aux_idx as i16 as i64, field.type_id.0 as u64, v)
+        FieldStorageKind::FastConstrainedU8
+        | FieldStorageKind::FastConstrainedU16
+        | FieldStorageKind::FastConstrainedU32
+        | FieldStorageKind::FastConstrainedI8
+        | FieldStorageKind::FastConstrainedI16
+        | FieldStorageKind::FastConstrainedI32 => {
+            let v = match kind {
+                FieldStorageKind::FastConstrainedU8 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u8`.
+                    unsafe { src.cast::<u8>().read() as i64 }
+                }
+                FieldStorageKind::FastConstrainedU16 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u16`.
+                    unsafe { src.cast::<u16>().read() as i64 }
+                }
+                FieldStorageKind::FastConstrainedU32 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `u32`.
+                    unsafe { src.cast::<u32>().read() as i64 }
+                }
+                FieldStorageKind::FastConstrainedI8 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `i8`.
+                    unsafe { src.cast::<i8>().read() as i64 }
+                }
+                FieldStorageKind::FastConstrainedI16 => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `i16`.
+                    unsafe { src.cast::<i16>().read() as i64 }
+                }
+                _ => {
+                    // SAFETY: Caller guarantees `src` points to an initialized `i32`.
+                    unsafe { src.cast::<i32>().read() as i64 }
+                }
+            };
+            encode_fast_constrained_i64(
+                writer,
+                field.aux_idx as i16 as i64,
+                field.type_id.0 as u64,
+                v,
+            )
         }
         FieldStorageKind::FastExtEnum => {
             let root_count = field.aux_idx;
@@ -618,5 +611,20 @@ pub(super) unsafe fn encode_fast_primitive(
         }
         _ => Err(CodecError::InvalidLayout),
     }
+}
+
+/// Outlined fast-primitive encoder entry for checked (`fields_ir`) callers.
+///
+/// # Safety
+/// `src` must point to an initialized, aligned scalar corresponding to `kind`.
+#[inline(never)]
+pub(super) unsafe fn encode_fast_primitive(
+    writer: &mut BitWriter<'_>,
+    field: &FieldLayoutEntry,
+    kind: FieldStorageKind,
+    src: *const u8,
+) -> Result<(), CodecError> {
+    // SAFETY: Caller upholds all alignment and initialization preconditions for `kind`.
+    unsafe { encode_fast_primitive_inline(writer, field, kind, src) }
 }
 
