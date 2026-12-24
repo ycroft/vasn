@@ -24,8 +24,11 @@
 Before touching any source file:
 1. Run `python3 benches/evolve.py top --scene lte_urban_macro --resume-build --keep-tmp` to rank **APER** (`--outer-only` S1AP/X2AP) and **UPER** (LTE-RRC Uu + inner UPER `full - outer`) TOP streams directly.
 2. Run `python3 benches/evolve.py inspect --msg <key> --tier auto --op <dec|enc> [--outer-only] --resume-build --keep-tmp` to collect 4-way timing ratios, `vasn-tracer-cli` ASN.1 structure/span counts, `valgrind --tool=callgrind` loop-only deterministic function instruction shares, and `valgrind --tool=cachegrind --cache-sim=yes --branch-sim=yes` cache/branch statistics.
-3. Inspect `objdump -d` / `aarch64-linux-gnu-objdump -d` and `llvm-mca` (`sapphirerapids` & `neoverse-n2`) for the top 1–3 hot functions, then verify cross-corpus coverage across all 126 streams to filter out narrow special cases.
-4. State a single, falsifiable **Hypothesis**, lock `--target` and `--goal` (`latency` or `size`), and ensure a clean git working tree.
+3. **Dual-Track + SIMD Hotspot Attribution (Mandatory)**: Partition measured hotspots explicitly into three tracks and rank purely by real end-to-end ROI:
+   - **Hot code / runtime overhead** -> optimize instructions, spills, branches, bit-stream/Arena/Table-VM primitives;
+   - **Hot `TableVm` dispatch / jump overhead** -> trace exact calling ASN.1 types and eliminate hot table dispatch via targeted `Auto-Unroll` / `CostModel` / structural specialization (an optimization need not speed up both `table` and `auto`, only strictly avoid regressing either);
+   - **SIMD vectorization opportunities** -> continuously evaluate whether regular batches, bitmaps, fixed bit windows, unaligned bit copies, or IE-ID scans can be vectorized on `NEON`/`SVE`/`AVX2`/`AVX-512`.
+4. Inspect `objdump -d` / `aarch64-linux-gnu-objdump -d` and `llvm-mca` (`sapphirerapids` & `neoverse-n2`) for the top 1–3 hot functions, verify cross-corpus coverage across all 126 streams to filter out narrow special cases, state a single falsifiable **Hypothesis**, lock `--target` and `--goal` (`latency` or `size`), and ensure a clean git working tree.
 
 ### Gate 1 — Primary Gain (Tiered Pareto Judge)
 Evaluated by `python3 benches/evolve.py run`:

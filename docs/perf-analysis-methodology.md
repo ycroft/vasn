@@ -15,6 +15,10 @@
    - **12 路确定性 `callgrind` 哨兵（`0.00%` 主频噪声）**：全量哨兵满足 `Ir Δ <= +0.5%` **且** `Dr+Dw Δ <= +0.5%`（防止“指令数降了但寄存器溢出/多压栈拖慢”的隐性劣化）；
    - **同核心正反交错 A/B 实测时延**：`median_ns` 与 `min_ns` 不得同时劣化超过 `+2.0%`；
    - **热运行时函数 ASM 栈帧/压栈审计**：任何 `stack_frame_bytes` 或 `callee_saved_pushes` 增长均须排查并消除，不得带伤合入。
+6. **两手抓 + 持续审视向量化（核心优化准则）**：性能分析与优化必须**双轨并重**，不偏废任何一侧，并在全过程中持续检查 SIMD 可能性：
+   - **热点是代码/运行时开销时 → 抓代码优化**：精简位流、Arena、约束整数、表引擎内部原语、已展开代码的指令/访存/分支/栈帧与寄存器溢出（同时覆盖 `x86_64` 与 `aarch64`）；
+   - **热点是高频码表跳转/表驱动解释开销时 → 抓展开（Auto-Unroll）**：绝不忽略仍落在 `TableVm`（`decode_struct_into_trusted` / `encode_struct_from_trusted` / `decode_field_trusted` / `decode_choice_into_trusted` / `flat_ie::*`）的高频类型与循环体；通过反查具体调用方与 `CostModel` / 结构特化将高频表跳转展开消除（无须要求单次优化同时提速 `table` 与 `auto`，只要求对另一档严格不劣化）；
+   - **时刻评估向量化（SIMD）可能性**：凡热点存在规整批量元素、连续位图/可选前缀、跨层定长位窗口、非对齐大块位移复制、字符集校验或 `ProtocolIE-ID` 批量匹配，必须优先评估能否下沉为 `NEON` / `SVE` / `AVX2` / `AVX-512` 向量化算子，避免长期停留在标量逐字段循环。
 
 ---
 
@@ -57,13 +61,16 @@ python3 benches/evolve.py inspect --msg lte_rrc_ue_cap_info_apple_flagship --tie
 
 按固定 4 步读取实测结果：
 1. **多维对照定性**：
-   - 对比 `Table` vs `Auto`：若两者几乎持平且 `ns/B` 很高，说明瓶颈在两档共有的运行时/布局/自动展开漏判；若差距大，说明表 VM 分发开销占主导；
+   - 对比 `Table` vs `Auto`：若两者接近且 `ns/B` 偏高，重点排查**高频码表跳转是否漏展开**或两档共有的运行时瓶颈；若差距大，说明已展开路径占主导，进一步核查剩余表跳转占比与已展开代码效率；
    - 对比 `Decode` vs `Encode`：区分单向问题还是双向共同问题；
-   - 对比 `SWAR` vs `AVX2`：判断热区是否真正命中 SIMD。
+   - 对比 `SWAR` vs `AVX2`：判断热区是否真正命中 SIMD，以及是否存在尚未向量化的规整批量模式。
 2. **ASN.1 结构统计（`vasn-tracer-cli --format json-spans`）**：
    - 查看 `SpanRole` 比特分布（`value`、`preamble`、`ext_marker`、`choice_index`、`length`、`alignment_pad`）以及出现次数最多的 ASN.1 类型，确认码流里到底在反复解析什么构造。
-3. **函数级指令占比 + 缓存/分支实测（`valgrind`）**：
-   - `callgrind --collect-atstart=no --toggle-collect=*vasn_profile_loop_*`（单条紧循环 `--only-msg`，0% 宿主机定时抖动、0% 启动加载噪声）：精确拿到排前 15 的函数 `Self Ir%` 与 `Ir/Byte`，直接分辨时间花在运行时原语（如 `BitReader::read_bits`、`decode_constrained_int`、`alloc_bytes`）、表引擎（`decode_struct_into_trusted`、`decode_field_trusted`、`flat_ie::*`）还是展开生成代码；
+3. **函数级三桶归因 + 缓存/分支实测（`valgrind`）**：
+   - `callgrind --collect-atstart=no --toggle-collect=*vasn_profile_loop_*`（单条紧循环 `--only-msg`，0% 宿主机定时抖动、0% 启动加载噪声）：精确拿到排前 15 的函数 `Self Ir%` / `Incl Ir%` 与调用树，并**显式拆成三桶归因**：
+     1. **高频码表跳转桶**：`vasn_codec_{aper,uper}::table::*` 占比多少？反查调用树精确锁定是**哪些具体 ASN.1 类型/循环体**仍在高频走 Table VM（评估展开收益与 BIN 代价）；
+     2. **代码与运行时开销桶**：已展开生成代码、位流原语、`BumpArena`、约束整数、`memcpy`/清零、扩展跳扫各占多少（评估代码级精简收益）；
+     3. **向量化（SIMD）潜力桶**：上述热点里是否存在连续位图、批量定长/定构 `SEQUENCE OF`、非对齐大块位复制、批量 IE 匹配等可用 `NEON`/`SVE`/`AVX2`/`AVX-512` 吞掉的规整数据流；
    - `cachegrind --cache-sim=yes --branch-sim=yes`（在无硬件 PMU 的 KVM 虚拟机内替代 `perf stat`；Valgrind 3.22+ 需显式加 `--cache-sim=yes`）：直接实测 `I1mr`（L1i 缺失）、`D1mr`/`D1mw`（L1d 读写缺失）、`LLd`、条件分支误预测 `Bcm` 与间接跳转误预测 `Bim`。
 4. **双架构汇编与微架构流水线检查（`x86_64` + `aarch64`）**：
    - 对排前 1–3 的热函数同时检查 `objdump -d`（`x86_64`）与 `aarch64-linux-gnu-objdump -d`（`aarch64` NEON / SVE）：栈帧大小、寄存器溢出、多余 `memset`/`memcpy`、`addr % 32` 对齐、实际 SIMD 向量宽度；
@@ -75,9 +82,12 @@ python3 benches/evolve.py inspect --msg lte_rrc_ue_cap_info_apple_flagship --tie
 
 看完多条 APER / UPER TOP 码流后，**禁止只针对单条码流写特化补丁**，必须完成跨语料归因与排序：
 
-1. **抽象为通用结构模式**：例如“覆盖写前调用了会清零的 `BumpArena::alloc_bytes`”、“UPER 非对齐 OpenType 编码退化为逐字节循环”、“`Auto` 启发式未覆盖高频 `SEQUENCE OF` 元素结构体”、“Table VM 缺失稀疏位图解码跳扫”等。
+1. **按三类优化路径抽象通用模式**：
+   - **表跳转展开类**：例如“高频中层 `SEQUENCE` / `CHOICE` / 扩展块 / `FlatIe` 非列表容器因 `CostModel` 或规则缺口未自动展开”；
+   - **代码优化类**：例如“位流/约束整数/表引擎冷臂未外提、冗余清零、热路径寄存器溢出或低效分支”；
+   - **向量化（SIMD）类**：例如“批量位图扫描、`>64b` 非对齐位复制、规整定构列表批量编解码或 `ProtocolIE-ID` 并行查找”。
 2. **回扫全部 126 条 LTE 语料与协议 Schema**：统计该模式命中的码流数、覆盖的加权耗时比例与涉及的协议类型数。
-3. **收益过滤与排序**：
+3. **按真实收益（ROI）统一排序**：
    - 剔除仅覆盖总耗时 3%–5% 且增加热路径复杂度的窄特例（吸取 `M6-B / UnitEnumRun` 教训）；
-   - 优先选择**覆盖多类消息/多协议、同时利好 `table` 与 `auto`、对 `x86_64` 与 `aarch64` 均有效**的结构性优化；
-   - 每次只带入 **1 个隔离假设**进入 `python3 benches/evolve.py run` 的 4 门验证闭环（双架构 `x86_64` + `qemu-aarch64` NEON/SVE + `tshark` + 35 项噪声感知 Pareto 门禁 + `docs/perf-ledger.md` 归档）。
+   - **按实测端到端收益排序，代码优化、高频表跳转展开、SIMD 向量化统一竞优**（不因某项展开优化只加速 `auto` 而轻视它，也不因代码优化需改动运行时而回避它；只需确保对 `x86_64` 与 `aarch64` 均有利且满足严格单调不劣化门禁）；
+   - 每次只带入 **1 个隔离假设**进入 `python3 benches/evolve.py run` 的 4 门验证闭环（双架构 `x86_64` + `qemu-aarch64` NEON/SVE + `tshark` + 35 项噪声感知 Pareto + `ab-gate` 严格单调门禁 + `docs/perf-ledger.md` 归档）。
