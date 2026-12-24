@@ -9,6 +9,7 @@ use crate::codegen::decide::bit_window::{FusedBitField, FusedBitRun, TableBitWin
 use crate::codegen::decide::cost_model::CostModel;
 use crate::codegen::decide::preamble::SparsePreambleRun;
 use crate::codegen::decide::seq_of::{BatchBoolPlan, BatchIntPlan, SeqOfDecision};
+use crate::codegen::decide::seq_opt::SeqCodegenOptPlan;
 use crate::codegen::ir_view::RuleIrView;
 use crate::codegen::profile::{ApiExportPolicy, CodegenConfig, UnrollPolicy};
 
@@ -299,6 +300,8 @@ pub enum StructBodyPlan {
         outline_extensions: bool,
         /// UPER SROA single-field wrapper `SEQUENCE` delegating `encode_pdu` directly to field `0`.
         sroa_delegate_field: Option<usize>,
+        /// Phase 2 `2A / 2B / 2C / 2D` structural optimization plan consumed read-only by Phase 4.
+        seq_opt: Box<SeqCodegenOptPlan>,
     },
 }
 
