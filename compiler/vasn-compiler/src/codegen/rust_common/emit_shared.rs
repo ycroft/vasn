@@ -953,7 +953,6 @@ pub fn emit_choice_codec(
     export_pub: bool,
     table_choice_idx: Option<u32>,
 ) {
-    let ir = ctx.ir();
     let model = ctx.model();
     let names = ctx.names();
     let rule = ctx.rule();
@@ -977,56 +976,18 @@ pub fn emit_choice_codec(
         "unsafe fn __decode_into<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
     };
 
-    // Table-eligible CHOICE: 1-line delegation to trusted `decode_choice_into_trusted` / `encode_choice_trusted`!
     if let Some(choice_idx) = table_choice_idx {
-        let schema_name = match rule {
-            CodegenRule::Aper => "APER_TABLE_SCHEMA",
-            CodegenRule::Uper => "UPER_TABLE_SCHEMA",
-        };
-        let wrapper_inline_attr = dec.decode_inline.as_rust_attr();
-        if !export_pub {
-            let _ = writeln!(out, "#[allow(dead_code)]");
-        }
-        let _ = writeln!(out, "{impl_hdr} {{");
-        let _ = writeln!(out, "    #[allow(dead_code)]");
-        let _ = writeln!(out, "    {wrapper_inline_attr}");
-        let _ = writeln!(out, "    {dec_into_sig} {{");
-        let _ = writeln!(
+        emit_choice_table_delegation(
             out,
-            "        // SAFETY: `Self` is `#[repr(C, u16)]` and `{schema_name}.choices[{choice_idx}]` was"
+            rule,
+            choice_idx,
+            has_lt,
+            export_pub,
+            vis,
+            &impl_hdr,
+            dec_into_sig,
+            dec.decode_inline.as_rust_attr(),
         );
-        let _ = writeln!(
-            out,
-            "        // generated in lockstep and compile-time asserted by `vasn-compiler`; caller validated `dst`."
-        );
-        let _ = writeln!(
-            out,
-            "        unsafe {{ decode_choice_into_trusted(reader, arena, &{schema_name}, {choice_idx}, dst.cast::<u8>(), 0) }}"
-        );
-        let _ = writeln!(out, "    }}\n");
-
-        let _ = writeln!(out, "    {wrapper_inline_attr}");
-        let _ = writeln!(
-            out,
-            "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
-        );
-        let _ = writeln!(
-            out,
-            "        // SAFETY: `Self` is `#[repr(C, u16)]` and `{schema_name}.choices[{choice_idx}]` was"
-        );
-        let _ = writeln!(
-            out,
-            "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
-        );
-        let _ = writeln!(
-            out,
-            "        unsafe {{ encode_choice_trusted(writer, predictor, &{schema_name}, {choice_idx}, self) }}"
-        );
-        let _ = writeln!(out, "    }}");
-        if export_pub {
-            emit_pdu_convenience_methods(out, has_lt, true, rule);
-        }
-        let _ = writeln!(out, "}}\n");
         return;
     }
 
@@ -1038,37 +999,151 @@ pub fn emit_choice_codec(
     else {
         unreachable!("ChoiceCodegen must carry ChoicePlan::Codegen")
     };
-    let root_cnt = c.root_arms.len();
-    let ext_cnt = c.ext_arms.len();
-    let extensible = c.extensible;
-    let repr_c_u16 = (root_cnt + ext_cnt) < usize::from(u16::MAX);
-    let dec_inline_attr = dec.decode_inline.as_rust_attr();
-    let enc_inline_attr = dec.encode_inline.as_rust_attr();
-    let outline_ext = *outline_extensions;
-    let is_recursive = model.is_recursive(tid);
-    let choice_hdr_fusion = *header_fusion_bits;
-    let cold_dec_sig = if has_lt {
-        "unsafe fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
-    } else {
-        "unsafe fn __decode_ext_cold<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+    let meta = ChoiceEmitMeta {
+        tid,
+        c,
+        variants: &names.choice_variants[&tid],
+        repr_c_u16: (c.root_arms.len() + c.ext_arms.len()) < usize::from(u16::MAX),
+        is_recursive: model.is_recursive(tid),
+        vis,
+        dec_into_sig,
+        cold_dec_sig: if has_lt {
+            "unsafe fn __decode_ext_cold(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+        } else {
+            "unsafe fn __decode_ext_cold<'a>(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, dst: *mut Self) -> Result<(), CodecError>"
+        },
+        dec_inline_attr: dec.decode_inline.as_rust_attr(),
+        enc_inline_attr: dec.encode_inline.as_rust_attr(),
+        outline_ext: *outline_extensions,
+        choice_hdr_fusion: *header_fusion_bits,
     };
-    let variants = &names.choice_variants[&tid];
 
     if !export_pub {
         let _ = writeln!(out, "#[allow(dead_code)]");
     }
     let _ = writeln!(out, "{impl_hdr} {{");
+    emit_choice_unrolled_decode(out, ctx, &meta);
+    emit_choice_unrolled_encode(out, ctx, &meta);
+    if c.extensible && meta.outline_ext {
+        emit_choice_encode_ext_cold(out, ctx, &meta);
+    }
+
+    if let Some(ref pure_arms) = *sroa_split_arms {
+        emit_uper_choice_sroa_pdu_tail(
+            out,
+            ctx,
+            tid,
+            c,
+            meta.choice_hdr_fusion,
+            pure_arms,
+            export_pub,
+            has_lt,
+            vis,
+        );
+    } else if export_pub {
+        emit_pdu_convenience_methods(out, has_lt, true, rule);
+    }
+    let _ = writeln!(out, "}}\n");
+}
+
+struct ChoiceEmitMeta<'a> {
+    tid: TypeId,
+    c: &'a ChoiceModel,
+    variants: &'a [String],
+    repr_c_u16: bool,
+    is_recursive: bool,
+    vis: &'static str,
+    dec_into_sig: &'static str,
+    cold_dec_sig: &'static str,
+    dec_inline_attr: &'static str,
+    enc_inline_attr: &'static str,
+    outline_ext: bool,
+    choice_hdr_fusion: Option<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_choice_table_delegation(
+    out: &mut String,
+    rule: CodegenRule,
+    choice_idx: u32,
+    has_lt: bool,
+    export_pub: bool,
+    vis: &str,
+    impl_hdr: &str,
+    dec_into_sig: &str,
+    wrapper_inline_attr: &str,
+) {
+    let schema_name = match rule {
+        CodegenRule::Aper => "APER_TABLE_SCHEMA",
+        CodegenRule::Uper => "UPER_TABLE_SCHEMA",
+    };
+    if !export_pub {
+        let _ = writeln!(out, "#[allow(dead_code)]");
+    }
+    let _ = writeln!(out, "{impl_hdr} {{");
     let _ = writeln!(out, "    #[allow(dead_code)]");
-    let _ = writeln!(out, "    {dec_inline_attr}");
+    let _ = writeln!(out, "    {wrapper_inline_attr}");
     let _ = writeln!(out, "    {dec_into_sig} {{");
-    if is_recursive {
+    let _ = writeln!(
+        out,
+        "        // SAFETY: `Self` is `#[repr(C, u16)]` and `{schema_name}.choices[{choice_idx}]` was"
+    );
+    let _ = writeln!(
+        out,
+        "        // generated in lockstep and compile-time asserted by `vasn-compiler`; caller validated `dst`."
+    );
+    let _ = writeln!(
+        out,
+        "        unsafe {{ decode_choice_into_trusted(reader, arena, &{schema_name}, {choice_idx}, dst.cast::<u8>(), 0) }}"
+    );
+    let _ = writeln!(out, "    }}\n");
+
+    let _ = writeln!(out, "    {wrapper_inline_attr}");
+    let _ = writeln!(
+        out,
+        "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+    );
+    let _ = writeln!(
+        out,
+        "        // SAFETY: `Self` is `#[repr(C, u16)]` and `{schema_name}.choices[{choice_idx}]` was"
+    );
+    let _ = writeln!(
+        out,
+        "        // generated in lockstep and compile-time asserted by `vasn-compiler`."
+    );
+    let _ = writeln!(
+        out,
+        "        unsafe {{ encode_choice_trusted(writer, predictor, &{schema_name}, {choice_idx}, self) }}"
+    );
+    let _ = writeln!(out, "    }}");
+    if export_pub {
+        emit_pdu_convenience_methods(out, has_lt, true, rule);
+    }
+    let _ = writeln!(out, "}}\n");
+}
+
+fn emit_choice_unrolled_decode(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    meta: &ChoiceEmitMeta<'_>,
+) {
+    let ir = ctx.ir();
+    let model = ctx.model();
+    let names = ctx.names();
+    let c = meta.c;
+    let root_cnt = c.root_arms.len();
+
+    let _ = writeln!(out, "    #[allow(dead_code)]");
+    let _ = writeln!(out, "    {}", meta.dec_inline_attr);
+    let _ = writeln!(out, "    {} {{", meta.dec_into_sig);
+    if meta.is_recursive {
         let _ = writeln!(out, "        reader.enter_depth()?;");
         let _ = writeln!(out, "        let __res: Result<(), CodecError> = (|| {{");
     }
     let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
 
-    if extensible {
-        if outline_ext {
+    if c.extensible {
+        if meta.outline_ext {
             let _ = writeln!(out, "        if decode_bool(reader)? {{");
             let _ = writeln!(
                 out,
@@ -1077,7 +1152,7 @@ pub fn emit_choice_codec(
             let _ = writeln!(out, "        }}");
         } else {
             let _ = writeln!(out, "        if decode_bool(reader)? {{");
-            emit_choice_ext_decode_body(out, ctx, tid, c, repr_c_u16, "            ");
+            emit_choice_ext_decode_body(out, ctx, meta.tid, c, meta.repr_c_u16, "            ");
             let _ = writeln!(out, "        }}");
         }
     }
@@ -1086,10 +1161,10 @@ pub fn emit_choice_codec(
         let _ = writeln!(out, "        Err(CodecError::InvalidChoiceIndex)");
     } else if root_cnt == 1 {
         let arm = &c.root_arms[0];
-        let vname = &variants[0];
+        let vname = &meta.variants[0];
         let boxed = arm.storage == EdgeStorage::BoxedRef;
         let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'a");
-        if repr_c_u16 {
+        if meta.repr_c_u16 {
             if payload_ty == "()" {
                 let _ = writeln!(out, "        unsafe {{ dst.cast::<u16>().write(0u16); }}");
                 let _ = writeln!(out, "        Ok(())");
@@ -1120,10 +1195,10 @@ pub fn emit_choice_codec(
         );
         for arm in &c.root_arms {
             let offset = arm.member_offset;
-            let vname = &variants[offset];
+            let vname = &meta.variants[offset];
             let boxed = arm.storage == EdgeStorage::BoxedRef;
             let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'a");
-            if repr_c_u16 {
+            if meta.repr_c_u16 {
                 if payload_ty == "()" {
                     let _ = writeln!(
                         out,
@@ -1153,36 +1228,51 @@ pub fn emit_choice_codec(
         let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
         let _ = writeln!(out, "        }}");
     }
-    if is_recursive {
+
+    if meta.is_recursive {
         let _ = writeln!(out, "        }})();");
         let _ = writeln!(out, "        reader.exit_depth();");
         let _ = writeln!(out, "        __res");
     }
     let _ = writeln!(out, "    }}\n");
 
-    if extensible && outline_ext {
+    if c.extensible && meta.outline_ext {
         let _ = writeln!(out, "    #[cold]");
         let _ = writeln!(out, "    #[inline(never)]");
-        let _ = writeln!(out, "    {cold_dec_sig} {{");
+        let _ = writeln!(out, "    {} {{", meta.cold_dec_sig);
         let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
-        emit_choice_ext_decode_body(out, ctx, tid, c, repr_c_u16, "        ");
+        emit_choice_ext_decode_body(out, ctx, meta.tid, c, meta.repr_c_u16, "        ");
         let _ = writeln!(out, "    }}\n");
     }
+}
 
-    // --- ENCODE ---
-    let _ = writeln!(out, "    {enc_inline_attr}");
+fn emit_choice_unrolled_encode(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    meta: &ChoiceEmitMeta<'_>,
+) {
+    let ir = ctx.ir();
+    let model = ctx.model();
+    let names = ctx.names();
+    let rule = ctx.rule();
+    let c = meta.c;
+    let root_cnt = c.root_arms.len();
+    let ext_cnt = c.ext_arms.len();
+
+    let _ = writeln!(out, "    {}", meta.enc_inline_attr);
     let _ = writeln!(
         out,
-        "    {vis}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        "    {}fn encode(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{",
+        meta.vis
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
-    if extensible && outline_ext && root_cnt == 0 && ext_cnt > 0 {
+    if c.extensible && meta.outline_ext && root_cnt == 0 && ext_cnt > 0 {
         let _ = writeln!(out, "        self.__encode_ext_cold(writer, predictor)");
     } else {
         let _ = writeln!(out, "        match self {{");
         for arm in &c.root_arms {
             let offset = arm.member_offset;
-            let vname = &variants[offset];
+            let vname = &meta.variants[offset];
             let boxed = arm.storage == EdgeStorage::BoxedRef;
             let payload_ty = rust_type_expr(ir, model, names, arm.type_id, boxed, "'_");
             let pat = if payload_ty == "()" {
@@ -1191,13 +1281,13 @@ pub fn emit_choice_codec(
                 format!("Self::{vname}(v)")
             };
             let _ = writeln!(out, "            {pat} => {{");
-            if let Some(total_hdr_bits) = choice_hdr_fusion {
+            if let Some(total_hdr_bits) = meta.choice_hdr_fusion {
                 let _ = writeln!(
                     out,
                     "                writer.write_bits({offset}, {total_hdr_bits})?;"
                 );
             } else {
-                if extensible {
+                if c.extensible {
                     let _ = writeln!(out, "                encode_bool(writer, false)?;");
                 }
                 if root_cnt > 1 {
@@ -1225,8 +1315,8 @@ pub fn emit_choice_codec(
             let _ = writeln!(out, "                Ok(())");
             let _ = writeln!(out, "            }}");
         }
-        if extensible {
-            if outline_ext {
+        if c.extensible {
+            if meta.outline_ext {
                 if ext_cnt == 0 {
                     let _ = writeln!(
                         out,
@@ -1239,59 +1329,47 @@ pub fn emit_choice_codec(
                     );
                 }
             } else {
-                emit_choice_ext_encode_arms(out, ctx, tid, c, "            ");
+                emit_choice_ext_encode_arms(out, ctx, meta.tid, c, "            ");
             }
         }
         let _ = writeln!(out, "        }}");
     }
     let _ = writeln!(out, "    }}");
+}
 
-    if extensible && outline_ext {
-        if ext_cnt == 0 {
-            let _ = writeln!(out, "\n    #[cold]");
-            let _ = writeln!(out, "    #[inline(never)]");
-            let _ = writeln!(
-                out,
-                "    fn __encode_unknown_ext_cold(writer: &mut BitWriter<'_>, index: u64, raw: &[u8]) -> Result<(), CodecError> {{"
-            );
-            let _ = writeln!(out, "        encode_bool(writer, true)?;");
-            let _ = writeln!(out, "        encode_normally_small_nonneg_int(writer, index)?;");
-            let _ = writeln!(out, "        encode_open_type_raw(writer, raw)");
-            let _ = writeln!(out, "    }}");
-        } else {
-            let _ = writeln!(out, "\n    #[cold]");
-            let _ = writeln!(out, "    #[inline(never)]");
-            let _ = writeln!(
-                out,
-                "    fn __encode_ext_cold(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
-            );
-            let _ = writeln!(out, "        let _ = (&writer, &predictor);");
-            let _ = writeln!(out, "        match self {{");
-            emit_choice_ext_encode_arms(out, ctx, tid, c, "            ");
-            if root_cnt > 0 {
-                let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
-            }
-            let _ = writeln!(out, "        }}");
-            let _ = writeln!(out, "    }}");
-        }
-    }
-
-    if let Some(ref pure_arms) = *sroa_split_arms {
-        emit_uper_choice_sroa_pdu_tail(
+fn emit_choice_encode_ext_cold(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    meta: &ChoiceEmitMeta<'_>,
+) {
+    let c = meta.c;
+    if c.ext_arms.is_empty() {
+        let _ = writeln!(out, "\n    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(
             out,
-            ctx,
-            tid,
-            c,
-            choice_hdr_fusion,
-            pure_arms,
-            export_pub,
-            has_lt,
-            vis,
+            "    fn __encode_unknown_ext_cold(writer: &mut BitWriter<'_>, index: u64, raw: &[u8]) -> Result<(), CodecError> {{"
         );
-    } else if export_pub {
-        emit_pdu_convenience_methods(out, has_lt, true, rule);
+        let _ = writeln!(out, "        encode_bool(writer, true)?;");
+        let _ = writeln!(out, "        encode_normally_small_nonneg_int(writer, index)?;");
+        let _ = writeln!(out, "        encode_open_type_raw(writer, raw)");
+        let _ = writeln!(out, "    }}");
+    } else {
+        let _ = writeln!(out, "\n    #[cold]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(
+            out,
+            "    fn __encode_ext_cold(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+        let _ = writeln!(out, "        match self {{");
+        emit_choice_ext_encode_arms(out, ctx, meta.tid, c, "            ");
+        if !c.root_arms.is_empty() {
+            let _ = writeln!(out, "            _ => Err(CodecError::InvalidChoiceIndex),");
+        }
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "    }}");
     }
-    let _ = writeln!(out, "}}\n");
 }
 
 /// Renders the UPER SROA split `encode_pdu` / `__encode_pdu_slow` tail directly from Phase 2's

@@ -247,109 +247,144 @@ pub(crate) fn analyze_root_envelopes(
         if !seen_roots.insert(root) {
             continue;
         }
-        let triggers = match model.logical_type(root) {
-            Some(LogicalType::Choice(_)) => is_auto_unrollable_choice(model, cost, root).is_some(),
-            Some(LogicalType::Struct(s)) => {
-                !model.is_recursive(root) && is_pdu_envelope_wrapper(model, s)
-            }
-            _ => false,
-        };
-        if !triggers {
-            continue;
-        }
-
-        let mut promoted = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut choice_count = 0usize;
-        let mut struct_count = 0usize;
-        // Queue entries: `(tid, env_depth, body_hops)`
-        let mut queue: VecDeque<(TypeId, usize, usize)> = VecDeque::new();
-        seen.insert(root);
-        queue.push_back((root, 0, 0));
-
-        while let Some((tid, env_depth, body_hops)) = queue.pop_front() {
-            match model.logical_type(tid) {
-                Some(LogicalType::Choice(c)) => {
-                    if is_auto_unrollable_choice(model, cost, tid).is_none() {
-                        continue;
-                    }
-                    promoted.push(tid);
-                    choice_count += 1;
-                    if env_depth < cost.max_auto_root_envelope_depth {
-                        for arm in &c.root_arms {
-                            if arm.storage != EdgeStorage::Inline {
-                                continue;
-                            }
-                            let child = arm.concrete_tid;
-                            if seen.insert(child) {
-                                queue.push_back((child, env_depth + 1, body_hops));
-                            }
-                        }
-                    }
-                }
-                Some(LogicalType::Struct(s)) => {
-                    if model.is_recursive(tid) {
-                        continue;
-                    }
-                    if is_pdu_envelope_wrapper(model, s) {
-                        promoted.push(tid);
-                        struct_count += 1;
-                        if env_depth < cost.max_auto_root_envelope_depth {
-                            for f in &s.root_fields {
-                                if matches!(
-                                    model.logical_type(f.concrete_tid),
-                                    Some(LogicalType::Choice(_))
-                                ) && seen.insert(f.concrete_tid)
-                                {
-                                    queue.push_back((f.concrete_tid, env_depth + 1, body_hops));
-                                }
-                            }
-                        }
-                    } else if let Some(st) = is_root_body_auto_struct(model, cost, tid) {
-                        if body_hops > 0 && is_pure_optional_tail_chain(model, st) {
-                            continue;
-                        }
-                        promoted.push(tid);
-                        struct_count += 1;
-                        for f in &st.root_fields {
-                            if f.storage != EdgeStorage::Inline || f.is_extension {
-                                continue;
-                            }
-                            let child = f.concrete_tid;
-                            match model.logical_type(child) {
-                                Some(LogicalType::Choice(_)) => {
-                                    if is_auto_unrollable_choice(model, cost, child).is_some()
-                                        && seen.insert(child)
-                                    {
-                                        queue.push_back((child, env_depth + 1, body_hops));
-                                    }
-                                }
-                                Some(LogicalType::Struct(cs))
-                                    if body_hops < MAX_ROOT_BODY_HOPS
-                                        && is_root_body_auto_struct(model, cost, child).is_some()
-                                        && !is_pure_optional_tail_chain(model, cs)
-                                        && seen.insert(child) =>
-                                {
-                                    queue.push_back((child, env_depth, body_hops + 1));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        if !promoted.is_empty() {
-            plans.push(RootEnvelopePlan {
-                root_tid: root,
-                promoted,
-                choice_count,
-                struct_count,
-            });
+        if let Some(plan) = expand_single_root_envelope(model, cost, root) {
+            plans.push(plan);
         }
     }
 
     plans
+}
+
+fn is_root_envelope_trigger(model: &DataModel, cost: &CostModel, root: TypeId) -> bool {
+    match model.logical_type(root) {
+        Some(LogicalType::Choice(_)) => is_auto_unrollable_choice(model, cost, root).is_some(),
+        Some(LogicalType::Struct(s)) => {
+            !model.is_recursive(root) && is_pdu_envelope_wrapper(model, s)
+        }
+        _ => false,
+    }
+}
+
+fn expand_single_root_envelope(
+    model: &DataModel,
+    cost: &CostModel,
+    root: TypeId,
+) -> Option<RootEnvelopePlan> {
+    if !is_root_envelope_trigger(model, cost, root) {
+        return None;
+    }
+
+    let mut promoted = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut choice_count = 0usize;
+    let mut struct_count = 0usize;
+    // Queue entries: `(tid, env_depth, body_hops)`
+    let mut queue: VecDeque<(TypeId, usize, usize)> = VecDeque::new();
+    seen.insert(root);
+    queue.push_back((root, 0, 0));
+
+    while let Some((tid, env_depth, body_hops)) = queue.pop_front() {
+        match model.logical_type(tid) {
+            Some(LogicalType::Choice(c)) => {
+                if is_auto_unrollable_choice(model, cost, tid).is_none() {
+                    continue;
+                }
+                promoted.push(tid);
+                choice_count += 1;
+                if env_depth < cost.max_auto_root_envelope_depth {
+                    enqueue_choice_arms(c, env_depth, body_hops, &mut seen, &mut queue);
+                }
+            }
+            Some(LogicalType::Struct(s)) if !model.is_recursive(tid) => {
+                if is_pdu_envelope_wrapper(model, s) {
+                    promoted.push(tid);
+                    struct_count += 1;
+                    if env_depth < cost.max_auto_root_envelope_depth {
+                        enqueue_wrapper_choices(model, s, env_depth, body_hops, &mut seen, &mut queue);
+                    }
+                } else if let Some(st) = is_root_body_auto_struct(model, cost, tid) {
+                    if body_hops > 0 && is_pure_optional_tail_chain(model, st) {
+                        continue;
+                    }
+                    promoted.push(tid);
+                    struct_count += 1;
+                    enqueue_root_body_children(
+                        model, cost, st, env_depth, body_hops, &mut seen, &mut queue,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (!promoted.is_empty()).then_some(RootEnvelopePlan {
+        root_tid: root,
+        promoted,
+        choice_count,
+        struct_count,
+    })
+}
+
+fn enqueue_choice_arms(
+    c: &ChoiceModel,
+    env_depth: usize,
+    body_hops: usize,
+    seen: &mut BTreeSet<TypeId>,
+    queue: &mut VecDeque<(TypeId, usize, usize)>,
+) {
+    for arm in &c.root_arms {
+        if arm.storage == EdgeStorage::Inline && seen.insert(arm.concrete_tid) {
+            queue.push_back((arm.concrete_tid, env_depth + 1, body_hops));
+        }
+    }
+}
+
+fn enqueue_wrapper_choices(
+    model: &DataModel,
+    s: &StructModel,
+    env_depth: usize,
+    body_hops: usize,
+    seen: &mut BTreeSet<TypeId>,
+    queue: &mut VecDeque<(TypeId, usize, usize)>,
+) {
+    for f in &s.root_fields {
+        if matches!(model.logical_type(f.concrete_tid), Some(LogicalType::Choice(_)))
+            && seen.insert(f.concrete_tid)
+        {
+            queue.push_back((f.concrete_tid, env_depth + 1, body_hops));
+        }
+    }
+}
+
+fn enqueue_root_body_children(
+    model: &DataModel,
+    cost: &CostModel,
+    st: &StructModel,
+    env_depth: usize,
+    body_hops: usize,
+    seen: &mut BTreeSet<TypeId>,
+    queue: &mut VecDeque<(TypeId, usize, usize)>,
+) {
+    for f in &st.root_fields {
+        if f.storage != EdgeStorage::Inline || f.is_extension {
+            continue;
+        }
+        let child = f.concrete_tid;
+        match model.logical_type(child) {
+            Some(LogicalType::Choice(_)) => {
+                if is_auto_unrollable_choice(model, cost, child).is_some() && seen.insert(child) {
+                    queue.push_back((child, env_depth + 1, body_hops));
+                }
+            }
+            Some(LogicalType::Struct(cs))
+                if body_hops < MAX_ROOT_BODY_HOPS
+                    && is_root_body_auto_struct(model, cost, child).is_some()
+                    && !is_pure_optional_tail_chain(model, cs)
+                    && seen.insert(child) =>
+            {
+                queue.push_back((child, env_depth, body_hops + 1));
+            }
+            _ => {}
+        }
+    }
 }

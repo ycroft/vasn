@@ -27,8 +27,8 @@ use vasn_ir::TypeId;
 
 use crate::codegen::ir_view::RuleIrView;
 use crate::codegen::model::{
-    ChoiceModel, DataModel, EdgeStorage, FlatSingleIeListPlan, LogicalType, SeqOfModel,
-    StructModel,
+    ChoiceModel, DataModel, EdgeStorage, FlatSingleIeListPlan, LogicalType, OpenTypeModel,
+    SeqOfModel, StructModel,
 };
 use crate::codegen::profile::{ApiExportPolicy, CodegenError, CodegenRule, UnrollPolicy};
 
@@ -73,10 +73,9 @@ struct Stage1 {
     choice_headers: BTreeMap<TypeId, (u32, usize)>,
     table_seq_ofs: BTreeMap<TypeId, SeqOfDecision>,
     batch_structs: BTreeMap<TypeId, (BatchStructPlan, usize)>,
-    loop_body_diags: Vec<(TypeId, usize)>,
+    /// Diagnostics whose `activated` flag flips to `true` iff the anchor `TypeId` is promoted.
+    promoted_diags: Vec<(TypeId, usize)>,
     loop_body_tids: BTreeSet<TypeId>,
-    auto_choice_diags: Vec<(TypeId, usize)>,
-    root_envelope_diags: Vec<(TypeId, usize)>,
     root_envelope_tids: BTreeSet<TypeId>,
 }
 
@@ -491,7 +490,7 @@ fn record_seq_of_loop_body(s1: &mut Stage1, anchor: TypeId, lb: SeqOfLoopBodyPla
         passes_cold_gate: lb.passes_cold_gain_gate,
         strict_children: false,
     });
-    s1.loop_body_diags.push((lb.elem_tid, diag_idx));
+    s1.promoted_diags.push((lb.elem_tid, diag_idx));
 }
 
 fn analyze_root_envelope_and_flat_choices(
@@ -521,7 +520,7 @@ fn analyze_root_envelope_and_flat_choices(
             passes_cold_gate: true,
             strict_children: false,
         });
-        s1.root_envelope_diags.push((plan.root_tid, diag_idx));
+        s1.promoted_diags.push((plan.root_tid, diag_idx));
     }
 
     // P5 (APER FlatIeContainer): Promote small non-recursive `CHOICE`s directly referenced by
@@ -546,7 +545,7 @@ fn analyze_root_envelope_and_flat_choices(
             passes_cold_gate: true,
             strict_children: false,
         });
-        s1.auto_choice_diags.push((choice_tid, diag_idx));
+        s1.promoted_diags.push((choice_tid, diag_idx));
     }
 }
 
@@ -557,6 +556,35 @@ fn resolve_tier_fixpoint(
     hot_seeds: &[TypeId],
     s1: &Stage1,
 ) -> TierSchedule {
+    let is_full_unroll = config.unroll == UnrollPolicy::All;
+    let auto_enabled = config.unroll == UnrollPolicy::Auto;
+    let (hot_set, promoted_unrolled, mut reasons) =
+        propagate_promotion_fixpoint(model, ir, config, hot_seeds, s1);
+    let (tiers, open_type_dispatches) =
+        assign_tiers_and_mirror_aliases(model, ir, s1, &promoted_unrolled, &mut reasons);
+
+    TierSchedule {
+        is_full_unroll,
+        auto_enabled,
+        hot_set,
+        promoted_unrolled,
+        reasons,
+        tiers,
+        open_type_dispatches,
+    }
+}
+
+fn propagate_promotion_fixpoint(
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+    hot_seeds: &[TypeId],
+    s1: &Stage1,
+) -> (
+    BTreeSet<TypeId>,
+    BTreeMap<TypeId, bool>,
+    BTreeMap<TypeId, UnrollReason>,
+) {
     let mut promoted_unrolled: BTreeMap<TypeId, bool> = BTreeMap::new();
     let mut reasons: BTreeMap<TypeId, UnrollReason> = BTreeMap::new();
     for (tid, _) in model.active_types() {
@@ -630,6 +658,16 @@ fn resolve_tier_fixpoint(
         }
     }
 
+    (hot_set, promoted_unrolled, reasons)
+}
+
+fn assign_tiers_and_mirror_aliases(
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    s1: &Stage1,
+    promoted_unrolled: &BTreeMap<TypeId, bool>,
+    reasons: &mut BTreeMap<TypeId, UnrollReason>,
+) -> (BTreeMap<TypeId, ExecTier>, BTreeMap<TypeId, OpenTypeDispatch>) {
     let mut tiers: BTreeMap<TypeId, ExecTier> = BTreeMap::new();
     for (tid, ltype) in model.active_types() {
         let is_unrolled = promoted_unrolled.get(&tid).copied().unwrap_or(false);
@@ -659,14 +697,14 @@ fn resolve_tier_fixpoint(
     }
 
     for (tid, ltype) in model.active_types() {
-        if let LogicalType::Alias { concrete, .. } = ltype {
-            if *concrete != tid {
-                if let Some(&t) = tiers.get(concrete) {
-                    tiers.insert(tid, t);
-                }
-                if let Some(&r) = reasons.get(concrete) {
-                    reasons.insert(tid, r);
-                }
+        if let LogicalType::Alias { concrete, .. } = ltype
+            && *concrete != tid
+        {
+            if let Some(&t) = tiers.get(concrete) {
+                tiers.insert(tid, t);
+            }
+            if let Some(&r) = reasons.get(concrete) {
+                reasons.insert(tid, r);
             }
         }
     }
@@ -676,15 +714,401 @@ fn resolve_tier_fixpoint(
         }
     }
 
-    TierSchedule {
-        is_full_unroll,
-        auto_enabled,
-        hot_set,
-        promoted_unrolled,
-        reasons,
-        tiers,
-        open_type_dispatches,
+    (tiers, open_type_dispatches)
+}
+
+/// Shared read-only context passed to per-kind decision builders during `finalize_decisions`.
+struct FinalizeCtx<'a> {
+    model: &'a DataModel,
+    ir: &'a RuleIrView<'a>,
+    config: &'a DecisionConfig,
+    schedule: &'a TierSchedule,
+    sroa_choices: BTreeMap<TypeId, Vec<usize>>,
+    root_set: BTreeSet<TypeId>,
+}
+
+impl FinalizeCtx<'_> {
+    fn codegen_opt_active(&self, s1: &Stage1, tid: TypeId) -> bool {
+        !self.config.is_pure_table()
+            && (self.schedule.promoted_unrolled.get(&tid).copied().unwrap_or(false)
+                || (!self.schedule.is_full_unroll
+                    && s1.naturally_non_table_seqs.contains(&tid)
+                    && (self.schedule.auto_enabled || self.schedule.hot_set.contains(&tid))))
     }
+
+    fn table_inline_hint(&self, tid: TypeId) -> InlineHint {
+        if self.root_set.contains(&tid) || self.model.is_recursive(tid) {
+            InlineHint::Never
+        } else {
+            InlineHint::Normal
+        }
+    }
+}
+
+type ElemBitWindowMap = BTreeMap<TypeId, (u32, Vec<FusedBitField>)>;
+
+fn activate_promoted_diagnostics(
+    config: &DecisionConfig,
+    s1: &mut Stage1,
+    schedule: &TierSchedule,
+) -> (ElemBitWindowMap, BTreeMap<TypeId, SeqOfDecision>) {
+    let mut active_elem_bw: ElemBitWindowMap = BTreeMap::new();
+    let mut active_seq_ofs = core::mem::take(&mut s1.table_seq_ofs);
+    if config.is_pure_table() {
+        return (active_elem_bw, active_seq_ofs);
+    }
+
+    for (tid, (bs, diag_idx)) in core::mem::take(&mut s1.batch_structs) {
+        if schedule.promoted_unrolled.get(&tid).copied().unwrap_or(false) {
+            active_elem_bw
+                .entry(bs.elem_tid)
+                .or_insert_with(|| (bs.stride_bits, bs.fields.clone()));
+            active_seq_ofs.insert(tid, SeqOfDecision::BatchStruct(bs));
+            s1.diagnostics[diag_idx].activated = true;
+        }
+    }
+    for (anchor_tid, diag_idx) in core::mem::take(&mut s1.promoted_diags) {
+        if schedule
+            .promoted_unrolled
+            .get(&anchor_tid)
+            .copied()
+            .unwrap_or(false)
+        {
+            s1.diagnostics[diag_idx].activated = true;
+        }
+    }
+    (active_elem_bw, active_seq_ofs)
+}
+
+fn collect_uper_sroa_choices(
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    config: &DecisionConfig,
+    schedule: &TierSchedule,
+) -> BTreeMap<TypeId, Vec<usize>> {
+    let mut sroa_choices = BTreeMap::new();
+    if ir.rule() != CodegenRule::Uper {
+        return sroa_choices;
+    }
+    for (tid, ltype) in model.active_types() {
+        if matches!(ltype, LogicalType::Choice(_))
+            && let Some(arms) = sroa::choice_sroa_split_arms(
+                model,
+                ir,
+                &schedule.tiers,
+                &schedule.promoted_unrolled,
+                &config.cost,
+                tid,
+            )
+        {
+            sroa_choices.insert(tid, arms);
+        }
+    }
+    sroa_choices
+}
+
+fn build_struct_codegen_segments(
+    s: &StructModel,
+    tid: TypeId,
+    opt_active: bool,
+    s1: &mut Stage1,
+) -> Vec<SeqRootSegment> {
+    let mut segments: Vec<SeqRootSegment> = (0..s.root_fields.len())
+        .map(SeqRootSegment::SingleMember)
+        .collect();
+    if !opt_active {
+        return segments;
+    }
+
+    if let Some((runs, diag_idx)) = s1.fbw.remove(&tid) {
+        let mut any = false;
+        for run in runs {
+            let (st, cnt) = (run.member_start, run.member_count());
+            any |= rewrite_segment_run(&mut segments, st, cnt, SeqRootSegment::FusedBitWindow(run));
+        }
+        if any {
+            s1.diagnostics[diag_idx].activated = true;
+        }
+    }
+    if let Some((runs, diag_idx)) = s1.sparse.remove(&tid) {
+        let mut any = false;
+        for srun in runs {
+            let (st, cnt) = (srun.member_start, srun.member_count);
+            any |= rewrite_segment_run(
+                &mut segments,
+                st,
+                cnt,
+                SeqRootSegment::SparsePreamble(srun),
+            );
+        }
+        if any {
+            s1.diagnostics[diag_idx].activated = true;
+        }
+    }
+    segments
+}
+
+fn compute_struct_inline_hints(
+    ctx: &FinalizeCtx<'_>,
+    s1: &Stage1,
+    tid: TypeId,
+    s: &StructModel,
+    tier: ExecTier,
+    r: UnrollReason,
+    segments: &[SeqRootSegment],
+) -> (InlineHint, InlineHint) {
+    let is_hot = r.is_hot();
+    let is_root = ctx.root_set.contains(&tid);
+    let is_recursive = ctx.model.is_recursive(tid);
+    let has_fbw_or_sparse = segments.iter().any(|seg| {
+        matches!(
+            seg,
+            SeqRootSegment::FusedBitWindow(_) | SeqRootSegment::SparsePreamble(_)
+        )
+    });
+    let is_auto_non_simd = !is_hot
+        && !has_fbw_or_sparse
+        && (s1.loop_body_tids.contains(&tid)
+            || s1.root_envelope_tids.contains(&tid)
+            || r.is_auto());
+    let non_unit_enum_fields = s
+        .root_fields
+        .iter()
+        .filter(|f| {
+            !matches!(
+                ctx.model.logical_type(f.concrete_tid),
+                Some(LogicalType::Enum(e)) if !e.extensible && e.root_count == 1
+            )
+        })
+        .count();
+    let has_nested_container = s.root_fields.iter().any(|f| {
+        matches!(
+            ctx.model.logical_type(f.concrete_tid),
+            Some(
+                LogicalType::SeqOf(_)
+                    | LogicalType::FlatSingleIeList(_)
+                    | LogicalType::Choice(_)
+                    | LogicalType::FlatIeContainer(_)
+            )
+        )
+    });
+    let is_heavy_auto_struct = !is_hot
+        && (s.root_fields.len() > 12
+            || !s.ext_items.is_empty()
+            || (is_auto_non_simd
+                && (is_root || non_unit_enum_fields > 4 || has_nested_container)));
+
+    if tier == ExecTier::ColdGen || is_heavy_auto_struct {
+        return (InlineHint::Never, InlineHint::Never);
+    }
+
+    let dec_h = if is_hot
+        && !is_recursive
+        && s.root_fields.len() <= ctx.config.cost.max_inline_always_seq_fields
+        && s.ext_items.is_empty()
+    {
+        InlineHint::Always
+    } else {
+        InlineHint::Normal
+    };
+    let enc_h = match ctx.ir.rule() {
+        CodegenRule::Aper => dec_h,
+        CodegenRule::Uper
+            if is_hot
+                && sroa::is_pure_leaf_uper_seq(
+                    ctx.model,
+                    ctx.ir,
+                    &ctx.schedule.tiers,
+                    &ctx.config.cost,
+                    tid,
+                ) =>
+        {
+            InlineHint::Always
+        }
+        CodegenRule::Uper => InlineHint::Normal,
+    };
+    (dec_h, enc_h)
+}
+
+fn build_struct_decision(
+    ctx: &FinalizeCtx<'_>,
+    s1: &mut Stage1,
+    tid: TypeId,
+    s: &StructModel,
+    tier: ExecTier,
+    r: UnrollReason,
+    emit_bit_window_methods: Option<(u32, Vec<FusedBitField>)>,
+) -> (InlineHint, InlineHint, TypePlanKind) {
+    let header_fusion_bits = s1.seq_headers.get(&tid).copied();
+    if tier == ExecTier::TableVm {
+        let table_bit_windows = if let Some((tbw, diag_idx)) = s1.table_bw.remove(&tid) {
+            s1.diagnostics[diag_idx].activated = true;
+            tbw
+        } else {
+            Vec::new()
+        };
+        let hint = ctx.table_inline_hint(tid);
+        return (
+            hint,
+            hint,
+            TypePlanKind::Struct(StructPlan {
+                header_fusion_bits,
+                body: StructBodyPlan::TableVm { table_bit_windows },
+                emit_bit_window_methods,
+            }),
+        );
+    }
+
+    let opt_active = ctx.codegen_opt_active(s1, tid);
+    let segments = build_struct_codegen_segments(s, tid, opt_active, s1);
+    let outline_extensions = hot_path::should_outline_struct_extensions(
+        s,
+        tier,
+        ctx.schedule.is_full_unroll,
+        &ctx.schedule.reasons,
+    );
+    let sroa_delegate_field = sroa::seq_sroa_delegate_field(
+        ctx.model,
+        ctx.ir,
+        &ctx.schedule.tiers,
+        &ctx.sroa_choices,
+        &ctx.config.cost,
+        tid,
+    );
+    let (dec_hint, enc_hint) = compute_struct_inline_hints(ctx, s1, tid, s, tier, r, &segments);
+    (
+        dec_hint,
+        enc_hint,
+        TypePlanKind::Struct(StructPlan {
+            header_fusion_bits,
+            body: StructBodyPlan::Codegen {
+                segments,
+                outline_extensions,
+                sroa_delegate_field,
+            },
+            emit_bit_window_methods,
+        }),
+    )
+}
+
+fn compute_choice_inline_hints(
+    ctx: &FinalizeCtx<'_>,
+    tid: TypeId,
+    c: &ChoiceModel,
+    tier: ExecTier,
+    is_hot: bool,
+) -> (InlineHint, InlineHint) {
+    let is_root = ctx.root_set.contains(&tid);
+    let is_recursive = ctx.model.is_recursive(tid);
+    let is_heavy_auto_choice =
+        !is_hot && (is_root || is_recursive || c.root_arms.len() > 2 || !c.ext_arms.is_empty());
+    if tier == ExecTier::ColdGen || is_heavy_auto_choice {
+        return (InlineHint::Never, InlineHint::Never);
+    }
+
+    let dec_h = if is_hot
+        && !is_recursive
+        && c.root_arms.len() <= ctx.config.cost.max_inline_always_choice_arms
+        && c.ext_arms.is_empty()
+    {
+        InlineHint::Always
+    } else {
+        InlineHint::Normal
+    };
+    let enc_h = if ctx.ir.rule() == CodegenRule::Aper {
+        dec_h
+    } else {
+        InlineHint::Normal
+    };
+    (dec_h, enc_h)
+}
+
+fn build_choice_decision(
+    ctx: &FinalizeCtx<'_>,
+    s1: &mut Stage1,
+    tid: TypeId,
+    c: &ChoiceModel,
+    tier: ExecTier,
+    is_hot: bool,
+) -> (InlineHint, InlineHint, TypePlanKind) {
+    if tier == ExecTier::TableVm {
+        let hint = ctx.table_inline_hint(tid);
+        return (hint, hint, TypePlanKind::Choice(ChoicePlan::TableVm));
+    }
+
+    let header_fusion_bits = s1.choice_headers.remove(&tid).map(|(bits, idx)| {
+        s1.diagnostics[idx].activated = true;
+        bits
+    });
+    let outline_extensions = hot_path::should_outline_choice_extensions(
+        c,
+        tier,
+        ctx.schedule.is_full_unroll,
+        &ctx.schedule.reasons,
+    );
+    let sroa_split_arms = ctx.sroa_choices.get(&tid).cloned();
+    let (dec_hint, enc_hint) = compute_choice_inline_hints(ctx, tid, c, tier, is_hot);
+    (
+        dec_hint,
+        enc_hint,
+        TypePlanKind::Choice(ChoicePlan::Codegen {
+            header_fusion_bits,
+            outline_extensions,
+            sroa_split_arms,
+        }),
+    )
+}
+
+fn build_open_type_decision(
+    ctx: &FinalizeCtx<'_>,
+    tid: TypeId,
+    ot: &OpenTypeModel,
+    tier: ExecTier,
+    is_hot: bool,
+) -> (InlineHint, InlineHint, TypePlanKind) {
+    let dispatch = ctx
+        .schedule
+        .open_type_dispatches
+        .get(&tid)
+        .copied()
+        .unwrap_or_default();
+    let (dec_hint, enc_hint) = if tier == ExecTier::Unrolled {
+        let dec_h = if is_hot {
+            InlineHint::Always
+        } else {
+            InlineHint::Normal
+        };
+        let enc_h = if ctx.ir.rule() == CodegenRule::Aper {
+            dec_h
+        } else {
+            InlineHint::Normal
+        };
+        (dec_h, enc_h)
+    } else {
+        (InlineHint::Never, InlineHint::Never)
+    };
+    let mut in_place_arms = BTreeSet::new();
+    if is_hot {
+        for entry in &ot.entries {
+            if ctx
+                .schedule
+                .reasons
+                .get(&entry.concrete_tid)
+                .is_some_and(|er| er.is_hot())
+            {
+                in_place_arms.insert(entry.key);
+            }
+        }
+    }
+    (
+        dec_hint,
+        enc_hint,
+        TypePlanKind::KeyedOpenType(OpenTypePlan {
+            dispatch,
+            use_inline_reader: is_hot,
+            in_place_arms,
+        }),
+    )
 }
 
 fn finalize_decisions(
@@ -694,82 +1118,22 @@ fn finalize_decisions(
     s1: &mut Stage1,
     schedule: &TierSchedule,
 ) -> CodecDecisions {
-    // Pair activated `BatchStruct` plans with their element `__from_bit_window`/`__to_bit_window`.
-    let mut active_elem_bw: BTreeMap<TypeId, (u32, Vec<FusedBitField>)> = BTreeMap::new();
-    let mut active_seq_ofs = core::mem::take(&mut s1.table_seq_ofs);
-    if !config.is_pure_table() {
-        for (tid, (bs, diag_idx)) in core::mem::take(&mut s1.batch_structs) {
-            if schedule.promoted_unrolled.get(&tid).copied().unwrap_or(false) {
-                active_elem_bw
-                    .entry(bs.elem_tid)
-                    .or_insert_with(|| (bs.stride_bits, bs.fields.clone()));
-                active_seq_ofs.insert(tid, SeqOfDecision::BatchStruct(bs));
-                s1.diagnostics[diag_idx].activated = true;
-            }
-        }
-        for (elem_tid, diag_idx) in core::mem::take(&mut s1.loop_body_diags) {
-            if schedule
-                .promoted_unrolled
-                .get(&elem_tid)
-                .copied()
-                .unwrap_or(false)
-            {
-                s1.diagnostics[diag_idx].activated = true;
-            }
-        }
-        for (root_tid, diag_idx) in core::mem::take(&mut s1.root_envelope_diags) {
-            if schedule
-                .promoted_unrolled
-                .get(&root_tid)
-                .copied()
-                .unwrap_or(false)
-            {
-                s1.diagnostics[diag_idx].activated = true;
-            }
-        }
-        for (choice_tid, diag_idx) in core::mem::take(&mut s1.auto_choice_diags) {
-            if schedule
-                .promoted_unrolled
-                .get(&choice_tid)
-                .copied()
-                .unwrap_or(false)
-            {
-                s1.diagnostics[diag_idx].activated = true;
-            }
-        }
-    }
-
-    // UPER SROA analysis over frozen tiers.
-    let mut sroa_choices: BTreeMap<TypeId, Vec<usize>> = BTreeMap::new();
-    if ir.rule() == CodegenRule::Uper {
-        for (tid, ltype) in model.active_types() {
-            if matches!(ltype, LogicalType::Choice(_)) {
-                if let Some(arms) = sroa::choice_sroa_split_arms(
-                    model,
-                    ir,
-                    &schedule.tiers,
-                    &schedule.promoted_unrolled,
-                    &config.cost,
-                    tid,
-                ) {
-                    sroa_choices.insert(tid, arms);
-                }
-            }
-        }
-    }
+    let (mut active_elem_bw, mut active_seq_ofs) =
+        activate_promoted_diagnostics(config, s1, schedule);
+    let sroa_choices = collect_uper_sroa_choices(model, ir, config, schedule);
 
     let mut root_set: BTreeSet<TypeId> = BTreeSet::new();
     for &r in &model.roots {
         root_set.insert(r);
         root_set.insert(ir.resolve_alias(r));
     }
-
-    let codegen_opt_active = |tid: TypeId| -> bool {
-        !config.is_pure_table()
-            && (schedule.promoted_unrolled.get(&tid).copied().unwrap_or(false)
-                || (!schedule.is_full_unroll
-                    && s1.naturally_non_table_seqs.contains(&tid)
-                    && (schedule.auto_enabled || schedule.hot_set.contains(&tid))))
+    let ctx = FinalizeCtx {
+        model,
+        ir,
+        config,
+        schedule,
+        sroa_choices,
+        root_set,
     };
 
     let mut types: BTreeMap<TypeId, TypeDecision> = BTreeMap::new();
@@ -777,221 +1141,19 @@ fn finalize_decisions(
         let tier = schedule.tiers[&tid];
         let r = schedule.reasons[&tid];
         let is_hot = r.is_hot();
-        let is_root = root_set.contains(&tid);
-        let is_recursive = model.is_recursive(tid);
-        let table_hint = if is_root || is_recursive {
-            InlineHint::Never
-        } else {
-            InlineHint::Normal
-        };
 
         let (decode_inline, encode_inline, plan) = match ltype {
             LogicalType::Struct(s) => {
-                let header_fusion_bits = s1.seq_headers.get(&tid).copied();
-                let emit_bit_window_methods = active_elem_bw.remove(&tid);
-                if tier == ExecTier::TableVm {
-                    let table_bit_windows =
-                        if let Some((tbw, diag_idx)) = s1.table_bw.remove(&tid) {
-                            s1.diagnostics[diag_idx].activated = true;
-                            tbw
-                        } else {
-                            Vec::new()
-                        };
-                    (
-                        table_hint,
-                        table_hint,
-                        TypePlanKind::Struct(StructPlan {
-                            header_fusion_bits,
-                            body: StructBodyPlan::TableVm { table_bit_windows },
-                            emit_bit_window_methods,
-                        }),
-                    )
-                } else {
-                    let mut segments: Vec<SeqRootSegment> = (0..s.root_fields.len())
-                        .map(SeqRootSegment::SingleMember)
-                        .collect();
-                    if codegen_opt_active(tid) {
-                        if let Some((runs, diag_idx)) = s1.fbw.remove(&tid) {
-                            let mut any = false;
-                            for run in runs {
-                                let (st, cnt) = (run.member_start, run.member_count());
-                                any |= rewrite_segment_run(
-                                    &mut segments,
-                                    st,
-                                    cnt,
-                                    SeqRootSegment::FusedBitWindow(run),
-                                );
-                            }
-                            if any {
-                                s1.diagnostics[diag_idx].activated = true;
-                            }
-                        }
-                        if let Some((runs, diag_idx)) = s1.sparse.remove(&tid) {
-                            let mut any = false;
-                            for srun in runs {
-                                let (st, cnt) = (srun.member_start, srun.member_count);
-                                any |= rewrite_segment_run(
-                                    &mut segments,
-                                    st,
-                                    cnt,
-                                    SeqRootSegment::SparsePreamble(srun),
-                                );
-                            }
-                            if any {
-                                s1.diagnostics[diag_idx].activated = true;
-                            }
-                        }
-                    }
-                    let outline_extensions = hot_path::should_outline_struct_extensions(
-                        s,
-                        tier,
-                        schedule.is_full_unroll,
-                        &schedule.reasons,
-                    );
-                    let sroa_delegate_field = sroa::seq_sroa_delegate_field(
-                        model,
-                        ir,
-                        &schedule.tiers,
-                        &sroa_choices,
-                        &config.cost,
-                        tid,
-                    );
-                    let has_fbw_or_sparse = segments.iter().any(|seg| {
-                        matches!(
-                            seg,
-                            SeqRootSegment::FusedBitWindow(_) | SeqRootSegment::SparsePreamble(_)
-                        )
-                    });
-                    let is_auto_non_simd = !is_hot
-                        && !has_fbw_or_sparse
-                        && (s1.loop_body_tids.contains(&tid)
-                            || s1.root_envelope_tids.contains(&tid)
-                            || r.is_auto());
-                    let non_unit_enum_fields = s
-                        .root_fields
-                        .iter()
-                        .filter(|f| {
-                            !matches!(
-                                model.logical_type(f.concrete_tid),
-                                Some(LogicalType::Enum(e)) if !e.extensible && e.root_count == 1
-                            )
-                        })
-                        .count();
-                    let has_nested_container = s.root_fields.iter().any(|f| {
-                        matches!(
-                            model.logical_type(f.concrete_tid),
-                            Some(
-                                LogicalType::SeqOf(_)
-                                    | LogicalType::FlatSingleIeList(_)
-                                    | LogicalType::Choice(_)
-                                    | LogicalType::FlatIeContainer(_)
-                            )
-                        )
-                    });
-                    let is_heavy_auto_struct = !is_hot
-                        && (s.root_fields.len() > 12
-                            || !s.ext_items.is_empty()
-                            || (is_auto_non_simd
-                                && (is_root || non_unit_enum_fields > 4 || has_nested_container)));
-                    let (dec_hint, enc_hint) = if tier == ExecTier::ColdGen || is_heavy_auto_struct {
-                        (InlineHint::Never, InlineHint::Never)
-                    } else {
-                        let dec_h = if is_hot
-                            && !is_recursive
-                            && s.root_fields.len() <= config.cost.max_inline_always_seq_fields
-                            && s.ext_items.is_empty()
-                        {
-                            InlineHint::Always
-                        } else {
-                            InlineHint::Normal
-                        };
-                        let enc_h = match ir.rule() {
-                            CodegenRule::Aper => dec_h,
-                            CodegenRule::Uper
-                                if is_hot
-                                    && sroa::is_pure_leaf_uper_seq(
-                                        model,
-                                        ir,
-                                        &schedule.tiers,
-                                        &config.cost,
-                                        tid,
-                                    ) =>
-                            {
-                                InlineHint::Always
-                            }
-                            CodegenRule::Uper => InlineHint::Normal,
-                        };
-                        (dec_h, enc_h)
-                    };
-                    (
-                        dec_hint,
-                        enc_hint,
-                        TypePlanKind::Struct(StructPlan {
-                            header_fusion_bits,
-                            body: StructBodyPlan::Codegen {
-                                segments,
-                                outline_extensions,
-                                sroa_delegate_field,
-                            },
-                            emit_bit_window_methods,
-                        }),
-                    )
-                }
+                let bw_methods = active_elem_bw.remove(&tid);
+                build_struct_decision(&ctx, s1, tid, s, tier, r, bw_methods)
             }
-            LogicalType::Choice(c) => {
-                if tier == ExecTier::TableVm {
-                    (table_hint, table_hint, TypePlanKind::Choice(ChoicePlan::TableVm))
-                } else {
-                    let header_fusion_bits = s1.choice_headers.remove(&tid).map(|(bits, idx)| {
-                        s1.diagnostics[idx].activated = true;
-                        bits
-                    });
-                    let outline_extensions = hot_path::should_outline_choice_extensions(
-                        c,
-                        tier,
-                        schedule.is_full_unroll,
-                        &schedule.reasons,
-                    );
-                    let sroa_split_arms = sroa_choices.get(&tid).cloned();
-                    let is_heavy_auto_choice = !is_hot
-                        && (is_root
-                            || is_recursive
-                            || c.root_arms.len() > 2
-                            || !c.ext_arms.is_empty());
-                    let (dec_hint, enc_hint) =
-                        if tier == ExecTier::ColdGen || is_heavy_auto_choice {
-                            (InlineHint::Never, InlineHint::Never)
-                        } else {
-                            let dec_h = if is_hot
-                                && !is_recursive
-                                && c.root_arms.len() <= config.cost.max_inline_always_choice_arms
-                                && c.ext_arms.is_empty()
-                            {
-                                InlineHint::Always
-                            } else {
-                                InlineHint::Normal
-                            };
-                            let enc_h = if ir.rule() == CodegenRule::Aper {
-                                dec_h
-                            } else {
-                                InlineHint::Normal
-                            };
-                            (dec_h, enc_h)
-                        };
-                    (
-                        dec_hint,
-                        enc_hint,
-                        TypePlanKind::Choice(ChoicePlan::Codegen {
-                            header_fusion_bits,
-                            outline_extensions,
-                            sroa_split_arms,
-                        }),
-                    )
-                }
-            }
+            LogicalType::Choice(c) => build_choice_decision(&ctx, s1, tid, c, tier, is_hot),
             LogicalType::FlatIeContainer(_)
             | LogicalType::FlatChoiceExt(_)
-            | LogicalType::FlatPduEnvelope(_) => (table_hint, table_hint, TypePlanKind::FlatTable),
+            | LogicalType::FlatPduEnvelope(_) => {
+                let hint = ctx.table_inline_hint(tid);
+                (hint, hint, TypePlanKind::FlatTable)
+            }
             LogicalType::Enum(e) => {
                 let is_unit_enum = !e.extensible && e.root_count == 1;
                 let hint = if is_unit_enum || is_hot {
@@ -1006,47 +1168,7 @@ fn finalize_decisions(
                 (InlineHint::Normal, InlineHint::Normal, TypePlanKind::SeqOf(sd))
             }
             LogicalType::KeyedOpenType(ot) => {
-                let dispatch = schedule
-                    .open_type_dispatches
-                    .get(&tid)
-                    .copied()
-                    .unwrap_or_default();
-                let (dec_hint, enc_hint) = if tier == ExecTier::Unrolled {
-                    let dec_h = if is_hot {
-                        InlineHint::Always
-                    } else {
-                        InlineHint::Normal
-                    };
-                    let enc_h = if ir.rule() == CodegenRule::Aper {
-                        dec_h
-                    } else {
-                        InlineHint::Normal
-                    };
-                    (dec_h, enc_h)
-                } else {
-                    (InlineHint::Never, InlineHint::Never)
-                };
-                let mut in_place_arms = BTreeSet::new();
-                if is_hot {
-                    for entry in &ot.entries {
-                        if schedule
-                            .reasons
-                            .get(&entry.concrete_tid)
-                            .is_some_and(|er| er.is_hot())
-                        {
-                            in_place_arms.insert(entry.key);
-                        }
-                    }
-                }
-                (
-                    dec_hint,
-                    enc_hint,
-                    TypePlanKind::KeyedOpenType(OpenTypePlan {
-                        dispatch,
-                        use_inline_reader: is_hot,
-                        in_place_arms,
-                    }),
-                )
+                build_open_type_decision(&ctx, tid, ot, tier, is_hot)
             }
             LogicalType::Leaf(_)
             | LogicalType::FlatSingleIeList(_)
@@ -1072,7 +1194,7 @@ fn finalize_decisions(
         types,
         api_allowlist: match config.api_export {
             ApiExportPolicy::All => None,
-            ApiExportPolicy::Roots => Some(root_set),
+            ApiExportPolicy::Roots => Some(ctx.root_set),
         },
         diagnostics: core::mem::take(&mut s1.diagnostics),
     }
