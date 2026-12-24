@@ -2059,3 +2059,296 @@ fn main() {{
     }
 }
 
+#[test]
+fn e2e_non_ext_enum_direct_discriminant_decode_u8_u16_aper_and_uper() {
+    let make_items = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("v{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let e65 = make_items(65);
+    let e256 = make_items(256);
+    let e257 = make_items(257);
+    let asn = format!(
+        r#"
+        NonExtEnumDirectMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        Enum2   ::= ENUMERATED {{ v0, v1 }}
+        Enum3   ::= ENUMERATED {{ v0, v1, v2 }}
+        Enum65  ::= ENUMERATED {{ {e65} }}
+        Enum256 ::= ENUMERATED {{ {e256} }}
+        Enum257 ::= ENUMERATED {{ {e257} }}
+
+        FbwEnumBox ::= SEQUENCE {{
+            e2  Enum2,
+            e3  Enum3,
+            e65 Enum65
+        }}
+
+        Prefix2DEnumBox ::= SEQUENCE {{
+            e3  Enum3,
+            opt BOOLEAN OPTIONAL
+        }}
+
+        DirectEnumBox ::= SEQUENCE {{
+            e2   Enum2,
+            e3   Enum3,
+            e65  Enum65,
+            e256 Enum256,
+            e257 Enum257
+        }}
+        END
+        "#
+    );
+
+    let schema = compile_sources(&[("non_ext_enum.asn", &asn)], &CompilerConfig::default())
+        .expect("compile non_ext_enum schema");
+    let view = schema.tables.as_view();
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("non_ext_enum_direct");
+
+    let roots = vec![
+        "Enum3".to_owned(),
+        "Enum65".to_owned(),
+        "Enum257".to_owned(),
+        "FbwEnumBox".to_owned(),
+        "Prefix2DEnumBox".to_owned(),
+        "DirectEnumBox".to_owned(),
+    ];
+
+    for rule in [CodegenRule::Aper, CodegenRule::Uper] {
+        let prefix = rule.as_str();
+        let cfg_tbl = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile {
+                unroll: UnrollPolicy::None,
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let cfg_unr = CodegenConfig {
+            rule,
+            roots: roots.clone(),
+            profile: CodegenProfile {
+                unroll: UnrollPolicy::All,
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let gen_tbl = generate_rust(&view, &cfg_tbl).expect("generate table");
+        let gen_unr = generate_rust(&view, &cfg_unr).expect("generate unrolled");
+
+        let extract_enum_codec_impl = |src: &str, ename: &str| -> String {
+            let needle = format!("impl {ename} {{");
+            for (pos, _) in src.match_indices(&needle) {
+                let tail = &src[pos..];
+                let end = tail.find("\n}\n").map_or(tail.len(), |e| e + 3);
+                let blk = &tail[..end];
+                if blk.contains("fn decode") {
+                    return blk.to_owned();
+                }
+            }
+            panic!("missing codec impl block for {ename}");
+        };
+
+        // Verify direct discriminant decode (zero per-variant match arms) across u8 & u16 enums,
+        // FixedBitWindow, and UPER 2D DecodePrefixItem::NonExtEnum.
+        for ename in ["Enum2", "Enum3", "Enum65", "Enum256"] {
+            let blk = extract_enum_codec_impl(&gen_unr.source, ename);
+            assert!(
+                blk.contains("cast::<u8>().write(__r as u8)")
+                    && !blk.contains("EnumIndex::Root(0) =>"),
+                "{ename} ({rule:?}) must use direct u8 discriminant write:\n{blk}"
+            );
+        }
+        let e257_blk = extract_enum_codec_impl(&gen_unr.source, "Enum257");
+        assert!(
+            e257_blk.contains("cast::<u16>().write(__r as u16)")
+                && !e257_blk.contains("EnumIndex::Root(0) =>"),
+            "Enum257 ({rule:?}) must use direct u16 discriminant write:\n{e257_blk}"
+        );
+        let fbw_blk = extract_impl_block(&gen_unr.source, "FbwEnumBox");
+        assert!(
+            fbw_blk.contains("MaybeUninit::<Enum65>::uninit()")
+                && !fbw_blk.contains("64 => Enum65::V64"),
+            "FbwEnumBox ({rule:?}) must decode FixedBitWindow enums via direct discriminant write:\n{fbw_blk}"
+        );
+        if rule == CodegenRule::Uper {
+            let p2d_blk = extract_impl_block(&gen_unr.source, "Prefix2dEnumBox");
+            assert!(
+                p2d_blk.contains(".cast::<u8>().write(__r as u8)")
+                    && !p2d_blk.contains("2 => Enum3::V2"),
+                "Prefix2dEnumBox (UPER) must decode 2D NonExtEnum via direct discriminant write:\n{p2d_blk}"
+            );
+        }
+
+        let c_tbl = format!("ne_enum_{prefix}_tbl");
+        let c_unr = format!("ne_enum_{prefix}_unr");
+        let lib_tbl = compile_generated_lib(&tmp.path, &c_tbl, &gen_tbl.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &c_unr, &gen_unr.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let is_uper = rule == CodegenRule::Uper;
+        let harness = format!(
+            r#"
+use {codec_crate}::{{AsnOpt, BitReader, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor}};
+
+fn main() {{
+    let mut pred = OpenTypeLenPredictor::new();
+
+    // 1. DirectEnumBox: u8 (2, 3, 65, 256) + u16 (257) boundary values round-trip & Table/Unrolled parity.
+    let cases = [
+        ({c_unr}::Enum2::V0, {c_unr}::Enum3::V0, {c_unr}::Enum65::V0,  {c_unr}::Enum256::V0,   {c_unr}::Enum257::V0),
+        ({c_unr}::Enum2::V1, {c_unr}::Enum3::V1, {c_unr}::Enum65::V31, {c_unr}::Enum256::V127, {c_unr}::Enum257::V255),
+        ({c_unr}::Enum2::V1, {c_unr}::Enum3::V2, {c_unr}::Enum65::V64, {c_unr}::Enum256::V255, {c_unr}::Enum257::V256),
+    ];
+    for (e2, e3, e65, e256, e257) in cases {{
+        let msg = {c_unr}::DirectEnumBox {{ e2, e3, e65, e256, e257 }};
+        let mut b_u = [0u8; 32];
+        let enc_u = msg.encode_pdu(&mut b_u, &mut pred).unwrap();
+
+        let mut mem_t = [0u8; 128];
+        let mut a_t = BumpArena::new(&mut mem_t);
+        let dec_t = {c_tbl}::DirectEnumBox::decode_pdu(enc_u, &mut a_t).unwrap();
+        let mut b_t = [0u8; 32];
+        let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+        assert_eq!(enc_u, enc_t, "DirectEnumBox Table/Unrolled wire mismatch");
+
+        let mut mem_u = [0u8; 128];
+        let mut a_u = BumpArena::new(&mut mem_u);
+        let dec_u = {c_unr}::DirectEnumBox::decode_pdu(enc_t, &mut a_u).unwrap();
+        assert_eq!(*dec_u, msg, "DirectEnumBox roundtrip mismatch");
+    }}
+
+    // 2. FbwEnumBox (FixedBitWindow): round-trip + invalid out-of-range enum index rejection.
+    for (e2, e3, e65) in [
+        ({c_unr}::Enum2::V0, {c_unr}::Enum3::V0, {c_unr}::Enum65::V0),
+        ({c_unr}::Enum2::V1, {c_unr}::Enum3::V2, {c_unr}::Enum65::V64),
+    ] {{
+        let msg = {c_unr}::FbwEnumBox {{ e2, e3, e65 }};
+        let mut b_u = [0u8; 16];
+        let enc_u = msg.encode_pdu(&mut b_u, &mut pred).unwrap();
+
+        let mut mem_t = [0u8; 64];
+        let mut a_t = BumpArena::new(&mut mem_t);
+        let dec_t = {c_tbl}::FbwEnumBox::decode_pdu(enc_u, &mut a_t).unwrap();
+        let mut b_t = [0u8; 16];
+        let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+        assert_eq!(enc_u, enc_t, "FbwEnumBox Table/Unrolled wire mismatch");
+
+        let mut mem_u = [0u8; 64];
+        let mut a_u = BumpArena::new(&mut mem_u);
+        let dec_u = {c_unr}::FbwEnumBox::decode_pdu(enc_t, &mut a_u).unwrap();
+        assert_eq!(*dec_u, msg, "FbwEnumBox roundtrip mismatch");
+    }}
+
+    // Invalid e3 = 3 (0b11) in FbwEnumBox must return InvalidEnumIndex on both APER and UPER.
+    {{
+        let mut raw = [0u8; 4];
+        let mut w = BitWriter::new(&mut raw);
+        w.write_bits(0, 1).unwrap(); // e2 = 0
+        w.write_bits(3, 2).unwrap(); // e3 = 3 (invalid!)
+        w.write_bits(0, 7).unwrap(); // e65 = 0
+        let bytes = w.finish_bytes().unwrap();
+        let mut mem = [0u8; 64];
+        let mut a = BumpArena::new(&mut mem);
+        assert_eq!(
+            {c_unr}::FbwEnumBox::decode_pdu(bytes, &mut a),
+            Err(CodecError::InvalidEnumIndex)
+        );
+    }}
+
+    // Invalid e65 = 65 (0b1000001) in FbwEnumBox must return InvalidEnumIndex on both APER and UPER.
+    {{
+        let mut raw = [0u8; 4];
+        let mut w = BitWriter::new(&mut raw);
+        w.write_bits(1, 1).unwrap();  // e2 = 1
+        w.write_bits(2, 2).unwrap();  // e3 = 2
+        w.write_bits(65, 7).unwrap(); // e65 = 65 (invalid!)
+        let bytes = w.finish_bytes().unwrap();
+        let mut mem = [0u8; 64];
+        let mut a = BumpArena::new(&mut mem);
+        assert_eq!(
+            {c_unr}::FbwEnumBox::decode_pdu(bytes, &mut a),
+            Err(CodecError::InvalidEnumIndex)
+        );
+    }}
+
+    // 3. Prefix2dEnumBox (UPER 2D NonExtEnum + APER round-trip).
+    for opt in [AsnOpt::None, AsnOpt::Some(true)] {{
+        for e3 in [{c_unr}::Enum3::V0, {c_unr}::Enum3::V1, {c_unr}::Enum3::V2] {{
+            let msg = {c_unr}::Prefix2dEnumBox {{ opt, e3 }};
+            let mut b_u = [0u8; 16];
+            let enc_u = msg.encode_pdu(&mut b_u, &mut pred).unwrap();
+            let mut mem_u = [0u8; 64];
+            let mut a_u = BumpArena::new(&mut mem_u);
+            let dec_u = {c_unr}::Prefix2dEnumBox::decode_pdu(enc_u, &mut a_u).unwrap();
+            assert_eq!(*dec_u, msg);
+        }}
+    }}
+
+    // 4. Out-of-range standalone Enum3 / Enum65 / Enum257 and 2D Prefix2dEnumBox checks.
+    if {is_uper} {{
+        // Standalone Enum3 = 3 -> InvalidEnumIndex
+        let mut mem = [0u8; 64];
+        let mut a = BumpArena::new(&mut mem);
+        let mut r = BitReader::new(&[0b1100_0000]);
+        assert_eq!({c_unr}::Enum3::decode(&mut r, &mut a), Err(CodecError::InvalidEnumIndex));
+
+        // Standalone Enum65 = 65 -> InvalidEnumIndex
+        let mut r65 = BitReader::new(&[65u8 << 1]);
+        assert_eq!({c_unr}::Enum65::decode(&mut r65, &mut a), Err(CodecError::InvalidEnumIndex));
+
+        // Standalone Enum257 = 257 (9 bits: 0b100000001) -> InvalidEnumIndex
+        let mut b257 = [0u8; 4];
+        let mut w257 = BitWriter::new(&mut b257);
+        w257.write_bits(257, 9).unwrap();
+        let bytes257 = w257.finish_bytes().unwrap();
+        let mut r257 = BitReader::new(bytes257);
+        assert_eq!({c_unr}::Enum257::decode(&mut r257, &mut a), Err(CodecError::InvalidEnumIndex));
+
+        // 2D Prefix2dEnumBox with opt=None (0) + e3=3 (11) -> InvalidEnumIndex
+        let mut bp = [0u8; 4];
+        let mut wp = BitWriter::new(&mut bp);
+        wp.write_bits(0, 1).unwrap();
+        wp.write_bits(3, 2).unwrap();
+        let bytes_p = wp.finish_bytes().unwrap();
+        assert_eq!(
+            {c_unr}::Prefix2dEnumBox::decode_pdu(bytes_p, &mut a),
+            Err(CodecError::InvalidEnumIndex)
+        );
+    }} else {{
+        // APER standalone Enum3 = 3 / Enum65 = 65 / Enum257 = 257 rejected cleanly (matching TableVm).
+        let mut mem = [0u8; 64];
+        let mut a = BumpArena::new(&mut mem);
+        let mut r3 = BitReader::new(&[0b1100_0000]);
+        assert!({c_unr}::Enum3::decode(&mut r3, &mut a).is_err());
+        let mut r65 = BitReader::new(&[65u8 << 1]);
+        assert!({c_unr}::Enum65::decode(&mut r65, &mut a).is_err());
+        // APER range 257 -> length-of-length 1 bit (1 => 2 octets) + aligned u16 = 257 (invalid!)
+        let mut r257 = BitReader::new(&[0x80, 0x01, 0x01]);
+        assert!({c_unr}::Enum257::decode(&mut r257, &mut a).is_err());
+    }}
+}}
+"#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("ne_enum_harness_{prefix}"),
+            &harness,
+            rule,
+            &rlib_dir,
+            &[
+                (c_tbl.as_str(), lib_tbl.as_path()),
+                (c_unr.as_str(), lib_unr.as_path()),
+            ],
+        );
+    }
+}
+
+

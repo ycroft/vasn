@@ -21,9 +21,10 @@ use std::fmt::Write as _;
 use vasn_ir::{NO_PAYLOAD, TypeId, TypeKind, UperRegime};
 
 use crate::codegen::decide::SeqRootSegment;
-use crate::codegen::ir_view::{IntScalar, bit_string_scalar};
+use crate::codegen::ir_view::{IntScalar, bit_string_scalar, non_ext_enum_repr_bits};
 use crate::codegen::model::{EdgeStorage, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
+use crate::codegen::rust_common::emit_shared::non_ext_enum_repr_ty;
 use crate::codegen::rust_common::{
     SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode,
 };
@@ -1137,12 +1138,13 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 let _ = writeln!(out, "        let __win: u64 = __pf << {lshift};");
                 for f in &run.fields {
                     let fname = &field_names[f.member_offset];
-                    let _ = write!(
-                        out,
-                        "        /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write("
-                    );
+                    let _ = write!(out, "        let __fw_v = ");
                     emit_fused_decode_value(out, ctx, f, 0, "        ");
-                    let _ = writeln!(out, "); }}");
+                    let _ = writeln!(out, ";");
+                    let _ = writeln!(
+                        out,
+                        "        /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(__fw_v); }}"
+                    );
                 }
             }
             DecodePrefixItem::Bool { m_idx, bit_off } => {
@@ -1214,20 +1216,20 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 let fname = &field_names[*m_idx];
                 let raw = extract_pf_expr(pb, *bit_off, *bits);
                 let ename = ctx.names().type_name(*concrete_tid);
-                let variants = &ctx.names().enum_variants[concrete_tid];
+                let repr_ty = non_ext_enum_repr_ty(non_ext_enum_repr_bits(*root_count));
                 let _ = writeln!(out, "        {{");
-                let _ = writeln!(out, "            let __v = match {raw} {{");
-                for (i, vname) in variants.iter().take(*root_count).enumerate() {
-                    let _ = writeln!(out, "                {i} => {ename}::{vname},");
-                }
                 let _ = writeln!(
                     out,
-                    "                _ => return Err(CodecError::InvalidEnumIndex),"
+                    "            const _: () = assert!(core::mem::size_of::<{ename}>() == core::mem::size_of::<{repr_ty}>() && core::mem::align_of::<{ename}>() == core::mem::align_of::<{repr_ty}>());"
                 );
-                let _ = writeln!(out, "            }};");
+                let _ = writeln!(out, "            let __r = {raw};");
                 let _ = writeln!(
                     out,
-                    "            /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(__v); }}"
+                    "            if __r >= {root_count} {{ return Err(CodecError::InvalidEnumIndex); }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "            /* SAFETY: `{ename}` is `#[repr({repr_ty})]` with contiguous unit variants `0..{root_count}` and `__r < {root_count}`; `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).cast::<{repr_ty}>().write(__r as {repr_ty}); }}"
                 );
                 let _ = writeln!(out, "        }}");
             }

@@ -653,12 +653,13 @@ fn emit_seq_decode_segment(
             );
             for f in &run.fields {
                 let fname = &field_names[f.member_offset];
-                let _ = write!(
-                    out,
-                    "        /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write("
-                );
+                let _ = write!(out, "        let __fw_v = ");
                 emit_fused_decode_value(out, ctx, f, 0, "        ");
-                let _ = writeln!(out, "); }}");
+                let _ = writeln!(out, ";");
+                let _ = writeln!(
+                    out,
+                    "        /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(__fw_v); }}"
+                );
             }
         }
         SeqRootSegment::SparsePreamble(srun) => {

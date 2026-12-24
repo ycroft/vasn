@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use vasn_ir::{TypeId, TypeKind};
 
 use crate::codegen::decide::{ChoicePlan, CodecDecisions, FusedBitField, FusedBitKind};
-use crate::codegen::ir_view::{RuleIrView, bit_string_scalar};
+use crate::codegen::ir_view::{RuleIrView, bit_string_scalar, non_ext_enum_repr_bits};
 use crate::codegen::lower::LoweredCodec;
 use crate::codegen::model::{ChoiceModel, DataModel, EdgeStorage, FieldModel, LogicalType};
 use crate::codegen::profile::CodegenRule;
@@ -125,6 +125,17 @@ pub fn fmt_opt_u32(v: Option<u32>) -> String {
     }
 }
 
+/// Returns the Rust integer discriminant type matching `#[repr(u8/u16/u32)]` emitted by
+/// `types_emit::emit_enum_def` for a non-extensible `ENUMERATED`.
+#[inline]
+pub(super) const fn non_ext_enum_repr_ty(repr_bits: u8) -> &'static str {
+    match repr_bits {
+        8 => "u8",
+        16 => "u16",
+        _ => "u32",
+    }
+}
+
 /// Emits `ENUMERATED` `decode` / `encode` (and optional `decode_pdu` / `encode_pdu`) methods.
 pub fn emit_enum_codec(
     out: &mut String,
@@ -204,6 +215,35 @@ pub fn emit_enum_codec(
             out,
             "            EnumIndex::Extension(idx) => Ok(Self::UnknownExt(idx)),"
         );
+        let _ = writeln!(out, "            _ => Err(CodecError::InvalidEnumIndex),");
+        let _ = writeln!(out, "        }}");
+    } else if !extensible && root_cnt >= 2 {
+        let repr_ty = non_ext_enum_repr_ty(e.repr_bits);
+        let _ = writeln!(
+            out,
+            "        const _: () = assert!(core::mem::size_of::<{name}>() == core::mem::size_of::<{repr_ty}>() && core::mem::align_of::<{name}>() == core::mem::align_of::<{repr_ty}>());"
+        );
+        let _ = writeln!(
+            out,
+            "        match decode_enumerated(reader, {root_cnt}, false)? {{"
+        );
+        let _ = writeln!(out, "            EnumIndex::Root(__r) if __r < {root_cnt} => {{");
+        let _ = writeln!(
+            out,
+            "                let mut __tmp = core::mem::MaybeUninit::<Self>::uninit();"
+        );
+        let _ = writeln!(
+            out,
+            "                // SAFETY: `Self` is `#[repr({repr_ty})]` with contiguous unit variants `0..{root_cnt}` and `__r < {root_cnt}`."
+        );
+        let _ = writeln!(out, "                unsafe {{");
+        let _ = writeln!(
+            out,
+            "                    __tmp.as_mut_ptr().cast::<{repr_ty}>().write(__r as {repr_ty});"
+        );
+        let _ = writeln!(out, "                    Ok(__tmp.assume_init())");
+        let _ = writeln!(out, "                }}");
+        let _ = writeln!(out, "            }}");
         let _ = writeln!(out, "            _ => Err(CodecError::InvalidEnumIndex),");
         let _ = writeln!(out, "        }}");
     } else {
@@ -418,15 +458,29 @@ pub fn emit_fused_decode_value(
                 }
                 TypeKind::Enumerated => {
                     let ename = ctx.names().type_name(*concrete_tid);
-                    let variants = &ctx.names().enum_variants[concrete_tid];
                     let root_cnt = usize::from(payload_count);
-                    let _ = writeln!(out, "match {raw_expr} {{");
-                    for (i, vname) in variants.iter().take(root_cnt).enumerate() {
-                        let _ = writeln!(out, "{indent}    {i} => {ename}::{vname},");
-                    }
+                    let repr_ty = non_ext_enum_repr_ty(non_ext_enum_repr_bits(root_cnt));
+                    let _ = writeln!(out, "{{");
                     let _ = writeln!(
                         out,
-                        "{indent}    _ => return Err(CodecError::InvalidEnumIndex),"
+                        "{indent}    const _: () = assert!(core::mem::size_of::<{ename}>() == core::mem::size_of::<{repr_ty}>() && core::mem::align_of::<{ename}>() == core::mem::align_of::<{repr_ty}>());"
+                    );
+                    let _ = writeln!(out, "{indent}    let __r = {raw_expr};");
+                    let _ = writeln!(
+                        out,
+                        "{indent}    if __r >= {root_cnt} {{ return Err(CodecError::InvalidEnumIndex); }}"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}    let mut __tmp = core::mem::MaybeUninit::<{ename}>::uninit();"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}    // SAFETY: `{ename}` is `#[repr({repr_ty})]` with contiguous unit variants `0..{root_cnt}` and `__r < {root_cnt}`."
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}    unsafe {{ __tmp.as_mut_ptr().cast::<{repr_ty}>().write(__r as {repr_ty}); __tmp.assume_init() }}"
                     );
                     let _ = write!(out, "{indent}}}");
                 }
@@ -1453,3 +1507,23 @@ fn emit_uper_choice_sroa_pdu_tail(
     let _ = writeln!(out, "        finish_uper_pdu(&mut writer)");
     let _ = writeln!(out, "    }}");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::non_ext_enum_repr_ty;
+    use crate::codegen::ir_view::non_ext_enum_repr_bits;
+
+    #[test]
+    fn non_ext_enum_repr_ty_covers_u8_u16_u32_boundaries() {
+        for n in [1usize, 2, 3, 64, 65, 255, 256] {
+            assert_eq!(non_ext_enum_repr_ty(non_ext_enum_repr_bits(n)), "u8");
+        }
+        for n in [257usize, 512, 65_535] {
+            assert_eq!(non_ext_enum_repr_ty(non_ext_enum_repr_bits(n)), "u16");
+        }
+        for n in [65_536usize, 100_000] {
+            assert_eq!(non_ext_enum_repr_ty(non_ext_enum_repr_bits(n)), "u32");
+        }
+    }
+}
+
