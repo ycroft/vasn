@@ -1020,3 +1020,207 @@ fn root_envelope_and_auto_choice_promote_envelopes_without_tail_bloat() {
         ExecTier::TableVm
     );
 }
+
+#[test]
+fn ext_outlining_preserves_cold_for_auto_ext_children_and_inlines_only_hot() {
+    let asn = r#"
+        ExtOutlinePolicyMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            AutoExtChild ::= SEQUENCE {
+                a BOOLEAN,
+                b INTEGER (0..7),
+                c BIT STRING (SIZE(4))
+            }
+            SeqWithAutoExt ::= SEQUENCE {
+                f1 BOOLEAN,
+                f2 INTEGER (0..7),
+                f3 BIT STRING (SIZE(5)),
+                ...,
+                ext AutoExtChild OPTIONAL
+            }
+            SeqWithAutoExtGroup ::= SEQUENCE {
+                f1 BOOLEAN,
+                f2 INTEGER (0..7),
+                f3 BIT STRING (SIZE(5)),
+                ...,
+                [[ g1 AutoExtChild OPTIONAL ]]
+            }
+            ChoiceWithAutoExt ::= CHOICE {
+                rootA AutoExtChild,
+                rootB BOOLEAN,
+                ...,
+                extArm AutoExtChild
+            }
+        END
+    "#;
+
+    let roots = &["SeqWithAutoExt", "SeqWithAutoExtGroup", "ChoiceWithAutoExt"];
+    for rule in [CodegenRule::Uper, CodegenRule::Aper] {
+        // 1. Pure `Auto` (zero `--hot`): `AutoExtChild` has `UnrollReason::AUTO` only ->
+        //    parent structs (standalone + ext group) and choice MUST keep cold extension outlining.
+        let (compiled_auto, model_auto, decs_auto) =
+            compile_and_decide(asn, rule, roots, false, UnrollPolicy::Auto, &[]);
+        let tables_auto = compiled_auto.tables.as_view();
+        let ir_auto = RuleIrView::new(&tables_auto, rule);
+        let child_tid = find_tid(&ir_auto, &model_auto, "AutoExtChild");
+        let seq_tid = find_tid(&ir_auto, &model_auto, "SeqWithAutoExt");
+        let grp_tid = find_tid(&ir_auto, &model_auto, "SeqWithAutoExtGroup");
+        let choice_tid = find_tid(&ir_auto, &model_auto, "ChoiceWithAutoExt");
+
+        assert!(
+            decs_auto.is_auto_unrolled(child_tid) && !decs_auto.is_hot(child_tid),
+            "{rule:?}: AutoExtChild must be AUTO-only"
+        );
+        for (name, tid) in [
+            ("SeqWithAutoExt", seq_tid),
+            ("SeqWithAutoExtGroup", grp_tid),
+        ] {
+            let dec = decs_auto.decision(tid).expect(name);
+            assert_eq!(dec.tier, ExecTier::Unrolled, "{rule:?}: {name} tier");
+            let Some(StructBodyPlan::Codegen {
+                outline_extensions, ..
+            }) = dec.struct_plan().map(|sp| &sp.body)
+            else {
+                panic!("{rule:?}: {name} expected StructBodyPlan::Codegen");
+            };
+            assert!(
+                *outline_extensions,
+                "{rule:?}: {name} with AUTO-only extension child must keep outline_extensions == true"
+            );
+        }
+        let choice_dec = decs_auto.decision(choice_tid).expect("ChoiceWithAutoExt");
+        assert_eq!(choice_dec.tier, ExecTier::Unrolled);
+        let Some(ChoicePlan::Codegen {
+            outline_extensions, ..
+        }) = choice_dec.choice_plan()
+        else {
+            panic!("{rule:?}: ChoiceWithAutoExt expected ChoicePlan::Codegen");
+        };
+        assert!(
+            *outline_extensions,
+            "{rule:?}: ChoiceWithAutoExt with AUTO-only ext arm must keep outline_extensions == true"
+        );
+
+        // 2. Explicit `--hot AutoExtChild`: `UnrollReason::HOT` on extension child disables cold
+        //    outlining so explicitly hot extensions inline cleanly.
+        let (compiled_hot, model_hot, decs_hot) = compile_and_decide(
+            asn,
+            rule,
+            roots,
+            false,
+            UnrollPolicy::Auto,
+            &["AutoExtChild"],
+        );
+        let tables_hot = compiled_hot.tables.as_view();
+        let ir_hot = RuleIrView::new(&tables_hot, rule);
+        let child_hot = find_tid(&ir_hot, &model_hot, "AutoExtChild");
+        let seq_hot = find_tid(&ir_hot, &model_hot, "SeqWithAutoExt");
+        let grp_hot = find_tid(&ir_hot, &model_hot, "SeqWithAutoExtGroup");
+        let choice_hot = find_tid(&ir_hot, &model_hot, "ChoiceWithAutoExt");
+
+        assert!(decs_hot.is_hot(child_hot), "{rule:?}: AutoExtChild must be HOT");
+        for (name, tid) in [
+            ("SeqWithAutoExt", seq_hot),
+            ("SeqWithAutoExtGroup", grp_hot),
+        ] {
+            let dec = decs_hot.decision(tid).expect(name);
+            let Some(StructBodyPlan::Codegen {
+                outline_extensions, ..
+            }) = dec.struct_plan().map(|sp| &sp.body)
+            else {
+                panic!("{rule:?}: {name} expected StructBodyPlan::Codegen");
+            };
+            assert!(
+                !*outline_extensions,
+                "{rule:?}: {name} with HOT extension child must set outline_extensions == false"
+            );
+        }
+        let choice_hot_dec = decs_hot.decision(choice_hot).expect("ChoiceWithAutoExt");
+        let Some(ChoicePlan::Codegen {
+            outline_extensions, ..
+        }) = choice_hot_dec.choice_plan()
+        else {
+            panic!("{rule:?}: ChoiceWithAutoExt expected ChoicePlan::Codegen");
+        };
+        assert!(
+            !*outline_extensions,
+            "{rule:?}: ChoiceWithAutoExt with HOT ext arm must set outline_extensions == false"
+        );
+    }
+}
+
+#[test]
+fn single_field_nested_fixed_width_struct_fuses_bit_window_in_unrolled_and_table() {
+    let asn = r#"
+        SingleNestedFbwMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            FixedChild ::= SEQUENCE {
+                a BOOLEAN,
+                b INTEGER (0..7),
+                c BIT STRING (SIZE(4))
+            }
+            SingleLeafChild ::= SEQUENCE {
+                flag BOOLEAN
+            }
+            SingleFieldWrapper ::= SEQUENCE {
+                inner FixedChild
+            }
+            MixedWrapper ::= SEQUENCE {
+                inner   FixedChild,
+                payload OCTET STRING (SIZE(1..8))
+            }
+            SingleLeafWrapper ::= SEQUENCE {
+                only SingleLeafChild
+            }
+        END
+    "#;
+
+    let roots = &["SingleFieldWrapper", "MixedWrapper", "SingleLeafWrapper"];
+    for rule in [CodegenRule::Uper, CodegenRule::Aper] {
+        // 1. Unrolled (`Auto`): single-field nested 3-leaf child fuses into `FusedBitWindow`.
+        let (compiled, model, decs) =
+            compile_and_decide(asn, rule, roots, false, UnrollPolicy::Auto, &[]);
+        let tables = compiled.tables.as_view();
+        let ir = RuleIrView::new(&tables, rule);
+        let wrap_tid = find_tid(&ir, &model, "SingleFieldWrapper");
+        let mixed_tid = find_tid(&ir, &model, "MixedWrapper");
+        let single_leaf_tid = find_tid(&ir, &model, "SingleLeafWrapper");
+
+        let wrap_dec = decs.decision(wrap_tid).expect("SingleFieldWrapper");
+        assert_eq!(wrap_dec.tier, ExecTier::Unrolled, "{rule:?}: SingleFieldWrapper");
+        let wrap_runs: Vec<_> = wrap_dec.fused_bit_windows().collect();
+        assert_eq!(wrap_runs.len(), 1, "{rule:?}: SingleFieldWrapper fused run");
+        assert_eq!(wrap_runs[0].member_start, 0);
+        assert_eq!(wrap_runs[0].member_count(), 1);
+        assert_eq!(wrap_runs[0].total_bits, 8);
+        assert_eq!(wrap_runs[0].fields[0].leaf_count(), 3);
+
+        let mixed_dec = decs.decision(mixed_tid).expect("MixedWrapper");
+        assert_eq!(mixed_dec.tier, ExecTier::Unrolled, "{rule:?}: MixedWrapper");
+        let mixed_runs: Vec<_> = mixed_dec.fused_bit_windows().collect();
+        assert_eq!(mixed_runs.len(), 1, "{rule:?}: MixedWrapper fused run");
+        assert_eq!(mixed_runs[0].member_start, 0);
+        assert_eq!(mixed_runs[0].member_count(), 1);
+        assert_eq!(mixed_runs[0].total_bits, 8);
+        assert_eq!(mixed_runs[0].fields[0].leaf_count(), 3);
+
+        // A single 1-leaf nested struct must NOT trigger `FixedBitWindow`.
+        let sl_dec = decs.decision(single_leaf_tid).expect("SingleLeafWrapper");
+        assert_eq!(sl_dec.fused_bit_windows().count(), 0);
+        assert_eq!(sl_dec.tier, ExecTier::TableVm);
+
+        // 2. Pure Table (`None`): parity check against `find_table_bit_window_runs`.
+        let (compiled_pt, model_pt, decs_pt) =
+            compile_and_decide(asn, rule, roots, false, UnrollPolicy::None, &[]);
+        let tables_pt = compiled_pt.tables.as_view();
+        let ir_pt = RuleIrView::new(&tables_pt, rule);
+        let wrap_pt = find_tid(&ir_pt, &model_pt, "SingleFieldWrapper");
+        let tbw = decs_pt
+            .decision(wrap_pt)
+            .expect("SingleFieldWrapper TableVm")
+            .table_bit_windows();
+        assert_eq!(tbw.len(), 1, "{rule:?}: TableVm parity run");
+        assert_eq!(tbw[0].member_count, 1);
+        assert_eq!(tbw[0].total_bits, 8);
+        assert_eq!(tbw[0].slots.len(), 3);
+    }
+}
+

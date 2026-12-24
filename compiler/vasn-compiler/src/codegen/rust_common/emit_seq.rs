@@ -1281,30 +1281,8 @@ fn emit_seq_extensions_decode_inner(
         );
         match item {
             ExtItemModel::Standalone(f) => {
-                if rule == CodegenRule::Uper {
-                    let fname = &field_names[f.member_offset];
-                    let boxed = f.storage == EdgeStorage::BoxedRef;
-                    let into_stmt = ctx.emit_decode_into_stmt(
-                        f.type_id,
-                        boxed,
-                        "__val_ptr",
-                        "&mut __sub",
-                        "arena",
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{indent}    let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }};"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{indent}    let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }};"
-                    );
-                    let _ = writeln!(out, "{indent}    {into_stmt}");
-                    let _ = writeln!(out, "{indent}    unsafe {{ AsnOpt::mark_some_at(__slot); }}");
-                } else {
-                    let stmt = emit_ext_member_decode(f);
-                    let _ = writeln!(out, "{indent}    {stmt}");
-                }
+                let stmt = emit_ext_member_decode(f);
+                let _ = writeln!(out, "{indent}    {stmt}");
             }
             ExtItemModel::Group {
                 fields,

@@ -264,6 +264,10 @@ pub(crate) fn compute_open_type_dispatches(
 }
 
 /// Returns `true` if `Unrolled` `SEQUENCE`/`SET` extensions should be outlined into `#[cold]`.
+///
+/// Only extensions referencing an explicitly `--hot` (`UnrollReason::HOT`) subtype stay inline;
+/// `UnrollReason::AUTO` subtypes keep cold extension outlining so automatic promotions never bloat
+/// hot root codecs with cold Rel-9..17 extension blocks.
 pub(crate) fn should_outline_struct_extensions(
     s: &StructModel,
     tier: ExecTier,
@@ -282,7 +286,7 @@ pub(crate) fn should_outline_struct_extensions(
             ExtItemModel::Group { fields, .. } => fields.as_slice(),
         };
         for f in fields {
-            if reasons.get(&f.concrete_tid).is_some_and(|r| !r.is_empty()) {
+            if reasons.get(&f.concrete_tid).is_some_and(|r| r.is_hot()) {
                 return false;
             }
         }
@@ -291,6 +295,8 @@ pub(crate) fn should_outline_struct_extensions(
 }
 
 /// Returns `true` if `Unrolled` `CHOICE` extensions should be outlined into `#[cold]`.
+///
+/// Only extension arms referencing an explicitly `--hot` (`UnrollReason::HOT`) subtype stay inline.
 pub(crate) fn should_outline_choice_extensions(
     c: &ChoiceModel,
     tier: ExecTier,
@@ -304,7 +310,7 @@ pub(crate) fn should_outline_choice_extensions(
         return true;
     }
     for arm in &c.ext_arms {
-        if reasons.get(&arm.concrete_tid).is_some_and(|r| !r.is_empty()) {
+        if reasons.get(&arm.concrete_tid).is_some_and(|r| r.is_hot()) {
             return false;
         }
     }

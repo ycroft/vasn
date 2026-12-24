@@ -41,7 +41,14 @@ pub(crate) fn workspace_root() -> PathBuf {
 
 pub(crate) fn ensure_runtime_rlibs() -> PathBuf {
     let root = workspace_root();
-    let target_debug = root.join("target").join("debug");
+    let target_root = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let p = PathBuf::from(dir);
+            if p.is_absolute() { p } else { root.join(p) }
+        }
+        _ => root.join("target"),
+    };
+    let target_debug = target_root.join("debug");
     BUILD_RLIBS_ONCE.call_once(|| {
         let status = Command::new("cargo")
             .current_dir(&root)

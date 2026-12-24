@@ -259,8 +259,11 @@ pub(crate) fn find_fused_bit_runs(
             run.push(item);
             i += 1;
         }
-        // Unrolled `FixedBitWindow` requires at least 2 top-level root items (`total_bits >= 2`).
-        if run.len() >= 2 && total_bits >= 2 {
+        // Unrolled `FixedBitWindow` requires at least 2 flattened leaf scalar fields
+        // (`total_bits >= 2`), matching `find_table_bit_window_runs` so a single mandatory
+        // nested fixed-width struct fuses cleanly across layers.
+        let leaf_count: usize = run.iter().map(FusedBitField::leaf_count).sum();
+        if leaf_count >= 2 && total_bits >= 2 {
             runs.push(FusedBitRun {
                 member_start: run_start,
                 fields: run,

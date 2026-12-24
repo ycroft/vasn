@@ -1594,7 +1594,7 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
 }
 
 #[test]
-fn auto_only_unrolled_outlines_cold_extensions_and_respects_auto_ext_child() {
+fn auto_only_unrolled_outlines_cold_extensions_and_inlines_only_hot_ext_child() {
     let asn = r#"
         Auto-Cold-Outlining-Test DEFINITIONS AUTOMATIC TAGS ::= BEGIN
         ColdExtChild ::= SEQUENCE {
@@ -1633,7 +1633,9 @@ fn auto_only_unrolled_outlines_cold_extensions_and_respects_auto_ext_child() {
     let tmp = TempDir::new("auto_cold_outlining");
 
     for rule in [CodegenRule::Aper, CodegenRule::Uper] {
-        // Pure `unroll = auto` with ZERO `hot_types`.
+        // 1. Pure `unroll = auto` with ZERO `hot_types`: both `AutoSeqColdExt` and
+        //    `AutoSeqSimdExt` (whose extension child is AUTO-only, not HOT) MUST outline cold
+        //    extensions so automatic promotions never bloat hot root codecs.
         let cfg = CodegenConfig {
             rule,
             roots: vec!["AutoSeqColdExt".to_owned(), "AutoSeqSimdExt".to_owned()],
@@ -1646,6 +1648,7 @@ fn auto_only_unrolled_outlines_cold_extensions_and_respects_auto_ext_child() {
         assert!(plan.decisions.is_auto_unrolled(simd_parent_tid));
         assert!(!plan.decisions.is_hot(simd_parent_tid));
         assert!(plan.decisions.is_auto_unrolled(simd_child_tid));
+        assert!(!plan.decisions.is_hot(simd_child_tid));
         assert_eq!(plan.decisions.tier_of(cold_child_tid), ExecTier::TableVm);
 
         let generated = generate_rust(&view, &cfg).expect("generate auto");
@@ -1657,9 +1660,9 @@ fn auto_only_unrolled_outlines_cold_extensions_and_respects_auto_ext_child() {
         );
         let simd_impl = extract_impl_block(&generated.source, "AutoSeqSimdExt");
         assert!(
-            !simd_impl.contains("__decode_extensions_cold")
-                && !simd_impl.contains("__encode_extensions_cold"),
-            "AUTO-only AutoSeqSimdExt ({rule:?}) has an AUTO extension child and must NOT outline:\n{simd_impl}"
+            simd_impl.contains("__decode_extensions_cold")
+                && simd_impl.contains("__encode_extensions_cold"),
+            "AUTO-only AutoSeqSimdExt ({rule:?}) with non-HOT AUTO extension child must still outline cold extensions:\n{simd_impl}"
         );
 
         // Verify generated code compiles cleanly under `-O3 -D warnings`.
@@ -1670,6 +1673,31 @@ fn auto_only_unrolled_outlines_cold_extensions_and_respects_auto_ext_child() {
             &generated.source,
             rule,
             &rlib_dir,
+        );
+
+        // 2. Explicit `--hot SimdExtChild`: now `AutoSeqSimdExt` must inline extensions while
+        //    `AutoSeqColdExt` keeps cold outlining.
+        let hot_cfg = CodegenConfig {
+            rule,
+            roots: vec!["AutoSeqColdExt".to_owned(), "AutoSeqSimdExt".to_owned()],
+            profile: CodegenProfile {
+                hot_types: vec!["SimdExtChild".to_owned()],
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let hot_generated = generate_rust(&view, &hot_cfg).expect("generate hot ext");
+        let hot_simd_impl = extract_impl_block(&hot_generated.source, "AutoSeqSimdExt");
+        assert!(
+            !hot_simd_impl.contains("__decode_extensions_cold")
+                && !hot_simd_impl.contains("__encode_extensions_cold"),
+            "AutoSeqSimdExt ({rule:?}) with HOT extension child must inline extensions:\n{hot_simd_impl}"
+        );
+        let hot_cold_impl = extract_impl_block(&hot_generated.source, "AutoSeqColdExt");
+        assert!(
+            hot_cold_impl.contains("__decode_extensions_cold")
+                && hot_cold_impl.contains("__encode_extensions_cold"),
+            "AutoSeqColdExt ({rule:?}) must still outline cold extensions:\n{hot_cold_impl}"
         );
     }
 }
@@ -2058,4 +2086,107 @@ fn main() {{
         );
     }
 }
+
+#[test]
+fn e2e_single_field_nested_fixed_bit_window_aper_and_uper() {
+    let asn = r#"
+        SingleNestedFbwE2e DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        FixedChild ::= SEQUENCE {
+            flag BOOLEAN,
+            code INTEGER (0..7),
+            mask BIT STRING (SIZE(4))
+        }
+        SingleFieldWrapper ::= SEQUENCE {
+            inner FixedChild
+        }
+        END
+    "#;
+    let schema = compile_sources(&[("single_nested_fbw.asn", asn)], &CompilerConfig::default())
+        .expect("compile single_nested_fbw schema");
+    let view = schema.tables.as_view();
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("single_nested_fbw");
+
+    for rule in [CodegenRule::Aper, CodegenRule::Uper] {
+        let prefix = rule.as_str();
+        let cfg_tbl = CodegenConfig {
+            rule,
+            roots: vec!["SingleFieldWrapper".to_owned()],
+            profile: CodegenProfile {
+                unroll: UnrollPolicy::None,
+                ..CodegenProfile::default()
+            },
+            no_std_header: true,
+        };
+        let cfg_auto = CodegenConfig {
+            rule,
+            roots: vec!["SingleFieldWrapper".to_owned()],
+            profile: CodegenProfile::default(),
+            no_std_header: true,
+        };
+        let gen_tbl = generate_rust(&view, &cfg_tbl).expect("generate table");
+        let gen_auto = generate_rust(&view, &cfg_auto).expect("generate auto");
+
+        let wrap_impl = extract_impl_block(&gen_auto.source, "SingleFieldWrapper");
+        assert!(
+            wrap_impl.contains("vasn_simd::ops::bit_window::extract_field")
+                && wrap_impl.contains("vasn_simd::ops::bit_window::pack_field"),
+            "SingleFieldWrapper ({rule:?}) must render cross-layer FixedBitWindow:\n{wrap_impl}"
+        );
+
+        let c_tbl = format!("snfbw_{prefix}_tbl");
+        let c_auto = format!("snfbw_{prefix}_auto");
+        let lib_tbl = compile_generated_lib(&tmp.path, &c_tbl, &gen_tbl.source, rule, &rlib_dir);
+        let lib_auto = compile_generated_lib(&tmp.path, &c_auto, &gen_auto.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let harness = format!(
+            r#"
+use {codec_crate}::{{BumpArena, OpenTypeLenPredictor}};
+
+fn main() {{
+    let mut pred = OpenTypeLenPredictor::new();
+    for flag in [false, true] {{
+        for code in 0u8..8 {{
+            for mask in [0x0u8, 0x5, 0xA, 0xF] {{
+                let msg = {c_auto}::SingleFieldWrapper {{
+                    inner: {c_auto}::FixedChild {{ flag, code, mask }},
+                }};
+                let mut b_auto = [0u8; 16];
+                let enc_auto = msg.encode_pdu(&mut b_auto, &mut pred).unwrap();
+
+                let mut mem_t = [0u8; 64];
+                let mut a_t = BumpArena::new(&mut mem_t);
+                let dec_t = {c_tbl}::SingleFieldWrapper::decode_pdu(enc_auto, &mut a_t).unwrap();
+                let mut b_t = [0u8; 16];
+                let enc_t = dec_t.encode_pdu(&mut b_t, &mut pred).unwrap();
+                assert_eq!(enc_auto, enc_t, "Table/Auto wire mismatch");
+
+                let mut mem_a = [0u8; 64];
+                let mut a_a = BumpArena::new(&mut mem_a);
+                let dec_a = {c_auto}::SingleFieldWrapper::decode_pdu(enc_t, &mut a_a).unwrap();
+                assert_eq!(*dec_a, msg, "Auto roundtrip mismatch");
+            }}
+        }}
+    }}
+}}
+"#
+        );
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("snfbw_harness_{prefix}"),
+            &harness,
+            rule,
+            &rlib_dir,
+            &[
+                (c_tbl.as_str(), lib_tbl.as_path()),
+                (c_auto.as_str(), lib_auto.as_path()),
+            ],
+        );
+    }
+}
+
 
