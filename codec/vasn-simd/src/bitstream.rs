@@ -57,6 +57,23 @@ impl<'a> PaddedSlice<'a> {
 /// Default maximum ASN.1 container nesting depth enforced by [`BitReader::enter_depth`].
 pub const MAX_NESTING_DEPTH: u16 = 64;
 
+/// Private `(u64, u8)` `ScalarPair` status tags for cold [`BitReader`] slow paths so `rustc`
+/// returns results in registers (`RAX:RDX` on x86_64, `X0:X1` on aarch64) instead of hidden `sret`
+/// stack slots.
+const READ_STATUS_OK: u8 = 0;
+const READ_STATUS_EXT: u8 = 1;
+const READ_STATUS_EOF: u8 = 2;
+const READ_STATUS_INVALID: u8 = 3;
+
+#[inline(always)]
+const fn read_status_to_err(status: u8) -> CodecError {
+    if status == READ_STATUS_EOF {
+        CodecError::UnexpectedEof
+    } else {
+        CodecError::InvalidConstraint
+    }
+}
+
 /// 64-bit MSB-first sliding bit-accumulator reader.
 ///
 /// Invariant:
@@ -299,7 +316,12 @@ impl<'a> BitReader<'a> {
             self.bits_left -= n;
             return Ok(val);
         }
-        self.read_bits_slow(n)
+        let (val, status) = self.read_bits_slow(n);
+        if status == READ_STATUS_OK {
+            Ok(val)
+        } else {
+            Err(read_status_to_err(status))
+        }
     }
 
     /// Fast one-shot reader for extensible UPER root fields (`ext_bit (1)` followed by `bits`
@@ -322,16 +344,32 @@ impl<'a> BitReader<'a> {
             self.bits_left -= 1;
             return Ok(None);
         }
-        self.read_ext_zero_then_bits_slow(bits)
+        let (val, status) = self.read_ext_zero_then_bits_slow(bits);
+        if status == READ_STATUS_OK {
+            Ok(Some(val))
+        } else if status == READ_STATUS_EXT {
+            Ok(None)
+        } else {
+            Err(read_status_to_err(status))
+        }
     }
 
     #[cold]
     #[inline(never)]
-    fn read_ext_zero_then_bits_slow(&mut self, bits: u32) -> Result<Option<u64>, CodecError> {
-        if self.read_bit()? {
-            Ok(None)
-        } else {
-            Ok(Some(self.read_bits(bits)?))
+    fn read_ext_zero_then_bits_slow(&mut self, bits: u32) -> (u64, u8) {
+        match self.read_bit() {
+            Ok(true) => (0, READ_STATUS_EXT),
+            Ok(false) => {
+                if bits.wrapping_sub(1) < 63 && bits <= self.bits_left {
+                    let val = self.bit_buf >> (64 - bits);
+                    self.bit_buf <<= bits;
+                    self.bits_left -= bits;
+                    (val, READ_STATUS_OK)
+                } else {
+                    self.read_bits_slow(bits)
+                }
+            }
+            Err(_) => (0, READ_STATUS_EOF),
         }
     }
 
@@ -348,7 +386,7 @@ impl<'a> BitReader<'a> {
         prefix_bits: u32,
         root_bits: u32,
     ) -> Result<(u64, Option<u64>), CodecError> {
-        let total = prefix_bits + 1 + root_bits;
+        let total = prefix_bits.saturating_add(1).saturating_add(root_bits);
         if prefix_bits.wrapping_sub(1) < 55
             && root_bits.wrapping_sub(1) < 55
             && total <= 56
@@ -367,16 +405,22 @@ impl<'a> BitReader<'a> {
             self.bits_left -= prefix_bits + 1;
             return Ok((prefix, None));
         }
-        self.read_prefix_and_ext_zero_bits_slow(prefix_bits, root_bits)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn read_prefix_and_ext_zero_bits_slow(
-        &mut self,
-        prefix_bits: u32,
-        root_bits: u32,
-    ) -> Result<(u64, Option<u64>), CodecError> {
+        if prefix_bits.saturating_add(root_bits) <= 64 {
+            let (packed, status) =
+                self.read_prefix_and_ext_zero_bits_slow(prefix_bits, root_bits);
+            if status == READ_STATUS_OK {
+                let (prefix, root) = if root_bits == 64 {
+                    (0, packed)
+                } else {
+                    (packed >> root_bits, packed & ((1u64 << root_bits) - 1))
+                };
+                return Ok((prefix, Some(root)));
+            }
+            if status == READ_STATUS_EXT {
+                return Ok((packed, None));
+            }
+            return Err(read_status_to_err(status));
+        }
         let prefix = self.read_bits(prefix_bits)?;
         let root = self.read_ext_zero_then_bits(root_bits)?;
         Ok((prefix, root))
@@ -384,7 +428,31 @@ impl<'a> BitReader<'a> {
 
     #[cold]
     #[inline(never)]
-    fn read_bits_slow(&mut self, n: u32) -> Result<u64, CodecError> {
+    fn read_prefix_and_ext_zero_bits_slow(&mut self, prefix_bits: u32, root_bits: u32) -> (u64, u8) {
+        debug_assert!(prefix_bits.saturating_add(root_bits) <= 64);
+        let prefix = match self.read_bits(prefix_bits) {
+            Ok(v) => v,
+            Err(CodecError::UnexpectedEof) => return (0, READ_STATUS_EOF),
+            Err(_) => return (0, READ_STATUS_INVALID),
+        };
+        match self.read_ext_zero_then_bits(root_bits) {
+            Ok(Some(root)) => {
+                let packed = if root_bits == 64 {
+                    root
+                } else {
+                    (prefix << root_bits) | root
+                };
+                (packed, READ_STATUS_OK)
+            }
+            Ok(None) => (prefix, READ_STATUS_EXT),
+            Err(CodecError::UnexpectedEof) => (0, READ_STATUS_EOF),
+            Err(_) => (0, READ_STATUS_INVALID),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_bits_slow(&mut self, n: u32) -> (u64, u8) {
         if n.wrapping_sub(1) >= 56 {
             return self.read_bits_wide_or_zero_cold(n);
         }
@@ -410,15 +478,15 @@ impl<'a> BitReader<'a> {
         let val = new_buf >> (64 - n);
         self.bit_buf = new_buf << n;
         self.bits_left = new_left - n;
-        Ok(val)
+        (val, READ_STATUS_OK)
     }
 
     /// Cold sibling tail handler for `read_bits_slow` on final `<= 8`-byte buffer tails or EOF.
     #[cold]
     #[inline(never)]
-    fn read_bits_tail_cold(&mut self, n: u32) -> Result<u64, CodecError> {
+    fn read_bits_tail_cold(&mut self, n: u32) -> (u64, u8) {
         if (n as usize) > self.remaining_bits() {
-            return Err(CodecError::UnexpectedEof);
+            return (0, READ_STATUS_EOF);
         }
         if self.bits_left < n {
             self.refill_inline_fast();
@@ -426,21 +494,21 @@ impl<'a> BitReader<'a> {
         let val = self.bit_buf >> (64 - n);
         self.bit_buf <<= n;
         self.bits_left -= n;
-        Ok(val)
+        (val, READ_STATUS_OK)
     }
 
     /// Cold edge handler for `read_bits` when `n == 0` or `n >= 57` (`57..=64` or invalid `> 64`).
     #[cold]
     #[inline(never)]
-    fn read_bits_wide_or_zero_cold(&mut self, n: u32) -> Result<u64, CodecError> {
+    fn read_bits_wide_or_zero_cold(&mut self, n: u32) -> (u64, u8) {
         if n == 0 {
-            return Ok(0);
+            return (0, READ_STATUS_OK);
         }
         if n > 64 {
-            return Err(CodecError::InvalidConstraint);
+            return (0, READ_STATUS_INVALID);
         }
         if (n as usize) > self.remaining_bits() {
-            return Err(CodecError::UnexpectedEof);
+            return (0, READ_STATUS_EOF);
         }
         if self.bits_left < 32 {
             self.refill_inline_fast();
@@ -455,7 +523,7 @@ impl<'a> BitReader<'a> {
         let lo = self.bit_buf >> (64 - lo_bits);
         self.bit_buf <<= lo_bits;
         self.bits_left -= lo_bits;
-        Ok((hi << lo_bits) | lo)
+        ((hi << lo_bits) | lo, READ_STATUS_OK)
     }
 
     /// Reads `n` (`0..=128`) MSB-first unsigned bits into a `u128`.

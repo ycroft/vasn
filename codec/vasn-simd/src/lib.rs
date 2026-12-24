@@ -1407,6 +1407,58 @@ mod tests {
         let bytes0 = [0b1001_0000_u8]; // only 5 bits total, needs 2 + 1 + 3 = 6 bits
         let mut r0 = BitReader::from_bit_slice(BitSlice::from_bytes(&bytes0, 5));
         assert_eq!(r0.read_prefix_and_ext_zero_bits(2, 3), Err(CodecError::UnexpectedEof));
+
+        // ScalarPair boundary & error coverage:
+        // (0, 64), (64, 0), >64 fallback (40, 40), and InvalidConstraint (>64 bits).
+        {
+            let mut wbuf = [0u8; 32];
+            let mut w = BitWriter::new(&mut wbuf);
+            // (0, 64) with ext=0
+            w.write_bit(false).unwrap();
+            w.write_bits(0xDEAD_BEEF_CAFE_BABEu64, 64).unwrap();
+            // (64, 0) with ext=0
+            w.write_bits(0x0123_4567_89AB_CDEFu64, 64).unwrap();
+            w.write_bit(false).unwrap();
+            // (40, 40) >64 fallback with ext=0
+            w.write_bits(0x00A5_5A5A_A55Au64, 40).unwrap();
+            w.write_bit(false).unwrap();
+            w.write_bits(0x0012_3456_789Au64, 40).unwrap();
+            let (out, bits) = w.finish_bit_len().unwrap();
+
+            let mut r = BitReader::from_bit_slice(BitSlice::from_bytes(out, bits as u32));
+            assert_eq!(
+                r.read_prefix_and_ext_zero_bits(0, 64),
+                Ok((0, Some(0xDEAD_BEEF_CAFE_BABE)))
+            );
+            assert_eq!(
+                r.read_prefix_and_ext_zero_bits(64, 0),
+                Ok((0x0123_4567_89AB_CDEF, Some(0)))
+            );
+            assert_eq!(
+                r.read_prefix_and_ext_zero_bits(40, 40),
+                Ok((0x00A5_5A5A_A55A, Some(0x0012_3456_789A)))
+            );
+            assert_eq!(r.remaining_bits(), 0);
+            assert_eq!(r.read_bits(0), Ok(0));
+            assert_eq!(r.read_bits(1), Err(CodecError::UnexpectedEof));
+            assert_eq!(r.read_bits(65), Err(CodecError::InvalidConstraint));
+
+            let mut r_inv = BitReader::new(&[0x00u8; 16]);
+            assert_eq!(
+                r_inv.read_ext_zero_then_bits(65),
+                Err(CodecError::InvalidConstraint)
+            );
+            let mut r_inv2 = BitReader::new(&[0x00u8; 16]);
+            assert_eq!(
+                r_inv2.read_prefix_and_ext_zero_bits(2, 65),
+                Err(CodecError::InvalidConstraint)
+            );
+            let mut r_inv3 = BitReader::new(&[0x00u8; 16]);
+            assert_eq!(
+                r_inv3.read_prefix_and_ext_zero_bits(65, 2),
+                Err(CodecError::InvalidConstraint)
+            );
+        }
     }
 }
 
