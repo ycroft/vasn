@@ -1709,6 +1709,10 @@ fn studio_cost_model_persists_validates_and_drives_live_inspect_ir() {
                 min_bit_window_saved_reads: 1,
                 min_bit_window_coverage_num: 1,
                 min_bit_window_coverage_den: 4,
+                max_auto_seq_of_elem_fields: 10,
+                max_auto_choice_arms: 20,
+                max_auto_root_envelope_depth: 5,
+                max_auto_inline_choice_arms: 3,
                 ..BuildProfileCostModelDto::default()
             },
         },
@@ -1723,6 +1727,14 @@ fn studio_cost_model_persists_validates_and_drives_live_inspect_ir() {
         .expect("save tuned profile");
     assert_eq!(saved.profile.optimization.cost_model.min_bit_window_saved_reads, 1);
     assert_eq!(saved.profile.optimization.cost_model.min_bit_window_coverage_den, 4);
+    assert_eq!(saved.profile.optimization.cost_model.max_auto_seq_of_elem_fields, 10);
+    assert_eq!(saved.profile.optimization.cost_model.max_auto_choice_arms, 20);
+    assert_eq!(saved.profile.optimization.cost_model.max_auto_root_envelope_depth, 5);
+    assert_eq!(saved.profile.optimization.cost_model.max_auto_inline_choice_arms, 3);
+    assert_eq!(
+        BuildProfileCostModelDto::default().to_cost_model(),
+        vasn_compiler::CostModel::default(),
+    );
 
     // 4. Live `inspect_ir` reflects costModel changes in real time!
     let asn = r#"

@@ -404,6 +404,54 @@ fn default_max_sroa_wrapper_depth() -> u32 {
     4
 }
 
+fn default_max_auto_seq_of_elem_fields() -> u32 {
+    12
+}
+
+fn default_max_auto_seq_of_child_depth() -> u32 {
+    2
+}
+
+fn default_max_auto_choice_arms() -> u32 {
+    16
+}
+
+fn default_max_auto_root_envelope_depth() -> u32 {
+    6
+}
+
+fn default_max_auto_root_struct_fields() -> u32 {
+    12
+}
+
+fn default_max_auto_root_body_hops() -> u32 {
+    2
+}
+
+fn default_max_auto_root_body_total_fields() -> u32 {
+    32
+}
+
+fn default_max_auto_choice_arm_zero_ext_fields() -> u32 {
+    6
+}
+
+fn default_max_auto_flat_container_choice_arms() -> u32 {
+    8
+}
+
+fn default_max_auto_inline_seq_fields() -> u32 {
+    12
+}
+
+fn default_max_auto_inline_non_unit_fields() -> u32 {
+    4
+}
+
+fn default_max_auto_inline_choice_arms() -> u32 {
+    2
+}
+
 /// Centralized Phase 2 `CostModel` heuristic thresholds persisted in a build profile.
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -430,6 +478,30 @@ pub struct BuildProfileCostModelDto {
     pub max_sroa_analysis_depth: u32,
     #[serde(default = "default_max_sroa_wrapper_depth")]
     pub max_sroa_wrapper_depth: u32,
+    #[serde(default = "default_max_auto_seq_of_elem_fields")]
+    pub max_auto_seq_of_elem_fields: u32,
+    #[serde(default = "default_max_auto_seq_of_child_depth")]
+    pub max_auto_seq_of_child_depth: u32,
+    #[serde(default = "default_max_auto_choice_arms")]
+    pub max_auto_choice_arms: u32,
+    #[serde(default = "default_max_auto_root_envelope_depth")]
+    pub max_auto_root_envelope_depth: u32,
+    #[serde(default = "default_max_auto_root_struct_fields")]
+    pub max_auto_root_struct_fields: u32,
+    #[serde(default = "default_max_auto_root_body_hops")]
+    pub max_auto_root_body_hops: u32,
+    #[serde(default = "default_max_auto_root_body_total_fields")]
+    pub max_auto_root_body_total_fields: u32,
+    #[serde(default = "default_max_auto_choice_arm_zero_ext_fields")]
+    pub max_auto_choice_arm_zero_ext_fields: u32,
+    #[serde(default = "default_max_auto_flat_container_choice_arms")]
+    pub max_auto_flat_container_choice_arms: u32,
+    #[serde(default = "default_max_auto_inline_seq_fields")]
+    pub max_auto_inline_seq_fields: u32,
+    #[serde(default = "default_max_auto_inline_non_unit_fields")]
+    pub max_auto_inline_non_unit_fields: u32,
+    #[serde(default = "default_max_auto_inline_choice_arms")]
+    pub max_auto_inline_choice_arms: u32,
 }
 
 impl Default for BuildProfileCostModelDto {
@@ -446,6 +518,18 @@ impl Default for BuildProfileCostModelDto {
             max_cross_layer_fuse_depth: default_max_cross_layer_fuse_depth(),
             max_sroa_analysis_depth: default_max_sroa_analysis_depth(),
             max_sroa_wrapper_depth: default_max_sroa_wrapper_depth(),
+            max_auto_seq_of_elem_fields: default_max_auto_seq_of_elem_fields(),
+            max_auto_seq_of_child_depth: default_max_auto_seq_of_child_depth(),
+            max_auto_choice_arms: default_max_auto_choice_arms(),
+            max_auto_root_envelope_depth: default_max_auto_root_envelope_depth(),
+            max_auto_root_struct_fields: default_max_auto_root_struct_fields(),
+            max_auto_root_body_hops: default_max_auto_root_body_hops(),
+            max_auto_root_body_total_fields: default_max_auto_root_body_total_fields(),
+            max_auto_choice_arm_zero_ext_fields: default_max_auto_choice_arm_zero_ext_fields(),
+            max_auto_flat_container_choice_arms: default_max_auto_flat_container_choice_arms(),
+            max_auto_inline_seq_fields: default_max_auto_inline_seq_fields(),
+            max_auto_inline_non_unit_fields: default_max_auto_inline_non_unit_fields(),
+            max_auto_inline_choice_arms: default_max_auto_inline_choice_arms(),
         }
     }
 }
@@ -467,6 +551,18 @@ impl BuildProfileCostModelDto {
             max_cross_layer_fuse_depth: self.max_cross_layer_fuse_depth as usize,
             max_sroa_analysis_depth: self.max_sroa_analysis_depth as usize,
             max_sroa_wrapper_depth: self.max_sroa_wrapper_depth as usize,
+            max_auto_seq_of_elem_fields: self.max_auto_seq_of_elem_fields as usize,
+            max_auto_seq_of_child_depth: self.max_auto_seq_of_child_depth as usize,
+            max_auto_choice_arms: self.max_auto_choice_arms as usize,
+            max_auto_root_envelope_depth: self.max_auto_root_envelope_depth as usize,
+            max_auto_root_struct_fields: self.max_auto_root_struct_fields as usize,
+            max_auto_root_body_hops: self.max_auto_root_body_hops as usize,
+            max_auto_root_body_total_fields: self.max_auto_root_body_total_fields as usize,
+            max_auto_choice_arm_zero_ext_fields: self.max_auto_choice_arm_zero_ext_fields as usize,
+            max_auto_flat_container_choice_arms: self.max_auto_flat_container_choice_arms as usize,
+            max_auto_inline_seq_fields: self.max_auto_inline_seq_fields as usize,
+            max_auto_inline_non_unit_fields: self.max_auto_inline_non_unit_fields as usize,
+            max_auto_inline_choice_arms: self.max_auto_inline_choice_arms as usize,
         }
     }
 }

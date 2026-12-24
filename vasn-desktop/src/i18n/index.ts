@@ -676,6 +676,45 @@ const EN_TRANSLATIONS = {
   "compiler.optCostMaxSroaWrapperDepth": "Max SROA Wrapper Depth",
   "compiler.optCostMaxSroaWrapperDepthTip":
     "Maximum single-field wrapper SEQUENCE nesting depth for UPER SROA encode_pdu delegation (0..=16, default 4).",
+  "compiler.optCostGroupAutoLoopChoice": "Auto-Unroll: Loop Body & CHOICE (P4/P5)",
+  "compiler.optCostGroupAutoRootEnvelope": "Auto-Unroll: PDU Root Envelope (P6)",
+  "compiler.optCostGroupAutoInline": "Auto-Unroll Inlining Caps",
+  "compiler.optCostMaxAutoSeqOfElemFields": "Max Loop-Body Fields",
+  "compiler.optCostMaxAutoSeqOfElemFieldsTip":
+    "Maximum root fields for automatic P4 SEQUENCE OF / FlatSingleIeList loop-body struct unrolling (0 disables P4; 0..=64, default 12).",
+  "compiler.optCostMaxAutoSeqOfChildDepth": "Max Loop Child Depth",
+  "compiler.optCostMaxAutoSeqOfChildDepthTip":
+    "Maximum inline child SEQUENCE/SET propagation depth inside a P4 loop-body struct (0 promotes direct list element only; 0..=4, default 2).",
+  "compiler.optCostMaxAutoChoiceArms": "Max Auto CHOICE Arms",
+  "compiler.optCostMaxAutoChoiceArmsTip":
+    "Maximum root/extension arm count for P5/P6 automatic CHOICE unrolling (0 disables CHOICE and root-envelope auto-unrolling; 0..=64, default 16).",
+  "compiler.optCostMaxAutoChoiceArmZeroExtFields": "Max Zero-Ext CHOICE Arm Fields",
+  "compiler.optCostMaxAutoChoiceArmZeroExtFieldsTip":
+    "Maximum root fields for a zero-extension inline CHOICE root-arm SEQUENCE promoted via P5 (capped by Max Root Struct Fields; 0..=64, default 6).",
+  "compiler.optCostMaxAutoFlatContainerChoiceArms": "Max Flat-Container CHOICE Arms",
+  "compiler.optCostMaxAutoFlatContainerChoiceArmsTip":
+    "Maximum root arms for small CHOICE types referenced inside an APER FlatIeContainer (capped by Max Auto CHOICE Arms; 0..=64, default 8).",
+  "compiler.optCostMaxAutoRootEnvelopeDepth": "Max Root Envelope Depth",
+  "compiler.optCostMaxAutoRootEnvelopeDepthTip":
+    "Maximum envelope BFS depth from exported PDU roots (CHOICE or 1–2 field wrapper SEQUENCE) for P6 auto-unrolling (0 disables P6; 0..=12, default 6).",
+  "compiler.optCostMaxAutoRootStructFields": "Max Root Struct Fields",
+  "compiler.optCostMaxAutoRootStructFieldsTip":
+    "Maximum root fields for compact SEQUENCE/SET structs promoted along a P6 root envelope or as P5 CHOICE root arms (0..=64, default 12).",
+  "compiler.optCostMaxAutoRootBodyHops": "Max Root Body Hops",
+  "compiler.optCostMaxAutoRootBodyHopsTip":
+    "Maximum body-struct hop depth once P6 root-envelope BFS leaves the CHOICE/wrapper envelope layer (0..=8, default 2).",
+  "compiler.optCostMaxAutoRootBodyTotalFields": "Max Root Body Total Fields",
+  "compiler.optCostMaxAutoRootBodyTotalFieldsTip":
+    "Minimum floor for total fields (root + outlined #[cold] extensions) allowed on a P6 root-envelope body struct (0..=256, default 32).",
+  "compiler.optCostMaxAutoInlineSeqFields": "Max Auto-Inline SEQ Fields",
+  "compiler.optCostMaxAutoInlineSeqFieldsTip":
+    "Maximum root fields for an AUTO (non-HOT) SEQUENCE/SET before forcing #[inline(never)] to prevent call-site code bloat (0..=64, default 12).",
+  "compiler.optCostMaxAutoInlineNonUnitFields": "Max Auto-Inline Non-Unit Fields",
+  "compiler.optCostMaxAutoInlineNonUnitFieldsTip":
+    "Maximum non-unit-enum root fields for a non-SIMD AUTO SEQUENCE/SET before forcing #[inline(never)] (0..=64, default 4).",
+  "compiler.optCostMaxAutoInlineChoiceArms": "Max Auto-Inline CHOICE Arms",
+  "compiler.optCostMaxAutoInlineChoiceArmsTip":
+    "Maximum root arms for an AUTO (non-HOT) CHOICE before forcing #[inline(never)] (0..=64, default 2).",
   "compiler.optStatusPureTable":
     "No unrolling enabled — all types use shared Table-driven descriptors (minimal code size).",
   "compiler.optStatusSimdOnly":
@@ -1426,6 +1465,45 @@ const ZH_TRANSLATIONS: Record<TranslationKey, string> = {
   "compiler.optCostMaxSroaWrapperDepth": "SROA 包装转发深度",
   "compiler.optCostMaxSroaWrapperDepthTip":
     "UPER 单字段包装 SEQUENCE 转发至内层 SROA encode_pdu 的最大层数（0..=16，默认 4）。",
+  "compiler.optCostGroupAutoLoopChoice": "自动展开：列表循环体与 CHOICE（P4/P5）",
+  "compiler.optCostGroupAutoRootEnvelope": "自动展开：PDU 顶层信封（P6）",
+  "compiler.optCostGroupAutoInline": "自动展开内联上限",
+  "compiler.optCostMaxAutoSeqOfElemFields": "列表元素最大根字段数",
+  "compiler.optCostMaxAutoSeqOfElemFieldsTip":
+    "P4 自动展开 SEQUENCE OF / FlatSingleIeList 循环体结构体允许的最大根字段数（0 表示关闭 P4；0..=64，默认 12）。",
+  "compiler.optCostMaxAutoSeqOfChildDepth": "列表子结构传播深度",
+  "compiler.optCostMaxAutoSeqOfChildDepthTip":
+    "P4 循环体结构体内向内联子 SEQUENCE/SET 传播展开的最大深度（0 仅展开直接元素；0..=4，默认 2）。",
+  "compiler.optCostMaxAutoChoiceArms": "自动 CHOICE 最大分支数",
+  "compiler.optCostMaxAutoChoiceArmsTip":
+    "P5/P6 自动展开 CHOICE 允许的最大根/扩展分支数（0 表示关闭 CHOICE 与顶层信封自动展开；0..=64，默认 16）。",
+  "compiler.optCostMaxAutoChoiceArmZeroExtFields": "无扩展 CHOICE 分支字段上限",
+  "compiler.optCostMaxAutoChoiceArmZeroExtFieldsTip":
+    "P5 提升零扩展内联 CHOICE 根分支 SEQUENCE 允许的最大根字段数（受顶层结构体字段上限约束；0..=64，默认 6）。",
+  "compiler.optCostMaxAutoFlatContainerChoiceArms": "扁平容器内 CHOICE 分支上限",
+  "compiler.optCostMaxAutoFlatContainerChoiceArmsTip":
+    "APER FlatIeContainer 内直接引用的小型 CHOICE 允许的最大根分支数（受自动 CHOICE 最大分支数约束；0..=64，默认 8）。",
+  "compiler.optCostMaxAutoRootEnvelopeDepth": "顶层信封 BFS 最大深度",
+  "compiler.optCostMaxAutoRootEnvelopeDepthTip":
+    "P6 从导出 PDU 根（CHOICE 或 1–2 字段包装 SEQUENCE）出发的信封 BFS 最大深度（0 表示关闭 P6；0..=12，默认 6）。",
+  "compiler.optCostMaxAutoRootStructFields": "顶层结构体最大根字段数",
+  "compiler.optCostMaxAutoRootStructFieldsTip":
+    "P6 顶层信封路径或 P5 CHOICE 直接内联根分支上紧凑 SEQUENCE/SET 允许的最大根字段数（0..=64，默认 12）。",
+  "compiler.optCostMaxAutoRootBodyHops": "顶层消息体最大跳数",
+  "compiler.optCostMaxAutoRootBodyHopsTip":
+    "P6 顶层信封 BFS 离开 CHOICE/包装层后允许继续深入消息体结构体的最大跳数（0..=8，默认 2）。",
+  "compiler.optCostMaxAutoRootBodyTotalFields": "顶层消息体总字段数下限",
+  "compiler.optCostMaxAutoRootBodyTotalFieldsTip":
+    "P6 消息体结构体允许的总字段数（含外提 #[cold] 扩展字段）保底上限（0..=256，默认 32）。",
+  "compiler.optCostMaxAutoInlineSeqFields": "AUTO SEQ 保持内联字段上限",
+  "compiler.optCostMaxAutoInlineSeqFieldsTip":
+    "AUTO（非 HOT）SEQUENCE/SET 在强制标记 #[inline(never)] 防止调用点代码膨胀前允许的最大根字段数（0..=64，默认 12）。",
+  "compiler.optCostMaxAutoInlineNonUnitFields": "AUTO 非单元枚举字段上限",
+  "compiler.optCostMaxAutoInlineNonUnitFieldsTip":
+    "非 SIMD 的 AUTO SEQUENCE/SET 在强制标记 #[inline(never)] 前允许的最大非单元枚举根字段数（0..=64，默认 4）。",
+  "compiler.optCostMaxAutoInlineChoiceArms": "AUTO CHOICE 保持内联分支上限",
+  "compiler.optCostMaxAutoInlineChoiceArmsTip":
+    "AUTO（非 HOT）CHOICE 在强制标记 #[inline(never)] 前允许的最大根分支数（0..=64，默认 2）。",
   "compiler.optStatusPureTable":
     "当前未启用任何展开，将全量采用共享码表驱动（极小代码体积）",
   "compiler.optStatusSimdOnly":

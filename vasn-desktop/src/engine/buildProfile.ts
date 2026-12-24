@@ -35,6 +35,18 @@ export const COST_MODEL_BOUNDS: Record<
   maxCrossLayerFuseDepth: { min: 1, max: 8, default: 4 },
   maxSroaAnalysisDepth: { min: 0, max: 16, default: 8 },
   maxSroaWrapperDepth: { min: 0, max: 16, default: 4 },
+  maxAutoSeqOfElemFields: { min: 0, max: 64, default: 12 },
+  maxAutoSeqOfChildDepth: { min: 0, max: 4, default: 2 },
+  maxAutoChoiceArms: { min: 0, max: 64, default: 16 },
+  maxAutoRootEnvelopeDepth: { min: 0, max: 12, default: 6 },
+  maxAutoRootStructFields: { min: 0, max: 64, default: 12 },
+  maxAutoRootBodyHops: { min: 0, max: 8, default: 2 },
+  maxAutoRootBodyTotalFields: { min: 0, max: 256, default: 32 },
+  maxAutoChoiceArmZeroExtFields: { min: 0, max: 64, default: 6 },
+  maxAutoFlatContainerChoiceArms: { min: 0, max: 64, default: 8 },
+  maxAutoInlineSeqFields: { min: 0, max: 64, default: 12 },
+  maxAutoInlineNonUnitFields: { min: 0, max: 64, default: 4 },
+  maxAutoInlineChoiceArms: { min: 0, max: 64, default: 2 },
 };
 
 export function createDefaultCostModel(): BuildProfileCostModelDto {
@@ -52,6 +64,23 @@ export function createDefaultCostModel(): BuildProfileCostModelDto {
     maxCrossLayerFuseDepth: COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.default,
     maxSroaAnalysisDepth: COST_MODEL_BOUNDS.maxSroaAnalysisDepth.default,
     maxSroaWrapperDepth: COST_MODEL_BOUNDS.maxSroaWrapperDepth.default,
+    maxAutoSeqOfElemFields: COST_MODEL_BOUNDS.maxAutoSeqOfElemFields.default,
+    maxAutoSeqOfChildDepth: COST_MODEL_BOUNDS.maxAutoSeqOfChildDepth.default,
+    maxAutoChoiceArms: COST_MODEL_BOUNDS.maxAutoChoiceArms.default,
+    maxAutoRootEnvelopeDepth:
+      COST_MODEL_BOUNDS.maxAutoRootEnvelopeDepth.default,
+    maxAutoRootStructFields: COST_MODEL_BOUNDS.maxAutoRootStructFields.default,
+    maxAutoRootBodyHops: COST_MODEL_BOUNDS.maxAutoRootBodyHops.default,
+    maxAutoRootBodyTotalFields:
+      COST_MODEL_BOUNDS.maxAutoRootBodyTotalFields.default,
+    maxAutoChoiceArmZeroExtFields:
+      COST_MODEL_BOUNDS.maxAutoChoiceArmZeroExtFields.default,
+    maxAutoFlatContainerChoiceArms:
+      COST_MODEL_BOUNDS.maxAutoFlatContainerChoiceArms.default,
+    maxAutoInlineSeqFields: COST_MODEL_BOUNDS.maxAutoInlineSeqFields.default,
+    maxAutoInlineNonUnitFields:
+      COST_MODEL_BOUNDS.maxAutoInlineNonUnitFields.default,
+    maxAutoInlineChoiceArms: COST_MODEL_BOUNDS.maxAutoInlineChoiceArms.default,
   };
 }
 
@@ -131,6 +160,78 @@ export function normalizeCostModel(
       COST_MODEL_BOUNDS.maxSroaWrapperDepth.max,
       def.maxSroaWrapperDepth,
     ),
+    maxAutoSeqOfElemFields: clampInt(
+      input.maxAutoSeqOfElemFields,
+      COST_MODEL_BOUNDS.maxAutoSeqOfElemFields.min,
+      COST_MODEL_BOUNDS.maxAutoSeqOfElemFields.max,
+      def.maxAutoSeqOfElemFields,
+    ),
+    maxAutoSeqOfChildDepth: clampInt(
+      input.maxAutoSeqOfChildDepth,
+      COST_MODEL_BOUNDS.maxAutoSeqOfChildDepth.min,
+      COST_MODEL_BOUNDS.maxAutoSeqOfChildDepth.max,
+      def.maxAutoSeqOfChildDepth,
+    ),
+    maxAutoChoiceArms: clampInt(
+      input.maxAutoChoiceArms,
+      COST_MODEL_BOUNDS.maxAutoChoiceArms.min,
+      COST_MODEL_BOUNDS.maxAutoChoiceArms.max,
+      def.maxAutoChoiceArms,
+    ),
+    maxAutoRootEnvelopeDepth: clampInt(
+      input.maxAutoRootEnvelopeDepth,
+      COST_MODEL_BOUNDS.maxAutoRootEnvelopeDepth.min,
+      COST_MODEL_BOUNDS.maxAutoRootEnvelopeDepth.max,
+      def.maxAutoRootEnvelopeDepth,
+    ),
+    maxAutoRootStructFields: clampInt(
+      input.maxAutoRootStructFields,
+      COST_MODEL_BOUNDS.maxAutoRootStructFields.min,
+      COST_MODEL_BOUNDS.maxAutoRootStructFields.max,
+      def.maxAutoRootStructFields,
+    ),
+    maxAutoRootBodyHops: clampInt(
+      input.maxAutoRootBodyHops,
+      COST_MODEL_BOUNDS.maxAutoRootBodyHops.min,
+      COST_MODEL_BOUNDS.maxAutoRootBodyHops.max,
+      def.maxAutoRootBodyHops,
+    ),
+    maxAutoRootBodyTotalFields: clampInt(
+      input.maxAutoRootBodyTotalFields,
+      COST_MODEL_BOUNDS.maxAutoRootBodyTotalFields.min,
+      COST_MODEL_BOUNDS.maxAutoRootBodyTotalFields.max,
+      def.maxAutoRootBodyTotalFields,
+    ),
+    maxAutoChoiceArmZeroExtFields: clampInt(
+      input.maxAutoChoiceArmZeroExtFields,
+      COST_MODEL_BOUNDS.maxAutoChoiceArmZeroExtFields.min,
+      COST_MODEL_BOUNDS.maxAutoChoiceArmZeroExtFields.max,
+      def.maxAutoChoiceArmZeroExtFields,
+    ),
+    maxAutoFlatContainerChoiceArms: clampInt(
+      input.maxAutoFlatContainerChoiceArms,
+      COST_MODEL_BOUNDS.maxAutoFlatContainerChoiceArms.min,
+      COST_MODEL_BOUNDS.maxAutoFlatContainerChoiceArms.max,
+      def.maxAutoFlatContainerChoiceArms,
+    ),
+    maxAutoInlineSeqFields: clampInt(
+      input.maxAutoInlineSeqFields,
+      COST_MODEL_BOUNDS.maxAutoInlineSeqFields.min,
+      COST_MODEL_BOUNDS.maxAutoInlineSeqFields.max,
+      def.maxAutoInlineSeqFields,
+    ),
+    maxAutoInlineNonUnitFields: clampInt(
+      input.maxAutoInlineNonUnitFields,
+      COST_MODEL_BOUNDS.maxAutoInlineNonUnitFields.min,
+      COST_MODEL_BOUNDS.maxAutoInlineNonUnitFields.max,
+      def.maxAutoInlineNonUnitFields,
+    ),
+    maxAutoInlineChoiceArms: clampInt(
+      input.maxAutoInlineChoiceArms,
+      COST_MODEL_BOUNDS.maxAutoInlineChoiceArms.min,
+      COST_MODEL_BOUNDS.maxAutoInlineChoiceArms.max,
+      def.maxAutoInlineChoiceArms,
+    ),
   };
 }
 
@@ -149,11 +250,23 @@ export function costModelsEqual(
     a.maxInlineAlwaysChoiceArms === b.maxInlineAlwaysChoiceArms &&
     a.maxCrossLayerFuseDepth === b.maxCrossLayerFuseDepth &&
     a.maxSroaAnalysisDepth === b.maxSroaAnalysisDepth &&
-    a.maxSroaWrapperDepth === b.maxSroaWrapperDepth
+    a.maxSroaWrapperDepth === b.maxSroaWrapperDepth &&
+    a.maxAutoSeqOfElemFields === b.maxAutoSeqOfElemFields &&
+    a.maxAutoSeqOfChildDepth === b.maxAutoSeqOfChildDepth &&
+    a.maxAutoChoiceArms === b.maxAutoChoiceArms &&
+    a.maxAutoRootEnvelopeDepth === b.maxAutoRootEnvelopeDepth &&
+    a.maxAutoRootStructFields === b.maxAutoRootStructFields &&
+    a.maxAutoRootBodyHops === b.maxAutoRootBodyHops &&
+    a.maxAutoRootBodyTotalFields === b.maxAutoRootBodyTotalFields &&
+    a.maxAutoChoiceArmZeroExtFields === b.maxAutoChoiceArmZeroExtFields &&
+    a.maxAutoFlatContainerChoiceArms === b.maxAutoFlatContainerChoiceArms &&
+    a.maxAutoInlineSeqFields === b.maxAutoInlineSeqFields &&
+    a.maxAutoInlineNonUnitFields === b.maxAutoInlineNonUnitFields &&
+    a.maxAutoInlineChoiceArms === b.maxAutoInlineChoiceArms
   );
 }
 
-/** Counts how many of the 10 logical CostModel parameters differ from defaults. */
+/** Counts how many of the 22 logical CostModel parameters differ from defaults. */
 export function countCustomizedCostModelFields(
   cost: BuildProfileCostModelDto,
 ): number {
@@ -176,6 +289,30 @@ export function countCustomizedCostModelFields(
   if (cost.maxCrossLayerFuseDepth !== def.maxCrossLayerFuseDepth) count++;
   if (cost.maxSroaAnalysisDepth !== def.maxSroaAnalysisDepth) count++;
   if (cost.maxSroaWrapperDepth !== def.maxSroaWrapperDepth) count++;
+  if (cost.maxAutoSeqOfElemFields !== def.maxAutoSeqOfElemFields) count++;
+  if (cost.maxAutoSeqOfChildDepth !== def.maxAutoSeqOfChildDepth) count++;
+  if (cost.maxAutoChoiceArms !== def.maxAutoChoiceArms) count++;
+  if (cost.maxAutoRootEnvelopeDepth !== def.maxAutoRootEnvelopeDepth) count++;
+  if (cost.maxAutoRootStructFields !== def.maxAutoRootStructFields) count++;
+  if (cost.maxAutoRootBodyHops !== def.maxAutoRootBodyHops) count++;
+  if (cost.maxAutoRootBodyTotalFields !== def.maxAutoRootBodyTotalFields) {
+    count++;
+  }
+  if (
+    cost.maxAutoChoiceArmZeroExtFields !== def.maxAutoChoiceArmZeroExtFields
+  ) {
+    count++;
+  }
+  if (
+    cost.maxAutoFlatContainerChoiceArms !== def.maxAutoFlatContainerChoiceArms
+  ) {
+    count++;
+  }
+  if (cost.maxAutoInlineSeqFields !== def.maxAutoInlineSeqFields) count++;
+  if (cost.maxAutoInlineNonUnitFields !== def.maxAutoInlineNonUnitFields) {
+    count++;
+  }
+  if (cost.maxAutoInlineChoiceArms !== def.maxAutoInlineChoiceArms) count++;
   return count;
 }
 
@@ -737,6 +874,66 @@ export function buildLegacyProfileText(profile: BuildProfileDataDto): string {
   }
   if (cost.maxSroaWrapperDepth !== def.maxSroaWrapperDepth) {
     lines.push(`cost.max_sroa_wrapper_depth = ${cost.maxSroaWrapperDepth}`);
+  }
+  if (cost.maxAutoSeqOfElemFields !== def.maxAutoSeqOfElemFields) {
+    lines.push(
+      `cost.max_auto_seq_of_elem_fields = ${cost.maxAutoSeqOfElemFields}`,
+    );
+  }
+  if (cost.maxAutoSeqOfChildDepth !== def.maxAutoSeqOfChildDepth) {
+    lines.push(
+      `cost.max_auto_seq_of_child_depth = ${cost.maxAutoSeqOfChildDepth}`,
+    );
+  }
+  if (cost.maxAutoChoiceArms !== def.maxAutoChoiceArms) {
+    lines.push(`cost.max_auto_choice_arms = ${cost.maxAutoChoiceArms}`);
+  }
+  if (cost.maxAutoRootEnvelopeDepth !== def.maxAutoRootEnvelopeDepth) {
+    lines.push(
+      `cost.max_auto_root_envelope_depth = ${cost.maxAutoRootEnvelopeDepth}`,
+    );
+  }
+  if (cost.maxAutoRootStructFields !== def.maxAutoRootStructFields) {
+    lines.push(
+      `cost.max_auto_root_struct_fields = ${cost.maxAutoRootStructFields}`,
+    );
+  }
+  if (cost.maxAutoRootBodyHops !== def.maxAutoRootBodyHops) {
+    lines.push(`cost.max_auto_root_body_hops = ${cost.maxAutoRootBodyHops}`);
+  }
+  if (cost.maxAutoRootBodyTotalFields !== def.maxAutoRootBodyTotalFields) {
+    lines.push(
+      `cost.max_auto_root_body_total_fields = ${cost.maxAutoRootBodyTotalFields}`,
+    );
+  }
+  if (
+    cost.maxAutoChoiceArmZeroExtFields !== def.maxAutoChoiceArmZeroExtFields
+  ) {
+    lines.push(
+      `cost.max_auto_choice_arm_zero_ext_fields = ${cost.maxAutoChoiceArmZeroExtFields}`,
+    );
+  }
+  if (
+    cost.maxAutoFlatContainerChoiceArms !== def.maxAutoFlatContainerChoiceArms
+  ) {
+    lines.push(
+      `cost.max_auto_flat_container_choice_arms = ${cost.maxAutoFlatContainerChoiceArms}`,
+    );
+  }
+  if (cost.maxAutoInlineSeqFields !== def.maxAutoInlineSeqFields) {
+    lines.push(
+      `cost.max_auto_inline_seq_fields = ${cost.maxAutoInlineSeqFields}`,
+    );
+  }
+  if (cost.maxAutoInlineNonUnitFields !== def.maxAutoInlineNonUnitFields) {
+    lines.push(
+      `cost.max_auto_inline_non_unit_fields = ${cost.maxAutoInlineNonUnitFields}`,
+    );
+  }
+  if (cost.maxAutoInlineChoiceArms !== def.maxAutoInlineChoiceArms) {
+    lines.push(
+      `cost.max_auto_inline_choice_arms = ${cost.maxAutoInlineChoiceArms}`,
+    );
   }
 
   return lines.join("\n");

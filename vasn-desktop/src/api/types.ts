@@ -254,6 +254,18 @@ export interface BuildProfileCostModelDto {
   maxCrossLayerFuseDepth: number;
   maxSroaAnalysisDepth: number;
   maxSroaWrapperDepth: number;
+  maxAutoSeqOfElemFields: number;
+  maxAutoSeqOfChildDepth: number;
+  maxAutoChoiceArms: number;
+  maxAutoRootEnvelopeDepth: number;
+  maxAutoRootStructFields: number;
+  maxAutoRootBodyHops: number;
+  maxAutoRootBodyTotalFields: number;
+  maxAutoChoiceArmZeroExtFields: number;
+  maxAutoFlatContainerChoiceArms: number;
+  maxAutoInlineSeqFields: number;
+  maxAutoInlineNonUnitFields: number;
+  maxAutoInlineChoiceArms: number;
 }
 
 export interface BuildProfileOptimizationDto {

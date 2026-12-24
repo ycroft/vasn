@@ -375,10 +375,14 @@ describe("buildProfile helpers", () => {
           minBitWindowCoverageNum: 1,
           minBitWindowCoverageDen: 4,
           maxCrossLayerFuseDepth: 2,
+          maxAutoSeqOfElemFields: 8,
+          maxAutoChoiceArms: 24,
+          maxAutoRootEnvelopeDepth: 4,
+          maxAutoInlineChoiceArms: 3,
         },
       },
     };
-    expect(countCustomizedCostModelFields(tuned.optimization.costModel)).toBe(3);
+    expect(countCustomizedCostModelFields(tuned.optimization.costModel)).toBe(7);
     expect(profilesEqual(profile, tuned)).toBe(false);
     expect(buildLegacyProfileText(tuned)).toBe(
       [
@@ -391,6 +395,10 @@ describe("buildProfile helpers", () => {
         "cost.max_cold_unroll_root_fields = 32",
         "cost.min_bit_window_coverage_ratio = 1/4",
         "cost.max_cross_layer_fuse_depth = 2",
+        "cost.max_auto_seq_of_elem_fields = 8",
+        "cost.max_auto_choice_arms = 24",
+        "cost.max_auto_root_envelope_depth = 4",
+        "cost.max_auto_inline_choice_arms = 3",
       ].join("\n"),
     );
   });
