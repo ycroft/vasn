@@ -10,12 +10,14 @@ use std::fmt::Write as _;
 
 use vasn_ir::TypeId;
 
-use crate::codegen::decide::{FusedBitField, SeqRootSegment, StructBodyPlan};
+use crate::codegen::decide::{
+    FusedBitField, SeqCodegenOptPlan, SeqRootSegment, StructBodyPlan, ZeroBitOptSet,
+};
 use crate::codegen::model::{EdgeStorage, ExtItemModel, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::emit_seq_opt::{
-    all_opt_payload_mask, emit_uper_decode_fused_prefix, emit_uper_encode_packed_prefix,
-    opt_pres_cond, plan_uper_decode_prefix, plan_uper_encode_pack, zero_bit_opt_unit_val,
+    emit_ext_presence_binding, emit_u64_preamble_binding, emit_uper_decode_fused_prefix,
+    emit_uper_encode_packed_prefix, opt_pres_cond, render_zero_bit_val,
 };
 use crate::codegen::rust_common::{
     SharedEmitHooks, emit_decode_pdu_methods, emit_fused_decode_value, emit_fused_field_decode,
@@ -83,6 +85,7 @@ pub fn emit_seq_codec(
         segments,
         outline_extensions,
         sroa_delegate_field,
+        seq_opt,
     } = &sp.body
     else {
         unreachable!("StructCodegen must carry StructBodyPlan::Codegen")
@@ -101,16 +104,15 @@ pub fn emit_seq_codec(
     let has_sparse = segments
         .iter()
         .any(|seg| matches!(seg, SeqRootSegment::SparsePreamble(_)));
-    let all_opt_mask = all_opt_payload_mask(ctx, s, segments, &opt_pos_map);
 
     let meta = SeqEmitMeta {
         tid,
         s,
         segments,
+        seq_opt: seq_opt.as_ref(),
         field_names,
         opt_root_offsets,
         opt_pos_map,
-        all_opt_mask,
         has_lt,
         is_recursive,
         vis,
@@ -136,10 +138,10 @@ struct SeqEmitMeta<'a> {
     tid: TypeId,
     s: &'a StructModel,
     segments: &'a [SeqRootSegment],
+    seq_opt: &'a SeqCodegenOptPlan,
     field_names: &'a [String],
     opt_root_offsets: Vec<usize>,
     opt_pos_map: BTreeMap<usize, usize>,
-    all_opt_mask: Option<u64>,
     has_lt: bool,
     is_recursive: bool,
     vis: &'static str,
@@ -244,8 +246,7 @@ fn emit_seq_table_delegation(
 fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: &SeqEmitMeta<'_>) {
     let s = meta.s;
     let opt_count = meta.opt_root_offsets.len();
-    let uper_dec_prefix =
-        plan_uper_decode_prefix(ctx, s, meta.segments, meta.header_fusion_bits);
+    let uper_dec_prefix = meta.seq_opt.uper_decode_prefix.as_ref();
 
     // --- PRIMARY ZERO-COPY IN-PLACE `__decode_into` ---
     let _ = writeln!(out, "    #[allow(dead_code)]");
@@ -257,7 +258,7 @@ fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
     }
     let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
 
-    let dec_start_seg = if let Some(ref plan) = uper_dec_prefix {
+    let dec_start_seg = if let Some(plan) = uper_dec_prefix {
         emit_uper_decode_fused_prefix(
             out,
             ctx,
@@ -280,9 +281,9 @@ fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
     };
 
     if dec_start_seg == 0
-        && let Some(payload_mask) = meta.all_opt_mask
+        && let Some(fast_skip) = meta.seq_opt.all_opt_fast_skip
     {
-        emit_seq_all_opt_fast_skip_decode(out, ctx, meta, opt_count, payload_mask);
+        emit_seq_all_opt_fast_skip_decode(out, ctx, meta, opt_count, fast_skip.payload_mask);
     } else {
         for seg in &meta.segments[dec_start_seg..] {
             emit_seq_decode_segment(
@@ -292,6 +293,7 @@ fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
                 meta.field_names,
                 &meta.opt_pos_map,
                 opt_count,
+                &meta.seq_opt.zero_bit_opts,
                 seg,
             );
         }
@@ -331,12 +333,14 @@ fn emit_seq_all_opt_fast_skip_decode(
     payload_mask: u64,
 ) {
     let s = meta.s;
+    let zero_bit_opts = &meta.seq_opt.zero_bit_opts;
     // 2B decode fast-skip: emit all 2A branchless 0-bit fields first, then guard all
     // remaining payload optional fields behind a single `(preamble & payload_mask) == 0` check.
-    for (i, f) in s.root_fields.iter().enumerate() {
-        if let Some(unit_val) = zero_bit_opt_unit_val(ctx, f) {
+    for (i, _f) in s.root_fields.iter().enumerate() {
+        if let Some(kind) = zero_bit_opts.get(i) {
             let fname = &meta.field_names[i];
             let pres = opt_pres_cond(opt_count, &meta.opt_pos_map, i);
+            let unit_val = render_zero_bit_val(ctx, kind);
             let _ = writeln!(
                 out,
                 "        /* SAFETY: `dst` is aligned and writable; branchless 0-bit optional init. */ unsafe {{ AsnOpt::write_flag_at(core::ptr::addr_of_mut!((*dst).{fname}), {pres}, {unit_val}); }}"
@@ -353,7 +357,7 @@ fn emit_seq_all_opt_fast_skip_decode(
     );
     let _ = writeln!(out, "            unsafe {{");
     for (i, f) in s.root_fields.iter().enumerate() {
-        if zero_bit_opt_unit_val(ctx, f).is_none() {
+        if !zero_bit_opts.contains(i) {
             let fname = &meta.field_names[i];
             if f.storage == EdgeStorage::ArenaRef {
                 let _ = writeln!(
@@ -370,8 +374,8 @@ fn emit_seq_all_opt_fast_skip_decode(
     }
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }} else {{");
-    for (i, f) in s.root_fields.iter().enumerate() {
-        if zero_bit_opt_unit_val(ctx, f).is_none() {
+    for (i, _f) in s.root_fields.iter().enumerate() {
+        if !zero_bit_opts.contains(i) {
             emit_single_member_decode(
                 out,
                 ctx,
@@ -379,6 +383,7 @@ fn emit_seq_all_opt_fast_skip_decode(
                 meta.field_names,
                 &meta.opt_pos_map,
                 opt_count,
+                zero_bit_opts,
                 i,
                 "            ",
             );
@@ -456,14 +461,7 @@ fn emit_seq_ext_slots_init_and_decode(
 fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: &SeqEmitMeta<'_>) {
     let s = meta.s;
     let opt_count = meta.opt_root_offsets.len();
-    let uper_enc_pack = plan_uper_encode_pack(
-        ctx,
-        s,
-        meta.segments,
-        meta.header_fusion_bits,
-        &meta.opt_pos_map,
-        meta.all_opt_mask,
-    );
+    let uper_enc_pack = meta.seq_opt.uper_encode_pack.as_ref();
 
     // --- ENCODE ---
     let _ = writeln!(out, "    {}", meta.enc_inline_attr);
@@ -474,7 +472,7 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
     );
     let _ = writeln!(out, "        let _ = (&writer, &predictor);");
 
-    let (enc_start_seg, enc_rest_guard_mask) = if let Some(ref plan) = uper_enc_pack {
+    let (enc_start_seg, enc_rest_guard_mask) = if let Some(plan) = uper_enc_pack {
         emit_uper_encode_packed_prefix(
             out,
             ctx,
@@ -499,7 +497,7 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
             meta.has_sparse,
             meta.header_fusion_bits,
         );
-        (0, meta.all_opt_mask)
+        (0, meta.seq_opt.all_opt_fast_skip.map(|p| p.payload_mask))
     };
 
     if enc_start_seg < meta.segments.len() {
@@ -510,7 +508,16 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
             "        "
         };
         for seg in &meta.segments[enc_start_seg..] {
-            emit_seq_encode_segment(out, ctx, s, meta.field_names, opt_count, seg, seg_indent);
+            emit_seq_encode_segment(
+                out,
+                ctx,
+                s,
+                meta.field_names,
+                opt_count,
+                &meta.seq_opt.zero_bit_opts,
+                seg,
+                seg_indent,
+            );
         }
         if enc_rest_guard_mask.is_some() {
             let _ = writeln!(out, "        }}");
@@ -633,6 +640,7 @@ fn emit_seq_decode_header(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_seq_decode_segment(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
@@ -640,6 +648,7 @@ fn emit_seq_decode_segment(
     field_names: &[String],
     opt_pos_map: &BTreeMap<usize, usize>,
     opt_count: usize,
+    zero_bit_opts: &ZeroBitOptSet,
     seg: &SeqRootSegment,
 ) {
     let rule = ctx.rule();
@@ -700,7 +709,15 @@ fn emit_seq_decode_segment(
                     let m_idx = srun.member_start + k;
                     let f = &s.root_fields[m_idx];
                     let fname = &field_names[m_idx];
-                    emit_sparse_decode_arm(out, ctx, f, fname, k, "                ");
+                    emit_sparse_decode_arm(
+                        out,
+                        ctx,
+                        f,
+                        fname,
+                        k,
+                        zero_bit_opts.get(m_idx),
+                        "                ",
+                    );
                 }
                 let _ = writeln!(out, "                _ => unreachable!(),");
                 let _ = writeln!(out, "            }}");
@@ -743,7 +760,15 @@ fn emit_seq_decode_segment(
                     let m_idx = srun.member_start + k;
                     let f = &s.root_fields[m_idx];
                     let fname = &field_names[m_idx];
-                    emit_sparse_decode_arm(out, ctx, f, fname, k, &arm_indent);
+                    emit_sparse_decode_arm(
+                        out,
+                        ctx,
+                        f,
+                        fname,
+                        k,
+                        zero_bit_opts.get(m_idx),
+                        &arm_indent,
+                    );
                 }
                 let _ = writeln!(out, "{indent}    _ => unreachable!(),");
                 let _ = writeln!(out, "{indent}}}");
@@ -761,6 +786,7 @@ fn emit_seq_decode_segment(
                 field_names,
                 opt_pos_map,
                 opt_count,
+                zero_bit_opts,
                 *i,
                 "        ",
             );
@@ -776,6 +802,7 @@ fn emit_single_member_decode(
     field_names: &[String],
     opt_pos_map: &BTreeMap<usize, usize>,
     opt_count: usize,
+    zero_bit_opts: &ZeroBitOptSet,
     i: usize,
     indent: &str,
 ) {
@@ -786,8 +813,9 @@ fn emit_single_member_decode(
     let fname = &field_names[i];
 
     // 2A: zero-wire-bit optional unit-enum / NULL -> branchless `AsnOpt::write_flag_at`.
-    if let Some(unit_val) = zero_bit_opt_unit_val(ctx, f) {
+    if let Some(kind) = zero_bit_opts.get(i) {
         let pres_cond = opt_pres_cond(opt_count, opt_pos_map, i);
+        let unit_val = render_zero_bit_val(ctx, kind);
         let _ = writeln!(
             out,
             "{indent}/* SAFETY: `dst` is aligned and writable; branchless 0-bit optional init. */ unsafe {{ AsnOpt::write_flag_at(core::ptr::addr_of_mut!((*dst).{fname}), {pres_cond}, {unit_val}); }}"
@@ -857,32 +885,10 @@ fn emit_seq_encode_header(
     has_sparse: bool,
     header_fusion_bits: Option<u32>,
 ) {
-    let root_cnt = s.root_fields.len();
-    let total = s.total_field_count;
     let opt_count = opt_root_offsets.len();
 
     if let Some(total_hdr_bits) = header_fusion_bits {
-        if s.ext_items.is_empty() {
-            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
-        } else {
-            let any_parts: Vec<String> = field_names[root_cnt..total]
-                .iter()
-                .map(|fname| format!("self.{fname}.is_some()"))
-                .collect();
-            let _ = writeln!(
-                out,
-                "        let has_extensions = {};",
-                any_parts.join(" || ")
-            );
-            let _ = writeln!(out, "        let mut preamble: u64 = has_extensions as u64;");
-        }
-        for &m_idx in opt_root_offsets {
-            let fname = &field_names[m_idx];
-            let _ = writeln!(
-                out,
-                "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
-            );
-        }
+        emit_u64_preamble_binding(out, s, field_names, opt_root_offsets, true);
         let _ = writeln!(
             out,
             "        writer.write_bits(preamble, {total_hdr_bits})?;"
@@ -892,27 +898,12 @@ fn emit_seq_encode_header(
             if s.ext_items.is_empty() {
                 let _ = writeln!(out, "        encode_bool(writer, false)?;");
             } else {
-                let any_parts: Vec<String> = field_names[root_cnt..total]
-                    .iter()
-                    .map(|fname| format!("self.{fname}.is_some()"))
-                    .collect();
-                let _ = writeln!(
-                    out,
-                    "        let has_extensions = {};",
-                    any_parts.join(" || ")
-                );
+                emit_ext_presence_binding(out, s, field_names);
                 let _ = writeln!(out, "        encode_bool(writer, has_extensions)?;");
             }
         }
         if opt_count > 0 && opt_count <= 64 {
-            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
-            for &m_idx in opt_root_offsets {
-                let fname = &field_names[m_idx];
-                let _ = writeln!(
-                    out,
-                    "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
-                );
-            }
+            emit_u64_preamble_binding(out, s, field_names, opt_root_offsets, false);
             let _ = writeln!(out, "        writer.write_bits(preamble, {opt_count})?;");
         } else if opt_count > 64 {
             if has_sparse {
@@ -927,12 +918,14 @@ fn emit_seq_encode_header(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_seq_encode_segment(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
     s: &StructModel,
     field_names: &[String],
     opt_count: usize,
+    zero_bit_opts: &ZeroBitOptSet,
     seg: &SeqRootSegment,
     indent: &str,
 ) {
@@ -963,7 +956,7 @@ fn emit_seq_encode_segment(
                     let m_idx = srun.member_start + k;
                     let f = &s.root_fields[m_idx];
                     let fname = &field_names[m_idx];
-                    if zero_bit_opt_unit_val(ctx, f).is_some() {
+                    if zero_bit_opts.contains(m_idx) {
                         let _ = writeln!(out, "{indent}        {k} => {{}}");
                         continue;
                     }
@@ -1028,7 +1021,7 @@ fn emit_seq_encode_segment(
                     let m_idx = srun.member_start + k;
                     let f = &s.root_fields[m_idx];
                     let fname = &field_names[m_idx];
-                    if zero_bit_opt_unit_val(ctx, f).is_some() {
+                    if zero_bit_opts.contains(m_idx) {
                         let _ = writeln!(out, "{arm_base}    {k} => {{}}");
                         continue;
                     }
@@ -1062,7 +1055,7 @@ fn emit_seq_encode_segment(
             let f = &s.root_fields[i];
             let fname = &field_names[i];
             // 2A: zero-wire-bit optional unit-enum / NULL -> zero encode code (bit already in preamble).
-            if zero_bit_opt_unit_val(ctx, f).is_some() {
+            if zero_bit_opts.contains(i) {
                 return;
             }
             let indirect = f.storage != EdgeStorage::Inline;
@@ -1117,9 +1110,11 @@ fn emit_sparse_decode_arm(
     f: &FieldModel,
     fname: &str,
     k: usize,
+    zero_bit_kind: Option<crate::codegen::decide::ZeroBitOptKind>,
     indent: &str,
 ) {
-    if let Some(unit_val) = zero_bit_opt_unit_val(ctx, f) {
+    if let Some(kind) = zero_bit_kind {
+        let unit_val = render_zero_bit_val(ctx, kind);
         let _ = writeln!(
             out,
             "{indent}{k} => {{ unsafe {{ AsnOpt::write_some_at(core::ptr::addr_of_mut!((*dst).{fname}), {unit_val}); }} }}"

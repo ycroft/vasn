@@ -13,22 +13,6 @@ use crate::codegen::decide::cost_model::CostModel;
 use crate::codegen::ir_view::RuleIrView;
 use crate::codegen::model::{ChoiceModel, DataModel, EdgeStorage, LogicalType, StructModel};
 
-/// Maximum body-struct hop depth once root-envelope BFS leaves the `CHOICE`/wrapper layer.
-///
-/// Covers `R8-IEs (0) -> RadioResourceConfigDedicated / MobilityControlInfo (1) -> MacMainConfig /
-/// SpsConfig (2)` while naturally halting before deep late-release `nonCriticalExtension` tails.
-const MAX_ROOT_BODY_HOPS: usize = 2;
-
-/// Maximum total fields (root + outlined `#[cold]` extensions) allowed for a root-envelope body
-/// struct (`RadioResourceConfigDedicated` and `MacMainConfig` have 4–7 hot root fields and ~18–21
-/// cold Rel-9..17 extensions outlined into `#[cold]`).
-const MAX_ROOT_BODY_TOTAL_FIELDS: usize = 32;
-
-/// Maximum root fields for a zero-extension inline `CHOICE` root-arm `SEQUENCE` (e.g. `setup`
-/// arm structs like `DrxConfigSetup`, `RlcConfigAm`, `CqiReportPeriodicSetup`) promoted via P5
-/// without pulling in large extensible cold arm structs.
-const MAX_CHOICE_ARM_ZERO_EXT_FIELDS: usize = 6;
-
 /// Returns `Some(&ChoiceModel)` if `tid` is a non-recursive `CHOICE` eligible for automatic
 /// unrolling under `cost.max_auto_choice_arms`.
 pub(crate) fn is_auto_unrollable_choice<'m>(
@@ -75,7 +59,7 @@ fn is_pdu_envelope_wrapper(model: &DataModel, s: &StructModel) -> bool {
 
 /// Returns `Some(&StructModel)` if `tid` is a compact non-recursive root-envelope body `SEQUENCE`
 /// whose hot root field count fits within `cost.max_auto_root_struct_fields` (and total fields
-/// including cold outlined extensions stay bounded by [`MAX_ROOT_BODY_TOTAL_FIELDS`]).
+/// including cold outlined extensions stay bounded by `cost.max_auto_root_body_total_fields`).
 pub(crate) fn is_root_body_auto_struct<'m>(
     model: &'m DataModel,
     cost: &CostModel,
@@ -88,7 +72,9 @@ pub(crate) fn is_root_body_auto_struct<'m>(
     let LogicalType::Struct(s) = model.logical_type(tid)? else {
         return None;
     };
-    let total_cap = max_fields.saturating_mul(2).max(MAX_ROOT_BODY_TOTAL_FIELDS);
+    let total_cap = max_fields
+        .saturating_mul(2)
+        .max(cost.max_auto_root_body_total_fields);
     if s.root_fields.is_empty()
         || s.root_fields.len() > max_fields
         || s.all_fields().count() > total_cap
@@ -98,12 +84,12 @@ pub(crate) fn is_root_body_auto_struct<'m>(
     Some(s)
 }
 
-/// Returns `true` if `tid` is a tiny zero-extension `SEQUENCE` (`1..=6` root fields, zero
-/// extension items) suitable for P5 `CHOICE` root-arm promotion without cold BIN bloat.
+/// Returns `true` if `tid` is a tiny zero-extension `SEQUENCE` (`1..=max_auto_choice_arm_zero_ext_fields`
+/// root fields, zero extension items) suitable for P5 `CHOICE` root-arm promotion without cold BIN bloat.
 fn is_tiny_zero_ext_arm_struct(model: &DataModel, cost: &CostModel, tid: TypeId) -> bool {
     let max_fields = cost
         .max_auto_root_struct_fields
-        .min(MAX_CHOICE_ARM_ZERO_EXT_FIELDS);
+        .min(cost.max_auto_choice_arm_zero_ext_fields);
     if max_fields == 0 || model.is_recursive(tid) {
         return false;
     }
@@ -178,7 +164,9 @@ pub(crate) fn collect_flat_container_small_choices(
     if cost.max_auto_choice_arms == 0 {
         return Vec::new();
     }
-    let max_flat_arms = cost.max_auto_choice_arms.min(8);
+    let max_flat_arms = cost
+        .max_auto_choice_arms
+        .min(cost.max_auto_flat_container_choice_arms);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for (_, ltype) in model.active_types() {
@@ -377,7 +365,7 @@ fn enqueue_root_body_children(
                 }
             }
             Some(LogicalType::Struct(cs))
-                if body_hops < MAX_ROOT_BODY_HOPS
+                if body_hops < cost.max_auto_root_body_hops
                     && is_root_body_auto_struct(model, cost, child).is_some()
                     && !is_pure_optional_tail_chain(model, cs)
                     && seen.insert(child) =>

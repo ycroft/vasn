@@ -1,95 +1,33 @@
-//! Structural optimizations for unrolled `SEQUENCE` / `SET` codecs (`emit_seq_opt.rs`).
+//! Pure Phase 4 renderer for Phase 2 `SEQUENCE` / `SET` structural optimizations
+//! (`2A / 2B / 2C / 2D`) planned in [`crate::codegen::decide::seq_opt`].
 //!
-//! Keeps [`super::emit_seq`] focused on rendering while cleanly separating four orthogonal,
-//! spec-exact optimizations:
-//! - **2A (APER + UPER)**: Zero-wire-bit optional `NULL` and single-variant `ENUMERATED`
-//!   (`{ supported }`) -> branchless [`AsnOpt::write_flag_at`] on decode and 0 code on encode.
-//! - **2B (APER + UPER)**: All-optional `SEQUENCE`/`SET` (`2..=64` root fields, non-sparse,
-//!   `>= 2` non-2A payload fields) -> single `(preamble & payload_mask) == 0` fast-skip.
-//! - **2C (UPER only)**: Local register bit-accumulator `(__w: u64, __n: u32)` fusing the header
-//!   and consecutive leading small-bit fields (plus an optional trailing mandatory `SEQUENCE OF`
-//!   constrained length determinant) into ONE inline `writer.write_bits(...)` call, cleanly
-//!   composable with 2B fast-skip.
-//! - **2D (UPER only)**: Header + mandatory fixed-width prefix bit-fusion into ONE
-//!   `reader.read_bits(...)` (or `reader.read_prefix_and_ext_zero_bits(...)` when terminated by a
-//!   mandatory extensible `ENUMERATED`), skipping interleaved 2A zero-bit optional fields and
-//!   optionally absorbing a trailing mandatory `SEQUENCE OF` constrained length determinant.
+//! Contains zero planning heuristics and zero raw IR queries — strictly renders verified Phase 2
+//! plans ([`ZeroBitOptKind`], [`UperEncodePackPlan`], [`UperDecodePrefixPlan`]) and shared encode
+//! header bindings (`has_extensions` / `u64` preamble).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use vasn_ir::{NO_PAYLOAD, TypeId, TypeKind, UperRegime};
-
-use crate::codegen::decide::SeqRootSegment;
-use crate::codegen::ir_view::{IntScalar, bit_string_scalar};
-use crate::codegen::model::{EdgeStorage, FieldModel, LogicalType, StructModel};
-use crate::codegen::profile::CodegenRule;
+use crate::codegen::decide::{
+    DecodePrefixItem, DecodePrefixTail, EncodePackItem, SeqRootSegment, UperDecodePrefixPlan,
+    UperEncodePackPlan, UperSeqHdrKind, ZeroBitOptKind,
+};
+use crate::codegen::ir_view::bit_string_scalar;
+use crate::codegen::model::StructModel;
 use crate::codegen::rust_common::{
     SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode,
 };
 
-/// Exact UPER constrained bit-width `ceil(log2(range))` per ITU-T X.691 §11.5.6.
-#[inline]
-const fn uper_bit_width(range: u64) -> u32 {
-    if range <= 1 {
-        0
-    } else {
-        64 - (range - 1).leading_zeros()
-    }
-}
-
-/// **2A**: If `f` is an inline root optional/default field with zero wire bits (`NULL` or
-/// non-extensible single-variant `ENUMERATED`), returns the Rust constant value expression
-/// (`"()"` or `"EnumName::Variant0"`).
-pub(super) fn zero_bit_opt_unit_val(ctx: &impl SharedEmitHooks, f: &FieldModel) -> Option<String> {
-    if !f.has_preamble_bit || f.storage != EdgeStorage::Inline || f.keyed_open_type.is_some() {
-        return None;
-    }
-    match ctx.model().logical_type(f.concrete_tid)? {
-        LogicalType::Leaf(TypeKind::Null) => Some("()".to_owned()),
-        LogicalType::Enum(e) if !e.extensible && e.root_count == 1 => {
-            let ename = ctx.names().type_name(f.concrete_tid);
-            let vname = &ctx.names().enum_variants[&f.concrete_tid][0];
-            Some(format!("{ename}::{vname}"))
+/// Renders the Rust constant expression (`"()"` or `"EnumName::Variant0"`) for a Phase 2
+/// [`ZeroBitOptKind`].
+pub(super) fn render_zero_bit_val(ctx: &impl SharedEmitHooks, kind: ZeroBitOptKind) -> String {
+    match kind {
+        ZeroBitOptKind::Null => "()".to_owned(),
+        ZeroBitOptKind::UnitEnum(concrete_tid) => {
+            let ename = ctx.names().type_name(concrete_tid);
+            let vname = &ctx.names().enum_variants[&concrete_tid][0];
+            format!("{ename}::{vname}")
         }
-        _ => None,
-    }
-}
-
-/// **2B**: Returns the MSB-first `u64` preamble bitmask of non-2A payload optional fields when
-/// every root member is optional (`2..=64` members, no `SparsePreamble`/`FusedBitWindow`) and
-/// at least 2 payload optional fields remain.
-///
-/// The mask strictly covers bits `0..opt_count`, automatically masking off any fused
-/// `has_extensions` bit at position `opt_count`.
-pub(super) fn all_opt_payload_mask(
-    ctx: &impl SharedEmitHooks,
-    s: &StructModel,
-    segments: &[SeqRootSegment],
-    opt_pos_map: &BTreeMap<usize, usize>,
-) -> Option<u64> {
-    let opt_count = s.opt_root_count;
-    if opt_count != s.root_fields.len() || !(2..=64).contains(&opt_count) {
-        return None;
-    }
-    if !segments
-        .iter()
-        .all(|seg| matches!(seg, SeqRootSegment::SingleMember(_)))
-    {
-        return None;
-    }
-    let mut mask = 0u64;
-    for (i, f) in s.root_fields.iter().enumerate() {
-        if zero_bit_opt_unit_val(ctx, f).is_none() {
-            let opt_pos = opt_pos_map[&i];
-            let shift = opt_count - 1 - opt_pos;
-            mask |= 1u64 << shift;
-        }
-    }
-    if mask.count_ones() >= 2 {
-        Some(mask)
-    } else {
-        None
     }
 }
 
@@ -112,351 +50,54 @@ pub(super) fn opt_pres_cond(
     }
 }
 
-/// Leading header shape eligible for UPER `2C` encode packing / `2D` decode prefix fusion.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum UperSeqHdrKind {
-    /// No extension bit and no root optional preamble.
-    None,
-    /// Single extension bit (`extensible && opt_count == 0`).
-    ExtOnly,
-    /// Unfused root optional preamble (`!extensible && 1 <= opt_count <= max`).
-    PreambleOnly(u32),
-    /// Fused `ext_bit (1) + preamble (opt_count)` (`header_fusion_bits == Some(total)`).
-    Fused(u32),
+/// Shared encode header helper: emits `let has_extensions = self.<ext0>.is_some() || ...;` for
+/// structs with non-empty `ext_items`.
+pub(super) fn emit_ext_presence_binding(
+    out: &mut String,
+    s: &StructModel,
+    field_names: &[String],
+) {
+    let root_cnt = s.root_fields.len();
+    let total = s.total_field_count;
+    let any_parts: Vec<String> = field_names[root_cnt..total]
+        .iter()
+        .map(|fname| format!("self.{fname}.is_some()"))
+        .collect();
+    let _ = writeln!(
+        out,
+        "        let has_extensions = {};",
+        any_parts.join(" || ")
+    );
 }
 
-impl UperSeqHdrKind {
-    fn from_struct(
-        s: &StructModel,
-        header_fusion_bits: Option<u32>,
-        max_hdr_bits: u32,
-    ) -> Option<Self> {
-        let opt_count = s.opt_root_count;
-        if let Some(total) = header_fusion_bits {
-            if total <= max_hdr_bits {
-                Some(Self::Fused(total))
-            } else {
-                None
-            }
-        } else if s.extensible {
-            if opt_count == 0 && 1 <= max_hdr_bits {
-                Some(Self::ExtOnly)
-            } else {
-                None
-            }
-        } else if opt_count == 0 {
-            Some(Self::None)
-        } else if (opt_count as u32) <= max_hdr_bits {
-            Some(Self::PreambleOnly(opt_count as u32))
-        } else {
-            None
-        }
+/// Shared encode header helper: emits `let mut preamble: u64 = ...;` (optionally seeded with
+/// `has_extensions as u64` when `fused_ext == true`) and accumulates every root optional presence
+/// bit into `preamble`.
+pub(super) fn emit_u64_preamble_binding(
+    out: &mut String,
+    s: &StructModel,
+    field_names: &[String],
+    opt_root_offsets: &[usize],
+    fused_ext: bool,
+) {
+    if fused_ext && !s.ext_items.is_empty() {
+        emit_ext_presence_binding(out, s, field_names);
+        let _ = writeln!(out, "        let mut preamble: u64 = has_extensions as u64;");
+    } else {
+        let _ = writeln!(out, "        let mut preamble: u64 = 0;");
     }
-
-    #[inline]
-    const fn bits(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::ExtOnly => 1,
-            Self::PreambleOnly(b) | Self::Fused(b) => b,
-        }
+    for &m_idx in opt_root_offsets {
+        let fname = &field_names[m_idx];
+        let _ = writeln!(
+            out,
+            "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
+        );
     }
 }
 
 // ===========================================================================
 // 2C: UPER Unrolled Encode Local Register Bit-Accumulator (`(__w, __n)`)
 // ===========================================================================
-
-enum EncodePackItem {
-    FusedWindow {
-        seg_idx: usize,
-        width: u32,
-    },
-    Bool {
-        m_idx: usize,
-        is_opt: bool,
-    },
-    NonExtEnum {
-        m_idx: usize,
-        is_opt: bool,
-        bits: u32,
-    },
-    ExtEnum {
-        m_idx: usize,
-        is_opt: bool,
-        total_bits: u32,
-    },
-    ConstrainedInt {
-        m_idx: usize,
-        is_opt: bool,
-        lb: i64,
-        range: u64,
-        bits: u32,
-    },
-    FixedBitString {
-        m_idx: usize,
-        is_opt: bool,
-        bits: u32,
-    },
-}
-
-impl EncodePackItem {
-    fn member_offset(&self) -> Option<usize> {
-        match *self {
-            Self::FusedWindow { .. } => None,
-            Self::Bool { m_idx, .. }
-            | Self::NonExtEnum { m_idx, .. }
-            | Self::ExtEnum { m_idx, .. }
-            | Self::ConstrainedInt { m_idx, .. }
-            | Self::FixedBitString { m_idx, .. } => Some(m_idx),
-        }
-    }
-}
-
-struct EncodePackSeqOfTail {
-    m_idx: usize,
-    concrete_tid: TypeId,
-    lb: u32,
-    ub: u32,
-    len_bits: u32,
-    is_static_cap: bool,
-}
-
-/// Verified plan for **2C** UPER local-register encode bit packing.
-pub(super) struct UperEncodePackPlan {
-    hdr: UperSeqHdrKind,
-    items: Vec<EncodePackItem>,
-    tail_seq_of: Option<EncodePackSeqOfTail>,
-    /// Exact bit count when `dynamic_n == false`; upper bound (`<= 63`) when `dynamic_n == true`.
-    max_total_bits: u32,
-    /// `true` when optional fields or extensible enums make the flushed bit count runtime-variable.
-    dynamic_n: bool,
-    /// Number of leading `SeqRootSegment`s consumed by this packed prefix.
-    pub(super) consumed_segs: usize,
-    /// For all-optional structs (`2B + 2C`), bitmask of packed prefix optional payload fields.
-    prefix_payload_mask: u64,
-    /// For all-optional structs (`2B + 2C`), bitmask of remaining un-packed optional payload fields.
-    pub(super) rest_payload_mask: u64,
-}
-
-/// Plans **2C** UPER local-register bit packing when at least 2 `BitWriter::write_bits` calls
-/// can be collapsed into 1 inline flush (`<= 63` bits total).
-pub(super) fn plan_uper_encode_pack(
-    ctx: &impl SharedEmitHooks,
-    s: &StructModel,
-    segments: &[SeqRootSegment],
-    header_fusion_bits: Option<u32>,
-    opt_pos_map: &BTreeMap<usize, usize>,
-    all_opt_mask: Option<u64>,
-) -> Option<UperEncodePackPlan> {
-    if ctx.rule() != CodegenRule::Uper {
-        return None;
-    }
-    let hdr = UperSeqHdrKind::from_struct(s, header_fusion_bits, 62)?;
-    let mut acc_max_bits = hdr.bits();
-    let mut merged_writes = usize::from(acc_max_bits > 0);
-    let mut dynamic_n = false;
-    let mut items = Vec::new();
-    let mut tail_seq_of = None;
-    let mut consumed_segs = 0usize;
-
-    for (seg_idx, seg) in segments.iter().enumerate() {
-        match seg {
-            SeqRootSegment::FusedBitWindow(run) => {
-                if run.total_bits <= 56 && acc_max_bits + run.total_bits <= 63 {
-                    items.push(EncodePackItem::FusedWindow {
-                        seg_idx,
-                        width: run.total_bits,
-                    });
-                    acc_max_bits += run.total_bits;
-                    merged_writes += 1;
-                    consumed_segs += 1;
-                } else {
-                    break;
-                }
-            }
-            SeqRootSegment::SparsePreamble(_) => break,
-            SeqRootSegment::SingleMember(m_idx) => {
-                let m_idx = *m_idx;
-                let f = &s.root_fields[m_idx];
-                if zero_bit_opt_unit_val(ctx, f).is_some() {
-                    consumed_segs += 1;
-                    continue;
-                }
-                if f.storage != EdgeStorage::Inline || f.keyed_open_type.is_some() {
-                    break;
-                }
-                match ctx.model().logical_type(f.concrete_tid) {
-                    Some(LogicalType::Leaf(TypeKind::Null)) => {
-                        consumed_segs += 1;
-                    }
-                    Some(LogicalType::Leaf(TypeKind::Boolean)) => {
-                        if acc_max_bits < 63 {
-                            items.push(EncodePackItem::Bool {
-                                m_idx,
-                                is_opt: f.has_preamble_bit,
-                            });
-                            acc_max_bits += 1;
-                            merged_writes += 1;
-                            dynamic_n |= f.has_preamble_bit;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Enum(e)) => {
-                        if !e.extensible {
-                            if e.root_count <= 1 {
-                                consumed_segs += 1;
-                                continue;
-                            }
-                            let bits = uper_bit_width(u64::from(e.root_count));
-                            if acc_max_bits + bits <= 63 {
-                                items.push(EncodePackItem::NonExtEnum {
-                                    m_idx,
-                                    is_opt: f.has_preamble_bit,
-                                    bits,
-                                });
-                                acc_max_bits += bits;
-                                merged_writes += 1;
-                                dynamic_n |= f.has_preamble_bit;
-                                consumed_segs += 1;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            let total_bits = if e.root_count <= 1 {
-                                1
-                            } else {
-                                1 + uper_bit_width(u64::from(e.root_count))
-                            };
-                            if e.root_count >= 1
-                                && total_bits <= 16
-                                && acc_max_bits + total_bits <= 63
-                            {
-                                items.push(EncodePackItem::ExtEnum {
-                                    m_idx,
-                                    is_opt: f.has_preamble_bit,
-                                    total_bits,
-                                });
-                                acc_max_bits += total_bits;
-                                merged_writes += 1;
-                                dynamic_n = true;
-                                consumed_segs += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::Integer)) => {
-                        let Some(desc) = ctx.ir().raw_uper_desc(f.concrete_tid) else {
-                            break;
-                        };
-                        let scalar = ctx.ir().int_scalar_for(f.concrete_tid);
-                        if desc.is_extensible()
-                            || desc.regime() != Some(UperRegime::ConstrainedBitField)
-                            || desc.payload_start != NO_PAYLOAD
-                            || matches!(scalar, IntScalar::U64 | IntScalar::I128)
-                        {
-                            break;
-                        }
-                        let range = u64::from(desc.range_or_ub);
-                        if range < 2 {
-                            break;
-                        }
-                        let bits = uper_bit_width(range);
-                        if bits <= 56 && acc_max_bits + bits <= 63 {
-                            items.push(EncodePackItem::ConstrainedInt {
-                                m_idx,
-                                is_opt: f.has_preamble_bit,
-                                lb: desc.lb_or_aux,
-                                range,
-                                bits,
-                            });
-                            acc_max_bits += bits;
-                            merged_writes += 1;
-                            dynamic_n |= f.has_preamble_bit;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::BitString)) => {
-                        let Some(bits) = ctx.ir().inline_bit_string(f.concrete_tid) else {
-                            break;
-                        };
-                        if (1..=56).contains(&bits) && acc_max_bits + bits <= 63 {
-                            items.push(EncodePackItem::FixedBitString {
-                                m_idx,
-                                is_opt: f.has_preamble_bit,
-                                bits,
-                            });
-                            acc_max_bits += bits;
-                            merged_writes += 1;
-                            dynamic_n |= f.has_preamble_bit;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::SeqOf(so)) if !f.has_preamble_bit => {
-                        if !so.size_extensible
-                            && let Some(ub) = so.size_ub
-                            && so.size_lb < ub
-                            && ub < 65536
-                        {
-                            let len_range = u64::from(ub - so.size_lb) + 1;
-                            let len_bits = uper_bit_width(len_range);
-                            if acc_max_bits + len_bits <= 63 {
-                                tail_seq_of = Some(EncodePackSeqOfTail {
-                                    m_idx,
-                                    concrete_tid: f.concrete_tid,
-                                    lb: so.size_lb,
-                                    ub,
-                                    len_bits,
-                                    is_static_cap: so.static_cap > 0,
-                                });
-                                acc_max_bits += len_bits;
-                                merged_writes += 1;
-                                consumed_segs += 1;
-                            }
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
-    }
-
-    if merged_writes < 2 {
-        return None;
-    }
-
-    let (prefix_payload_mask, rest_payload_mask) = if let Some(full_mask) = all_opt_mask {
-        let mut pmask = 0u64;
-        for item in &items {
-            if let Some(m_idx) = item.member_offset() {
-                let opt_pos = opt_pos_map[&m_idx];
-                pmask |= 1u64 << (s.opt_root_count - 1 - opt_pos);
-            }
-        }
-        (pmask, full_mask & !pmask)
-    } else {
-        (0, 0)
-    };
-
-    Some(UperEncodePackPlan {
-        hdr,
-        items,
-        tail_seq_of,
-        max_total_bits: acc_max_bits,
-        dynamic_n,
-        consumed_segs,
-        prefix_payload_mask,
-        rest_payload_mask,
-    })
-}
 
 /// Emits the **2C** packed header + leading fields + single `writer.write_bits(...)` flush
 /// (plus trailing mandatory `SeqOf` element loop if absorbed).
@@ -470,9 +111,6 @@ pub(super) fn emit_uper_encode_packed_prefix(
     opt_root_offsets: &[usize],
     plan: &UperEncodePackPlan,
 ) {
-    let root_cnt = s.root_fields.len();
-    let total = s.total_field_count;
-
     // 1. Initialize header bits into `__w` (and `__n` when runtime-variable).
     let init_w = match plan.hdr {
         UperSeqHdrKind::None => "0".to_owned(),
@@ -480,51 +118,16 @@ pub(super) fn emit_uper_encode_packed_prefix(
             if s.ext_items.is_empty() {
                 "0".to_owned()
             } else {
-                let any_parts: Vec<String> = field_names[root_cnt..total]
-                    .iter()
-                    .map(|fname| format!("self.{fname}.is_some()"))
-                    .collect();
-                let _ = writeln!(
-                    out,
-                    "        let has_extensions = {};",
-                    any_parts.join(" || ")
-                );
+                emit_ext_presence_binding(out, s, field_names);
                 "has_extensions as u64".to_owned()
             }
         }
         UperSeqHdrKind::PreambleOnly(_) => {
-            let _ = writeln!(out, "        let mut preamble: u64 = 0;");
-            for &m_idx in opt_root_offsets {
-                let fname = &field_names[m_idx];
-                let _ = writeln!(
-                    out,
-                    "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
-                );
-            }
+            emit_u64_preamble_binding(out, s, field_names, opt_root_offsets, false);
             "preamble".to_owned()
         }
         UperSeqHdrKind::Fused(_) => {
-            if s.ext_items.is_empty() {
-                let _ = writeln!(out, "        let mut preamble: u64 = 0;");
-            } else {
-                let any_parts: Vec<String> = field_names[root_cnt..total]
-                    .iter()
-                    .map(|fname| format!("self.{fname}.is_some()"))
-                    .collect();
-                let _ = writeln!(
-                    out,
-                    "        let has_extensions = {};",
-                    any_parts.join(" || ")
-                );
-                let _ = writeln!(out, "        let mut preamble: u64 = has_extensions as u64;");
-            }
-            for &m_idx in opt_root_offsets {
-                let fname = &field_names[m_idx];
-                let _ = writeln!(
-                    out,
-                    "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
-                );
-            }
+            emit_u64_preamble_binding(out, s, field_names, opt_root_offsets, true);
             "preamble".to_owned()
         }
     };
@@ -561,7 +164,10 @@ pub(super) fn emit_uper_encode_packed_prefix(
                     let fname = &field_names[f.member_offset];
                     emit_fused_field_encode(out, ctx, &format!("self.{fname}"), f, 0);
                 }
-                let _ = writeln!(out, "{item_indent}    __w = (__w << {width}) | (__win >> {shift});");
+                let _ = writeln!(
+                    out,
+                    "{item_indent}    __w = (__w << {width}) | (__win >> {shift});"
+                );
                 if plan.dynamic_n {
                     let _ = writeln!(out, "{item_indent}    __n += {width};");
                 }
@@ -770,281 +376,6 @@ pub(super) fn emit_uper_encode_packed_prefix(
 // 2D: UPER Unrolled Decode Header + Mandatory Fixed-Width Prefix Bit-Fusion
 // ===========================================================================
 
-enum DecodePrefixItem {
-    ZeroBitOpt {
-        m_idx: usize,
-        unit_val: String,
-    },
-    UnitVal {
-        m_idx: usize,
-        expr: String,
-    },
-    FusedWindow {
-        seg_idx: usize,
-        bit_off: u32,
-    },
-    Bool {
-        m_idx: usize,
-        bit_off: u32,
-    },
-    FixedBitString {
-        m_idx: usize,
-        bit_off: u32,
-        bits: u32,
-    },
-    ConstrainedInt {
-        m_idx: usize,
-        bit_off: u32,
-        lb: i64,
-        range: u64,
-        bits: u32,
-        scalar: &'static str,
-    },
-    NonExtEnum {
-        m_idx: usize,
-        concrete_tid: TypeId,
-        bit_off: u32,
-        bits: u32,
-        root_count: usize,
-    },
-}
-
-enum DecodePrefixTail {
-    ExtEnum {
-        m_idx: usize,
-        concrete_tid: TypeId,
-        root_bits: u32,
-        root_count: usize,
-        fast_ext_enum: bool,
-    },
-    SeqOfLen {
-        m_idx: usize,
-        concrete_tid: TypeId,
-        bit_off: u32,
-        lb: u32,
-        len_range: u64,
-        len_bits: u32,
-    },
-}
-
-/// Verified plan for **2D** UPER header + mandatory fixed-width prefix decode fusion.
-pub(super) struct UperDecodePrefixPlan {
-    hdr: UperSeqHdrKind,
-    /// Total bit width read into `__pf` (`1..=56`).
-    prefix_bits: u32,
-    items: Vec<DecodePrefixItem>,
-    tail: Option<DecodePrefixTail>,
-    /// Number of leading `SeqRootSegment`s consumed by this fused prefix.
-    pub(super) consumed_segs: usize,
-}
-
-/// Plans **2D** UPER header + mandatory prefix decode fusion when at least 2 `BitReader` reads
-/// can be collapsed into 1 (`<= 56` bits total).
-pub(super) fn plan_uper_decode_prefix(
-    ctx: &impl SharedEmitHooks,
-    s: &StructModel,
-    segments: &[SeqRootSegment],
-    header_fusion_bits: Option<u32>,
-) -> Option<UperDecodePrefixPlan> {
-    if ctx.rule() != CodegenRule::Uper {
-        return None;
-    }
-    let hdr = UperSeqHdrKind::from_struct(s, header_fusion_bits, 55)?;
-    let mut prefix_bits = hdr.bits();
-    let mut read_ops = usize::from(prefix_bits > 0);
-    let mut items = Vec::new();
-    let mut tail = None;
-    let mut consumed_segs = 0usize;
-
-    for (seg_idx, seg) in segments.iter().enumerate() {
-        match seg {
-            SeqRootSegment::FusedBitWindow(run) => {
-                if prefix_bits + run.total_bits <= 56 {
-                    items.push(DecodePrefixItem::FusedWindow {
-                        seg_idx,
-                        bit_off: prefix_bits,
-                    });
-                    prefix_bits += run.total_bits;
-                    read_ops += 1;
-                    consumed_segs += 1;
-                } else {
-                    break;
-                }
-            }
-            SeqRootSegment::SparsePreamble(_) => break,
-            SeqRootSegment::SingleMember(m_idx) => {
-                let m_idx = *m_idx;
-                let f = &s.root_fields[m_idx];
-                if let Some(unit_val) = zero_bit_opt_unit_val(ctx, f) {
-                    items.push(DecodePrefixItem::ZeroBitOpt { m_idx, unit_val });
-                    consumed_segs += 1;
-                    continue;
-                }
-                if f.has_preamble_bit
-                    || f.storage != EdgeStorage::Inline
-                    || f.keyed_open_type.is_some()
-                {
-                    break;
-                }
-                match ctx.model().logical_type(f.concrete_tid) {
-                    Some(LogicalType::Leaf(TypeKind::Null)) => {
-                        items.push(DecodePrefixItem::UnitVal {
-                            m_idx,
-                            expr: "()".to_owned(),
-                        });
-                        consumed_segs += 1;
-                    }
-                    Some(LogicalType::Leaf(TypeKind::Boolean)) => {
-                        if prefix_bits < 56 {
-                            items.push(DecodePrefixItem::Bool {
-                                m_idx,
-                                bit_off: prefix_bits,
-                            });
-                            prefix_bits += 1;
-                            read_ops += 1;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::BitString)) => {
-                        let Some(bits) = ctx.ir().inline_bit_string(f.concrete_tid) else {
-                            break;
-                        };
-                        if (1..=56).contains(&bits) && prefix_bits + bits <= 56 {
-                            items.push(DecodePrefixItem::FixedBitString {
-                                m_idx,
-                                bit_off: prefix_bits,
-                                bits,
-                            });
-                            prefix_bits += bits;
-                            read_ops += 1;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::Integer)) => {
-                        let Some(desc) = ctx.ir().raw_uper_desc(f.concrete_tid) else {
-                            break;
-                        };
-                        if desc.is_extensible()
-                            || desc.regime() != Some(UperRegime::ConstrainedBitField)
-                            || desc.payload_start != NO_PAYLOAD
-                        {
-                            break;
-                        }
-                        let range = u64::from(desc.range_or_ub);
-                        if range < 2 {
-                            break;
-                        }
-                        let bits = uper_bit_width(range);
-                        if bits <= 56 && prefix_bits + bits <= 56 {
-                            items.push(DecodePrefixItem::ConstrainedInt {
-                                m_idx,
-                                bit_off: prefix_bits,
-                                lb: desc.lb_or_aux,
-                                range,
-                                bits,
-                                scalar: ctx.ir().int_scalar_for(f.concrete_tid).as_str(),
-                            });
-                            prefix_bits += bits;
-                            read_ops += 1;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Enum(e)) => {
-                        if !e.extensible {
-                            if e.root_count == 1 {
-                                let ename = ctx.names().type_name(f.concrete_tid);
-                                let vname = &ctx.names().enum_variants[&f.concrete_tid][0];
-                                items.push(DecodePrefixItem::UnitVal {
-                                    m_idx,
-                                    expr: format!("{ename}::{vname}"),
-                                });
-                                consumed_segs += 1;
-                                continue;
-                            }
-                            if (2..=32).contains(&e.root_count) {
-                                let bits = uper_bit_width(u64::from(e.root_count));
-                                if prefix_bits + bits <= 56 {
-                                    items.push(DecodePrefixItem::NonExtEnum {
-                                        m_idx,
-                                        concrete_tid: f.concrete_tid,
-                                        bit_off: prefix_bits,
-                                        bits,
-                                        root_count: usize::from(e.root_count),
-                                    });
-                                    prefix_bits += bits;
-                                    read_ops += 1;
-                                    consumed_segs += 1;
-                                    continue;
-                                }
-                            }
-                            break;
-                        } else {
-                            if (2..=32).contains(&e.root_count) && prefix_bits >= 1 {
-                                let root_bits = uper_bit_width(u64::from(e.root_count));
-                                if prefix_bits + 1 + root_bits <= 56 {
-                                    tail = Some(DecodePrefixTail::ExtEnum {
-                                        m_idx,
-                                        concrete_tid: f.concrete_tid,
-                                        root_bits,
-                                        root_count: usize::from(e.root_count),
-                                        fast_ext_enum: e.fast_ext_enum,
-                                    });
-                                    read_ops += 1;
-                                    consumed_segs += 1;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    Some(LogicalType::SeqOf(so)) => {
-                        if !so.size_extensible
-                            && let Some(ub) = so.size_ub
-                            && so.size_lb < ub
-                            && ub < 65536
-                        {
-                            let len_range = u64::from(ub - so.size_lb) + 1;
-                            let len_bits = uper_bit_width(len_range);
-                            if prefix_bits + len_bits <= 56 {
-                                tail = Some(DecodePrefixTail::SeqOfLen {
-                                    m_idx,
-                                    concrete_tid: f.concrete_tid,
-                                    bit_off: prefix_bits,
-                                    lb: so.size_lb,
-                                    len_range,
-                                    len_bits,
-                                });
-                                prefix_bits += len_bits;
-                                read_ops += 1;
-                                consumed_segs += 1;
-                            }
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
-            }
-        }
-    }
-
-    if read_ops < 2 || prefix_bits == 0 {
-        return None;
-    }
-
-    Some(UperDecodePrefixPlan {
-        hdr,
-        prefix_bits,
-        items,
-        tail,
-        consumed_segs,
-    })
-}
-
 /// Formats an MSB-first bit-slice extraction from right-aligned `__pf` (`prefix_bits` wide)
 /// without unnecessary outer parentheses.
 fn extract_pf_expr(prefix_bits: u32, bit_off: u32, width: u32) -> String {
@@ -1113,27 +444,29 @@ pub(super) fn emit_uper_decode_fused_prefix(
 
     // 3. Extract and write every fixed-prefix item directly into `(*dst).{fname}`.
     for item in &plan.items {
-        match item {
-            DecodePrefixItem::ZeroBitOpt { m_idx, unit_val } => {
-                let fname = &field_names[*m_idx];
-                let pres = opt_pres_cond(opt_count, opt_pos_map, *m_idx);
+        match *item {
+            DecodePrefixItem::ZeroBitOpt { m_idx, kind } => {
+                let fname = &field_names[m_idx];
+                let pres = opt_pres_cond(opt_count, opt_pos_map, m_idx);
+                let unit_val = render_zero_bit_val(ctx, kind);
                 let _ = writeln!(
                     out,
                     "        /* SAFETY: `dst` is aligned and writable; branchless 0-bit optional init. */ unsafe {{ AsnOpt::write_flag_at(core::ptr::addr_of_mut!((*dst).{fname}), {pres}, {unit_val}); }}"
                 );
             }
-            DecodePrefixItem::UnitVal { m_idx, expr } => {
-                let fname = &field_names[*m_idx];
+            DecodePrefixItem::UnitVal { m_idx, kind } => {
+                let fname = &field_names[m_idx];
+                let expr = render_zero_bit_val(ctx, kind);
                 let _ = writeln!(
                     out,
                     "        /* SAFETY: `dst` is aligned and writable for `Self`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write({expr}); }}"
                 );
             }
             DecodePrefixItem::FusedWindow { seg_idx, bit_off } => {
-                let SeqRootSegment::FusedBitWindow(run) = &segments[*seg_idx] else {
+                let SeqRootSegment::FusedBitWindow(run) = &segments[seg_idx] else {
                     unreachable!();
                 };
-                let lshift = 64 - pb + *bit_off;
+                let lshift = 64 - pb + bit_off;
                 let _ = writeln!(out, "        let __win: u64 = __pf << {lshift};");
                 for f in &run.fields {
                     let fname = &field_names[f.member_offset];
@@ -1146,8 +479,8 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 }
             }
             DecodePrefixItem::Bool { m_idx, bit_off } => {
-                let fname = &field_names[*m_idx];
-                let raw = extract_pf_expr(pb, *bit_off, 1);
+                let fname = &field_names[m_idx];
+                let raw = extract_pf_expr(pb, bit_off, 1);
                 let cond = if raw == "__pf" {
                     "__pf != 0".to_owned()
                 } else {
@@ -1163,9 +496,9 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 bit_off,
                 bits,
             } => {
-                let fname = &field_names[*m_idx];
-                let raw = extract_pf_expr(pb, *bit_off, *bits);
-                let scalar = bit_string_scalar(*bits);
+                let fname = &field_names[m_idx];
+                let raw = extract_pf_expr(pb, bit_off, bits);
+                let scalar = bit_string_scalar(bits);
                 let cast = if raw == "__pf" {
                     format!("__pf as {scalar}")
                 } else {
@@ -1184,8 +517,9 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 bits,
                 scalar,
             } => {
-                let fname = &field_names[*m_idx];
-                let raw = extract_pf_expr(pb, *bit_off, *bits);
+                let fname = &field_names[m_idx];
+                let raw = extract_pf_expr(pb, bit_off, bits);
+                let scalar_str = scalar.as_str();
                 let _ = writeln!(out, "        {{");
                 let _ = writeln!(out, "            let __v = {raw};");
                 if (range & (range - 1)) != 0 {
@@ -1196,7 +530,7 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 }
                 let _ = writeln!(
                     out,
-                    "            let __val = (({lb}i64 as i128) + (__v as i128)) as {scalar};"
+                    "            let __val = (({lb}i64 as i128) + (__v as i128)) as {scalar_str};"
                 );
                 let _ = writeln!(
                     out,
@@ -1211,13 +545,13 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 bits,
                 root_count,
             } => {
-                let fname = &field_names[*m_idx];
-                let raw = extract_pf_expr(pb, *bit_off, *bits);
-                let ename = ctx.names().type_name(*concrete_tid);
-                let variants = &ctx.names().enum_variants[concrete_tid];
+                let fname = &field_names[m_idx];
+                let raw = extract_pf_expr(pb, bit_off, bits);
+                let ename = ctx.names().type_name(concrete_tid);
+                let variants = &ctx.names().enum_variants[&concrete_tid];
                 let _ = writeln!(out, "        {{");
                 let _ = writeln!(out, "            let __v = match {raw} {{");
-                for (i, vname) in variants.iter().take(*root_count).enumerate() {
+                for (i, vname) in variants.iter().take(root_count).enumerate() {
                     let _ = writeln!(out, "                {i} => {ename}::{vname},");
                 }
                 let _ = writeln!(

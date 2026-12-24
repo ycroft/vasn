@@ -1020,3 +1020,162 @@ fn root_envelope_and_auto_choice_promote_envelopes_without_tail_bloat() {
         ExecTier::TableVm
     );
 }
+
+#[test]
+fn seq_opt_phase2_plans_2a_2b_2c_2d_and_verify_decisions_guards_bounds() {
+    let asn = r#"
+        SeqOptPhase2Mod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            FlagSup ::= ENUMERATED { supported }
+            ExtBw   ::= ENUMERATED { a, b, c, d, ... }
+            AllOptLike ::= SEQUENCE {
+                flag0 FlagSup OPTIONAL,
+                v1    INTEGER (0..7) OPTIONAL,
+                v2    INTEGER (0..3) OPTIONAL
+            }
+            PrefixFusedLike ::= SEQUENCE {
+                flag0 FlagSup OPTIONAL,
+                ok    BOOLEAN,
+                bw    ExtBw
+            }
+            SeqOfTailLike ::= SEQUENCE {
+                flag0 FlagSup OPTIONAL,
+                items SEQUENCE (SIZE(1..32)) OF INTEGER (0..7)
+            }
+        END
+    "#;
+    let roots = &["AllOptLike", "PrefixFusedLike", "SeqOfTailLike"];
+
+    // 1. UPER: 2A + 2B + 2C + 2D all planned in Phase 2 and attached to `StructBodyPlan::Codegen`.
+    let (compiled_u, model_u, mut decs_u) =
+        compile_and_decide(asn, CodegenRule::Uper, roots, false, UnrollPolicy::All, &[]);
+    let tables_u = compiled_u.tables.as_view();
+    let ir_u = RuleIrView::new(&tables_u, CodegenRule::Uper);
+    let all_opt_tid = find_tid(&ir_u, &model_u, "AllOptLike");
+    let pref_tid = find_tid(&ir_u, &model_u, "PrefixFusedLike");
+    let seq_of_tid = find_tid(&ir_u, &model_u, "SeqOfTailLike");
+
+    let StructBodyPlan::Codegen {
+        seq_opt: all_opt_plan,
+        ..
+    } = &decs_u.decision(all_opt_tid).unwrap().struct_plan().unwrap().body
+    else {
+        panic!("AllOptLike expected StructBodyPlan::Codegen");
+    };
+    assert!(all_opt_plan.zero_bit_opts.contains(0));
+    assert!(!all_opt_plan.zero_bit_opts.contains(1));
+    assert_eq!(
+        all_opt_plan.all_opt_fast_skip,
+        Some(AllOptFastSkipPlan {
+            payload_mask: 0b011,
+            outline_nonempty_body: false,
+        })
+    );
+    let enc_pack = all_opt_plan
+        .uper_encode_pack
+        .as_ref()
+        .expect("AllOptLike should plan 2C");
+    assert_eq!(enc_pack.consumed_segs, 3);
+    assert_eq!(enc_pack.prefix_payload_mask, 0b011);
+    assert_eq!(enc_pack.rest_payload_mask, 0);
+
+    let StructBodyPlan::Codegen {
+        seq_opt: pref_plan, ..
+    } = &decs_u.decision(pref_tid).unwrap().struct_plan().unwrap().body
+    else {
+        panic!("PrefixFusedLike expected StructBodyPlan::Codegen");
+    };
+    assert!(pref_plan.zero_bit_opts.contains(0));
+    assert!(pref_plan.uper_encode_pack.is_some());
+    let dec_pref = pref_plan
+        .uper_decode_prefix
+        .as_ref()
+        .expect("PrefixFusedLike should plan 2D");
+    assert_eq!(dec_pref.consumed_segs, 3);
+    assert!(matches!(
+        dec_pref.tail,
+        Some(DecodePrefixTail::ExtEnum {
+            m_idx: 2,
+            root_bits: 2,
+            root_count: 4,
+            ..
+        })
+    ));
+
+    let StructBodyPlan::Codegen {
+        seq_opt: tail_plan, ..
+    } = &decs_u.decision(seq_of_tid).unwrap().struct_plan().unwrap().body
+    else {
+        panic!("SeqOfTailLike expected StructBodyPlan::Codegen");
+    };
+    assert!(
+        tail_plan
+            .uper_encode_pack
+            .as_ref()
+            .and_then(|p| p.tail_seq_of)
+            .is_some()
+    );
+    assert!(matches!(
+        tail_plan
+            .uper_decode_prefix
+            .as_ref()
+            .and_then(|p| p.tail),
+        Some(DecodePrefixTail::SeqOfLen {
+            m_idx: 1,
+            lb: 1,
+            len_bits: 5,
+            ..
+        })
+    ));
+
+    // 2. APER: 2A + 2B are planned while UPER-only 2C/2D stay `None`.
+    let (compiled_a, model_a, decs_a) =
+        compile_and_decide(asn, CodegenRule::Aper, roots, false, UnrollPolicy::All, &[]);
+    let tables_a = compiled_a.tables.as_view();
+    let ir_a = RuleIrView::new(&tables_a, CodegenRule::Aper);
+    let all_opt_a = find_tid(&ir_a, &model_a, "AllOptLike");
+    let StructBodyPlan::Codegen {
+        seq_opt: aper_plan, ..
+    } = &decs_a.decision(all_opt_a).unwrap().struct_plan().unwrap().body
+    else {
+        panic!("APER AllOptLike expected StructBodyPlan::Codegen");
+    };
+    assert!(aper_plan.zero_bit_opts.contains(0));
+    assert_eq!(
+        aper_plan.all_opt_fast_skip,
+        Some(AllOptFastSkipPlan {
+            payload_mask: 0b011,
+            outline_nonempty_body: false,
+        })
+    );
+    assert!(aper_plan.uper_encode_pack.is_none());
+    assert!(aper_plan.uper_decode_prefix.is_none());
+
+    // 3. `verify_decisions` rejects corrupted 2B / 2C / 2D plans.
+    {
+        let mut bad = decs_u.clone();
+        if let TypePlanKind::Struct(sp) = &mut bad.types.get_mut(&all_opt_tid).unwrap().plan
+            && let StructBodyPlan::Codegen { seq_opt, .. } = &mut sp.body
+        {
+            seq_opt.all_opt_fast_skip.as_mut().unwrap().payload_mask = 1u64 << 4;
+        }
+        assert!(verify_decisions(&model_u, &bad).is_err());
+    }
+    {
+        let mut bad = decs_u.clone();
+        if let TypePlanKind::Struct(sp) = &mut bad.types.get_mut(&all_opt_tid).unwrap().plan
+            && let StructBodyPlan::Codegen { seq_opt, .. } = &mut sp.body
+        {
+            seq_opt.uper_encode_pack.as_mut().unwrap().max_total_bits = 64;
+        }
+        assert!(verify_decisions(&model_u, &bad).is_err());
+    }
+    {
+        if let TypePlanKind::Struct(sp) = &mut decs_u.types.get_mut(&pref_tid).unwrap().plan
+            && let StructBodyPlan::Codegen { seq_opt, .. } = &mut sp.body
+        {
+            seq_opt.uper_decode_prefix.as_mut().unwrap().consumed_segs = 99;
+        }
+        assert!(verify_decisions(&model_u, &decs_u).is_err());
+    }
+}
+

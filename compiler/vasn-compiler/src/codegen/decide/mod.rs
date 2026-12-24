@@ -14,6 +14,7 @@ pub mod cost_model;
 pub mod hot_path;
 pub mod preamble;
 pub mod seq_of;
+pub mod seq_opt;
 pub mod sroa;
 pub mod types;
 pub mod verify;
@@ -39,6 +40,11 @@ pub use cost_model::CostModel;
 pub use preamble::SparsePreambleRun;
 pub use seq_of::{
     BatchBoolPlan, BatchIntPlan, BatchStructPlan, SeqOfDecision, is_batch_bool_elem,
+};
+pub use seq_opt::{
+    AllOptFastSkipPlan, DecodePrefixItem, DecodePrefixTail, EncodePackItem, EncodePackSeqOfTail,
+    SeqCodegenOptPlan, UperDecodePrefixPlan, UperEncodePackPlan, UperSeqHdrKind, ZeroBitOptKind,
+    ZeroBitOptSet,
 };
 pub use types::{
     ChoicePlan, CodecDecisions, DecisionConfig, EnumPlan, ExecTier, InlineHint, OpenTypeDispatch,
@@ -892,11 +898,14 @@ fn compute_struct_inline_hints(
             )
         )
     });
+    let cost = &ctx.config.cost;
     let is_heavy_auto_struct = !is_hot
-        && (s.root_fields.len() > 12
+        && (s.root_fields.len() > cost.max_auto_inline_seq_fields
             || !s.ext_items.is_empty()
             || (is_auto_non_simd
-                && (is_root || non_unit_enum_fields > 4 || has_nested_container)));
+                && (is_root
+                    || non_unit_enum_fields > cost.max_auto_inline_non_unit_fields
+                    || has_nested_container)));
 
     if tier == ExecTier::ColdGen || is_heavy_auto_struct {
         return (InlineHint::Never, InlineHint::Never);
@@ -961,6 +970,13 @@ fn build_struct_decision(
 
     let opt_active = ctx.codegen_opt_active(s1, tid);
     let segments = build_struct_codegen_segments(s, tid, opt_active, s1);
+    let seq_opt = seq_opt::plan_seq_codegen_opts(
+        ctx.model,
+        ctx.ir,
+        s,
+        &segments,
+        header_fusion_bits,
+    );
     let outline_extensions = hot_path::should_outline_struct_extensions(
         s,
         tier,
@@ -985,6 +1001,7 @@ fn build_struct_decision(
                 segments,
                 outline_extensions,
                 sroa_delegate_field,
+                seq_opt: Box::new(seq_opt),
             },
             emit_bit_window_methods,
         }),
@@ -1000,8 +1017,11 @@ fn compute_choice_inline_hints(
 ) -> (InlineHint, InlineHint) {
     let is_root = ctx.root_set.contains(&tid);
     let is_recursive = ctx.model.is_recursive(tid);
-    let is_heavy_auto_choice =
-        !is_hot && (is_root || is_recursive || c.root_arms.len() > 2 || !c.ext_arms.is_empty());
+    let is_heavy_auto_choice = !is_hot
+        && (is_root
+            || is_recursive
+            || c.root_arms.len() > ctx.config.cost.max_auto_inline_choice_arms
+            || !c.ext_arms.is_empty());
     if tier == ExecTier::ColdGen || is_heavy_auto_choice {
         return (InlineHint::Never, InlineHint::Never);
     }

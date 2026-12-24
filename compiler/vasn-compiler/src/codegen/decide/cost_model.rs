@@ -58,6 +58,28 @@ pub struct CostModel {
     /// Maximum root field count for compact `SEQUENCE`/`SET` structs promoted along a P6 root
     /// envelope or as direct inline root arms of a P5 unrolled `CHOICE`. Default: `12`.
     pub max_auto_root_struct_fields: usize,
+    /// Maximum body-struct hop depth once P6 root-envelope BFS leaves the `CHOICE`/wrapper layer.
+    /// Default: `2`.
+    pub max_auto_root_body_hops: usize,
+    /// Minimum floor for total fields (root + outlined `#[cold]` extensions) allowed on a P6
+    /// root-envelope body struct (`effective_cap = max(2 * max_auto_root_struct_fields, this)`).
+    /// Default: `32`.
+    pub max_auto_root_body_total_fields: usize,
+    /// Maximum root fields for a zero-extension inline `CHOICE` root-arm `SEQUENCE` promoted via
+    /// P5 (capped by [`Self::max_auto_root_struct_fields`]). Default: `6`.
+    pub max_auto_choice_arm_zero_ext_fields: usize,
+    /// Maximum root arms for small `CHOICE`s directly referenced inside an APER `FlatIeContainer`
+    /// (capped by [`Self::max_auto_choice_arms`]). Default: `8`.
+    pub max_auto_flat_container_choice_arms: usize,
+    /// Maximum root fields for an `AUTO` (non-`HOT`) `SEQUENCE`/`SET` before forcing
+    /// `#[inline(never)]` to avoid code-size duplication across call sites. Default: `12`.
+    pub max_auto_inline_seq_fields: usize,
+    /// Maximum non-unit-enum root fields for a non-SIMD `AUTO` `SEQUENCE`/`SET` before forcing
+    /// `#[inline(never)]`. Default: `4`.
+    pub max_auto_inline_non_unit_fields: usize,
+    /// Maximum root arms for an `AUTO` (non-`HOT`) `CHOICE` before forcing `#[inline(never)]`.
+    /// Default: `2`.
+    pub max_auto_inline_choice_arms: usize,
 }
 
 impl Default for CostModel {
@@ -79,12 +101,19 @@ impl Default for CostModel {
             max_auto_choice_arms: 16,
             max_auto_root_envelope_depth: 6,
             max_auto_root_struct_fields: 12,
+            max_auto_root_body_hops: 2,
+            max_auto_root_body_total_fields: 32,
+            max_auto_choice_arm_zero_ext_fields: 6,
+            max_auto_flat_container_choice_arms: 8,
+            max_auto_inline_seq_fields: 12,
+            max_auto_inline_non_unit_fields: 4,
+            max_auto_inline_choice_arms: 2,
         }
     }
 }
 
 impl CostModel {
-    /// Validates all 15 heuristic thresholds against their allowed compiler bounds.
+    /// Validates all 22 heuristic thresholds against their allowed compiler bounds.
     ///
     /// Called both by `.vasn-profile` / CLI `--cost` parsing and unconditionally at the start of
     /// Phase 2 (`decide_codegen`) so invalid API-constructed cost models cannot trigger division
@@ -165,6 +194,48 @@ impl CostModel {
             0,
             64,
         )?;
+        check_usize_range(
+            "max_auto_root_body_hops",
+            self.max_auto_root_body_hops,
+            0,
+            8,
+        )?;
+        check_usize_range(
+            "max_auto_root_body_total_fields",
+            self.max_auto_root_body_total_fields,
+            0,
+            256,
+        )?;
+        check_usize_range(
+            "max_auto_choice_arm_zero_ext_fields",
+            self.max_auto_choice_arm_zero_ext_fields,
+            0,
+            64,
+        )?;
+        check_usize_range(
+            "max_auto_flat_container_choice_arms",
+            self.max_auto_flat_container_choice_arms,
+            0,
+            64,
+        )?;
+        check_usize_range(
+            "max_auto_inline_seq_fields",
+            self.max_auto_inline_seq_fields,
+            0,
+            64,
+        )?;
+        check_usize_range(
+            "max_auto_inline_non_unit_fields",
+            self.max_auto_inline_non_unit_fields,
+            0,
+            64,
+        )?;
+        check_usize_range(
+            "max_auto_inline_choice_arms",
+            self.max_auto_inline_choice_arms,
+            0,
+            64,
+        )?;
         Ok(())
     }
 
@@ -236,9 +307,30 @@ impl CostModel {
             "max_auto_root_struct_fields" => {
                 next.max_auto_root_struct_fields = parse_cost_usize(field, val)?;
             }
+            "max_auto_root_body_hops" => {
+                next.max_auto_root_body_hops = parse_cost_usize(field, val)?;
+            }
+            "max_auto_root_body_total_fields" => {
+                next.max_auto_root_body_total_fields = parse_cost_usize(field, val)?;
+            }
+            "max_auto_choice_arm_zero_ext_fields" => {
+                next.max_auto_choice_arm_zero_ext_fields = parse_cost_usize(field, val)?;
+            }
+            "max_auto_flat_container_choice_arms" => {
+                next.max_auto_flat_container_choice_arms = parse_cost_usize(field, val)?;
+            }
+            "max_auto_inline_seq_fields" => {
+                next.max_auto_inline_seq_fields = parse_cost_usize(field, val)?;
+            }
+            "max_auto_inline_non_unit_fields" => {
+                next.max_auto_inline_non_unit_fields = parse_cost_usize(field, val)?;
+            }
+            "max_auto_inline_choice_arms" => {
+                next.max_auto_inline_choice_arms = parse_cost_usize(field, val)?;
+            }
             other => {
                 return Err(format!(
-                    "unknown `cost.*` field `{other}` (expected max_cold_unroll_root_fields, min_bit_window_saved_reads, min_bit_window_coverage_ratio, min_sparse_preamble_run, max_hot_ioc_propagation_entries, max_inline_always_seq_fields, max_inline_always_choice_arms, max_cross_layer_fuse_depth, max_sroa_analysis_depth, max_sroa_wrapper_depth, max_auto_seq_of_elem_fields, max_auto_seq_of_child_depth, max_auto_choice_arms, max_auto_root_envelope_depth, or max_auto_root_struct_fields)"
+                    "unknown `cost.*` field `{other}` (expected max_cold_unroll_root_fields, min_bit_window_saved_reads, min_bit_window_coverage_ratio, min_sparse_preamble_run, max_hot_ioc_propagation_entries, max_inline_always_seq_fields, max_inline_always_choice_arms, max_cross_layer_fuse_depth, max_sroa_analysis_depth, max_sroa_wrapper_depth, max_auto_seq_of_elem_fields, max_auto_seq_of_child_depth, max_auto_choice_arms, max_auto_root_envelope_depth, max_auto_root_struct_fields, max_auto_root_body_hops, max_auto_root_body_total_fields, max_auto_choice_arm_zero_ext_fields, max_auto_flat_container_choice_arms, max_auto_inline_seq_fields, max_auto_inline_non_unit_fields, or max_auto_inline_choice_arms)"
                 ));
             }
         }
@@ -308,6 +400,13 @@ mod tests {
             ("max_auto_choice_arms", "8"),
             ("max_auto_root_envelope_depth", "5"),
             ("max_auto_root_struct_fields", "10"),
+            ("max_auto_root_body_hops", "3"),
+            ("max_auto_root_body_total_fields", "40"),
+            ("max_auto_choice_arm_zero_ext_fields", "8"),
+            ("max_auto_flat_container_choice_arms", "6"),
+            ("max_auto_inline_seq_fields", "10"),
+            ("max_auto_inline_non_unit_fields", "6"),
+            ("max_auto_inline_choice_arms", "4"),
         ] {
             c.set_field(k, v).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
         }
@@ -326,6 +425,13 @@ mod tests {
         assert_eq!(c.max_auto_choice_arms, 8);
         assert_eq!(c.max_auto_root_envelope_depth, 5);
         assert_eq!(c.max_auto_root_struct_fields, 10);
+        assert_eq!(c.max_auto_root_body_hops, 3);
+        assert_eq!(c.max_auto_root_body_total_fields, 40);
+        assert_eq!(c.max_auto_choice_arm_zero_ext_fields, 8);
+        assert_eq!(c.max_auto_flat_container_choice_arms, 6);
+        assert_eq!(c.max_auto_inline_seq_fields, 10);
+        assert_eq!(c.max_auto_inline_non_unit_fields, 6);
+        assert_eq!(c.max_auto_inline_choice_arms, 4);
     }
 
     #[test]
@@ -345,6 +451,13 @@ mod tests {
         assert!(c.set_field("max_auto_choice_arms", "65").is_err());
         assert!(c.set_field("max_auto_root_envelope_depth", "13").is_err());
         assert!(c.set_field("max_auto_root_struct_fields", "65").is_err());
+        assert!(c.set_field("max_auto_root_body_hops", "9").is_err());
+        assert!(c.set_field("max_auto_root_body_total_fields", "257").is_err());
+        assert!(c.set_field("max_auto_choice_arm_zero_ext_fields", "65").is_err());
+        assert!(c.set_field("max_auto_flat_container_choice_arms", "65").is_err());
+        assert!(c.set_field("max_auto_inline_seq_fields", "65").is_err());
+        assert!(c.set_field("max_auto_inline_non_unit_fields", "65").is_err());
+        assert!(c.set_field("max_auto_inline_choice_arms", "65").is_err());
         assert!(c.set_field("unknown_knob", "1").is_err());
         assert_eq!(c, CostModel::default());
     }
