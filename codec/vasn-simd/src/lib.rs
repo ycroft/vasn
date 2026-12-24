@@ -1085,6 +1085,207 @@ mod tests {
     }
 
     #[test]
+    fn read_aligned_sub_reader_preload_all_lengths_and_invariants() {
+        // Exercises all 3 preload modes in `read_aligned_sub_reader`:
+        //   (a) register handoff (`bit_len <= self.bits_left`, including unpadded final 1..7B),
+        //   (b) single unaligned u64 preload (`sub_buf.len() >= 8`, unpadded & padded),
+        //   (c) empty-accumulator fallback (`len == 0` or `sub_buf.len() < 8 && bits_left == 0`).
+        const LENS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16];
+
+        fn verify_sub_invariants(mut sub: BitReader<'_>, expected: &[u8]) {
+            let len = expected.len();
+            assert_eq!(sub.bit_pos(), 0);
+            assert_eq!(sub.remaining_bits(), len * 8);
+            assert!(sub.is_octet_aligned());
+            assert_eq!(sub.align_to_octet(), Ok(()));
+
+            if len == 0 {
+                assert_eq!(sub.read_bit(), Err(CodecError::UnexpectedEof));
+                assert_eq!(sub.read_bits(1), Err(CodecError::UnexpectedEof));
+                assert_eq!(sub.read_aligned_u8(), Err(CodecError::UnexpectedEof));
+                assert_eq!(sub.read_aligned_u8_no_refill(), Err(CodecError::UnexpectedEof));
+                assert_eq!(sub.read_aligned_bytes(0).unwrap(), &[]);
+                return;
+            }
+
+            // Clone 1: mixed bit-level reads + align_to_octet + read_aligned_u8/u16_be + EOF guard.
+            {
+                let mut r = sub.clone();
+                let b0 = expected[0];
+                assert_eq!(r.peek_bits(3).unwrap(), (b0 >> 5) as u64);
+                assert_eq!(r.read_bits(3).unwrap(), (b0 >> 5) as u64);
+                assert_eq!(r.bit_pos(), 3);
+                assert!(!r.is_octet_aligned());
+                assert_eq!(r.remaining_bits(), len * 8 - 3);
+                r.align_to_octet().unwrap();
+                assert_eq!(r.bit_pos(), 8);
+                assert!(r.is_octet_aligned());
+                let mut idx = 1usize;
+                if idx + 2 <= len {
+                    let exp_u16 = u16::from_be_bytes([expected[idx], expected[idx + 1]]);
+                    assert_eq!(r.read_aligned_u16_be().unwrap(), exp_u16);
+                    idx += 2;
+                }
+                if idx < len {
+                    assert_eq!(r.read_aligned_u8_no_refill().unwrap(), expected[idx]);
+                    idx += 1;
+                }
+                if idx < len {
+                    assert_eq!(r.read_aligned_u8().unwrap(), expected[idx]);
+                    idx += 1;
+                }
+                while idx < len {
+                    assert_eq!(r.read_bits(8).unwrap(), expected[idx] as u64);
+                    idx += 1;
+                }
+                assert_eq!(r.remaining_bits(), 0);
+                assert_eq!(r.read_bit(), Err(CodecError::UnexpectedEof));
+                assert_eq!(r.read_bits(1), Err(CodecError::UnexpectedEof));
+            }
+
+            // Clone 2: unaligned multi-bit reads crossing the 8-byte preload boundary (`len = 9, 16`)
+            // and exact 64-bit read when `len >= 8` — verifies low bits past `len` were zeroed.
+            {
+                let mut r = sub.clone();
+                if len >= 8 {
+                    let exp64 = u64::from_be_bytes(expected[..8].try_into().unwrap());
+                    assert_eq!(r.read_bits(64).unwrap(), exp64);
+                    for &b in &expected[8..] {
+                        assert_eq!(r.read_bits(8).unwrap(), b as u64);
+                    }
+                    assert_eq!(r.remaining_bits(), 0);
+                    assert_eq!(r.read_bit(), Err(CodecError::UnexpectedEof));
+                } else {
+                    // Read all `len * 8` bits in one shot and confirm `len * 8 + 1` errors with EOF.
+                    let mut r_eof = sub.clone();
+                    assert_eq!(
+                        r_eof.read_bits((len as u32) * 8 + 1),
+                        Err(CodecError::UnexpectedEof)
+                    );
+                    let mut exp = 0u64;
+                    for &b in expected {
+                        exp = (exp << 8) | (b as u64);
+                    }
+                    assert_eq!(r.read_bits((len as u32) * 8).unwrap(), exp);
+                    assert_eq!(r.remaining_bits(), 0);
+                    assert_eq!(r.read_bit(), Err(CodecError::UnexpectedEof));
+                }
+            }
+
+            // Clone 3: odd 5-bit chunks across full payload (exercises OR-refill after preload).
+            {
+                let mut r = sub.clone();
+                let mut bit_off = 0usize;
+                let total_bits = len * 8;
+                while bit_off < total_bits {
+                    let take = (total_bits - bit_off).min(5) as u32;
+                    let got = r.read_bits(take).unwrap();
+                    let mut exp = 0u64;
+                    for k in 0..(take as usize) {
+                        let p = bit_off + k;
+                        let bit = (expected[p >> 3] >> (7 - (p & 7))) & 1;
+                        exp = (exp << 1) | (bit as u64);
+                    }
+                    assert_eq!(got, exp, "bit mismatch at bit_off={bit_off} for len={len}");
+                    bit_off += take as usize;
+                }
+                assert_eq!(r.read_bit(), Err(CodecError::UnexpectedEof));
+            }
+
+            // Original `sub`: nested `read_aligned_sub_reader` + `read_aligned_bytes`.
+            if len >= 2 {
+                let half = len / 2;
+                let (nested, nraw) = sub.read_aligned_sub_reader(half).unwrap();
+                assert_eq!(nraw, &expected[..half]);
+                assert_eq!(nested.depth(), sub.depth());
+                let tail = sub.read_aligned_bytes(len - half).unwrap();
+                assert_eq!(tail, &expected[half..]);
+                assert_eq!(sub.remaining_bits(), 0);
+            }
+        }
+
+        for &len in LENS {
+            let payload: Vec<u8> = (0..len)
+                .map(|i| ((i as u8).wrapping_mul(0x5B)) ^ 0xA3)
+                .collect();
+
+            // Mode A: Unpadded exact-length slice (`sub_buf.len() == len`, `bits_left == 0` ->
+            // fallback for `len < 8`, u64 preload for `len >= 8`).
+            {
+                let mut r = BitReader::new(&payload);
+                r.enter_depth().unwrap();
+                let (sub, raw) = r.read_aligned_sub_reader(len).unwrap();
+                assert_eq!(raw, payload.as_slice());
+                assert_eq!(sub.depth(), 1);
+                assert_eq!(r.remaining_bits(), 0);
+                verify_sub_invariants(sub, &payload);
+            }
+
+            // Mode B: Unpadded slice with 2-byte prefix read via `read_bits` (so `parent.bits_left`
+            // is primed with trailing bytes, testing register handoff even on final `1..=7B` IE!).
+            {
+                let mut wire = Vec::with_capacity(2 + len);
+                wire.extend_from_slice(&[0xC0, 0x55]);
+                wire.extend_from_slice(&payload);
+                let mut r = BitReader::new(&wire);
+                assert_eq!(r.read_bits(2).unwrap(), 0b11);
+                assert_eq!(r.read_aligned_u8_no_refill().unwrap(), 0x55);
+                let (sub, raw) = r.read_aligned_sub_reader(len).unwrap();
+                assert_eq!(raw, payload.as_slice());
+                assert_eq!(r.remaining_bits(), 0);
+                verify_sub_invariants(sub, &payload);
+            }
+
+            // Mode C: Unpadded slice with non-zero trailing bytes (`sub_buf.len() >= 8` with
+            // `bits_left == 0` via `read_aligned_u8_no_refill`, ensuring trailing 0xFF sentinel
+            // bytes never leak into `sub.bit_buf`).
+            {
+                let mut wire = Vec::with_capacity(1 + len + 10);
+                wire.push(0x42);
+                wire.extend_from_slice(&payload);
+                wire.extend_from_slice(&[0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88, 0x77, 0x66]);
+                let mut r = BitReader::new(&wire);
+                assert_eq!(r.read_aligned_u8_no_refill().unwrap(), 0x42);
+                let (sub, raw) = r.read_aligned_sub_reader(len).unwrap();
+                assert_eq!(raw, payload.as_slice());
+                verify_sub_invariants(sub, &payload);
+                assert_eq!(r.read_aligned_u8_no_refill().unwrap(), 0xFF);
+                assert_eq!(r.read_aligned_u16_be().unwrap(), 0xEEDD);
+            }
+
+            // Mode D: `PaddedSlice` (`has_tail_pad == true`, `sub_buf.len() >= len + 8 >= 8`).
+            {
+                let mut padded_backing = payload.clone();
+                padded_backing.extend_from_slice(&[0xFFu8; PaddedSlice::PAD_BYTES]);
+                let padded = PaddedSlice::from_padded(&padded_backing, len).unwrap();
+                let mut r = BitReader::from_padded(padded);
+                let (sub, raw) = r.read_aligned_sub_reader(len).unwrap();
+                assert_eq!(raw, payload.as_slice());
+                assert_eq!(r.remaining_bits(), 0);
+                verify_sub_invariants(sub, &payload);
+            }
+        }
+
+        // Mode E: Non-byte-multiple `from_bit_slice` outer reader (27 bits = 3B + 3b) + error guards.
+        {
+            let slice = BitSlice::from_bytes(&[0x12, 0x34, 0x56, 0xE0], 27);
+            let mut r = BitReader::from_bit_slice(slice);
+            let (sub, raw) = r.read_aligned_sub_reader(2).unwrap();
+            assert_eq!(raw, &[0x12, 0x34]);
+            verify_sub_invariants(sub, &[0x12, 0x34]);
+            assert_eq!(r.remaining_bits(), 11);
+            assert_eq!(r.read_bits(11).unwrap(), 0b010_1011_0111);
+
+            // Unaligned outer reader rejected with InvalidLayout; oversized len rejected with UnexpectedEof.
+            let mut ru = BitReader::new(&[0xAB, 0xCD]);
+            assert_eq!(ru.read_bits(3).unwrap(), 0b101);
+            assert_eq!(ru.read_aligned_sub_reader(1).err(), Some(CodecError::InvalidLayout));
+            let mut re = BitReader::new(&[0xAB, 0xCD]);
+            assert_eq!(re.read_aligned_sub_reader(3).err(), Some(CodecError::UnexpectedEof));
+        }
+    }
+
+    #[test]
     fn bitstream_short_unaligned_and_uninit_all_lengths_and_offsets() {
         let mut arena_mem = [0xAAu8; 4096];
         let payload: [u8; 40] = core::array::from_fn(|i| ((i as u8).wrapping_mul(37)) ^ 0x5A);

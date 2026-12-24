@@ -596,7 +596,17 @@ impl<'a> BitReader<'a> {
     }
 
     /// Zero-copy borrows `len` octet-aligned bytes as both a sub-[`BitReader`] (inheriting
-    /// tail-padding availability and nesting depth from `self`) and the raw `&'a [u8]` slice.
+    /// tail-padding availability and nesting depth from `self`, and preloading up to 8 bytes into
+    /// `sub.bit_buf` when available) and the raw `&'a [u8]` slice.
+    ///
+    /// Preloading eliminates cold refill chains (`read_bits_slow -> read_bits_tail_cold`) on short
+    /// APER/UPER Open Type payloads (`<= 8 B`) without depending on `has_tail_pad`:
+    /// - When `1 <= len <= 8` and `bit_len <= self.bits_left`, hands off the MSB-aligned bits
+    ///   directly from `self.bit_buf` (covers even the final `1..=7` bytes of an unpadded PDU).
+    /// - Otherwise, when `len > 0 && sub_buf.len() >= 8`, preloads `len.min(8)` big-endian bytes
+    ///   with a single unaligned `u64` load and clears trailing low bits to preserve `bit_buf`'s
+    ///   OR-refill zero-tail invariant.
+    /// - Falls back to an empty accumulator (`bits_left = 0`) when `len == 0` or `sub_buf.len() < 8`.
     ///
     /// Returns [`CodecError::InvalidLayout`] if the reader is not currently octet-aligned.
     #[inline]
@@ -620,6 +630,33 @@ impl<'a> BitReader<'a> {
             Some(min_len) => sub_buf.len() >= min_len,
             None => false,
         };
+        let (pre_byte_pos, pre_bit_buf, pre_bits_left, pre_loaded_bits) = if len == 0 {
+            (0usize, 0u64, 0u32, 0usize)
+        } else if bit_len <= self.bits_left as usize {
+            // `len >= 1` and `self.bits_left <= 64` imply `bit_len` in `8..=64` (`len` in `1..=8`),
+            // so `shift = 64 - take_bits` is strictly in `0..=56` (`< 64`) and all `bit_len` payload
+            // bits are already MSB-aligned in `self.bit_buf`.
+            let take_bits = bit_len as u32;
+            let shift = 64 - take_bits;
+            (len, (self.bit_buf >> shift) << shift, take_bits, bit_len)
+        } else if sub_buf.len() >= 8 {
+            let take_bytes = len.min(8);
+            let take_bits = (take_bytes as u32) * 8;
+            let shift = 64 - take_bits;
+            // SAFETY: `sub_buf.len() >= 8` guarantees 8 readable bytes at `sub_buf.as_ptr()`.
+            // `len >= 1` guarantees `take_bytes` in `1..=8` and `shift = 64 - take_bits` in `0..=56`
+            // (`< 64`); masking clears the low `shift` bits so zero bytes past `len` survive in
+            // `bit_buf` and `BitReader`'s OR-refill zero-tail invariant holds.
+            let raw_word = u64::from_be(unsafe { sub_buf.as_ptr().cast::<u64>().read_unaligned() });
+            (
+                take_bytes,
+                (raw_word >> shift) << shift,
+                take_bits,
+                take_bytes * 8,
+            )
+        } else {
+            (0usize, 0u64, 0u32, 0usize)
+        };
         if bit_len < self.bits_left as usize {
             let shift = bit_len as u32;
             self.bit_buf <<= shift;
@@ -633,11 +670,11 @@ impl<'a> BitReader<'a> {
         let sub = BitReader {
             buf: sub_buf,
             data_len: len,
-            byte_pos: 0,
-            bit_buf: 0,
-            bits_left: 0,
+            byte_pos: pre_byte_pos,
+            bit_buf: pre_bit_buf,
+            bits_left: pre_bits_left,
             total_bits: bit_len,
-            loaded_bits: 0,
+            loaded_bits: pre_loaded_bits,
             has_tail_pad,
             depth: self.depth,
         };
