@@ -260,6 +260,81 @@ impl<'buf> BumpArena<'buf> {
         }
     }
 
+    /// Allocates `byte_len` (`0..=8`) bytes in the arena initialized with the top `byte_len`
+    /// big-endian bytes of `word_msb` (byte 0 = bits `56..64`, byte 1 = bits `48..56`, ...),
+    /// using a direct register store with zero stack staging and zero `memcpy` PLT calls.
+    ///
+    /// - Returns `Ok(&[])` without advancing the arena when `byte_len == 0`.
+    /// - Returns [`CodecError::InvalidConstraint`] when `byte_len > 8`.
+    /// - Returns [`CodecError::ArenaOom`] when `self.remaining() < byte_len`.
+    #[inline]
+    pub fn alloc_short_be_u64(
+        &mut self,
+        word_msb: u64,
+        byte_len: usize,
+    ) -> Result<&'buf [u8], CodecError> {
+        if byte_len == 0 {
+            return Ok(&[]);
+        }
+        if byte_len > 8 {
+            return Err(CodecError::InvalidConstraint);
+        }
+        let avail = self.cap - self.offset;
+        if avail >= 8 {
+            // SAFETY: `self.offset + 8 <= self.cap` guarantees 8 uniquely owned writable bytes in
+            // the unallocated arena tail `[self.offset..self.cap)`, strictly disjoint from every
+            // previously returned slice `[0..self.offset)`. Advancing `self.offset` by `byte_len`
+            // keeps any trailing `8 - byte_len` slack bytes inside the unallocated tail and returns
+            // a fully initialized `&'buf [u8]` spanning `[old_offset..old_offset + byte_len)`.
+            unsafe {
+                let dst = self.base.add(self.offset);
+                dst.cast::<u64>().write_unaligned(word_msb.to_be());
+                self.offset += byte_len;
+                return Ok(slice::from_raw_parts(dst.cast_const(), byte_len));
+            }
+        }
+        self.alloc_short_be_u64_tail_cold(word_msb, byte_len)
+    }
+
+    /// Cold exact-tail fallback for [`Self::alloc_short_be_u64`] when `self.remaining() < 8`.
+    #[cold]
+    #[inline(never)]
+    fn alloc_short_be_u64_tail_cold(
+        &mut self,
+        word_msb: u64,
+        byte_len: usize,
+    ) -> Result<&'buf [u8], CodecError> {
+        debug_assert!((1..=8).contains(&byte_len));
+        let avail = self.cap - self.offset;
+        if byte_len > avail {
+            return Err(CodecError::ArenaOom);
+        }
+        // SAFETY: `1 <= byte_len <= avail < 8` proves `[self.offset..self.offset + byte_len)` lies
+        // strictly within the unallocated arena tail `[self.offset..self.cap)`, disjoint from all
+        // previously returned slices. Since `byte_len` is in `1..=7`, `shift = 64 - byte_len * 8`
+        // is strictly in `8..=56` (`< 64`), and every overlapping 1/2/4-byte big-endian unaligned
+        // store writes strictly within `[0..byte_len)` without over-writing past `byte_len`.
+        unsafe {
+            let dst = self.base.add(self.offset);
+            let shift = 64 - (byte_len as u32) * 8;
+            if byte_len >= 4 {
+                let hi = ((word_msb >> 32) as u32).to_be();
+                let lo = ((word_msb >> shift) as u32).to_be();
+                dst.cast::<u32>().write_unaligned(hi);
+                dst.add(byte_len - 4).cast::<u32>().write_unaligned(lo);
+            } else if byte_len >= 2 {
+                let hi = ((word_msb >> 48) as u16).to_be();
+                let lo = (word_msb >> shift) as u8;
+                dst.cast::<u16>().write_unaligned(hi);
+                dst.add(byte_len - 1).write(lo);
+            } else {
+                dst.write((word_msb >> 56) as u8);
+            }
+            self.offset += byte_len;
+            Ok(slice::from_raw_parts(dst.cast_const(), byte_len))
+        }
+    }
+
     /// Allocates a slice of `len` elements initialized by calling `f(index)` for `0..len`.
     ///
     /// If `f` returns `Err(e)` or panics on element `i`, all previously initialized elements

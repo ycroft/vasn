@@ -256,6 +256,93 @@ mod tests {
     }
 
     #[test]
+    fn bump_arena_alloc_short_be_u64_boundaries() {
+        const WORD: u64 = 0x12_34_56_78_9A_BC_DE_F0;
+        const EXPECTED: [u8; 8] = WORD.to_be_bytes();
+
+        // 1. Safe boundary validation: byte_len == 0 (no-op) and byte_len > 8 (InvalidConstraint).
+        {
+            let mut backing = [0xAAu8; 16];
+            let mut arena = BumpArena::new(&mut backing);
+            assert_eq!(arena.alloc_short_be_u64(WORD, 0).unwrap(), &[]);
+            assert_eq!(arena.used(), 0);
+            assert_eq!(
+                arena.alloc_short_be_u64(WORD, 9),
+                Err(CodecError::InvalidConstraint)
+            );
+            assert_eq!(
+                arena.alloc_short_be_u64(WORD, usize::MAX),
+                Err(CodecError::InvalidConstraint)
+            );
+            assert_eq!(arena.used(), 0);
+        }
+
+        // 2. Fast path (`avail >= 8`): consecutive allocations of all lengths 1..=8 share slack safely
+        //    without mutating earlier returned slices.
+        {
+            let mut backing = [0x55u8; 64];
+            let mut arena = BumpArena::new(&mut backing);
+            let mut slices: Vec<&[u8]> = Vec::new();
+            let mut total = 0usize;
+            for byte_len in 1..=8usize {
+                let w = WORD.rotate_left((byte_len as u32) * 8);
+                let s = arena.alloc_short_be_u64(w, byte_len).unwrap();
+                assert_eq!(s, &w.to_be_bytes()[..byte_len]);
+                slices.push(s);
+                total += byte_len;
+                assert_eq!(arena.used(), total);
+            }
+            // Re-verify every earlier slice remained intact after subsequent 8B slack writes.
+            for (i, s) in slices.iter().enumerate() {
+                let byte_len = i + 1;
+                let w = WORD.rotate_left((byte_len as u32) * 8);
+                assert_eq!(*s, &w.to_be_bytes()[..byte_len]);
+            }
+        }
+
+        // 3. Cold exact-tail path (`avail < 8`): test every capacity `cap in 0..=8` and every
+        //    `byte_len in 1..=8`, verifying exact bytes, exact `used()`, and OOM leaving `used` unchanged.
+        for cap in 0..=8usize {
+            for byte_len in 1..=8usize {
+                let mut backing = [0xCCu8; 8];
+                let mut arena = BumpArena::new(&mut backing[..cap]);
+                if byte_len <= cap {
+                    let s = arena.alloc_short_be_u64(WORD, byte_len).unwrap();
+                    assert_eq!(s, &EXPECTED[..byte_len]);
+                    assert_eq!(arena.used(), byte_len);
+                } else {
+                    assert_eq!(
+                        arena.alloc_short_be_u64(WORD, byte_len),
+                        Err(CodecError::ArenaOom)
+                    );
+                    assert_eq!(arena.used(), 0);
+                }
+            }
+        }
+
+        // 4. Cold tail after prior allocation (`avail` in `1..=7`): ensure sentinel bytes beyond `cap`
+        //    and prior allocated prefix are never clobbered.
+        for avail in 1..=7usize {
+            let mut full = [0xEEu8; 16];
+            let prefix_len = 5usize;
+            let cap = prefix_len + avail;
+            {
+                let mut arena = BumpArena::new(&mut full[..cap]);
+                let pfx = arena.alloc_slice_copy(&[1u8, 2, 3, 4, 5]).unwrap();
+                let tail = arena.alloc_short_be_u64(WORD, avail).unwrap();
+                assert_eq!(pfx, &[1, 2, 3, 4, 5]);
+                assert_eq!(tail, &EXPECTED[..avail]);
+                assert_eq!(arena.used(), cap);
+                assert_eq!(arena.alloc_short_be_u64(WORD, 1), Err(CodecError::ArenaOom));
+            }
+            assert!(
+                full[cap..].iter().all(|&b| b == 0xEE),
+                "cold tail over-wrote past arena capacity (avail={avail})"
+            );
+        }
+    }
+
+    #[test]
     fn fixed_vec_lifecycle_and_drop() {
         let drops = Cell::new(0usize);
         #[derive(Debug)]

@@ -720,17 +720,87 @@ pub fn encode_bit_string_fixed_u128(
     writer.write_bits_u128(val, bit_len)
 }
 
-/// Internal helper: reads `bit_len` unaligned bits into a `BitSlice<'a>` (zero-copy when
-/// octet-aligned and `bit_len` is a multiple of 8; register-accumulator fast path for `<= 64`
-/// bits; otherwise zero-memset SIMD `bit_copy` into `arena`).
-fn read_bit_slice_exact<'a>(
+/// Loads `1..=8` big-endian bytes from `bytes[..byte_len]` into the low `byte_len * 8` bits of a
+/// `u64` without per-byte bounds checks or `memcpy`.
+///
+/// # Safety
+/// Caller MUST guarantee `1 <= byte_len <= 8` and `byte_len <= bytes.len()`.
+#[inline(always)]
+unsafe fn load_short_be_u64_unchecked(bytes: &[u8], byte_len: usize) -> u64 {
+    debug_assert!((1..=8).contains(&byte_len));
+    debug_assert!(byte_len <= bytes.len());
+    let ptr = bytes.as_ptr();
+    // SAFETY: Caller guarantees `1 <= byte_len <= 8` and `byte_len <= bytes.len()`, so every
+    // overlapping 1/2/4/8-byte unaligned load below stays strictly within `bytes[0..byte_len]`.
+    unsafe {
+        if byte_len == 1 {
+            *ptr as u64
+        } else if byte_len <= 3 {
+            let hi = u16::from_be(ptr.cast::<u16>().read_unaligned()) as u64;
+            if byte_len == 2 {
+                hi
+            } else {
+                (hi << 8) | (*ptr.add(2) as u64)
+            }
+        } else if byte_len <= 7 {
+            let hi = u32::from_be(ptr.cast::<u32>().read_unaligned()) as u64;
+            if byte_len == 4 {
+                hi
+            } else {
+                let lo = u32::from_be(ptr.add(byte_len - 4).cast::<u32>().read_unaligned()) as u64;
+                let rem_bits = ((byte_len - 4) as u32) * 8;
+                (hi << rem_bits) | (lo & ((1u64 << rem_bits) - 1))
+            }
+        } else {
+            u64::from_be(ptr.cast::<u64>().read_unaligned())
+        }
+    }
+}
+
+/// Fast path for constrained short UPER `BIT STRING (SIZE(lb..=u))` with `u <= 64`: reads the
+/// length determinant and payload directly through the 64-bit bit accumulator and writes into
+/// `arena` via [`BumpArena::alloc_short_be_u64`] with zero stack staging and zero `memcpy` PLT.
+#[inline]
+fn decode_bit_string_short_u64<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    lb: usize,
+    u: usize,
+) -> Result<BitSlice<'a>, CodecError> {
+    debug_assert!(u <= 64);
+    if lb > u {
+        return Err(CodecError::InvalidConstraint);
+    }
+    if u == 0 {
+        return Ok(BitSlice::empty());
+    }
+    let bit_len = if lb == u {
+        u
+    } else {
+        decode_length_constrained(reader, lb, u)?
+    };
+    if bit_len == 0 {
+        return Ok(BitSlice::empty());
+    }
+    // Invariant: `1 <= bit_len <= u <= 64`, so `64 - bits` is strictly in `0..=63`.
+    // Read bits BEFORE arena allocation so EOF never advances `arena.offset`.
+    let bits = bit_len as u32;
+    let val = reader.read_bits(bits)?;
+    let byte_len = (bit_len + 7) >> 3;
+    let dst = arena.alloc_short_be_u64(val << (64 - bits), byte_len)?;
+    Ok(BitSlice::from_bytes(dst, bits))
+}
+
+/// Cold path for `read_bit_slice_exact` when `bit_len > 64`: zero-copy borrows when octet-aligned
+/// and `bit_len % 8 == 0`, otherwise copies into `arena` via zero-memset SIMD `bit_copy`.
+#[cold]
+#[inline(never)]
+fn read_bit_slice_long_cold<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     bit_len: usize,
 ) -> Result<BitSlice<'a>, CodecError> {
-    if bit_len == 0 {
-        return Ok(BitSlice::empty());
-    }
+    debug_assert!(bit_len > 64);
     let bit_len_u32 = u32::try_from(bit_len).map_err(|_| CodecError::CapacityExceeded)?;
     if bit_len > reader.remaining_bits() {
         return Err(CodecError::UnexpectedEof);
@@ -738,14 +808,6 @@ fn read_bit_slice_exact<'a>(
     if reader.is_octet_aligned() && (bit_len & 7) == 0 {
         let bytes = reader.read_aligned_bytes(bit_len >> 3)?;
         return Ok(BitSlice::from_bytes(bytes, bit_len_u32));
-    }
-    if bit_len <= 64 {
-        let bits = bit_len as u32;
-        let val = reader.read_bits(bits)?;
-        let byte_len = bit_len.div_ceil(8);
-        let be = (val << (64 - bits)).to_be_bytes();
-        let dst = arena.alloc_slice_copy(&be[..byte_len])?;
-        return Ok(BitSlice::from_bytes(dst, bit_len_u32));
     }
     let byte_len = bit_len.div_ceil(8);
     let dst = arena.alloc_uninit_bytes(byte_len, 1)?;
@@ -764,7 +826,32 @@ fn read_bit_slice_exact<'a>(
     Ok(BitSlice::from_bytes(init, bit_len_u32))
 }
 
+/// Internal helper: reads `bit_len` unaligned bits into a `BitSlice<'a>` (register-accumulator +
+/// [`BumpArena::alloc_short_be_u64`] fast path for `<= 64` bits; zero-copy or SIMD `bit_copy`
+/// cold path for `> 64` bits).
+#[inline]
+fn read_bit_slice_exact<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    bit_len: usize,
+) -> Result<BitSlice<'a>, CodecError> {
+    if bit_len == 0 {
+        return Ok(BitSlice::empty());
+    }
+    if bit_len <= 64 {
+        // Invariant: `1 <= bit_len <= 64`, so `64 - bits` is strictly in `0..=63`.
+        let bits = bit_len as u32;
+        let val = reader.read_bits(bits)?;
+        let byte_len = (bit_len + 7) >> 3;
+        let dst = arena.alloc_short_be_u64(val << (64 - bits), byte_len)?;
+        return Ok(BitSlice::from_bytes(dst, bits));
+    }
+    read_bit_slice_long_cold(reader, arena, bit_len)
+}
+
 /// Internal helper: decodes an unconstrained (possibly fragmented) UPER `BIT STRING`.
+#[cold]
+#[inline(never)]
 fn decode_bit_string_unconstrained<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
@@ -846,11 +933,10 @@ fn decode_bit_string_fragmented_cold<'a>(
     Ok(BitSlice::from_bytes(init, total_bits_u32))
 }
 
-/// Decodes a general UPER `BIT STRING` into a [`BitSlice<'a>`] (X.691 §16).
-///
-/// Zero-copy borrows from the input buffer when octet-aligned, non-fragmented, and `bit_len % 8 == 0`;
-/// otherwise copies via `vasn_simd::ops::bit_copy` into `arena`.
-pub fn decode_bit_string_slice<'a>(
+/// Outlined fallback for [`decode_bit_string_slice`] handling extensible, unconstrained, or `ub > 64`
+/// `BIT STRING`s.
+#[inline(never)]
+fn decode_bit_string_slice_slow<'a>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     lb: usize,
@@ -861,7 +947,7 @@ pub fn decode_bit_string_slice<'a>(
         return decode_bit_string_unconstrained(reader, arena);
     }
     match ub {
-        Some(0) => Ok(BitSlice::empty()),
+        Some(u) if u <= 64 => decode_bit_string_short_u64(reader, arena, lb, u),
         Some(u) if u < 65536 => {
             if lb > u {
                 return Err(CodecError::InvalidConstraint);
@@ -877,6 +963,30 @@ pub fn decode_bit_string_slice<'a>(
     }
 }
 
+/// Decodes a general UPER `BIT STRING` into a [`BitSlice<'a>`] (X.691 §16).
+///
+/// Short bit strings (`bit_len <= 64`) use a zero-`memcpy` 64-bit register accumulator +
+/// [`BumpArena::alloc_short_be_u64`] fast path (constant-folding constrained `ub <= 64` call sites).
+/// Longer non-fragmented bit strings (`bit_len > 64`) zero-copy borrow from the input buffer when
+/// octet-aligned and `bit_len % 8 == 0`, or copy via `vasn_simd::ops::bit_copy` into `arena`.
+#[inline]
+pub fn decode_bit_string_slice<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    lb: usize,
+    ub: Option<usize>,
+    extensible: bool,
+) -> Result<BitSlice<'a>, CodecError> {
+    if !extensible {
+        if let Some(u) = ub {
+            if u <= 64 {
+                return decode_bit_string_short_u64(reader, arena, lb, u);
+            }
+        }
+    }
+    decode_bit_string_slice_slow(reader, arena, lb, ub, extensible)
+}
+
 /// Internal helper: writes `bit_len` bits from `bytes` (starting at byte 0) into `writer`.
 #[inline]
 fn write_raw_bits_from_bytes(
@@ -888,7 +998,15 @@ fn write_raw_bits_from_bytes(
         return Ok(());
     }
     if bit_len <= 64 {
-        return writer.write_short_bits_be(bytes, bit_len as u32);
+        let byte_len = (bit_len + 7) >> 3;
+        if byte_len > bytes.len() {
+            return Err(CodecError::InvalidConstraint);
+        }
+        // SAFETY: `1 <= bit_len <= 64` implies `1 <= byte_len <= 8`, and `byte_len <= bytes.len()`
+        // was verified directly above.
+        let word = unsafe { load_short_be_u64_unchecked(bytes, byte_len) };
+        let pad = ((byte_len as u32) * 8) - (bit_len as u32);
+        return writer.write_bits(word >> pad, bit_len as u32);
     }
     let full_bytes = bit_len >> 3;
     let rem_bits = (bit_len & 7) as u32;
@@ -901,7 +1019,75 @@ fn write_raw_bits_from_bytes(
     Ok(())
 }
 
+/// Fast path for constrained short UPER `BIT STRING (SIZE(lb..=u))` with `u <= 64`: fuses
+/// `(ext=0)? + constrained_length + payload` into a single [`BitWriter::write_bits`] whenever
+/// `hdr_bits + bit_len <= 64` (stripping any dirty trailing bits past `bit_len`).
+#[inline]
+fn encode_bit_string_short_u64(
+    writer: &mut BitWriter<'_>,
+    bits: BitSlice<'_>,
+    lb: usize,
+    u: usize,
+    write_ext_zero: bool,
+) -> Result<(), CodecError> {
+    debug_assert!(u <= 64);
+    if lb > u {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let bit_len = bits.bit_len as usize;
+    if bit_len < lb || bit_len > u {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let byte_len = (bit_len + 7) >> 3;
+    if byte_len > bits.bytes.len() {
+        return Err(CodecError::InvalidConstraint);
+    }
+
+    let range = (u - lb) + 1;
+    let len_bits = if range <= 1 {
+        0u32
+    } else {
+        uper_bit_width(range as u64)
+    };
+    let hdr_bits = len_bits + u32::from(write_ext_zero);
+    let len_off = (bit_len - lb) as u64;
+    let total_bits = hdr_bits + (bit_len as u32);
+    if total_bits == 0 {
+        return Ok(());
+    }
+
+    let payload = if bit_len == 0 {
+        0u64
+    } else {
+        // SAFETY: `1 <= bit_len <= u <= 64` implies `1 <= byte_len <= 8`, and
+        // `byte_len <= bits.bytes.len()` was verified above.
+        let word = unsafe { load_short_be_u64_unchecked(bits.bytes, byte_len) };
+        // Right-shifting by `pad = byte_len * 8 - bit_len` (`0..=7`) strips any dirty trailing low
+        // bits in `bits.bytes[byte_len - 1]` and leaves strictly `bit_len` bits in `[0..bit_len)`.
+        let pad = ((byte_len as u32) * 8) - (bit_len as u32);
+        word >> pad
+    };
+
+    if total_bits <= 64 {
+        // Invariant: when `hdr_bits == 0`, `combined = payload` (safe even when `bit_len == 64`).
+        // When `hdr_bits >= 1`, `hdr_bits + bit_len <= 64` strictly guarantees `bit_len <= 63`
+        // (zero shift overflow) and `payload < (1 << bit_len)`. When `write_ext_zero`, the MSB at
+        // bit `len_bits + bit_len` is 0 because `len_off < range <= (1 << len_bits)`.
+        let combined = if hdr_bits == 0 {
+            payload
+        } else {
+            (len_off << (bit_len as u32)) | payload
+        };
+        writer.write_bits(combined, total_bits)
+    } else {
+        writer.write_bits(len_off, hdr_bits)?;
+        writer.write_bits(payload, bit_len as u32)
+    }
+}
+
 /// Internal helper: encodes an unconstrained (possibly fragmented) UPER `BIT STRING`.
+#[cold]
+#[inline(never)]
 fn encode_bit_string_unconstrained(
     writer: &mut BitWriter<'_>,
     bits: BitSlice<'_>,
@@ -924,8 +1110,10 @@ fn encode_bit_string_unconstrained(
     }
 }
 
-/// Encodes a general UPER `BIT STRING` from a [`BitSlice`] (X.691 §16).
-pub fn encode_bit_string_slice(
+/// Outlined fallback for [`encode_bit_string_slice`] handling extensible, unconstrained, or `ub > 64`
+/// `BIT STRING`s.
+#[inline(never)]
+fn encode_bit_string_slice_slow(
     writer: &mut BitWriter<'_>,
     bits: BitSlice<'_>,
     lb: usize,
@@ -947,6 +1135,11 @@ pub fn encode_bit_string_slice(
     };
     if extensible {
         if in_root {
+            if let Some(u) = ub {
+                if u <= 64 {
+                    return encode_bit_string_short_u64(writer, bits, lb, u, true);
+                }
+            }
             writer.write_bit(false)?;
         } else {
             writer.write_bit(true)?;
@@ -966,6 +1159,29 @@ pub fn encode_bit_string_slice(
         }
         _ => encode_bit_string_unconstrained(writer, bits),
     }
+}
+
+/// Encodes a general UPER `BIT STRING` from a [`BitSlice`] (X.691 §16).
+///
+/// Non-extensible constrained short bit strings (`ub <= 64`) execute an inline register fast path
+/// fusing length determinant and payload into a single [`BitWriter::write_bits`] whenever
+/// `len_bits + bit_len <= 64`.
+#[inline]
+pub fn encode_bit_string_slice(
+    writer: &mut BitWriter<'_>,
+    bits: BitSlice<'_>,
+    lb: usize,
+    ub: Option<usize>,
+    extensible: bool,
+) -> Result<(), CodecError> {
+    if !extensible {
+        if let Some(u) = ub {
+            if u <= 64 {
+                return encode_bit_string_short_u64(writer, bits, lb, u, false);
+            }
+        }
+    }
+    encode_bit_string_slice_slow(writer, bits, lb, ub, extensible)
 }
 
 /// Decodes a UPER `BIT STRING (CONTAINING T)` (X.691 §11.1.3.2).

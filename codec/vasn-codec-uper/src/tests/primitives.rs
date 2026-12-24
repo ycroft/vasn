@@ -1020,6 +1020,239 @@ fn decode_open_type_reader_aligned_padded_unaligned_and_fragmented() {
 }
 
 // -----------------------------------------------------------------------
+// 6b. Short Variable BIT STRING (ub <= 64) Register Fast Path & Edge Cases
+// -----------------------------------------------------------------------
+
+#[test]
+fn bit_string_slice_short_u64_boundaries_and_dirty_tails() {
+    // Reference bit-by-bit UPER BIT STRING encoder to prove wire-level bit-for-bit identity.
+    fn encode_ref(
+        writer: &mut BitWriter<'_>,
+        bits: BitSlice<'_>,
+        lb: usize,
+        ub: Option<usize>,
+        extensible: bool,
+    ) {
+        let n = bits.bit_len as usize;
+        let in_root = match ub {
+            Some(u) => n >= lb && n <= u,
+            None => n >= lb,
+        };
+        let eff_ub = if extensible {
+            writer.write_bit(!in_root).unwrap();
+            if in_root { ub } else { None }
+        } else {
+            assert!(in_root);
+            ub
+        };
+        match eff_ub {
+            Some(0) => return,
+            Some(u) if u < 65536 => {
+                if lb < u {
+                    encode_length_constrained(writer, lb, u, n).unwrap();
+                }
+            }
+            _ => {
+                let det = encode_length_unconstrained(writer, n).unwrap();
+                assert_eq!(det, LengthDeterminant::Complete(n));
+            }
+        }
+        for i in 0..n {
+            writer.write_bit(bits.get_bit(i)).unwrap();
+        }
+    }
+
+    const BIT_LENS: &[usize] = &[0, 1, 7, 8, 9, 15, 16, 24, 31, 32, 48, 56, 57, 63, 64, 65];
+    const CONSTRAINTS: &[(usize, Option<usize>, bool)] = &[
+        (0, Some(0), false),
+        (0, Some(0), true),
+        (1, Some(1), false),
+        (8, Some(8), false),
+        (64, Some(64), false),
+        (64, Some(64), true),
+        (1, Some(32), false),  // LTE supportedBandwidthCombinationSet-r10/r11/r13
+        (1, Some(32), true),
+        (0, Some(64), false),  // total_bits crosses 64 at bit_len=57..64
+        (0, Some(64), true),   // total_bits crosses 64 at bit_len=56..64 & ext at 65
+        (0, Some(128), false), // ub > 64 slow path with runtime bit_len <= 64 and 65
+        (0, None, false),      // unconstrained short & 65b
+    ];
+
+    for &(lb, ub, ext) in CONSTRAINTS {
+        for &bit_len in BIT_LENS {
+            let in_root = match ub {
+                Some(u) => bit_len >= lb && bit_len <= u,
+                None => bit_len >= lb,
+            };
+            if !ext && !in_root {
+                continue;
+            }
+            let byte_len = bit_len.div_ceil(8);
+            // Deliberately inject dirty 1-bits in unused low trailing bits of the last byte!
+            let mut dirty_bytes: Vec<u8> = (0..byte_len)
+                .map(|i| (i as u8).wrapping_mul(0x3D) ^ 0xA5)
+                .collect();
+            let mut clean_bytes = dirty_bytes.clone();
+            let rem = bit_len & 7;
+            if rem != 0 {
+                let trailing_mask = (1u8 << (8 - rem)) - 1;
+                dirty_bytes[byte_len - 1] |= trailing_mask;
+                clean_bytes[byte_len - 1] &= !trailing_mask;
+            }
+            let bs_dirty = BitSlice::from_bytes(&dirty_bytes, bit_len as u32);
+
+            for lead_bits in 0..8u32 {
+                let lead_val = if lead_bits == 0 {
+                    0
+                } else {
+                    (0xB7u64 & ((1u64 << lead_bits) - 1)) | 1
+                };
+                let mut wire = [0x5Au8; 64];
+                let mut w = BitWriter::new(&mut wire);
+                w.write_bits(lead_val, lead_bits).unwrap();
+                encode_bit_string_slice(&mut w, bs_dirty, lb, ub, ext).unwrap();
+                w.write_bits(0b10110, 5).unwrap();
+                let (enc, enc_bits) = w.finish_bit_len().unwrap();
+
+                let mut ref_wire = [0xA5u8; 64];
+                let mut wr = BitWriter::new(&mut ref_wire);
+                wr.write_bits(lead_val, lead_bits).unwrap();
+                encode_ref(&mut wr, bs_dirty, lb, ub, ext);
+                wr.write_bits(0b10110, 5).unwrap();
+                let (ref_enc, ref_bits) = wr.finish_bit_len().unwrap();
+
+                assert_eq!(
+                    (enc_bits, enc),
+                    (ref_bits, ref_enc),
+                    "wire mismatch: lb={lb}, ub={ub:?}, ext={ext}, bit_len={bit_len}, lead={lead_bits}"
+                );
+
+                // Decode with generous arena (`avail >= 8` fast path).
+                let mut arena_buf = [0xCCu8; 64];
+                let mut arena = BumpArena::new(&mut arena_buf);
+                let mut r = BitReader::new(enc);
+                assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+                let dec = decode_bit_string_slice(&mut r, &mut arena, lb, ub, ext).unwrap();
+                assert_eq!(dec.bit_len, bit_len as u32);
+                assert_eq!(
+                    dec.bytes,
+                    clean_bytes.as_slice(),
+                    "decoded bytes mismatch: lb={lb}, ub={ub:?}, ext={ext}, bit_len={bit_len}, lead={lead_bits}"
+                );
+                assert_eq!(r.read_bits(5).unwrap(), 0b10110);
+
+                // Decode with exact tight arena (`avail == byte_len`, exercises `avail < 8` cold tail).
+                if byte_len <= 8 {
+                    let mut tight_buf = [0xDDu8; 8];
+                    let mut tight_arena = BumpArena::new(&mut tight_buf[..byte_len]);
+                    let mut rt = BitReader::new(enc);
+                    assert_eq!(rt.read_bits(lead_bits).unwrap(), lead_val);
+                    let dec_t =
+                        decode_bit_string_slice(&mut rt, &mut tight_arena, lb, ub, ext).unwrap();
+                    assert_eq!(dec_t.bit_len, bit_len as u32);
+                    assert_eq!(dec_t.bytes, clean_bytes.as_slice());
+                    assert_eq!(rt.read_bits(5).unwrap(), 0b10110);
+
+                    if byte_len > 0 {
+                        let mut oom_buf = [0xEEu8; 8];
+                        let mut oom_arena = BumpArena::new(&mut oom_buf[..byte_len - 1]);
+                        let mut ro = BitReader::new(enc);
+                        assert_eq!(ro.read_bits(lead_bits).unwrap(), lead_val);
+                        assert_eq!(
+                            decode_bit_string_slice(&mut ro, &mut oom_arena, lb, ub, ext),
+                            Err(CodecError::ArenaOom)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit dirty trailing bits check: `bytes = &[0xFF], bit_len = 3` must encode as `111`,
+    // never polluting adjacent bits or shifting out of bounds.
+    {
+        let mut wire = [0u8; 16];
+        let mut w = BitWriter::new(&mut wire);
+        let bs = BitSlice::from_bytes(&[0xFF], 3);
+        encode_bit_string_slice(&mut w, bs, 1, Some(8), false).unwrap();
+        w.write_bits(0b00, 2).unwrap();
+        let (enc, total_bits) = w.finish_bit_len().unwrap();
+        // len=3 -> len_off = 2 (0b010 in 3 bits), payload = 0b111 (3 bits), trailer = 0b00 -> 0b0101_1100 = 0x5C
+        assert_eq!(total_bits, 8);
+        assert_eq!(enc, &[0x5C]);
+
+        let mut abuf = [0u8; 16];
+        let mut a = BumpArena::new(&mut abuf);
+        let mut r = BitReader::new(enc);
+        let dec = decode_bit_string_slice(&mut r, &mut a, 1, Some(8), false).unwrap();
+        assert_eq!(dec.bit_len, 3);
+        assert_eq!(dec.bytes, &[0xE0]);
+    }
+
+    // Error & invariant checks: invalid bounds, out-of-range non-extensible, short backing slice,
+    // and EOF must NOT advance `arena.used()`.
+    {
+        let mut wire = [0u8; 16];
+        let mut w = BitWriter::new(&mut wire);
+        assert_eq!(
+            encode_bit_string_slice(&mut w, BitSlice::empty(), 1, Some(0), false),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            encode_bit_string_slice(&mut w, BitSlice::empty(), 1, Some(32), false),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            encode_bit_string_slice(&mut w, BitSlice::from_bytes(&[0xFF; 5], 33), 1, Some(32), false),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            encode_bit_string_slice(
+                &mut w,
+                BitSlice {
+                    bytes: &[],
+                    bit_len: 1,
+                },
+                1,
+                Some(32),
+                false,
+            ),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(
+            encode_bit_string_slice(
+                &mut w,
+                BitSlice {
+                    bytes: &[0xFF],
+                    bit_len: 9,
+                },
+                1,
+                Some(32),
+                false,
+            ),
+            Err(CodecError::InvalidConstraint)
+        );
+
+        let mut abuf = [0u8; 32];
+        let mut a = BumpArena::new(&mut abuf);
+        let mut r_bad_bounds = BitReader::new(&[0xFF; 4]);
+        assert_eq!(
+            decode_bit_string_slice(&mut r_bad_bounds, &mut a, 1, Some(0), false),
+            Err(CodecError::InvalidConstraint)
+        );
+        assert_eq!(a.used(), 0);
+
+        // Truncated wire: len_off = 31 -> bit_len = 32 (5 bits `11111`), followed by only 3 bits -> EOF!
+        let mut r_eof = BitReader::new(&[0xF8]);
+        assert_eq!(
+            decode_bit_string_slice(&mut r_eof, &mut a, 1, Some(32), false),
+            Err(CodecError::UnexpectedEof)
+        );
+        assert_eq!(a.used(), 0, "EOF must not advance arena offset");
+    }
+}
+
+// -----------------------------------------------------------------------
 // 7. REAL `tshark 4.2.2` LTE RRC `RRCConnectionRequest` (`412deadbeef6`)
 //    AND NR RRC `RRCSetupRequest` (`154aaccef108`) — BOTH Direct UPER
 //    Primitives AND table-mode `#[repr(C)]` `offset_of!` Table Engine!
