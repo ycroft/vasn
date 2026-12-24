@@ -1260,6 +1260,41 @@ mod tests {
         w.write_bits(0xFFFF_FFFF, 32).unwrap();
         assert_eq!(w.write_bits(0xFFFF_FFFF, 32), Err(CodecError::BufferTooSmall));
         assert_eq!(w.write_bits(0, 65), Err(CodecError::InvalidConstraint));
+
+        // Exhaustive `align_to_octet_zero` across all `lead in 0..=64` (covers `bits_free in 1..=7`
+        // flush_word_64 wrap boundary as well as already-aligned no-ops).
+        for lead in 0u32..=64 {
+            let mut buf = [0xEEu8; 24];
+            let mut w = BitWriter::new(&mut buf);
+            let lead_val = if lead == 0 {
+                0
+            } else if lead == 64 {
+                0xA5A5_5A5A_F0F0_0F0Fu64
+            } else {
+                0xA5A5_5A5A_F0F0_0F0Fu64 & ((1u64 << lead) - 1)
+            };
+            w.write_bits(lead_val, lead).unwrap();
+            assert_eq!(w.is_octet_aligned(), (lead & 7) == 0);
+            w.align_to_octet_zero().unwrap();
+            assert!(w.is_octet_aligned());
+            let aligned_bits = (lead as usize).div_ceil(8) * 8;
+            assert_eq!(w.bit_pos(), aligned_bits);
+            w.write_aligned_u8(0x5A).unwrap();
+            let (out, bits) = w.finish_bit_len_fast().unwrap();
+            assert_eq!(bits, aligned_bits + 8);
+            let mut r = BitReader::new(out);
+            assert_eq!(r.read_bits(lead).unwrap(), lead_val);
+            let pad = aligned_bits - (lead as usize);
+            if pad > 0 {
+                assert_eq!(r.read_bits(pad as u32).unwrap(), 0);
+            }
+            assert_eq!(r.read_bits(8).unwrap(), 0x5A);
+        }
+        // Tight buffer overflow when `align_to_octet_zero` triggers `flush_word_64` at 57..=63 bits.
+        let mut tight = [0u8; 7];
+        let mut w = BitWriter::new(&mut tight);
+        w.write_bits(0x1FF_FFFF_FFFF_FFFF, 57).unwrap();
+        assert_eq!(w.align_to_octet_zero(), Err(CodecError::BufferTooSmall));
     }
 
     #[test]

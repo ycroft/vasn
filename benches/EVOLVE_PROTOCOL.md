@@ -34,11 +34,16 @@ Evaluated by `python3 benches/evolve.py run`:
 - **`--goal size`**:
   - Targeted module's linked `.text` (`.T`) must shrink by **`>= 15.0%`**, **AND** all matching benchmarks for that module must have median latency delta **`<= +1.0%`**.
 
-### Gate 2 — Noise-Aware Latency Guardrails
-- **Non-target Latency Guardrail**: Across both `AVX2+BMI2` and `SWAR`, no non-target tracked benchmark (`dec` or `enc` across all 35 keys) may regress by more than:
+### Gate 2 — Noise-Aware Latency Guardrails & Strict Monotonic Non-Regression (`ab-gate`)
+- **Rule (Mandatory Acceptance Gate)**: **Every optimization iteration must never be worse than the immediately preceding accepted version** across Decode & Encode, APER & UPER, and Auto & Table.
+- **Gate 2a — Snapshot Guardrail**: Across both `AVX2+BMI2` and `SWAR`, no non-target tracked benchmark (`dec` or `enc` across all 35 keys) may regress by more than:
   ```text
   max(2.0%, 1.5 * max(baseline.iqr_pct, candidate.iqr_pct))
   ```
+- **Gate 2b — Strict Monotonic Non-Regression A/B Gate (`evolve.py ab-gate` / `--ab-base-build`)**: Because cloud VM turbo/base frequency stepping can both inflate cross-snapshot IQR (masking real microarchitectural regressions) and create spurious single-run swings, every `KEEP` MUST pass a direct head-to-head comparison against the previous accepted build (`--ab-base-build <prev_build_dir>` or standalone `evolve.py ab-gate`):
+  1. **Deterministic Loop-Only Callgrind Sentinels (`0.00%` clock noise)**: 12 canonical sentinels covering APER & UPER, heavy & short/mid streams, `auto` & `table`, and **both `dec` & `enc`** — every sentinel MUST satisfy `Ir Δ <= +0.5%` **and** `Dr+Dw Δ <= +0.5%` (catches register spills / extra callee-saved pushes even when macro `Ir` drops).
+  2. **Same-Core Alternating Interleaved Wall-Clock A/B**: Alternating `[base, cand]` / `[cand, base]` passes on the same pinned quiet core (`setarch -R` + `taskset`) — no tracked replay op (`dec` or `enc`) may regress on both `median_ns` and `min_ns` beyond `+2.0%` (with 1 automatic rapid 5-pass confirmation retry).
+  3. **Tracked Runtime ASM Frame/Push Audit**: Any stack-frame (`stack_frame_bytes`) or `callee_saved_pushes` growth in tracked hot runtime functions is surfaced in the verdict and must be investigated before `KEEP`.
 - *(Binary `.text`/`.rodata` footprints are always measured and printed in `compare` / `asm_profile.py diff`, with no hard percentage cap blocking latency optimizations.)*
 
 ### Gate 3 — Full Cross-Arch & Adversarial Conformance Gate
@@ -74,15 +79,23 @@ python3 benches/evolve.py drilldown --tier auto --scene lte_urban_macro --out /t
 python3 benches/evolve.py drilldown --tier auto --scene lte_urban_macro --compare /tmp/drill_base.json --resume-build --keep-tmp
 ```
 
-### Step 3: Evaluate a Candidate Optimization
+### Step 3: Evaluate a Candidate Optimization (with Mandatory Strict A/B Non-Regression Gate)
 ```bash
-# Latency-targeted iteration (full 4-gate check including conformance)
+# Latency-targeted iteration (full 4-gate + Gate 2b strict monotonic non-regression A/B)
 python3 benches/evolve.py run \
   --target urban_macro_all_auto \
   --goal latency \
   --hypothesis "<concise isolated structural hypothesis>" \
   --baseline benches/snapshots/baseline.json \
+  --ab-base-build /tmp/vasn_evolve_build_prev \
+  --build-dir /tmp/vasn_evolve_build_cand \
+  --keep-tmp \
   --out benches/snapshots/candidate.json
+
+# Standalone strict monotonic non-regression A/B gate between two build dirs
+python3 benches/evolve.py ab-gate \
+  --base-build /tmp/vasn_evolve_build_prev \
+  --cand-build /tmp/vasn_evolve_build_cand
 
 # Size-targeted iteration (e.g., LTE-RRC Pure Table .text shrink)
 python3 benches/evolve.py run \
@@ -90,12 +103,13 @@ python3 benches/evolve.py run \
   --goal size \
   --hypothesis "<concise size hypothesis>" \
   --baseline benches/snapshots/baseline.json \
+  --ab-base-build /tmp/vasn_evolve_build_prev \
   --out benches/snapshots/candidate.json
 ```
 
-Exit codes of `evolve.py run`:
-- `0` -> **`KEEP`** (all gates passed)
-- `2` -> **`REVERT`** (one or more gates failed; exact reasons printed in Verdict JSON)
+Exit codes of `evolve.py run` / `evolve.py ab-gate`:
+- `0` -> **`KEEP` / `PASS`** (all gates passed)
+- `2` -> **`REVERT` / `FAIL`** (one or more gates failed; exact reasons printed in Verdict JSON / report)
 
 ### Step 4: Side-by-Side Comparison & Ledger Logging
 ```bash
