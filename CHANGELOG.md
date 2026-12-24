@@ -8,6 +8,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 <!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
 
+## [0.7.0] - 2026-12-24
+
+### Added
+- **Automatic Structural Unrolling Passes (`P4`, `P5`, `P6`) & UPER Register-Window Optimizations**:
+  - Added **P4 `SeqOfLoopBody`** automatic unrolling for `SEQUENCE OF` and APER `FlatSingleIeList` element structs (`<= 12` root fields, bounded inline child propagation `depth <= 2`) with direct `TableVm -> Unrolled` slice loops (`SeqOfUnrolledNominalSlice`) and `#[inline(never)]` code-size deduplication on heavy `AUTO` structs.
+  - Added **P5 `AutoChoice` Cascade** and **P6 Bounded PDU `RootEnvelope`** automatic unrolling across both UPER and APER, promoting compact top-level PDU envelopes and `CHOICE` arms out of the Table VM without requiring user-written `--hot` lists.
+  - Added UPER **`2A–2E`** unrolled codegen optimizations (`AsnOpt::write_flag_at` / `write_zero_enum_flag_at`, `all_opt_fast_skip`, 63-bit local encode accumulator `2C`, fused mandatory prefix decode `2D`, single-refill register-window decode `2E`), depth-2 `NestedLeaf` fusion, `ColdOptOutline` cold optional-branch outlining, `RegWindowStruct` `SEQUENCE OF` slice loops, and zero-jump-table `#[repr(C, u16)]` / `#[repr(u8)]` enum read/write fast paths (`fast_ext_enum` & `NonExtEnum`).
+- **Expanded 22-Knob `CostModel` Across `.vasn-profile`, CLI, and VASN Studio**:
+  - Extended validated `CostModel` from 10 to **22** heuristic thresholds covering P4 loop-body unrolling, P5/P6 `CHOICE` and PDU root-envelope propagation, and `AUTO` `#[inline(never)]` caps, synced end-to-end across `.vasn-profile` (`cost.*`), `vasn-compiler-cli gen-rust`, and VASN Studio's Optimization panel (backend DTO, JSON/text serialization, bounds validation, and EN/ZH UI controls).
+- **Strict Performance Gating & Standard Dev Environment Tooling**:
+  - Added standard Linux/WSL environment setup script (`scripts/setup_dev_env.sh` + `.agents/environment.json`).
+  - Added 3-step top-down bottleneck analysis subcommands (`benches/evolve.py top` / `inspect`) and strict monotonic `benches/evolve.py ab-gate` combining 12 zero-noise Callgrind sentinels with 8 same-core interleaved wall-clock A/B checks.
+
+### Changed
+- **Canonical 35-Benchmark Table/Auto Baseline & Hardened Measurement Harness (`benches/`)**:
+  - Removed non-canonical user-defined `guided` (`--hot`) profiles from the default benchmark suite (evaluating strictly out-of-the-box `table` and `auto` tiers across 35 LTE live-traffic + `vasn-simd` benchmarks) with zero-clone timing, 64 B buffer alignment, quiet-core pinning, ASLR disable, KVM steal filtering, and 3×7 interleaved measurement.
+- **Phase 2 / Phase 4 Codegen Pipeline Refactoring**:
+  - Hoisted `2A/2B/2C/2D` sequence optimization planning from Phase 4 emitters into Phase 2 (`decide/seq_opt.rs`), consolidated scattered heuristics into `CostModel`, and decomposed `decide/` and `emit_{seq,choice}_codec` into focused helper modules.
+
+### Performance
+- **5.66×–6.79× Out-of-the-Box `Auto-Unroll` Speedup on LTE Live-Traffic Corpus (`v0.6.0` clean baseline `8c64603` -> `v0.7.0`, `x86_64 AVX2+BMI2`)**:
+  - **All-Interface Mix**: `urban_macro_all_auto` Dec `16,982 -> 2,766 ns` (**6.14×**, **`1.90 Gbps`**) / Enc `14,640 -> 2,736 ns` (**5.35×**, **`1.92 Gbps`**); `endc_anchor_all_auto` Dec **5.68×** (`2.21 Gbps`) / Enc **4.36×** (`1.96 Gbps`); `high_mobility_all_auto` Dec **5.66×** (`1.77 Gbps`) / Enc **4.33×** (`1.56 Gbps`).
+  - **Per-Interface Throughput**: `urban_macro_lte_rrc_auto` reaches **`3.30 / 3.44 Gbps`** (Dec **2.53×** / Enc **2.10×**); `urban_macro_s1ap_auto` reaches **`1.92 / 1.91 Gbps`** (**6.24× / 5.21×**); `urban_macro_x2ap_auto` reaches **`1.99 / 2.54 Gbps`** (**6.47× / 6.79×**); Pure Table `urban_macro_all_table` Dec improves **1.27×**.
+- **Low-Level Codec Runtime & Bitstream Micro-Optimizations (`vasn-simd`, `vasn-codec-{aper,uper}`)**:
+  - Split `BitReader::read_bit(s)` fast/slow paths, enforced the `loaded_bits` invariant with `avail >= 9` refills and zero-push `refill_window_slow`, switched `BitWriter` to `bits_free` (`1..=64`) eliminating AVX2 register spills, streamlined `BitReader::align_to_octet`, simplified branchless `BumpArena::alloc_raw` alignment, and added short-bitstream `<= 8 B` register fast paths plus `BumpArena::alloc_uninit_bytes` + 6-ISA `copy_unaligned_bytes_uninit`.
+
 ## [0.6.0] - 2026-12-23
 
 ### Added
