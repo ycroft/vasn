@@ -6,7 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+### Changed
+- **Compact Arena ABI for Generated Codecs (`vasn-simd`, `vasn-codec-{aper,uper}`, `vasn-compiler`)**:
+  - Automatically boxes optional and extension sub-structs/`CHOICE`s with bottom-up `#[repr(C)]` size `>= 64 B` into 8-byte `Option<&'a T>` allocated in `BumpArena` only when present, eliminating inline dead-space write amplification.
+  - Compacted `BitSlice<'a>` to 16 B (`ptr` + `len_bits` + `bit_offset`) and introduced 16 B null-pointer niche optional wrappers (`OptSlice<'a, T>`, `OptStr<'a>`, `OptBitSlice<'a>`), inline `SmallBitString{8,16,32,64}` / `OptSmallBitString{8,16,32,64}` for non-extensible variable `BIT STRING (SIZE(lb..ub), ub <= 64)`, and 1-byte `OptUnitFlag<T>` for single-variant optional unit enums with SWAR `unpack/pack_flag_run_{4,6,8}`.
+  - Partitioned generated `#[repr(C)]` struct layouts into `root_sorted ++ ext_sorted` (grouping `OptUnitFlag` contiguously) with contiguous `ext_tail_offset` `ptr::write_bytes` zero-fill, upgraded `BumpArena` to a 2-pointer `(cur, end, base)` cursor, fused 18-bit APER `ProtocolIE-ID | Criticality` header writes, and added `StructLayoutFlags::{ALL_EXT_BYTE_TAG, CONTIGUOUS_EXT_FIELDS}` in `vasn-codec-uper` for flat contiguous extension scanning.
+- **Unified Full-Coverage 2-Table A/B Benchmark Standard (`benches/evolve.py ab`)**:
+  - Unified `evolve.py ab` (alias `ab-gate`) into the single authoritative same-core alternating A/B evaluator covering 100% of all 35 canonical benchmarks (24 LTE live-traffic replays + 11 `vasn-simd` microkernels × `AVX2+BMI2` and `SWAR`) with automatic `5×5` isolated back-to-back jitter confirmation, emitting strictly two tables (Table 1: Performance; Table 2: Linked BIN Footprint) while restricting Valgrind Callgrind/Cachegrind to diagnostic `evolve.py inspect`.
+
+### Performance
+- **Compact Arena ABI Same-Core A/B Gains vs `v0.7.0` (`8a0bda2`, 35/35 PASS, `x86_64 AVX2+BMI2` & `SWAR`)**:
+  - **All-Interface Mixes (`Auto-Unroll`)**: `urban_macro_all_auto` Dec **-12.88%** / Enc **-21.01%** (SWAR `-11.99% / -21.81%`), `high_mobility_all_auto` Dec **-16.64%** / Enc **-22.30%**, `endc_anchor_all_auto` Dec **-12.47%** / Enc **-24.16%**.
+  - **All-Interface Mixes (`Pure Table`)**: `urban_macro_all_table` Dec **-4.80%** / Enc **-10.09%**, `high_mobility_all_table` Dec **-12.13%** / Enc **-15.35%**, `endc_anchor_all_table` Dec **-7.27%** / Enc **-13.64%**.
+  - **Memory & Linked BIN Footprint**: `PeakArena` shrinks **2.69×–3.78×** (`lte-rrc` `38.9 -> 10.3 KB`, `s1ap`/`all` `1,312.6 -> 477.4 KB`); all 6 generated modules shrink (`lte_rrc_auto -3,554 B`, `s1ap_auto -2,668 B`, `x2ap_auto -3,349 B`), shrinking `bench_auto_avx2` by **`-9,752 B` (`-0.38%`)** and `bench_auto_swar` by **`-8,488 B` (`-0.33%`)**.
 
 ## [0.7.0] - 2026-12-24
 

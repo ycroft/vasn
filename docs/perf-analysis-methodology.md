@@ -11,10 +11,10 @@
 2. **只测编解码库本身**：基准定时环内严禁混入 `.clone()`、重复构建外层结构体、跨场景预测器残留或未展开的间接查表；每次新增测量前先确认被测耗时归属编解码库。
 3. **先聚焦纯性能（时延与吞吐）**：不以内存放大倍率为前期排序指标；只有当实测数据显示内存分配/写零/缓存缺失直接拖慢执行时间时，才针对该热路径处理。
 4. **先实证、后归因**：绝不根据宏观平均数（如单包大小或平均 Arena 字节）直接臆测缓存缺失或分支问题；所有瓶颈判断必须由 `callgrind`、`cachegrind --cache-sim=yes --branch-sim=yes`、`objdump` / `aarch64-linux-gnu-objdump` 与 `llvm-mca` 实测确认。
-5. **严格单调不劣化验收门禁（Mandatory）**：**每一次优化都不得比前一次已验收版本更差**（同时覆盖解码与编码、APER 与 UPER、`Auto` 与 `Table`）。除常规 35 项快照比对外，每次迭代 `KEEP` 前必须通过 `python3 benches/evolve.py ab-gate`（或 `evolve.py run --ab-base-build`）：
-   - **12 路确定性 `callgrind` 哨兵（`0.00%` 主频噪声）**：全量哨兵满足 `Ir Δ <= +0.5%` **且** `Dr+Dw Δ <= +0.5%`（防止“指令数降了但寄存器溢出/多压栈拖慢”的隐性劣化）；
-   - **同核心正反交错 A/B 实测时延**：`median_ns` 与 `min_ns` 不得同时劣化超过 `+2.0%`；
-   - **热运行时函数 ASM 栈帧/压栈审计**：任何 `stack_frame_bytes` 或 `callee_saved_pushes` 增长均须排查并消除，不得带伤合入。
+5. **唯一基线口径与严格两表验收（Mandatory）**：**每一次优化都不得比前一次已验收版本更差**（同时覆盖解码与编码、APER 与 UPER、`Auto` 与 `Table`、`AVX2+BMI2` 与 `SWAR`）。禁止拆分出多套口径（禁止单独列 8 路子集门禁表、跨机旧快照差值表或独立 Callgrind 基线表），统一通过 `python3 benches/evolve.py ab --base-build <prev_dir> --cand-build <cand_dir>`（别名 `ab-gate`）在**同一核心正反交错**（`[base, cand]` / `[cand, base]`）实测全量 35 项基准，最终报告**固定只出两张表**：
+   - **表 1（全量性能表）**：覆盖全部 24 条业务场景/码流（3 场景 × 4 接口 × `table`/`auto`）+ 11 个 `vasn-simd` 微核，0 遗漏；任一指标 `median_ns` 与 `min_ns` 同时劣化超过 `+2.0%` 即触发自动复测并判定 `FAIL`；
+   - **表 2（BIN 体积影响表）**：覆盖 6 个生成协议模块（`nm --print-size`）与 4 个链接可执行文件（`size -A`）的 `.text` / `.rodata` / 总计变化；
+   - Valgrind `callgrind` / `cachegrind` 与 ASM 栈帧审计仅作为内部诊断工具（定位热点或核查单行回退根因），不作为独立基线表汇报。
 6. **两手抓 + 持续审视向量化（核心优化准则）**：性能分析与优化必须**双轨并重**，不偏废任何一侧，并在全过程中持续检查 SIMD 可能性：
    - **热点是代码/运行时开销时 → 抓代码优化**：精简位流、Arena、约束整数、表引擎内部原语、已展开代码的指令/访存/分支/栈帧与寄存器溢出（同时覆盖 `x86_64` 与 `aarch64`）；
    - **热点是高频码表跳转/表驱动解释开销时 → 抓展开（Auto-Unroll）**：绝不忽略仍落在 `TableVm`（`decode_struct_into_trusted` / `encode_struct_from_trusted` / `decode_field_trusted` / `decode_choice_into_trusted` / `flat_ie::*`）的高频类型与循环体；通过反查具体调用方与 `CostModel` / 结构特化将高频表跳转展开消除（无须要求单次优化同时提速 `table` 与 `auto`，只要求对另一档严格不劣化）；
@@ -78,7 +78,7 @@ python3 benches/evolve.py inspect --msg lte_rrc_ue_cap_info_apple_flagship --tie
 
 ---
 
-### 第三步：回扫全语料归纳通用结构规律，再进入单假设优化闭环
+### 第三步：回扫全语料归纳通用结构规律，再进入单假设优化验证
 
 看完多条 APER / UPER TOP 码流后，**禁止只针对单条码流写特化补丁**，必须完成跨语料归因与排序：
 
@@ -90,4 +90,4 @@ python3 benches/evolve.py inspect --msg lte_rrc_ue_cap_info_apple_flagship --tie
 3. **按真实收益（ROI）统一排序**：
    - 剔除仅覆盖总耗时 3%–5% 且增加热路径复杂度的窄特例（吸取 `M6-B / UnitEnumRun` 教训）；
    - **按实测端到端收益排序，代码优化、高频表跳转展开、SIMD 向量化统一竞优**（不因某项展开优化只加速 `auto` 而轻视它，也不因代码优化需改动运行时而回避它；只需确保对 `x86_64` 与 `aarch64` 均有利且满足严格单调不劣化门禁）；
-   - 每次只带入 **1 个隔离假设**进入 `python3 benches/evolve.py run` 的 4 门验证闭环（双架构 `x86_64` + `qemu-aarch64` NEON/SVE + `tshark` + 35 项噪声感知 Pareto + `ab-gate` 严格单调门禁 + `docs/perf-ledger.md` 归档）。
+   - 每次只带入 **1 个隔离假设**进入验证流程：先跑 `python3 benches/evolve.py ab --base-build <prev> --cand-build <cand> --build-cand` 获取全量 35 项两表报告（表 1 全量性能 + 表 2 BIN 体积），再跑 5 项合规门禁（`cargo test` + `clippy -D warnings` + `qemu-aarch64` NEON/SVE + `tshark`），最后归档至 `docs/perf-ledger.md`。

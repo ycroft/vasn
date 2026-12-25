@@ -112,25 +112,29 @@ To balance **peak throughput** against **binary `.text` size & L1i cache hit rat
     - **Full-Unroll (`unroll = all`)**: Blanket unrolling across all reachable types (experimental / non-canonical).
 
 - **4-Phase Codegen Pipeline (`compiler/vasn-compiler/src/codegen/`)**:
-  - **Phase 1 (`model/`)**: Builds frozen ABI & `LogicalType` graph, Tarjan SCC cycle breaking, lifetime fixed-point, and opt-in APER 3GPP ProtocolIE flattening (`--flatten-protocol-ie`).
-  - **Phase 2 (`decide/`)**: Runs SIMD/structural pattern recognition (`FixedBitWindow`, `BatchConstrainedInt`, `BatchBool`, `BatchStruct`, `SeqOfLoopBody`, `SparsePreamble`, `SroaPlan`), optional `--hot` BFS propagation, order-independent `PromotionEdge` fixpoint over `ExecTier`, canonical disjoint `SeqRootSegment` streams, and mandatory `verify_decisions` checks, governed by 12 validated `CostModel` knobs (`cost_model.rs`).
-  - **Phase 3 (`lower/`)**: Lowers decisions into `TableImage` (`StructLayout`/`ChoiceLayout`/`IocTableLayout`/`BitWindowRun`/`FlatIe*`), deduplicated `CustomOpTable`, `EmittedImpl` list, pruned `SCHEMA_IR` (`IR_SCHEMA_VERSION = 3`), and mandatory `verify_lowered` checks.
+  - **Phase 1 (`model/`)**: Builds frozen Compact Arena ABI & `LogicalType` graph, bottom-up exact `#[repr(C)]` size computation with automatic `Option<&'a T>` arena boxing for optional/extension composites `>= 64 B`, separate `root_sorted ++ ext_sorted` alignment-descending layout sorting, Tarjan SCC cycle breaking, lifetime fixed-point, and opt-in APER 3GPP ProtocolIE flattening (`--flatten-protocol-ie`).
+  - **Phase 2 (`decide/`)**: Runs SIMD/structural pattern recognition (`FixedBitWindow`, `BatchConstrainedInt`, `BatchBool`, `BatchStruct`, `SeqOfLoopBody`, `AutoChoice`/`RootEnvelope`, `SparsePreamble`, `SeqWindow` 2E + `SroaPlan`), optional `--hot` BFS propagation, order-independent `PromotionEdge` fixpoint over `ExecTier`, canonical disjoint `SeqRootSegment` streams, and mandatory `verify_decisions` checks, governed by 22 validated `CostModel` knobs (`decide/cost_model.rs`).
+  - **Phase 3 (`lower/`)**: Lowers decisions into `TableImage` (`StructLayout`/`ChoiceLayout`/`IocTableLayout`/`BitWindowRun`/`FlatIe*`/`ext_tail_offset`), deduplicated `CustomOpTable`, `EmittedImpl` list, pruned `SCHEMA_IR` (`IR_SCHEMA_VERSION = 3`), and mandatory `verify_lowered` checks.
   - **Phase 4 (`rust_common/`, `rust_{aper,uper}/`)**: Pure renderers emitting `#![no_std]` zero-copy `__decode_into(dst: *mut Self)` / `decode_pdu -> Result<&'a mut Self, CodecError>` and `encode_pdu`.
 
 #### Implemented Cross-Layer & Structural SIMD Passes (`codegen/decide/`)
 1. **Cross-Layer `FixedBitWindow` (1..N layers, default max depth 4)**: Flattens mandatory, non-extensible, zero-preamble, non-recursive fixed-width child `SEQUENCE`/`SET`s directly into parent 64-bit `bit_window` loads/stores across APER & UPER (both Table VM `BitWindowRun` and Unrolled).
 2. **2-Layer `BatchStruct` & `BatchBool` SIMD (UPER)**: Atomically unrolls `[seq_of, elem_seq]` fixed-width structs into `vasn_codec_uper::{decode,encode}_batch_fixed_struct` and accelerates `SEQUENCE OF BOOLEAN` (including single-`bool` wrapper structs) via 6-ISA `vasn_simd::ops::bit_bool`.
 3. **1-Layer Sparse `PreambleScan` (APER & UPER)**: Detects contiguous `>= 8` root `OPTIONAL`/`DEFAULT` runs (strictly disjoint from `FixedBitWindow`, so both compose on the same struct) and emits `leading_zeros()` sparse jump loops (`8..=64` optional fields) or `vasn_simd::ops::preamble::extract_set_indices` (`> 64` optional fields).
-4. **Loop-Body Small Struct Auto-Unroll (`SeqOfLoopBody`, APER & UPER)**: Fallback after P1–P3 for `SEQUENCE OF` / APER `FlatSingleIeList` elements (`<= 12` root fields by default, bounded inline child propagation `depth <= 2`), paired with direct `TableVm -> Unrolled` slice loops (`SeqOfUnrolledNominalSlice`) and `#[inline(never)]` deduplication on heavy `AUTO` structs.
+4. **Loop-Body & Envelope Auto-Unroll (`P4 SeqOfLoopBody`, `P5 AutoChoice`, `P6 RootEnvelope`, & UPER `2A–2E` `SeqWindow`)**: Promotes `SEQUENCE OF` / APER `FlatSingleIeList` element structs (`<= 12` root fields, `depth <= 2`), compact PDU root envelopes, and small `CHOICE` cascades out of the Table VM, paired with direct `TableVm -> Unrolled` slice loops (`SeqOfUnrolledNominalSlice`), single-refill 2E register-window decoding, `ColdOptOutline` / `__encode_extensions_cold` cold-branch outlining, and SWAR `OptUnitFlag` run pack/unpack (`unpack_flag_run_{4,6,8}`).
 
 ---
 
 ## 4. Codec Runtime & SIMD Architecture (`codec/`)
 
-### 4.1 Production Memory, Data Representation & Ownership Model (`no_std`, Zero `malloc`)
+### 4.1 Production Memory, Compact Arena ABI & Ownership Model (`no_std`, Zero `malloc`)
 - Production `vasn-codec-aper` and `vasn-codec-uper` default to `#![no_std]` with **zero dynamic heap allocation (`Vec`/`String`/`Box` forbidden)** in generated high-performance business structs:
-  - **Inline Register-Friendly Fixed Types**: Small fixed-size `BIT STRING (SIZE(k))` (`k <= 8/16/32/64/128`, e.g., S1AP `MacroENB-ID (SIZE(20))`) MUST map to inline scalars (`u8`/`u16`/`u32`/`u64`/`u128`), and small fixed-size `OCTET STRING (SIZE(n))` (`n <= 16`, e.g., `PLMNidentity (SIZE(3))`, `TAC (SIZE(2))`) MUST map to inline `[u8; n]` — zero pointer indirection and ideal for `Unrolled` `FixedBitWindow` bit-window fusion.
-  - **Zero-Copy Borrowed Slices**: Byte-aligned variable `OCTET STRING`, `BIT STRING`, and character strings borrow **`&'a [u8]`** directly from the input buffer.
+  - **Compact Arena ABI (`#[repr(C)]`, all-zero `None` invariant)**:
+    - **Auto-Boxed Heavy Optional/Extension Composites**: Optional or extension sub-structs/choices with bottom-up `#[repr(C)]` size `>= 64 B` store an 8-byte `Option<&'a T>` allocated in `BumpArena` only when present, eliminating inline dead-space write amplification.
+    - **16-Byte Null-Pointer Niche Wrappers**: Optional slices, strings, and bit strings use `OptSlice<'a, T>` (`#[repr(transparent)]` over `*const [T]`), `OptStr<'a>`, and `OptBitSlice<'a>` (16 B, sharing exact layout with 16 B compact `BitSlice<'a>`).
+    - **Inline Fixed & Small Variable Bit/Octet Types**: Fixed-size `BIT STRING (SIZE(k))` (`k <= 128`) maps to `u8..u128`; small fixed `OCTET STRING (SIZE(n))` (`n <= 16`) maps to `[u8; n]`; non-extensible small variable `BIT STRING (SIZE(lb..ub), ub <= 64)` maps inline to `SmallBitString{8,16,32,64}` / `OptSmallBitString{8,16,32,64}`; single-variant optional unit enums map to 1-byte `OptUnitFlag<T>`.
+    - **Partitioned Layout (`root_sorted ++ ext_sorted`)**: Root fields and extension fields are independently alignment-sorted (with `OptUnitFlag` grouped contiguously), keeping hot root fields packed in leading cache lines and extension tails contiguous for single `ptr::write_bytes` zero-fill (`ext_tail_offset`).
+  - **Zero-Copy Borrowed Slices & 2-Pointer `BumpArena`**: Byte-aligned variable `OCTET STRING`, `BIT STRING`, and character strings borrow `&'a [u8]` directly from the input buffer; `BumpArena` uses a 2-pointer `(cur, end, base)` cursor for branchless O(1) bump and O(1) packet reset.
   - **Compiler-Configurable Variable Container Storage (`Pool` vs `StaticHybrid`)**: Variable-length `SEQUENCE OF` / `SET OF` / recursive IEs MUST NEVER use `Vec` and MUST NEVER blindly allocate static arrays using absurd 3GPP spec upper bounds (e.g., `maxProtocolIEs = 65535`). Instead, the compiler supports two modes recorded in `vasn-ir` via `StorageRepr` + `static_cap`:
     1. **`Pool` (`StoragePolicy::Pool`, Default)**: Every `SEQUENCE OF` / `SET OF` uses reusable `BumpArena` / fixed-block memory pool slices (`&'a [T]`, O(1) bump, O(1) reset between packets, zero `malloc`/`free`);
     2. **`StaticHybrid` (`StoragePolicy::StaticCap(max_inline_ub)` + `path_caps`)**: Combines two priority-ordered rules:
@@ -222,12 +226,17 @@ Any crate outside these boundaries requires explicit approval from the repositor
 
 ### 8.3 Performance Self-Evolution Engineering
 - Maintain a dedicated benchmark & telemetry suite under `benches/` and an optimization ledger at `docs/perf-ledger.md`.
+- **Single Authoritative Reporting Standard (Strictly 2 Tables via `benches/evolve.py ab`)**:
+  - Evaluate every optimization head-to-head against the previous accepted build via **same-core alternating interleaved A/B** (`[base, cand]` / `[cand, base]`) covering **100% of all 35 canonical benchmarks** (all 24 LTE live-traffic scenes/streams + 11 `vasn-simd` microkernels × both `AVX2+BMI2` and `SWAR`) with **zero omitted scenes or streams**.
+  - Every final performance report outputs **strictly two tables only**:
+    1. **Table 1 — Performance**: Every scene, stream, and SIMD kernel (`Base -> Cand ns`, `Δ%`, `Gbps`, `SWAR Δ%`, `PeakArena`, `Gate`);
+    2. **Table 2 — Linked BIN Footprint**: All 6 generated modules (`nm`) and 4 linked binaries (`size -A`) (`.text`, `.rodata`, total delta).
+  - Never split results across multiple competing baseline tables or diff snapshots collected on different host CPUs. Valgrind `callgrind`/`cachegrind` (`evolve.py inspect`) is strictly an internal diagnostic tool, never a separate baseline table.
 - Every optimization iteration must record:
-  1. **Hypothesis** (target bottleneck: bit-unpacking, I-cache misses, branch mispredicts, IE-ID dispatch, etc.);
-  2. **Assembly Diff** (`x86_64` and `aarch64`);
-  3. **Quantitative Delta**: latency (`ns/msg`), throughput (`Mpps` & `Gbps`), binary footprint (`.text` + `.rodata` bytes), and hardware counters (`perf stat` L1i/L1d/branch-miss when available);
-  4. **Conformance Gate**: 100% pass on unit + `tshark` adversarial + `qemu-aarch64` tests;
-  5. **Decision**: Keep or Revert, with rationale logged in `docs/perf-ledger.md`.
+  1. **Hypothesis** (target bottleneck: bit-unpacking, L1i/L1d misses, Arena write amplification, branch mispredicts, IE-ID dispatch, etc.);
+  2. **2-Table Same-Core A/B Result** (Table 1 full 35-benchmark performance + Table 2 BIN footprint);
+  3. **Conformance Gate**: 100% pass on unit + `clippy -D warnings` + `tshark` adversarial + `qemu-aarch64` (NEON & SVE) tests;
+  4. **Decision**: Keep or Revert, with rationale logged in `docs/perf-ledger.md`.
 
 ---
 

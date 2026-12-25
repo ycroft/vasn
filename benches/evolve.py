@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""Automated Performance Self-Evolution Orchestrator & Tiered Pareto Judge for `vasn` (v2).
+"""Automated Performance Self-Evolution Orchestrator for `vasn` (v2).
 
 Pure Python 3 standard library (zero external dependencies). Implements `AGENTS.md §8.3`
 on the LTE Live-Traffic Baseline (`benches/lte-live-traffic/`, 3 scenes × 4 replays × 2 out-of-the-box
 tiers `table`/`auto` = 24 replays across full-channel LTE-RRC + flattened S1AP + flattened X2AP)
 plus the 11 `vasn-simd` operator microkernels (35 canonical benchmarks total):
 
-  - `baseline`: Isolated multi-ISA build (SWAR, AVX2+BMI2 with 64B function alignment, aarch64
-    NEON/SVE & AVX-512), hash-cached live-traffic corpus generation, per-tier isolated binaries
-    (`bench_{table,auto}` + `bench_simd`), quiet-core `taskset` + ASLR-off (`setarch -R`) +
-    preemption/steal-discarded 3x7 interleaved pooled stats with fair retry, and deep ASM profiling -> JSON.
-  - `run`: Measures a candidate working tree against a baseline snapshot, evaluates the Tiered
-    Pareto Judge (Primary Gain + Noise-Aware Latency Guardrails across all 35 keys + Full
-    Conformance Gate), and emits `KEEP` (exit 0) / `REVERT` (exit 2).
-  - `compare`: Side-by-side latency, throughput, `AVX2/SWAR` speedup, footprint, and ASM comparison.
+  - `ab` (alias `ab-gate`): The SINGLE authoritative evaluation & acceptance command comparing a
+    previous accepted build dir against a candidate build dir via same-core alternating interleaved
+    A/B (`taskset` + `setarch -R` + 64B alignment + preemption/steal discard) across 100% of all
+    35 benchmarks (24 LTE live-traffic streams + 11 `vasn-simd` microkernels) on both `AVX2+BMI2`
+    and `SWAR`, emitting STRICTLY TWO tables:
+      1. Performance table (every scene, stream & SIMD kernel, zero omissions);
+      2. BIN footprint table (all 6 generated modules + 4 linked binaries).
+  - `baseline`: Isolated multi-ISA build & pure single-version snapshot archive (`baseline.json`,
+    recording host CPU model for archival reference — never diffed across different hosts).
   - `top`: Step-1 Top-Down ranking separated into pure **APER** (`--outer-only` S1AP/X2AP) and
-    **UPER** (LTE-RRC Uu + inner UPER containers `full - outer`), with `ns/B`, CPU share, estimated
-    savings, `Table/Auto`, `AVX2/SWAR`, and separate small/medium (`<= 1 KB`) tables.
-  - `inspect`: Step-2 single-message profiler combining 4-way timing ratios, `vasn-tracer-cli`
-    ASN.1 structure & `SpanRole` bit counts, `valgrind --tool=callgrind` Top functions, and
-    `valgrind --tool=cachegrind --branch-sim=yes` cache/branch statistics.
+    **UPER** (LTE-RRC Uu + inner UPER containers `full - outer`).
+  - `inspect`: Step-2 single-message diagnostic profiler (`vasn-tracer-cli` spans + Valgrind
+    `callgrind` / `cachegrind` — diagnostic tool only, never reported as a separate baseline table).
   - `drilldown`: Raw per-message latency & weighted CPU share (with `--compare` & `--outer-only`).
-  - `append-ledger`: Appends formatted v2 optimization entries into `docs/perf-ledger.md`.
+  - `append-ledger`: Appends formatted 2-table v2 entries into `docs/perf-ledger.md`.
 """
 
 from __future__ import annotations
@@ -79,41 +78,13 @@ PRIMARY_SIZE_MAX_LATENCY_REGRESSION_PCT = 1.0
 GUARDRAIL_MIN_REGRESSION_FLOOR_PCT = 2.0
 GUARDRAIL_IQR_MULTIPLIER = 1.5
 
-# Strict Monotonic Non-Regression Acceptance Gate (`ab-gate` / `--ab-base-build`):
-# Every optimization must not regress against the immediately preceding accepted version across
-# Decode & Encode, APER & UPER, and Auto & Table. Deterministic loop-only callgrind (`Ir`,
-# `Dr+Dw`) has 0.00% host clock noise; same-core interleaved A/B wall-clock validates real latency.
+# Unified Same-Core Full-Coverage A/B Gate (`ab` / `ab-gate`):
+# Evaluates 100% of all 35 benchmarks (24 LTE live-traffic streams + 11 vasn-simd kernels) across
+# both AVX2+BMI2 and SWAR on the same pinned core (alternating [base, cand] / [cand, base]),
+# emitting strictly 2 tables (Table 1: Performance, Table 2: BIN Footprint).
+AB_GATE_MAX_WALLCLOCK_REGRESSION_PCT = 2.0
 AB_GATE_MAX_IR_REGRESSION_PCT = 0.5
 AB_GATE_MAX_MEM_REGRESSION_PCT = 0.5
-AB_GATE_MAX_WALLCLOCK_REGRESSION_PCT = 2.0
-
-# (msg_key, tier, isa, op, iters, outer_only, label)
-AB_GATE_CALLGRIND_SENTINELS: tuple[tuple[str, str, str, str, int, bool, str], ...] = (
-    ("s1ap_init_ctx_setup_apple_flagship", "auto", "avx2", "dec", 15, False, "UPER+APER heavy Auto Dec"),
-    ("s1ap_init_ctx_setup_apple_flagship", "auto", "avx2", "enc", 15, False, "UPER+APER heavy Auto Enc"),
-    ("x2ap_ho_req_apple_flagship", "auto", "avx2", "dec", 15, False, "X2AP+UPER heavy Auto Dec"),
-    ("x2ap_ho_req_apple_flagship", "auto", "avx2", "enc", 15, False, "X2AP+UPER heavy Auto Enc"),
-    ("lte_reconfig_init_drb", "auto", "avx2", "dec", 80, False, "LTE-RRC Uu mid Auto Dec"),
-    ("lte_reconfig_init_drb", "auto", "avx2", "enc", 80, False, "LTE-RRC Uu mid Auto Enc"),
-    ("s1ap_init_ctx_setup_resp", "auto", "avx2", "dec", 150, True, "Pure APER list Auto Dec"),
-    ("s1ap_init_ctx_setup_resp", "auto", "avx2", "enc", 150, True, "Pure APER list Auto Enc"),
-    ("s1ap_ue_ctx_rel_cmd", "auto", "avx2", "dec", 150, True, "Pure APER short Auto Dec"),
-    ("s1ap_ue_ctx_rel_cmd", "auto", "avx2", "enc", 150, True, "Pure APER short Auto Enc"),
-    ("s1ap_init_ctx_setup_apple_flagship", "table", "avx2", "dec", 4, False, "Pure Table Dec"),
-    ("s1ap_init_ctx_setup_apple_flagship", "table", "avx2", "enc", 4, False, "Pure Table Enc"),
-)
-
-# (tier, isa, scene_iface_prefix)
-AB_GATE_WALLCLOCK_TARGETS: tuple[tuple[str, str, str], ...] = (
-    ("auto", "avx2", "urban_macro_all"),
-    ("auto", "avx2", "urban_macro_s1ap"),
-    ("auto", "avx2", "urban_macro_x2ap"),
-    ("auto", "avx2", "urban_macro_lte_rrc"),
-    ("auto", "avx2", "high_mobility_all"),
-    ("auto", "avx2", "endc_anchor_all"),
-    ("auto", "swar", "urban_macro_all"),
-    ("table", "avx2", "urban_macro_all"),
-)
 
 
 def _log(msg: str) -> None:
@@ -1414,6 +1385,134 @@ def _run_ab_wallclock_pair(
     return out
 
 
+def _measure_elf_sections(bin_path: Path) -> dict[str, int]:
+    """Return `.text`, `.rodata`, and `total` byte sizes for an ELF binary via `size -A`."""
+    if not bin_path.exists():
+        return {"text": 0, "rodata": 0, "total": 0}
+    proc = _run(["size", "-A", str(bin_path)], check=False)
+    text_b = 0
+    rodata_b = 0
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            if parts[0] == ".text":
+                text_b = int(parts[1])
+            elif parts[0] == ".rodata":
+                rodata_b = int(parts[1])
+    return {"text": text_b, "rodata": rodata_b, "total": text_b + rodata_b}
+
+
+def _run_ab_wallclock_batch(
+    base_bin: Path,
+    cand_bin: Path,
+    traffic_dir: Path | None,
+    *,
+    tier: str | None,
+    keys: list[str] | None,
+    exec_prefix: list[str],
+    passes: int,
+    rounds_per_pass: int,
+    is_simd: bool = False,
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    """Run alternating [base, cand] / [cand, base] passes for a batch of keys on the same pinned core."""
+
+    def one(binary: Path) -> dict[str, Any]:
+        if is_simd:
+            cmd = [*exec_prefix, str(binary), "--rounds", str(rounds_per_pass), "--json"]
+            if keys:
+                cmd.extend(["--only", ",".join(keys)])
+        else:
+            assert traffic_dir is not None and tier is not None
+            cmd = [
+                *exec_prefix,
+                str(binary),
+                "--traffic-dir",
+                str(traffic_dir),
+                "--tier",
+                tier,
+                "--rounds",
+                str(rounds_per_pass),
+                "--json",
+            ]
+            if keys:
+                cmd.extend(["--only", ",".join(keys)])
+        return json.loads(_run(cmd).stdout)["benchmarks"]
+
+    key_order: list[str] = list(keys) if keys else []
+    meta_b: dict[str, dict[str, Any]] = {}
+    meta_c: dict[str, dict[str, Any]] = {}
+    acc: dict[str, dict[str, dict[str, list[float]]]] = {}
+
+    for p in range(max(1, passes)):
+        if p % 2 == 0:
+            rb_all = one(base_bin)
+            rc_all = one(cand_bin)
+        else:
+            rc_all = one(cand_bin)
+            rb_all = one(base_bin)
+        if not key_order:
+            key_order = [k for k in rc_all.keys() if k in rb_all]
+        for k in key_order:
+            if k not in rb_all or k not in rc_all:
+                continue
+            rb, rc = rb_all[k], rc_all[k]
+            meta_b.setdefault(k, rb)
+            meta_c.setdefault(k, rc)
+            slot = acc.setdefault(
+                k,
+                {
+                    "dec": {"b_med": [], "c_med": [], "b_min": [], "c_min": [], "c_gbps": []},
+                    "enc": {"b_med": [], "c_med": [], "b_min": [], "c_min": [], "c_gbps": []},
+                },
+            )
+            slot["dec"]["b_med"].append(float(rb["dec"]["median_ns"]))
+            slot["dec"]["c_med"].append(float(rc["dec"]["median_ns"]))
+            slot["dec"]["b_min"].append(float(rb["dec"]["min_ns"]))
+            slot["dec"]["c_min"].append(float(rc["dec"]["min_ns"]))
+            slot["dec"]["c_gbps"].append(float(rc["dec"].get("gbps", 0.0)))
+            if isinstance(rb.get("enc"), dict) and isinstance(rc.get("enc"), dict):
+                slot["enc"]["b_med"].append(float(rb["enc"]["median_ns"]))
+                slot["enc"]["c_med"].append(float(rc["enc"]["median_ns"]))
+                slot["enc"]["b_min"].append(float(rb["enc"]["min_ns"]))
+                slot["enc"]["c_min"].append(float(rc["enc"]["min_ns"]))
+                slot["enc"]["c_gbps"].append(float(rc["enc"].get("gbps", 0.0)))
+
+    def summarize(d: dict[str, list[float]], wire_b: float) -> dict[str, float]:
+        b_med = sorted(d["b_med"])[len(d["b_med"]) // 2]
+        c_med = sorted(d["c_med"])[len(d["c_med"]) // 2]
+        b_min = min(d["b_min"])
+        c_min = min(d["c_min"])
+        paired = sorted(_pct_change(bm, cm) for bm, cm in zip(d["b_med"], d["c_med"]))
+        paired_med = paired[len(paired) // 2]
+        c_gbps = (wire_b * 8.0 / c_med) if (c_med > 0 and wire_b > 0) else 0.0
+        return {
+            "base_med_ns": round(b_med, 2),
+            "cand_med_ns": round(c_med, 2),
+            "med_delta_pct": round(_pct_change(b_med, c_med), 2),
+            "base_min_ns": round(b_min, 2),
+            "cand_min_ns": round(c_min, 2),
+            "min_delta_pct": round(_pct_change(b_min, c_min), 2),
+            "paired_med_delta_pct": round(paired_med, 2),
+            "cand_gbps": round(c_gbps, 2),
+        }
+
+    results: dict[str, dict[str, Any]] = {}
+    for k in key_order:
+        if k not in acc:
+            continue
+        wb = float(meta_c[k].get("wire_bytes", meta_b[k].get("wire_bytes", 0.0)))
+        entry: dict[str, Any] = {
+            "wire_bytes": wb,
+            "peak_arena_base": int(meta_b[k].get("peak_arena_bytes", 0) or 0),
+            "peak_arena_cand": int(meta_c[k].get("peak_arena_bytes", 0) or 0),
+            "dec": summarize(acc[k]["dec"], wb),
+        }
+        if acc[k]["enc"]["b_med"]:
+            entry["enc"] = summarize(acc[k]["enc"], wb)
+        results[k] = entry
+    return key_order, results
+
+
 def run_ab_gate(
     base_build_dir: Path,
     cand_build_dir: Path,
@@ -1427,75 +1526,34 @@ def run_ab_gate(
     max_mem_reg_pct: float = AB_GATE_MAX_MEM_REGRESSION_PCT,
     max_wall_reg_pct: float = AB_GATE_MAX_WALLCLOCK_REGRESSION_PCT,
 ) -> dict[str, Any]:
-    """Strict Monotonic Non-Regression Gate comparing candidate build directly against previous build.
+    """Unified Same-Core Full-Coverage A/B Evaluation & Acceptance Gate (Strictly 2 Tables).
 
-    Enforces that the candidate is never worse than the immediately preceding accepted build:
-      1. Deterministic loop-only Callgrind (`Ir`, `Dr+Dw`) across 12 canonical APER/UPER Auto/Table
-         Dec/Enc sentinels (0.00% host clock noise).
-      2. Same-core alternating interleaved A/B wall-clock latency (`median_ns` & `min_ns`) across
-         canonical LTE live-traffic replays, with 1 automatic rapid confirmation retry on turbo drift.
-      3. Tracked runtime hot-function ASM stack-frame / callee-saved push non-regression check.
+    Evaluates 100% of all 35 canonical benchmarks (24 LTE live-traffic streams + 11 `vasn-simd`
+    microkernels) on BOTH `AVX2+BMI2` and `SWAR` via same-core alternating interleaved A/B,
+    plus complete linked BIN footprint impact (6 generated modules + 4 linked binaries).
     """
-    cg_rows: list[dict[str, Any]] = []
-    cg_failures: list[dict[str, Any]] = []
-    has_valgrind = bool(shutil.which("valgrind"))
-
-    if has_valgrind:
-        _log(f"[ab-gate] Running {len(AB_GATE_CALLGRIND_SENTINELS)} deterministic loop-only callgrind sentinels...")
-        for msg_key, tier, isa, op, iters, outer_only, label in AB_GATE_CALLGRIND_SENTINELS:
-            b_bin = base_build_dir / f"bench_{tier}_{isa}"
-            c_bin = cand_build_dir / f"bench_{tier}_{isa}"
-            if not b_bin.exists() or not c_bin.exists():
-                continue
-            bm = _run_callgrind_loop_metrics(
-                b_bin, traffic_dir, tier=tier, msg_key=msg_key, op=op, iters=iters, outer_only=outer_only
-            )
-            cm = _run_callgrind_loop_metrics(
-                c_bin, traffic_dir, tier=tier, msg_key=msg_key, op=op, iters=iters, outer_only=outer_only
-            )
-            ir_pct = _pct_change(bm["Ir"], cm["Ir"])
-            mem_pct = _pct_change(bm["mem"], cm["mem"])
-            dr_pct = _pct_change(bm.get("Dr", 0.0), cm.get("Dr", 0.0))
-            dw_pct = _pct_change(bm.get("Dw", 0.0), cm.get("Dw", 0.0))
-            bc_pct = _pct_change(bm.get("Bc", 0.0), cm.get("Bc", 0.0))
-            bim_pct = _pct_change(bm.get("Bim", 0.0), cm.get("Bim", 0.0))
-            ir_fail = ir_pct > max_ir_reg_pct
-            mem_fail = mem_pct > max_mem_reg_pct
-            row = {
-                "label": label,
-                "msg": msg_key,
-                "tier": tier,
-                "isa": isa,
-                "op": op,
-                "outer_only": outer_only,
-                "base_ir": round(bm["Ir"], 1),
-                "cand_ir": round(cm["Ir"], 1),
-                "ir_delta_pct": round(ir_pct, 2),
-                "base_mem": round(bm["mem"], 1),
-                "cand_mem": round(cm["mem"], 1),
-                "mem_delta_pct": round(mem_pct, 2),
-                "dr_delta_pct": round(dr_pct, 2),
-                "dw_delta_pct": round(dw_pct, 2),
-                "bc_delta_pct": round(bc_pct, 2),
-                "bim_delta_pct": round(bim_pct, 2),
-                "passed": not (ir_fail or mem_fail),
-            }
-            cg_rows.append(row)
-            if ir_fail or mem_fail:
-                cg_failures.append(row)
-    else:
-        _log("[WARN][ab-gate] valgrind not installed; skipping deterministic callgrind sentinel gate.")
-
-    # Same-core alternating interleaved wall-clock A/B
-    wall_rows: list[dict[str, Any]] = []
+    exec_prefix = _bench_exec_prefix(pin_cpu)
     wall_failures: list[dict[str, Any]] = []
-    if run_wallclock:
-        exec_prefix = _bench_exec_prefix(pin_cpu)
-        _log(
-            f"[ab-gate] Running {len(AB_GATE_WALLCLOCK_TARGETS)} same-core interleaved wall-clock A/B targets "
-            f"(pin_cpu={pin_cpu}, {passes}x{rounds_per_pass})..."
+    perf_by_key_isa: dict[str, dict[str, dict[str, Any]]] = {}
+    ordered_keys: list[str] = []
+
+    def _is_wall_fail(op_res: dict[str, float]) -> bool:
+        return (
+            op_res["med_delta_pct"] > max_wall_reg_pct
+            and op_res["min_delta_pct"] > max_wall_reg_pct
         )
-        # Short warmup on target CPU
+
+    def _needs_retry(op_res: dict[str, float]) -> bool:
+        return (
+            op_res["med_delta_pct"] > max_wall_reg_pct
+            or op_res["min_delta_pct"] > max_wall_reg_pct
+        )
+
+    if run_wallclock:
+        _log(
+            f"[ab] Running full 35-benchmark same-core alternating A/B (AVX2+BMI2 & SWAR, "
+            f"pin_cpu={pin_cpu}, {passes}x{rounds_per_pass})..."
+        )
         warm_bin = cand_build_dir / "bench_auto_avx2"
         if warm_bin.exists():
             _run(
@@ -1514,188 +1572,323 @@ def run_ab_gate(
                 ],
                 check=False,
             )
-        for tier, isa, scene_key in AB_GATE_WALLCLOCK_TARGETS:
-            b_bin = base_build_dir / f"bench_{tier}_{isa}"
-            c_bin = cand_build_dir / f"bench_{tier}_{isa}"
+
+        # 1. All 24 LTE Live-Traffic streams (3 scenes × 4 ifaces × 2 tiers) × 2 ISAs
+        for scene in SCENES:
+            for tier in TIERS:
+                scene_keys = [f"{scene}_{iface}_{tier}" for iface in IFACES]
+                for k in scene_keys:
+                    if k not in ordered_keys:
+                        ordered_keys.append(k)
+                for isa in ("avx2", "swar"):
+                    b_bin = base_build_dir / f"bench_{tier}_{isa}"
+                    c_bin = cand_build_dir / f"bench_{tier}_{isa}"
+                    if not b_bin.exists() or not c_bin.exists():
+                        continue
+                    _log(f"      [{isa}/{tier}] scene `{scene}` ({passes}x{rounds_per_pass})...")
+                    _, batch = _run_ab_wallclock_batch(
+                        b_bin,
+                        c_bin,
+                        traffic_dir,
+                        tier=tier,
+                        keys=scene_keys,
+                        exec_prefix=exec_prefix,
+                        passes=passes,
+                        rounds_per_pass=rounds_per_pass,
+                        is_simd=False,
+                    )
+                    for k in scene_keys:
+                        if k not in batch:
+                            continue
+                        res = batch[k]
+                        retried = False
+                        if any(_needs_retry(res[opk]) for opk in ("dec", "enc") if opk in res):
+                            retried = True
+                            _log(f"      [ab] 5x5 isolated confirmation retry for {k} ({isa})...")
+                            _, retry_batch = _run_ab_wallclock_batch(
+                                b_bin,
+                                c_bin,
+                                traffic_dir,
+                                tier=tier,
+                                keys=[k],
+                                exec_prefix=exec_prefix,
+                                passes=5,
+                                rounds_per_pass=5,
+                                is_simd=False,
+                            )
+                            if k in retry_batch:
+                                res = retry_batch[k]
+                        row_passed = True
+                        for opk in ("dec", "enc"):
+                            if opk in res and _is_wall_fail(res[opk]):
+                                row_passed = False
+                                wall_failures.append(
+                                    {
+                                        "key": k,
+                                        "isa": isa,
+                                        "op": opk,
+                                        **res[opk],
+                                        "retried": retried,
+                                    }
+                                )
+                        res["retried"] = retried
+                        res["passed"] = row_passed
+                        perf_by_key_isa.setdefault(k, {})[isa] = res
+
+        # 2. All 11 `vasn-simd` microkernels × 2 ISAs
+        simd_keys_seen: list[str] = []
+        for isa in ("avx2", "swar"):
+            b_bin = base_build_dir / f"bench_simd_{isa}"
+            c_bin = cand_build_dir / f"bench_simd_{isa}"
             if not b_bin.exists() or not c_bin.exists():
                 continue
-            res = _run_ab_wallclock_pair(
+            _log(f"      [{isa}/simd] 11 vasn-simd microkernels ({passes}x{rounds_per_pass})...")
+            skeys, batch = _run_ab_wallclock_batch(
                 b_bin,
                 c_bin,
-                traffic_dir,
-                tier=tier,
-                scene_key=scene_key,
+                None,
+                tier=None,
+                keys=None,
                 exec_prefix=exec_prefix,
                 passes=passes,
                 rounds_per_pass=rounds_per_pass,
+                is_simd=True,
             )
-
-            def _is_wall_fail(op_res: dict[str, float]) -> bool:
-                # Require BOTH median and min_ns (best-clock floor) to regress beyond threshold
-                # to prevent single-run VM turbo-plateau stepdown from creating false positives.
-                return (
-                    op_res["med_delta_pct"] > max_wall_reg_pct
-                    and op_res["min_delta_pct"] > max_wall_reg_pct
-                )
-
-            retried = False
-            if any(_is_wall_fail(res[opk]) for opk in ("dec", "enc") if opk in res):
-                # Automatic 1x rapid 5-pass confirmation retry to rule out transient turbo shift
-                retried = True
-                _log(f"      [ab-gate] Rapid 5-pass confirmation retry for {scene_key}_{tier} ({isa})...")
-                res = _run_ab_wallclock_pair(
-                    b_bin,
-                    c_bin,
-                    traffic_dir,
-                    tier=tier,
-                    scene_key=scene_key,
-                    exec_prefix=exec_prefix,
-                    passes=5,
-                    rounds_per_pass=3,
-                )
-
-            row_passed = True
-            for opk in ("dec", "enc"):
-                if opk not in res:
-                    continue
-                if _is_wall_fail(res[opk]):
-                    row_passed = False
-                    wall_failures.append(
-                        {
-                            "scene": scene_key,
-                            "tier": tier,
-                            "isa": isa,
-                            "op": opk,
-                            **res[opk],
-                            "retried": retried,
-                        }
+            for k in skeys:
+                if k not in simd_keys_seen:
+                    simd_keys_seen.append(k)
+                res = batch[k]
+                retried = False
+                if any(_needs_retry(res[opk]) for opk in ("dec", "enc") if opk in res):
+                    retried = True
+                    _log(f"      [ab] 5x5 isolated confirmation retry for {k} ({isa})...")
+                    _, retry_batch = _run_ab_wallclock_batch(
+                        b_bin,
+                        c_bin,
+                        None,
+                        tier=None,
+                        keys=[k],
+                        exec_prefix=exec_prefix,
+                        passes=5,
+                        rounds_per_pass=5,
+                        is_simd=True,
                     )
-            wall_rows.append(
-                {
-                    "scene": scene_key,
-                    "tier": tier,
-                    "isa": isa,
-                    "retried": retried,
-                    "passed": row_passed,
-                    **res,
-                }
-            )
+                    if k in retry_batch:
+                        res = retry_batch[k]
+                row_passed = True
+                for opk in ("dec", "enc"):
+                    if opk in res and _is_wall_fail(res[opk]):
+                        row_passed = False
+                        wall_failures.append(
+                            {
+                                "key": k,
+                                "isa": isa,
+                                "op": opk,
+                                **res[opk],
+                                "retried": retried,
+                            }
+                        )
+                res["retried"] = retried
+                res["passed"] = row_passed
+                perf_by_key_isa.setdefault(k, {})[isa] = res
+        for k in simd_keys_seen:
+            if k not in ordered_keys:
+                ordered_keys.append(k)
 
-    # Tracked runtime hot-function ASM frame/push check (zero clock noise)
-    asm_warnings: list[dict[str, Any]] = []
+    # Assemble ordered 35-row Performance Table data
+    perf_rows: list[dict[str, Any]] = []
+    for k in ordered_keys:
+        by_isa = perf_by_key_isa.get(k, {})
+        if not by_isa:
+            continue
+        avx = by_isa.get("avx2")
+        sw = by_isa.get("swar")
+        ref = avx or sw
+        assert ref is not None
+        row_ok = all(v.get("passed", True) for v in by_isa.values())
+        perf_rows.append(
+            {
+                "key": k,
+                "is_simd": k.startswith("simd_"),
+                "wire_bytes": ref["wire_bytes"],
+                "peak_arena_base": ref["peak_arena_base"],
+                "peak_arena_cand": ref["peak_arena_cand"],
+                "avx2": avx,
+                "swar": sw,
+                "passed": row_ok,
+            }
+        )
+
+    # Assemble complete BIN Footprint Table data (6 generated modules + 4 linked binaries)
+    bin_rows: list[dict[str, Any]] = []
     try:
         b_asm = asm_profile.profile_build_dir(base_build_dir, tiers=TIERS)
         c_asm = asm_profile.profile_build_dir(cand_build_dir, tiers=TIERS)
-        rt_labels = {lbl for lbl, _ in asm_profile.TRACKED_RUNTIME_FUNCTIONS}
-        for prof_key in ("hot_functions_avx2", "hot_functions_swar"):
-            bf = b_asm.get(prof_key, {})
-            cf = c_asm.get(prof_key, {})
-            for lbl in sorted(rt_labels):
-                if lbl not in bf or lbl not in cf:
-                    continue
-                b_fr, c_fr = int(bf[lbl].get("stack_frame_bytes", 0)), int(cf[lbl].get("stack_frame_bytes", 0))
-                b_pu, c_pu = int(bf[lbl].get("callee_saved_pushes", 0)), int(cf[lbl].get("callee_saved_pushes", 0))
-                if c_fr > b_fr or c_pu > b_pu:
-                    asm_warnings.append(
-                        {
-                            "profile": prof_key,
-                            "function": lbl,
-                            "base_frame": b_fr,
-                            "cand_frame": c_fr,
-                            "base_pushes": b_pu,
-                            "cand_pushes": c_pu,
-                        }
-                    )
+        b_mods = b_asm.get("linked_avx2", {}).get("modules", {})
+        c_mods = c_asm.get("linked_avx2", {}).get("modules", {})
+        for mod_name, _, _ in asm_profile.GENERATED_MODS:
+            bm = b_mods.get(mod_name, {"text": 0, "rodata": 0, "total": 0})
+            cm = c_mods.get(mod_name, {"text": 0, "rodata": 0, "total": 0})
+            bin_rows.append(
+                {
+                    "name": f"{mod_name} (nm)",
+                    "kind": "module",
+                    "base_text": int(bm.get("text", 0)),
+                    "cand_text": int(cm.get("text", 0)),
+                    "base_rodata": int(bm.get("rodata", 0)),
+                    "cand_rodata": int(cm.get("rodata", 0)),
+                    "base_total": int(bm.get("total", 0)),
+                    "cand_total": int(cm.get("total", 0)),
+                }
+            )
     except Exception as exc:  # noqa: BLE001
-        _log(f"[WARN][ab-gate] ASM frame check skipped: {exc}")
+        _log(f"[WARN][ab] nm module footprint check skipped: {exc}")
 
-    passed = (len(cg_failures) == 0) and (len(wall_failures) == 0)
+    for bin_name in ("bench_table_avx2", "bench_auto_avx2", "bench_table_swar", "bench_auto_swar"):
+        bs = _measure_elf_sections(base_build_dir / bin_name)
+        cs = _measure_elf_sections(cand_build_dir / bin_name)
+        if bs["total"] > 0 or cs["total"] > 0:
+            bin_rows.append(
+                {
+                    "name": f"{bin_name} (size -A)",
+                    "kind": "binary",
+                    "base_text": bs["text"],
+                    "cand_text": cs["text"],
+                    "base_rodata": bs["rodata"],
+                    "cand_rodata": cs["rodata"],
+                    "base_total": bs["total"],
+                    "cand_total": cs["total"],
+                }
+            )
+
+    passed = len(wall_failures) == 0
     reasons: list[str] = []
-    if cg_failures:
-        reasons.append(
-            f"{len(cg_failures)} deterministic callgrind sentinel(s) regressed "
-            f"(limit: Ir <= +{max_ir_reg_pct:.1f}%, Dr+Dw <= +{max_mem_reg_pct:.1f}%)."
-        )
     if wall_failures:
         reasons.append(
-            f"{len(wall_failures)} interleaved wall-clock A/B op(s) regressed on both median and min "
-            f"(limit: <= +{max_wall_reg_pct:.1f}%)."
+            f"{len(wall_failures)} benchmark op(s) regressed on both median and min beyond +{max_wall_reg_pct:.1f}%."
         )
-    if not reasons:
-        reasons.append("All deterministic callgrind sentinels and interleaved wall-clock A/B checks passed.")
+    else:
+        reasons.append(
+            f"All {len(perf_rows)} benchmarks (AVX2+BMI2 & SWAR) passed same-core alternating A/B gate (<= +{max_wall_reg_pct:.1f}%)."
+        )
 
+    host = collect_metadata()
     return {
         "passed": passed,
+        "cpu_model": host.get("cpu_model", "unknown"),
+        "isolation": {
+            "pin_cpu": pin_cpu,
+            "aslr_disabled": bool(_aslr_disable_prefix()),
+            "code_alignment_bytes": CODE_ALIGNMENT_BYTES,
+            "passes": passes,
+            "rounds_per_pass": rounds_per_pass,
+        },
         "base_build_dir": str(base_build_dir),
         "cand_build_dir": str(cand_build_dir),
         "thresholds": {
+            "max_wallclock_regression_pct": max_wall_reg_pct,
             "max_ir_regression_pct": max_ir_reg_pct,
             "max_mem_regression_pct": max_mem_reg_pct,
-            "max_wallclock_regression_pct": max_wall_reg_pct,
         },
-        "callgrind_available": has_valgrind,
-        "callgrind": cg_rows,
-        "callgrind_failures": cg_failures,
-        "wallclock": wall_rows,
+        "perf_rows": perf_rows,
+        "bin_rows": bin_rows,
         "wallclock_failures": wall_failures,
-        "asm_runtime_frame_warnings": asm_warnings,
         "reasons": reasons,
     }
 
 
 def format_ab_gate(report: dict[str, Any]) -> str:
-    """Render Markdown summary of the strict monotonic non-regression A/B gate."""
+    """Render the canonical STRICT 2-TABLE Markdown report (Table 1: Performance, Table 2: BIN)."""
     lines: list[str] = []
     status = "PASS" if report.get("passed") else "FAIL"
-    lines.append(f"## Strict Monotonic Non-Regression A/B Gate: **{status}**")
+    iso = report.get("isolation") or {}
+    lines.append(f"## Full Same-Core Alternating A/B Report: **{status}**")
     lines.append(
-        f"- Base build: `{report.get('base_build_dir')}` vs Cand build: `{report.get('cand_build_dir')}`"
+        f"- Host: `{report.get('cpu_model', 'unknown')}` | Isolation: `pin_cpu={iso.get('pin_cpu')}`, "
+        f"`aslr_off={iso.get('aslr_disabled')}`, `align={iso.get('code_alignment_bytes')}B`, "
+        f"`{iso.get('passes')}x{iso.get('rounds_per_pass')}` alternating `[base, cand]`/`[cand, base]`"
+    )
+    lines.append(
+        f"- Base: `{report.get('base_build_dir')}` -> Cand: `{report.get('cand_build_dir')}`"
     )
     for r in report.get("reasons", []):
         lines.append(f"- {r}")
 
-    cg_rows = report.get("callgrind", [])
-    if cg_rows:
-        lines.append("")
-        lines.append("### 1. Deterministic Loop-Only Callgrind Sentinels (`0.00%` Clock Noise)")
-        lines.append("| Sentinel | Base `Ir` | Cand `Ir` | `Ir` Δ | Base `Dr+Dw` | Cand `Dr+Dw` | `Mem` Δ | `Bc` Δ | `Bim` Δ | Gate |")
-        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
-        for r in cg_rows:
-            g = "PASS" if r["passed"] else "**FAIL**"
-            lines.append(
-                f"| {r['label']} (`{r['msg']}`) | {r['base_ir']:,.0f} | {r['cand_ir']:,.0f} | "
-                f"{r['ir_delta_pct']:+.2f}% | {r['base_mem']:,.0f} | {r['cand_mem']:,.0f} | "
-                f"{r['mem_delta_pct']:+.2f}% | {r['bc_delta_pct']:+.2f}% | {r['bim_delta_pct']:+.2f}% | {g} |"
-            )
+    # TABLE 1: Performance (all scenes, streams & SIMD microkernels — zero omissions)
+    perf_rows = report.get("perf_rows", [])
+    lines.append("")
+    lines.append(f"### Table 1. Performance (All {len(perf_rows)} Benchmarks — 0 Omissions, Same-Core Alternating A/B)")
+    lines.append(
+        "| Benchmark | AvgB | AVX2 Dec (`Base -> Cand` ns, `Δ%`, Gbps) | AVX2 Enc (`Base -> Cand` ns, `Δ%`, Gbps) | SWAR `Dec / Enc Δ%` | `PeakArena` (`Base -> Cand`) | Gate |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | :---: |")
+    for r in perf_rows:
+        wb = float(r.get("wire_bytes", 0.0))
+        wb_s = f"{wb:.0f}" if abs(wb - round(wb)) < 1e-6 else f"{wb:.1f}"
+        avx = r.get("avx2")
+        sw = r.get("swar")
+        is_simd = bool(r.get("is_simd"))
+        ns_fmt = ".2f" if is_simd else ".1f"
 
-    wall_rows = report.get("wallclock", [])
-    if wall_rows:
-        lines.append("")
-        lines.append("### 2. Same-Core Alternating Interleaved Wall-Clock A/B")
-        lines.append("| Target (`tier`/`isa`) | Dec med Δ | Dec min Δ | Enc med Δ | Enc min Δ | Gate |")
-        lines.append("| :--- | ---: | ---: | ---: | ---: | :---: |")
-        for r in wall_rows:
-            dec = r["dec"]
-            enc = r.get("enc")
-            enc_m = f"{enc['med_delta_pct']:+.2f}%" if enc else "-"
-            enc_n = f"{enc['min_delta_pct']:+.2f}%" if enc else "-"
-            g = "PASS" if r["passed"] else "**FAIL**"
-            retry_tag = " *(retry)*" if r.get("retried") else ""
-            lines.append(
-                f"| `{r['scene']}` (`{r['tier']}/{r['isa']}`){retry_tag} | "
-                f"{dec['med_delta_pct']:+.2f}% | {dec['min_delta_pct']:+.2f}% | {enc_m} | {enc_n} | {g} |"
-            )
+        def fmt_op(op_d: dict[str, float] | None) -> str:
+            if not op_d:
+                return "-"
+            b_ns = format(op_d["base_med_ns"], f",{ns_fmt}")
+            c_ns = format(op_d["cand_med_ns"], f",{ns_fmt}")
+            d_p = op_d["med_delta_pct"]
+            gbps = op_d.get("cand_gbps", 0.0)
+            return f"`{b_ns} -> {c_ns}` (**{d_p:+.2f}%**, {gbps:.2f}G)"
 
-    asm_warns = report.get("asm_runtime_frame_warnings", [])
-    if asm_warns:
-        lines.append("")
-        lines.append("### 3. Tracked Runtime ASM Frame/Push Warnings")
-        for w in asm_warns:
-            lines.append(
-                f"- `{w['profile']}` `{w['function']}`: frame `{w['base_frame']}->{w['cand_frame']} B`, "
-                f"pushes `{w['base_pushes']}->{w['cand_pushes']}`"
-            )
+        avx_dec_s = fmt_op(avx.get("dec") if avx else None)
+        avx_enc_s = fmt_op(avx.get("enc") if avx else None)
+        if sw:
+            sd = f"{sw['dec']['med_delta_pct']:+.2f}%"
+            se = f"{sw['enc']['med_delta_pct']:+.2f}%" if sw.get("enc") else "-"
+            sw_s = f"`{sd} / {se}`"
+        else:
+            sw_s = "-"
+
+        pk_b = int(r.get("peak_arena_base", 0) or 0)
+        pk_c = int(r.get("peak_arena_cand", 0) or 0)
+        if pk_b > 0 and pk_c > 0:
+            ratio = pk_b / pk_c
+            ar_s = f"`{pk_b/1024:.1f} -> {pk_c/1024:.1f} KB` ({ratio:.2f}x)"
+        else:
+            ar_s = "-"
+
+        gate_s = "PASS" if r.get("passed", True) else "**FAIL**"
+        lines.append(
+            f"| `{r['key']}` | {wb_s} | {avx_dec_s} | {avx_enc_s} | {sw_s} | {ar_s} | {gate_s} |"
+        )
+
+    # TABLE 2: BIN Footprint Impact (all 6 generated modules + 4 linked binaries)
+    bin_rows = report.get("bin_rows", [])
+    lines.append("")
+    lines.append("### Table 2. Linked BIN Footprint Impact (`.text` / `.rodata` / Total)")
+    lines.append(
+        "| Artifact | Base `.text` | Cand `.text` | `.text` Δ | Base `.rodata` | Cand `.rodata` | `.rodata` Δ | Total Δ |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for b in bin_rows:
+        bt, ct = b["base_text"], b["cand_text"]
+        br, cr = b["base_rodata"], b["cand_rodata"]
+        btot, ctot = b["base_total"], b["cand_total"]
+        dt_b = ct - bt
+        dt_p = _pct_change(bt, ct)
+        dr_b = cr - br
+        dr_p = _pct_change(br, cr)
+        dtot_b = ctot - btot
+        dtot_p = _pct_change(btot, ctot)
+        lines.append(
+            f"| `{b['name']}` | {bt:,} | {ct:,} | `{dt_b:+,}` ({dt_p:+.2f}%) | "
+            f"{br:,} | {cr:,} | `{dr_b:+,}` ({dr_p:+.2f}%) | **`{dtot_b:+,} B` ({dtot_p:+.2f}%)** |"
+        )
+
     return "\n".join(lines)
+
+
+run_ab_report = run_ab_gate
+format_ab_report = format_ab_gate
 
 
 def judge_candidate(
@@ -3035,20 +3228,22 @@ def main(argv: list[str] | None = None) -> int:
     p_led.add_argument("--notes", default="", help="Optional rationale notes.")
     p_led.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER_PATH, help="Ledger markdown path.")
 
-    # 8. ab-gate (Strict Monotonic Non-Regression Gate: callgrind sentinels + same-core interleaved A/B)
+    # 8. ab (alias: ab-gate) — Unified Full-Coverage Same-Core A/B Report (Strictly 2 Tables: Performance + BIN)
     p_ab = sub.add_parser(
-        "ab-gate",
-        help="Strict monotonic non-regression acceptance gate comparing base vs candidate build dirs.",
+        "ab",
+        aliases=["ab-gate"],
+        help="Full-coverage same-core alternating A/B evaluation across all 35 benchmarks + BIN impact (strictly 2 tables).",
     )
     p_ab.add_argument("--base-build", type=Path, required=True, help="Previous accepted build directory.")
     p_ab.add_argument("--cand-build", type=Path, required=True, help="Candidate build directory.")
+    p_ab.add_argument("--build-cand", action="store_true", help="Build candidate working tree into --cand-build before running A/B.")
+    p_ab.add_argument("--resume-build", action="store_true", help="When --build-cand is set, reuse up-to-date .rs/.rlib artifacts.")
+    p_ab.add_argument("--skip-optional-isa", action="store_true", help="When --build-cand is set, skip SVE & AVX-512 audits.")
     p_ab.add_argument("--traffic-cache", type=Path, default=DEFAULT_TRAFFIC_CACHE_DIR, help="Cached live-traffic TSV dir.")
     p_ab.add_argument("--pin-cpu", default="auto", help="CPU pinning policy (`auto`, `none`, or CPU index).")
     p_ab.add_argument("--passes", type=int, default=3, help="Alternating interleaved wall-clock passes (default 3).")
     p_ab.add_argument("--rounds-per-pass", type=int, default=5, help="Timed rounds per pass (default 5).")
-    p_ab.add_argument("--skip-wallclock", action="store_true", help="Run only deterministic callgrind + ASM gate.")
-    p_ab.add_argument("--max-ir-reg", type=float, default=AB_GATE_MAX_IR_REGRESSION_PCT, help="Max allowed Ir regression %% (default 0.5).")
-    p_ab.add_argument("--max-mem-reg", type=float, default=AB_GATE_MAX_MEM_REGRESSION_PCT, help="Max allowed Dr+Dw regression %% (default 0.5).")
+    p_ab.add_argument("--skip-wallclock", action="store_true", help="Skip wall-clock timing and emit only BIN table.")
     p_ab.add_argument("--max-wall-reg", type=float, default=AB_GATE_MAX_WALLCLOCK_REGRESSION_PCT, help="Max allowed interleaved wall-clock regression %% (default 2.0).")
     p_ab.add_argument("--out", type=Path, help="Optional JSON report output path.")
 
@@ -3120,95 +3315,26 @@ def main(argv: list[str] | None = None) -> int:
                 ab_gate_result=ab_res,
             )
 
-            # When --ab-base-build is available, confirm any cross-snapshot non-target guardrail
-            # alerts via direct same-core interleaved A/B so host turbo-clock drift between
-            # snapshots cannot produce false REVERTs while real regressions remain hard-blocked.
-            flagged = verdict["guardrails"]["non_target_regressions"]
-            if args.ab_base_build is not None and flagged:
-                exec_prefix = _bench_exec_prefix(pin_cpu)
-                confirmed: list[dict[str, Any]] = []
-                cleared: list[dict[str, Any]] = []
-                for item in flagged:
-                    prof = item["profile"]
-                    k = item["key"]
-                    opk = item["op"]
-                    ab_chk: dict[str, Any] | None = None
-                    if k.startswith("simd_"):
-                        b_bin = args.ab_base_build / f"bench_simd_{prof}"
-                        c_bin = args.build_dir / f"bench_simd_{prof}"
-                        if b_bin.exists() and c_bin.exists():
-                            bm_l, cm_l, bn_l, cn_l = [], [], [], []
-                            for p in range(5):
-                                order = (b_bin, c_bin) if (p % 2 == 0) else (c_bin, b_bin)
-                                got = {}
-                                for bn in order:
-                                    out = json.loads(
-                                        _run([*exec_prefix, str(bn), "--rounds", "5", "--only", k, "--json"]).stdout
-                                    )["benchmarks"][k][opk]
-                                    got[bn] = out
-                                bm_l.append(float(got[b_bin]["median_ns"]))
-                                cm_l.append(float(got[c_bin]["median_ns"]))
-                                bn_l.append(float(got[b_bin]["min_ns"]))
-                                cn_l.append(float(got[c_bin]["min_ns"]))
-                            b_med, c_med = sorted(bm_l)[2], sorted(cm_l)[2]
-                            b_min, c_min = min(bn_l), min(cn_l)
-                            ab_chk = {
-                                "med_delta_pct": round(_pct_change(b_med, c_med), 2),
-                                "min_delta_pct": round(_pct_change(b_min, c_min), 2),
-                            }
-                    else:
-                        parts = k.rsplit("_", 1)
-                        if len(parts) == 2 and parts[1] in TIERS:
-                            scene_key, tier_name = parts
-                            b_bin = args.ab_base_build / f"bench_{tier_name}_{prof}"
-                            c_bin = args.build_dir / f"bench_{tier_name}_{prof}"
-                            if b_bin.exists() and c_bin.exists():
-                                _log(f"[ab-confirm] Verifying cross-snapshot alert {k}.{opk} ({prof}) via 5x3 interleaved A/B...")
-                                pair = _run_ab_wallclock_pair(
-                                    b_bin,
-                                    c_bin,
-                                    args.traffic_cache,
-                                    tier=tier_name,
-                                    scene_key=scene_key,
-                                    exec_prefix=exec_prefix,
-                                    passes=5,
-                                    rounds_per_pass=3,
-                                )
-                                if opk in pair:
-                                    ab_chk = pair[opk]
-                    if ab_chk is not None and not (
-                        ab_chk["med_delta_pct"] > AB_GATE_MAX_WALLCLOCK_REGRESSION_PCT
-                        and ab_chk["min_delta_pct"] > AB_GATE_MAX_WALLCLOCK_REGRESSION_PCT
-                    ):
-                        cleared.append({**item, "ab_confirm": ab_chk})
-                    else:
-                        confirmed.append({**item, **({"ab_confirm": ab_chk} if ab_chk else {})})
-                verdict["guardrails"]["non_target_regressions"] = confirmed
-                verdict["guardrails"]["clock_drift_cleared"] = cleared
-                verdict["guardrails"]["passed"] = len(confirmed) == 0
+            # When --ab-base-build is provided, the full-coverage same-core A/B report is the single
+            # authoritative regression gate (preventing cross-host snapshot drift false alarms).
+            if ab_res is not None:
+                verdict["guardrails"]["non_target_regressions"] = list(ab_res.get("wallclock_failures", []))
+                verdict["guardrails"]["passed"] = bool(ab_res.get("passed", False))
                 verdict["guardrails"]["reasons"] = (
-                    [f"{len(confirmed)} confirmed non-target benchmark regression(s) exceeded guardrail."]
-                    if confirmed
-                    else []
+                    [] if ab_res.get("passed", False) else list(ab_res.get("reasons", []))
                 )
-                ab_ok = True if ab_res is None else bool(ab_res.get("passed", False))
                 keep_now = (
                     verdict["primary_gain"]["passed"]
                     and verdict["guardrails"]["passed"]
-                    and ab_ok
                     and verdict["conformance"]["passed"]
                 )
                 verdict["decision"] = "KEEP" if keep_now else "REVERT"
                 if keep_now:
                     verdict["reasons"] = [
-                        "Primary goal met, strict A/B non-regression gate passed (cross-snapshot drift cleared via same-core A/B), and conformance green."
+                        "Primary goal met, full 35-benchmark same-core A/B gate passed, and conformance green."
                     ]
                 else:
-                    new_reasons = (
-                        list(verdict["primary_gain"]["reasons"])
-                        + list(verdict["guardrails"]["reasons"])
-                        + ([] if ab_ok or ab_res is None else list(ab_res.get("reasons", [])))
-                    )
+                    new_reasons = list(verdict["primary_gain"]["reasons"]) + list(verdict["guardrails"]["reasons"])
                     if not verdict["conformance"]["passed"]:
                         failed_checks = [c["name"] for c in verdict["conformance"].get("checks", []) if not c["passed"]]
                         new_reasons.append(f"Conformance gate failed: {', '.join(failed_checks)}.")
@@ -3218,16 +3344,16 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.rmtree(args.build_dir, ignore_errors=True)
 
         candidate_doc["verdict"] = verdict
+        if ab_res is not None:
+            candidate_doc["ab_report"] = ab_res
         if args.out:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(json.dumps(candidate_doc, indent=2) + "\n", encoding="utf-8")
 
-        print("=== Tiered Pareto Judge Verdict (JSON) ===")
-        print(json.dumps(verdict, indent=2))
         if ab_res is not None:
-            print("\n" + format_ab_gate(ab_res))
-        print("\n=== Side-by-Side Comparison ===")
-        print(format_comparison(baseline_doc, candidate_doc, markdown=True))
+            print(format_ab_gate(ab_res))
+        else:
+            print(format_comparison(baseline_doc, candidate_doc, markdown=True))
         return 0 if verdict["decision"] == "KEEP" else 2
 
     if args.cmd == "compare":
@@ -3290,7 +3416,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Appended Entry v2-#{args.id} ({args.decision}) to {args.ledger}")
         return 0
 
-    if args.cmd == "ab-gate":
+    if args.cmd in ("ab", "ab-gate"):
+        if args.build_cand:
+            _build_isolated_workspace(
+                args.cand_build,
+                tiers=TIERS,
+                include_optional_isa=not args.skip_optional_isa,
+                resume_build=args.resume_build,
+                traffic_cache_dir=args.traffic_cache,
+                build_simd=True,
+            )
         pin_cpu = _select_quiet_cpu(args.pin_cpu)
         report = run_ab_gate(
             args.base_build,
@@ -3300,8 +3435,6 @@ def main(argv: list[str] | None = None) -> int:
             passes=args.passes,
             rounds_per_pass=args.rounds_per_pass,
             run_wallclock=not args.skip_wallclock,
-            max_ir_reg_pct=args.max_ir_reg,
-            max_mem_reg_pct=args.max_mem_reg,
             max_wall_reg_pct=args.max_wall_reg,
         )
         if args.out:

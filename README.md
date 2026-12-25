@@ -14,17 +14,17 @@ VASN is organized into a zero-dependency shared core and four subsystems:
 | :--- | :--- | :--- | :--- |
 | **Core** | `core/vasn-ir`, `core/vasn-value` | Cache-compact `#![no_std]` IR tables (`AperTypeDesc`/`UperTypeDesc` 32B, `MemberEntry` 16B, SoA `IocDispatchTable`) & flat-arena `ValueTree` with monotonic 16B `BitSpanEntry` provenance | **0 external deps** |
 | **Compiler** | `compiler/vasn-peg`, `compiler/vasn-compiler`, `compiler/vasn-compiler-cli` | Custom LL(1)+cut PEG engine + dynamic `SyntaxProgram` VM for X.681 `WITH SYNTAX`, full X.680–X.683 semantic lowering, and orthogonal **`Table` / `Unrolled`** APER/UPER Rust backend (`gen-rust`) | **0 external deps** |
-| **Codec** | `codec/vasn-simd`, `codec/vasn-codec-aper`, `codec/vasn-codec-uper` | `#![no_std]` zero-alloc runtime (`BumpArena`, `FixedVec<T, CAP>`, `AsnOpt<T>`, 128B `OpenTypeLenPredictor`, 64-bit sliding `BitReader`/`BitWriter`), 7 domain SIMD ops × 6 ISAs, and physically isolated APER / UPER engines | **0 external deps** |
+| **Codec** | `codec/vasn-simd`, `codec/vasn-codec-aper`, `codec/vasn-codec-uper` | `#![no_std]` zero-alloc Compact Arena ABI runtime (2-ptr `BumpArena`, `FixedVec<T, CAP>`, `AsnOpt<T>`, 16B niche `BitSlice`/`OptBitSlice`/`OptSlice`/`OptStr`, inline `SmallBitString{8..64}`, 1B `OptUnitFlag<T>`, 128B `OpenTypeLenPredictor`, 64-bit sliding `BitReader`/`BitWriter`), 7 domain SIMD ops × 6 ISAs, and physically isolated APER / UPER engines | **0 external deps** |
 | **Tracer** | `tracer/vasn-tracer`, `tracer/vasn-tracer-cli` | In-memory APER/UPER tracing decoder & encoder (no AOT compilation required) with lossless bidirectional **VASN-JSON v1** (`--format json-spans`), **X.693 XER XML**, and **X.680 ASN.1 Value Notation** | `serde`, `serde_json`, `clap` |
 | **Desktop** | `vasn-desktop/` *(excluded from root workspace)* | **VASN Studio** (Tauri v2 + Vite/React 19/TypeScript): synchronized virtualized Protocol Tree ↔ Hex ↔ Binary Bit-Grid with O(1) hover highlighting across 11 `SpanRole` types, bidirectional payload re-encoding, Compiler Studio, Light/Dark themes & EN/中文 UI | Isolated inside `vasn-desktop/` |
 
 ### Key Performance & Codegen Highlights
 
-- **Orthogonal `Table` / `Unrolled` Codegen (`--unroll=none|auto|all` + optional `--hot` / `.vasn-profile`)**: Balances throughput and L1 instruction-cache footprint via a 4-phase (`Model -> Decide -> Lower -> Emit`) pipeline:
-  - **Pure Table (`--unroll none`)**: All `SEQUENCE`, `CHOICE`, and `KeyedOpenType` types compile to compact `#[repr(C)]` + `AsnOpt<T>` + `offset_of!` `.rodata` tables driven by a single shared table engine (`#[inline(never)]`) that still accelerates hot inner loops via runtime SIMD (`BatchConstrainedInt`, `BatchBool`, 6-ISA `SimdSoaU16`, `BitWindowRun`, `UnalignedBitCopy`).
-  - **Auto-Unroll (`--unroll auto`, default)**: Automatic heuristic analysis (`CostModel`, `UnrollReason::AUTO`) promotes high-ROI patterns — including **Cross-Layer `FixedBitWindow`** (1..N nested fixed-width `SEQUENCE`/`SET` bit fusion), **2-Layer UPER `BatchStruct`** (vectorized `SEQUENCE OF` fixed-width structs), **UPER `BatchBool`** (bulk 1-bit boolean arrays), and **1-Layer `SparsePreamble`** — without requiring manual tuning.
+- **Orthogonal `Table` / `Unrolled` Codegen (`--unroll=none|auto|all` + optional `--hot` / `.vasn-profile`)**: Balances throughput and L1 instruction-cache footprint via a 4-phase (`Model -> Decide -> Lower -> Emit`) pipeline governed by a 22-knob `CostModel`:
+  - **Pure Table (`--unroll none`)**: All `SEQUENCE`, `CHOICE`, and `KeyedOpenType` types compile to compact `#[repr(C)]` + `offset_of!` `.rodata` tables driven by a single shared table engine (`#[inline(never)]`) with contiguous extension-tail zero-fill (`ext_tail_offset`), flat extension scanning, and runtime SIMD (`BatchConstrainedInt`, `BatchBool`, 6-ISA `SimdSoaU16`, `BitWindowRun`, `UnalignedBitCopy`).
+  - **Auto-Unroll (`--unroll auto`, default)**: Automatic heuristic analysis (`UnrollReason::AUTO`) promotes high-ROI patterns — including **Cross-Layer `FixedBitWindow`**, **2-Layer UPER `BatchStruct`**, **UPER `BatchBool`**, **1-Layer `SparsePreamble`**, **P4 `SeqOfLoopBody`**, **P5 `AutoChoice`**, **P6 `RootEnvelope`**, and **UPER `2A–2E` `SeqWindow`** — without requiring manual tuning.
   - **Optional User `--hot` & `--unroll all`**: Explicit user-defined hot-path overlays (`--hot` / `.vasn-profile`) and blanket unrolling (`--unroll all`) remain available for custom deployments; canonical performance benchmarks evaluate strictly out-of-the-box `table` and `auto` modes.
-- **Zero Heap Allocation in Production Codecs**: Fixed small `BIT STRING (<=128b)` maps to LSB-aligned `u8..u128`; small `OCTET STRING (<=16B)` maps to `[u8; N]`; variable collections use `BumpArena` slices (`&'a [T]`) by default or user-capped stack `FixedVec<T, CAP>` via `--cap`.
+- **Compact Arena ABI & Zero Heap Allocation in Production Codecs**: Optional/extension composites `>= 64 B` automatically box as 8-byte `Option<&'a T>` in `BumpArena`; optional slices/strings/bit strings use 16-byte null-pointer niche wrappers (`OptSlice`/`OptStr`/`OptBitSlice`); fixed `BIT STRING (<=128b)` maps to `u8..u128`, non-extensible variable `BIT STRING (ub<=64)` maps inline to `SmallBitString{8..64}`, single-variant optional enums map to 1-byte `OptUnitFlag<T>`, small fixed `OCTET STRING (<=16B)` maps to `[u8; N]`; variable collections use 2-pointer `BumpArena` slices (`&'a [T]`) by default or user-capped stack `FixedVec<T, CAP>` via `--cap`.
 - **7 Domain SIMD Operators × 6 ISAs (`SVE`, `NEON`, `AVX-512`, `AVX2`, `SSE4.2`, `SWAR`)**: `bit_window`, `batch_int`, `bit_bool`, `ioc_u16`, `bit_copy`, `char_str`, and `preamble` — selected statically at compile time with zero runtime dispatch overhead.
 - **Physically Isolated APER & UPER**: Separate IR descriptors, separate codec crates, and separate codegen backends — no BER/CER/DER compromises on the hot path.
 
@@ -180,8 +180,8 @@ cargo test --workspace --target aarch64-unknown-linux-gnu
 RUSTFLAGS="-C target-feature=+sve" QEMU_CPU=max \
   cargo test -p vasn-simd -p vasn-codec-aper -p vasn-codec-uper --target aarch64-unknown-linux-gnu
 
-# Reproduce the v2 LTE live-traffic performance & binary-size baseline (see docs/perf-ledger.md)
-python3 benches/evolve.py baseline --out benches/snapshots/baseline.json
+# Run unified 2-table full-coverage same-core A/B (35/35 benchmarks + BIN footprint; see benches/EVOLVE_PROTOCOL.md)
+python3 benches/evolve.py ab --base-build /tmp/vasn_base --cand-build /tmp/vasn_cand --build-cand
 ```
 
 ---
