@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Partitioned generated `#[repr(C)]` struct layouts into `root_sorted ++ ext_sorted` (grouping `OptUnitFlag` contiguously) with contiguous `ext_tail_offset` `ptr::write_bytes` zero-fill, upgraded `BumpArena` to a 2-pointer `(cur, end, base)` cursor, fused 18-bit APER `ProtocolIE-ID | Criticality` header writes, and added `StructLayoutFlags::{ALL_EXT_BYTE_TAG, CONTIGUOUS_EXT_FIELDS}` in `vasn-codec-uper` for flat contiguous extension scanning.
 - **Unified Full-Coverage 2-Table A/B Benchmark Standard (`benches/evolve.py ab`)**:
   - Unified `evolve.py ab` (alias `ab-gate`) into the single authoritative same-core alternating A/B evaluator covering 100% of all 35 canonical benchmarks (24 LTE live-traffic replays + 11 `vasn-simd` microkernels × `AVX2+BMI2` and `SWAR`) with automatic `5×5` isolated back-to-back jitter confirmation, emitting strictly two tables (Table 1: Performance; Table 2: Linked BIN Footprint) while restricting Valgrind Callgrind/Cachegrind to diagnostic `evolve.py inspect`.
+- **VASN Studio Standalone Cost Model Tab (`vasn-desktop`)**:
+  - Moved the 22 advanced `CostModel` thresholds out of the inline Optimization accordion into a dedicated **Cost Model** (`成本模型`) tab placed immediately after **Optimization** (`展开优化`), displayed as a grouped, sticky-header aligned table (`Parameter | Default | Range | Value`) with customized-row highlights and per-row reset controls.
 
 ### Performance
 - **Compact Arena ABI Same-Core A/B Gains vs `v0.7.0` (`8a0bda2`, 35/35 PASS, `x86_64 AVX2+BMI2` & `SWAR`)**:

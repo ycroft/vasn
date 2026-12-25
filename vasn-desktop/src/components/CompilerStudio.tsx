@@ -53,6 +53,7 @@ import {
   type TranslationParams,
   useI18n,
 } from "../i18n";
+import { CostModelPanel } from "./CostModelPanel";
 import { InfoTip } from "./InfoTip";
 import { type RootCandidateMeta, RootPickerModal } from "./RootPickerModal";
 import { SplitPane, type SplitPaneItem } from "./SplitPane";
@@ -81,7 +82,7 @@ interface CompilerStudioProps {
 }
 
 type RightTab = "ir" | "rust";
-type ProfileInnerTab = "structure" | "optimization" | "json";
+type ProfileInnerTab = "structure" | "optimization" | "costModel" | "json";
 type ExplorerFilterPill =
   | "all"
   | "unrolled"
@@ -237,7 +238,7 @@ export function CompilerStudio({
   const [asnJumpNotice, setAsnJumpNotice] = useState<string | null>(null);
   const asnNoticeTimerRef = useRef<number | null>(null);
 
-  // Saved Build Profiles & Active Profile (bidirectionally synced across 3 tabs)
+  // Saved Build Profiles & Active Profile (bidirectionally synced across 4 tabs)
   const fallbackBuiltin = useMemo(
     () =>
       createFallbackBuiltinSavedProfile(
@@ -259,7 +260,6 @@ export function CompilerStudio({
   const [pathCapsText, setPathCapsText] = useState("");
   const [pathCapsError, setPathCapsError] = useState<string | null>(null);
   const [hotTypesText, setHotTypesText] = useState("");
-  const [costModelOpen, setCostModelOpen] = useState(false);
   const [jsonText, setJsonText] = useState(() =>
     serializeBuildProfileJson(createDefaultBuildProfile()),
   );
@@ -802,12 +802,14 @@ export function CompilerStudio({
     [profile, applyProfileState],
   );
 
-  const customCostCount = useMemo(
-    () =>
-      countCustomizedCostModelFields(
-        profile.optimization.costModel ?? createDefaultCostModel(),
-      ),
+  const activeCostModel = useMemo(
+    () => profile.optimization.costModel ?? createDefaultCostModel(),
     [profile.optimization.costModel],
+  );
+
+  const customCostCount = useMemo(
+    () => countCustomizedCostModelFields(activeCostModel),
+    [activeCostModel],
   );
 
   const handleCostFieldChange = useCallback(
@@ -817,7 +819,7 @@ export function CompilerStudio({
       const bounds = COST_MODEL_BOUNDS[field];
       const clamped = Math.max(bounds.min, Math.min(bounds.max, n));
       const nextCost = {
-        ...(profile.optimization.costModel ?? createDefaultCostModel()),
+        ...activeCostModel,
         [field]: clamped,
       };
       if (field === "minBitWindowCoverageDen") {
@@ -838,7 +840,28 @@ export function CompilerStudio({
         },
       });
     },
-    [profile, applyProfileState],
+    [profile, activeCostModel, applyProfileState],
+  );
+
+  const handleResetCostFields = useCallback(
+    (fields: readonly CostModelIntFieldKey[]) => {
+      const defaults = createDefaultCostModel();
+      const nextCost = { ...activeCostModel };
+      for (const field of fields) {
+        nextCost[field] = defaults[field];
+      }
+      if (nextCost.minBitWindowCoverageNum > nextCost.minBitWindowCoverageDen) {
+        nextCost.minBitWindowCoverageNum = nextCost.minBitWindowCoverageDen;
+      }
+      applyProfileState({
+        ...profile,
+        optimization: {
+          ...profile.optimization,
+          costModel: nextCost,
+        },
+      });
+    },
+    [profile, activeCostModel, applyProfileState],
   );
 
   const handleResetCostModel = useCallback(() => {
@@ -1535,7 +1558,7 @@ export function CompilerStudio({
         </div>
       )}
 
-      {/* 3 Inner Tabs */}
+      {/* 4 Inner Tabs */}
       <div className="profile-inner-tabs" role="tablist">
         <button
           type="button"
@@ -1567,6 +1590,18 @@ export function CompilerStudio({
                 {profile.optimization.hotTypes.length}
               </span>
             )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={profileInnerTab === "costModel"}
+          className={`profile-inner-tab ${profileInnerTab === "costModel" ? "active" : ""}`}
+          onClick={() => setProfileInnerTab("costModel")}
+        >
+          {t("compiler.profileTabCost")}
+          {customCostCount > 0 && (
+            <span className="profile-tab-badge mono">{customCostCount}</span>
+          )}
         </button>
         <button
           type="button"
@@ -1957,785 +1992,17 @@ export function CompilerStudio({
             </div>
 
             <div className="profile-strategy-status">{optStatusSummary}</div>
-
-            <div className="profile-cost-accordion">
-              <div className="profile-cost-header">
-                <button
-                  type="button"
-                  className="profile-cost-toggle"
-                  aria-expanded={costModelOpen}
-                  onClick={() => setCostModelOpen((open) => !open)}
-                >
-                  <span className="profile-cost-chevron">
-                    {costModelOpen ? "▾" : "▸"}
-                  </span>
-                  <span>{t("compiler.optCostTitle")}</span>
-                  {customCostCount > 0 && (
-                    <span className="profile-cost-badge">
-                      {t("compiler.optCostCustomizedBadge", {
-                        count: customCostCount,
-                      })}
-                    </span>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  className="ui-btn xs"
-                  disabled={customCostCount === 0}
-                  onClick={handleResetCostModel}
-                >
-                  {t("compiler.optCostResetBtn")}
-                </button>
-              </div>
-
-              {costModelOpen && (
-                <div className="profile-cost-body">
-                  {/* Group 1: Cold Auto-Unroll Gate (3) */}
-                  <div className="profile-cost-group">
-                    <div className="profile-cost-group-title">
-                      {t("compiler.optCostGroupColdGate")}
-                    </div>
-                    <div className="profile-cost-grid">
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMaxColdRootFields")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxColdRootFields")}
-                            lines={[t("compiler.optCostMaxColdRootFieldsTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxColdUnrollRootFields.min}
-                          max={COST_MODEL_BOUNDS.maxColdUnrollRootFields.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxColdUnrollRootFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxColdUnrollRootFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMinSavedReads")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMinSavedReads")}
-                            lines={[t("compiler.optCostMinSavedReadsTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.minBitWindowSavedReads.min}
-                          max={COST_MODEL_BOUNDS.minBitWindowSavedReads.max}
-                          value={
-                            profile.optimization.costModel
-                              .minBitWindowSavedReads
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "minBitWindowSavedReads",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <div className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMinCoverageRatio")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMinCoverageRatio")}
-                            lines={[t("compiler.optCostMinCoverageRatioTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <span className="profile-cost-ratio">
-                          <input
-                            type="number"
-                            aria-label="Coverage numerator"
-                            className="ui-input mono profile-num-input"
-                            min={COST_MODEL_BOUNDS.minBitWindowCoverageNum.min}
-                            max={
-                              profile.optimization.costModel
-                                .minBitWindowCoverageDen
-                            }
-                            value={
-                              profile.optimization.costModel
-                                .minBitWindowCoverageNum
-                            }
-                            onChange={(e) =>
-                              handleCostFieldChange(
-                                "minBitWindowCoverageNum",
-                                e.target.value,
-                              )
-                            }
-                          />
-                          <span className="profile-cost-slash">/</span>
-                          <input
-                            type="number"
-                            aria-label="Coverage denominator"
-                            className="ui-input mono profile-num-input"
-                            min={COST_MODEL_BOUNDS.minBitWindowCoverageDen.min}
-                            max={COST_MODEL_BOUNDS.minBitWindowCoverageDen.max}
-                            value={
-                              profile.optimization.costModel
-                                .minBitWindowCoverageDen
-                            }
-                            onChange={(e) =>
-                              handleCostFieldChange(
-                                "minBitWindowCoverageDen",
-                                e.target.value,
-                              )
-                            }
-                          />
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Group 2: Bit-Window & Sparse Scan (3) */}
-                  <div className="profile-cost-group">
-                    <div className="profile-cost-group-title">
-                      {t("compiler.optCostGroupBitSparse")}
-                    </div>
-                    <div className="profile-cost-grid">
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMinSparseRun")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMinSparseRun")}
-                            lines={[t("compiler.optCostMinSparseRunTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.minSparsePreambleRun.min}
-                          max={COST_MODEL_BOUNDS.minSparsePreambleRun.max}
-                          value={
-                            profile.optimization.costModel.minSparsePreambleRun
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "minSparsePreambleRun",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMaxCrossLayerDepth")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxCrossLayerDepth")}
-                            lines={[t("compiler.optCostMaxCrossLayerDepthTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.min}
-                          max={COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxCrossLayerFuseDepth
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxCrossLayerFuseDepth",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMaxHotIocEntries")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxHotIocEntries")}
-                            lines={[t("compiler.optCostMaxHotIocEntriesTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={
-                            COST_MODEL_BOUNDS.maxHotIocPropagationEntries.min
-                          }
-                          max={
-                            COST_MODEL_BOUNDS.maxHotIocPropagationEntries.max
-                          }
-                          value={
-                            profile.optimization.costModel
-                              .maxHotIocPropagationEntries
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxHotIocPropagationEntries",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Group 3: Hot Propagation, Inlining & SROA (4) */}
-                  <div className="profile-cost-group">
-                    <div className="profile-cost-group-title">
-                      {t("compiler.optCostGroupHotInlineSroa")}
-                    </div>
-                    <div className="profile-cost-grid">
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMaxInlineSeq")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxInlineSeq")}
-                            lines={[t("compiler.optCostMaxInlineSeqTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxInlineAlwaysSeqFields.min}
-                          max={COST_MODEL_BOUNDS.maxInlineAlwaysSeqFields.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxInlineAlwaysSeqFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxInlineAlwaysSeqFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMaxInlineChoice")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxInlineChoice")}
-                            lines={[t("compiler.optCostMaxInlineChoiceTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxInlineAlwaysChoiceArms.min}
-                          max={COST_MODEL_BOUNDS.maxInlineAlwaysChoiceArms.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxInlineAlwaysChoiceArms
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxInlineAlwaysChoiceArms",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMaxSroaDepth")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxSroaDepth")}
-                            lines={[t("compiler.optCostMaxSroaDepthTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxSroaAnalysisDepth.min}
-                          max={COST_MODEL_BOUNDS.maxSroaAnalysisDepth.max}
-                          value={
-                            profile.optimization.costModel.maxSroaAnalysisDepth
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxSroaAnalysisDepth",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxSroaWrapperDepth")}
-                          </span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxSroaWrapperDepth")}
-                            lines={[
-                              t("compiler.optCostMaxSroaWrapperDepthTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxSroaWrapperDepth.min}
-                          max={COST_MODEL_BOUNDS.maxSroaWrapperDepth.max}
-                          value={
-                            profile.optimization.costModel.maxSroaWrapperDepth
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxSroaWrapperDepth",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Group 4: Auto-Unroll Loop Body & CHOICE (P4/P5) (5) */}
-                  <div className="profile-cost-group">
-                    <div className="profile-cost-group-title">
-                      {t("compiler.optCostGroupAutoLoopChoice")}
-                    </div>
-                    <div className="profile-cost-grid">
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoSeqOfElemFields")}
-                          </span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxAutoSeqOfElemFields")}
-                            lines={[
-                              t("compiler.optCostMaxAutoSeqOfElemFieldsTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoSeqOfElemFields.min}
-                          max={COST_MODEL_BOUNDS.maxAutoSeqOfElemFields.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoSeqOfElemFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoSeqOfElemFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoSeqOfChildDepth")}
-                          </span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxAutoSeqOfChildDepth")}
-                            lines={[
-                              t("compiler.optCostMaxAutoSeqOfChildDepthTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoSeqOfChildDepth.min}
-                          max={COST_MODEL_BOUNDS.maxAutoSeqOfChildDepth.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoSeqOfChildDepth
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoSeqOfChildDepth",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>{t("compiler.optCostMaxAutoChoiceArms")}</span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxAutoChoiceArms")}
-                            lines={[t("compiler.optCostMaxAutoChoiceArmsTip")]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoChoiceArms.min}
-                          max={COST_MODEL_BOUNDS.maxAutoChoiceArms.max}
-                          value={
-                            profile.optimization.costModel.maxAutoChoiceArms
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoChoiceArms",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t(
-                              "compiler.optCostMaxAutoChoiceArmZeroExtFields",
-                            )}
-                          </span>
-                          <InfoTip
-                            title={t(
-                              "compiler.optCostMaxAutoChoiceArmZeroExtFields",
-                            )}
-                            lines={[
-                              t(
-                                "compiler.optCostMaxAutoChoiceArmZeroExtFieldsTip",
-                              ),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={
-                            COST_MODEL_BOUNDS.maxAutoChoiceArmZeroExtFields.min
-                          }
-                          max={
-                            COST_MODEL_BOUNDS.maxAutoChoiceArmZeroExtFields.max
-                          }
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoChoiceArmZeroExtFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoChoiceArmZeroExtFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t(
-                              "compiler.optCostMaxAutoFlatContainerChoiceArms",
-                            )}
-                          </span>
-                          <InfoTip
-                            title={t(
-                              "compiler.optCostMaxAutoFlatContainerChoiceArms",
-                            )}
-                            lines={[
-                              t(
-                                "compiler.optCostMaxAutoFlatContainerChoiceArmsTip",
-                              ),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={
-                            COST_MODEL_BOUNDS.maxAutoFlatContainerChoiceArms.min
-                          }
-                          max={
-                            COST_MODEL_BOUNDS.maxAutoFlatContainerChoiceArms.max
-                          }
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoFlatContainerChoiceArms
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoFlatContainerChoiceArms",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Group 5: Auto-Unroll PDU Root Envelope (P6) (4) */}
-                  <div className="profile-cost-group">
-                    <div className="profile-cost-group-title">
-                      {t("compiler.optCostGroupAutoRootEnvelope")}
-                    </div>
-                    <div className="profile-cost-grid">
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoRootEnvelopeDepth")}
-                          </span>
-                          <InfoTip
-                            title={t(
-                              "compiler.optCostMaxAutoRootEnvelopeDepth",
-                            )}
-                            lines={[
-                              t("compiler.optCostMaxAutoRootEnvelopeDepthTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoRootEnvelopeDepth.min}
-                          max={COST_MODEL_BOUNDS.maxAutoRootEnvelopeDepth.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoRootEnvelopeDepth
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoRootEnvelopeDepth",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoRootStructFields")}
-                          </span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxAutoRootStructFields")}
-                            lines={[
-                              t("compiler.optCostMaxAutoRootStructFieldsTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoRootStructFields.min}
-                          max={COST_MODEL_BOUNDS.maxAutoRootStructFields.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoRootStructFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoRootStructFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoRootBodyHops")}
-                          </span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxAutoRootBodyHops")}
-                            lines={[
-                              t("compiler.optCostMaxAutoRootBodyHopsTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoRootBodyHops.min}
-                          max={COST_MODEL_BOUNDS.maxAutoRootBodyHops.max}
-                          value={
-                            profile.optimization.costModel.maxAutoRootBodyHops
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoRootBodyHops",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoRootBodyTotalFields")}
-                          </span>
-                          <InfoTip
-                            title={t(
-                              "compiler.optCostMaxAutoRootBodyTotalFields",
-                            )}
-                            lines={[
-                              t(
-                                "compiler.optCostMaxAutoRootBodyTotalFieldsTip",
-                              ),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoRootBodyTotalFields.min}
-                          max={COST_MODEL_BOUNDS.maxAutoRootBodyTotalFields.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoRootBodyTotalFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoRootBodyTotalFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Group 6: Auto-Unroll Inlining Caps (3) */}
-                  <div className="profile-cost-group">
-                    <div className="profile-cost-group-title">
-                      {t("compiler.optCostGroupAutoInline")}
-                    </div>
-                    <div className="profile-cost-grid">
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoInlineSeqFields")}
-                          </span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxAutoInlineSeqFields")}
-                            lines={[
-                              t("compiler.optCostMaxAutoInlineSeqFieldsTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoInlineSeqFields.min}
-                          max={COST_MODEL_BOUNDS.maxAutoInlineSeqFields.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoInlineSeqFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoInlineSeqFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoInlineNonUnitFields")}
-                          </span>
-                          <InfoTip
-                            title={t(
-                              "compiler.optCostMaxAutoInlineNonUnitFields",
-                            )}
-                            lines={[
-                              t(
-                                "compiler.optCostMaxAutoInlineNonUnitFieldsTip",
-                              ),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoInlineNonUnitFields.min}
-                          max={COST_MODEL_BOUNDS.maxAutoInlineNonUnitFields.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoInlineNonUnitFields
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoInlineNonUnitFields",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-
-                      <label className="profile-cost-field">
-                        <span className="profile-cost-field-label">
-                          <span>
-                            {t("compiler.optCostMaxAutoInlineChoiceArms")}
-                          </span>
-                          <InfoTip
-                            title={t("compiler.optCostMaxAutoInlineChoiceArms")}
-                            lines={[
-                              t("compiler.optCostMaxAutoInlineChoiceArmsTip"),
-                            ]}
-                            width={320}
-                          />
-                        </span>
-                        <input
-                          type="number"
-                          className="ui-input mono profile-num-input narrow"
-                          min={COST_MODEL_BOUNDS.maxAutoInlineChoiceArms.min}
-                          max={COST_MODEL_BOUNDS.maxAutoInlineChoiceArms.max}
-                          value={
-                            profile.optimization.costModel
-                              .maxAutoInlineChoiceArms
-                          }
-                          onChange={(e) =>
-                            handleCostFieldChange(
-                              "maxAutoInlineChoiceArms",
-                              e.target.value,
-                            )
-                          }
-                        />
-                      </label>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
           </div>
+        )}
+
+        {profileInnerTab === "costModel" && (
+          <CostModelPanel
+            costModel={activeCostModel}
+            customCount={customCostCount}
+            onFieldChange={handleCostFieldChange}
+            onResetFields={handleResetCostFields}
+            onResetAll={handleResetCostModel}
+          />
         )}
 
         {profileInnerTab === "json" && (
