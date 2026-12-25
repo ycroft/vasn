@@ -77,10 +77,13 @@ fn codegen_profile_parser_and_recursive_cycle_breaking_e2e() {
     assert!(
         legacy_msg.contains("unknown profile directive `force_tier`")
             && legacy_msg.contains(
-                "expected roots, unroll, hot, hot_depth, api, flatten_protocol_ie, or cost.<field>"
+                "expected roots, unroll, hot, hot_depth, api, flatten_protocol_ie, arena_ref_opt_bytes, or cost.<field>"
             ),
         "unexpected legacy force_tier error message: {legacy_msg}"
     );
+    assert_eq!(CodegenProfile::parse("arena_ref_opt_bytes = 0").unwrap().arena_ref_opt_bytes, 0);
+    assert_eq!(CodegenProfile::parse("arena_ref_opt_bytes = 128").unwrap().arena_ref_opt_bytes, 128);
+    assert!(CodegenProfile::parse("arena_ref_opt_bytes = 99999").is_err());
     assert!(CodegenProfile::parse("force_tier = table").is_err());
     assert!(CodegenProfile::parse("flatten_protocol_ie = true").unwrap().flatten_protocol_ie);
     assert!(!CodegenProfile::parse("flatten_protocol_ie = false").unwrap().flatten_protocol_ie);
@@ -583,7 +586,8 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
 
     let driver = r#"
         use vasn_codec_uper::{
-            AsnOpt, BitReader, BitWriter, BumpArena, OpenTypeLenPredictor, finish_uper_pdu,
+            AsnOpt, BitReader, BitWriter, BumpArena, OpenTypeLenPredictor, OptSlice, OptUnitFlag,
+            finish_uper_pdu,
         };
 
         fn main() {
@@ -658,12 +662,12 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
                     subcarrier_spacing: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellSubcarrierSpacing::KHz30),
                     bwp_config: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellBwpConfig {
                         bwp_id: 3,
-                        cyclic_prefix: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellBwpConfigCyclicPrefix::Extended),
+                        cyclic_prefix: OptUnitFlag::some(mini_unr::MiniCellGroupConfigServingCellBwpConfigCyclicPrefix::Extended),
                         power_boost_db: AsnOpt::some(-6),
                     }),
                     beam_failure_timer: AsnOpt::some(mini_unr::MiniCellGroupConfigServingCellBeamFailureTimer::Ms50),
                 },
-                secondary_cells: AsnOpt::some(sec_cells),
+                secondary_cells: OptSlice::some(sec_cells),
             };
 
             let mut cg2_buf = [0u8; 128];
@@ -684,7 +688,7 @@ fn e2e_mini_rrc_simd_batch_and_ext_groups_across_table_simd_unrolled() {
                 dec_cg0.serving_cell.bwp_config.as_ref().unwrap().power_boost_db,
                 AsnOpt::some(-6)
             );
-            assert_eq!(dec_cg0.secondary_cells, AsnOpt::some(sec_cells));
+            assert_eq!(dec_cg0.secondary_cells, OptSlice::some(sec_cells));
             let reenc_tbl = dec_cg0.encode_pdu(&mut cg0_buf, &mut pred).expect("Table re-encode");
             assert_eq!(reenc_tbl, wire_unr);
 

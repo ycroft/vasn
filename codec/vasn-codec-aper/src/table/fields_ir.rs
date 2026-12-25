@@ -122,6 +122,17 @@ pub(super) unsafe fn decode_field_value<'a>(
             // SAFETY: `p` is validated for bounds and alignment of `skind`.
             return unsafe { decode_fast_primitive(reader, field, skind, p) };
         }
+        FieldStorageKind::FastSmallBitsU8
+        | FieldStorageKind::FastSmallBitsU16
+        | FieldStorageKind::FastSmallBitsU32
+        | FieldStorageKind::FastSmallBitsU64 => {
+            let (sz, align) = fast_prim_size_align(skind);
+            // SAFETY: Caller guarantees `dst` spans `struct_size` bytes; `checked_mut_ptr` proves
+            // bounds and alignment for `skind`.
+            let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, sz, align)? };
+            // SAFETY: `p` is validated for bounds and alignment of `skind`.
+            return unsafe { decode_fast_small_bits(reader, field, skind, p) };
+        }
         FieldStorageKind::BitWindowRun => {
             let run_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
             // SAFETY: `dst` spans `struct_size` bytes and `val_off <= struct_size`.
@@ -380,6 +391,10 @@ pub(super) unsafe fn decode_field_value<'a>(
         | FieldStorageKind::OptRawExtContainer
         | FieldStorageKind::FlatChoiceWithExt
         | FieldStorageKind::FlatPduEnvelope
+        | FieldStorageKind::FastSmallBitsU8
+        | FieldStorageKind::FastSmallBitsU16
+        | FieldStorageKind::FastSmallBitsU32
+        | FieldStorageKind::FastSmallBitsU64
         | FieldStorageKind::Custom => unreachable!(),
     }
 
@@ -466,6 +481,17 @@ pub(super) unsafe fn encode_field_value(
             let p = unsafe { checked_const_ptr(src, struct_size, val_off, sz, align)? };
             // SAFETY: `p` is validated for bounds and alignment of initialized `skind`.
             return unsafe { encode_fast_primitive(writer, field, skind, p) };
+        }
+        FieldStorageKind::FastSmallBitsU8
+        | FieldStorageKind::FastSmallBitsU16
+        | FieldStorageKind::FastSmallBitsU32
+        | FieldStorageKind::FastSmallBitsU64 => {
+            let (sz, align) = fast_prim_size_align(skind);
+            // SAFETY: Caller guarantees `src` spans `struct_size` bytes; `checked_const_ptr`
+            // verifies bounds and alignment for `skind`.
+            let p = unsafe { checked_const_ptr(src, struct_size, val_off, sz, align)? };
+            // SAFETY: `p` is validated for bounds and alignment of initialized `skind`.
+            return unsafe { encode_fast_small_bits(writer, field, skind, p) };
         }
         FieldStorageKind::BitWindowRun => {
             let run_idx = u16::try_from(field.aux).map_err(|_| CodecError::InvalidLayout)?;
@@ -701,6 +727,10 @@ pub(super) unsafe fn encode_field_value(
         | FieldStorageKind::OptRawExtContainer
         | FieldStorageKind::FlatChoiceWithExt
         | FieldStorageKind::FlatPduEnvelope
+        | FieldStorageKind::FastSmallBitsU8
+        | FieldStorageKind::FastSmallBitsU16
+        | FieldStorageKind::FastSmallBitsU32
+        | FieldStorageKind::FastSmallBitsU64
         | FieldStorageKind::Custom => unreachable!(),
     }
 

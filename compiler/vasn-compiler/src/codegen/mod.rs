@@ -42,11 +42,11 @@ pub use lower::{LoweredCodec, lower_codec, verify_lowered};
 pub use model::{
     ChoiceArmModel, ChoiceModel, DataModel, EdgeStorage, EnumModel, ExtItemModel, FieldModel,
     FlatModelStats, KeyedOpenTypeRef, LogicalType, ModelConfig, OpenTypeEntryModel, OpenTypeModel,
-    SeqOfModel, StructModel, build_data_model,
+    OptionalRepr, SeqOfModel, StructModel, build_data_model,
 };
 pub use profile::{
     ApiExportPolicy, CodegenConfig, CodegenError, CodegenProfile, CodegenRule, CodegenStats,
-    GeneratedCode, UnrollPolicy,
+    DEFAULT_ARENA_REF_OPT_BYTES, GeneratedCode, UnrollPolicy,
 };
 
 use vasn_ir::IrTables;

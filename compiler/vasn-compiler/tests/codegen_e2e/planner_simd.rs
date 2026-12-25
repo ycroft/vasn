@@ -127,7 +127,7 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
         };
         let driver = format!(
             r#"
-            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor}};
+            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor, OptSlice}};
 
             fn main() {{
                 let mut pred = OpenTypeLenPredictor::new();
@@ -142,7 +142,7 @@ fn simd_first_auto_unrolls_mid_level_struct_with_gentle_inline_and_roundtrips() 
                         ver: 5,
                         flag: true,
                         code: 42,
-                        opt_note: AsnOpt::some(&[0xDE, 0xAD, 0xBE]),
+                        opt_note: OptSlice::some(&[0xDE, 0xAD, 0xBE]),
                     }}),
                 }};
                 let wire_auto = msg_auto.encode_pdu(&mut buf_auto, &mut pred).unwrap();
@@ -847,7 +847,7 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
         };
         let driver = format!(
             r#"
-            use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor}};
+            use {codec_crate}::{{BumpArena, CodecError, OpenTypeLenPredictor, OptSlice}};
 
             fn main() {{
                 let mut pred = OpenTypeLenPredictor::new();
@@ -922,7 +922,7 @@ fn e2e_cross_layer_fixed_bit_window_2_and_3_layers_aper_and_uper() {
                 }}
 
                 // 2. 2-layer Parent2 (with OPTIONAL trailing field) round-trip
-                for opt in [AsnOpt::none(), AsnOpt::some(&[0xABu8, 0xCDu8][..])] {{
+                for opt in [OptSlice::none(), OptSlice::some(&[0xABu8, 0xCDu8][..])] {{
                     let v_tbl = {c_tbl}::Parent2 {{
                         child: {c_tbl}::InnerSeq {{ flag: true, code: -2 }},
                         count: 10,
@@ -1434,7 +1434,7 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
 
         let driver = format!(
             r#"
-            use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor}};
+            use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor, OptSlice}};
 
             fn main() {{
                 let mut pred = OpenTypeLenPredictor::new();
@@ -1446,20 +1446,20 @@ fn e2e_stage_b_architecture_invariants_and_aper_uper_parity() {
                 // 1. Ext5OptSeq (fused 6-bit header) — no ext, with ext, all-none
                 for &(has_ext, has_a, has_e) in &[(false, false, false), (false, true, true), (true, true, false)] {{
                     let v0 = {tbl_crate}::Ext5OptSeq {{
-                        a: if has_a {{ AsnOpt::some(&[0x11, 0x22][..]) }} else {{ AsnOpt::none() }},
-                        b: AsnOpt::none(),
-                        c: AsnOpt::some(&[0x33][..]),
-                        d: AsnOpt::none(),
-                        e: if has_e {{ AsnOpt::some(&[0x44, 0x55, 0x66][..]) }} else {{ AsnOpt::none() }},
+                        a: if has_a {{ OptSlice::some(&[0x11, 0x22][..]) }} else {{ OptSlice::none() }},
+                        b: OptSlice::none(),
+                        c: OptSlice::some(&[0x33][..]),
+                        d: OptSlice::none(),
+                        e: if has_e {{ OptSlice::some(&[0x44, 0x55, 0x66][..]) }} else {{ OptSlice::none() }},
                         ext_a: if has_ext {{ AsnOpt::some(200) }} else {{ AsnOpt::none() }},
                         ext_b: if has_ext {{ AsnOpt::some(true) }} else {{ AsnOpt::none() }},
                     }};
                     let v1 = {unr_crate}::Ext5OptSeq {{
-                        a: if has_a {{ AsnOpt::some(&[0x11, 0x22][..]) }} else {{ AsnOpt::none() }},
-                        b: AsnOpt::none(),
-                        c: AsnOpt::some(&[0x33][..]),
-                        d: AsnOpt::none(),
-                        e: if has_e {{ AsnOpt::some(&[0x44, 0x55, 0x66][..]) }} else {{ AsnOpt::none() }},
+                        a: if has_a {{ OptSlice::some(&[0x11, 0x22][..]) }} else {{ OptSlice::none() }},
+                        b: OptSlice::none(),
+                        c: OptSlice::some(&[0x33][..]),
+                        d: OptSlice::none(),
+                        e: if has_e {{ OptSlice::some(&[0x44, 0x55, 0x66][..]) }} else {{ OptSlice::none() }},
                         ext_a: if has_ext {{ AsnOpt::some(200) }} else {{ AsnOpt::none() }},
                         ext_b: if has_ext {{ AsnOpt::some(true) }} else {{ AsnOpt::none() }},
                     }};
@@ -1815,16 +1815,16 @@ fn e2e_unrolled_seq_structural_opt_2a_2b_2c_2d_bit_exact() {
         // Verify 2A & 2B fire on both APER and UPER.
         let fs_impl = extract_impl_block(&gen_unr.source, "FeatureSetLike");
         assert!(
-            fs_impl.contains("AsnOpt::write_zero_enum_flag_at")
+            fs_impl.contains("OptUnitFlag::write_flag_at")
                 && fs_impl.contains("if (preamble & 0x3u64) == 0"),
-            "FeatureSetLike ({rule:?}) must use 2A write_zero_enum_flag_at + 2B fast-skip:\n{fs_impl}"
+            "FeatureSetLike ({rule:?}) must use 2A OptUnitFlag::write_flag_at + 2B fast-skip:\n{fs_impl}"
         );
         let sp_impl = extract_impl_block(&gen_unr.source, "SparseExtLike");
         assert!(
-            sp_impl.contains("AsnOpt::write_zero_enum_flag_at")
+            sp_impl.contains("OptUnitFlag::write_flag_at")
                 && sp_impl.contains("AsnOpt::write_flag_at")
                 && sp_impl.contains("if (preamble & 0x3u64) == 0"),
-            "SparseExtLike ({rule:?}) must use 2A write_zero_enum_flag_at (enum) + write_flag_at (NULL) + 2B fast-skip masking off ext bit:\n{sp_impl}"
+            "SparseExtLike ({rule:?}) must use 2A OptUnitFlag::write_flag_at (enum) + write_flag_at (NULL) + 2B fast-skip masking off ext bit:\n{sp_impl}"
         );
 
         // Verify 2C & 2D fire specifically on UPER.
@@ -1868,7 +1868,7 @@ fn e2e_unrolled_seq_structural_opt_2a_2b_2c_2d_bit_exact() {
         };
         let harness = format!(
             r#"
-use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor}};
+use {codec_crate}::{{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor, OptUnitFlag}};
 
 fn main() {{
     let mut pred = OpenTypeLenPredictor::new();
@@ -1878,7 +1878,7 @@ fn main() {{
         for f1 in [None, Some({c_unr}::MimoCap::TwoLayers), Some({c_unr}::MimoCap::EightLayers)] {{
             for f2 in [None, Some({c_unr}::CsiProc::N1), Some({c_unr}::CsiProc::N4)] {{
                 let msg_u = {c_unr}::FeatureSetLike {{
-                    four_layer: if f0 {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+                    four_layer: if f0 {{ OptUnitFlag::some({c_unr}::FlagSupported::Supported) }} else {{ OptUnitFlag::none() }},
                     mimo: match f1 {{ Some(v) => AsnOpt::Some(v), None => AsnOpt::None }},
                     csi: match f2 {{ Some(v) => AsnOpt::Some(v), None => AsnOpt::None }},
                 }};
@@ -1910,7 +1910,7 @@ fn main() {{
         (false, false, Some(3u8), None, None),
     ] {{
         let msg_u = {c_unr}::SparseExtLike {{
-            flag_a: if fa {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+            flag_a: if fa {{ OptUnitFlag::some({c_unr}::FlagSupported::Supported) }} else {{ OptUnitFlag::none() }},
             null_flag: if nf {{ AsnOpt::Some(()) }} else {{ AsnOpt::None }},
             val_a: match va {{ Some(v) => AsnOpt::Some(v), None => AsnOpt::None }},
             val_b: match vb {{
@@ -1940,12 +1940,12 @@ fn main() {{
     // 3. CaMimoLike: root enum variants, known extension variant G, unknown extension variant UnknownExt(9).
     let cc_items = [
         {c_unr}::FeatureSetLike {{
-            four_layer: AsnOpt::None,
+            four_layer: OptUnitFlag::none(),
             mimo: AsnOpt::None,
             csi: AsnOpt::None,
         }},
         {c_unr}::FeatureSetLike {{
-            four_layer: AsnOpt::Some({c_unr}::FlagSupported::Supported),
+            four_layer: OptUnitFlag::some({c_unr}::FlagSupported::Supported),
             mimo: AsnOpt::Some({c_unr}::MimoCap::FourLayers),
             csi: AsnOpt::Some({c_unr}::CsiProc::N3),
         }},
@@ -1961,7 +1961,7 @@ fn main() {{
                 let msg_u = {c_unr}::CaMimoLike {{
                     bw_class: bw,
                     mimo: if mimo_present {{ AsnOpt::Some({c_unr}::MimoCap::FourLayers) }} else {{ AsnOpt::None }},
-                    four_layer: if fl_present {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+                    four_layer: if fl_present {{ OptUnitFlag::some({c_unr}::FlagSupported::Supported) }} else {{ OptUnitFlag::none() }},
                     cc_list: &cc_items,
                 }};
                 let mut b_u = [0u8; 128];
@@ -2014,7 +2014,7 @@ fn main() {{
     for fb in [false, true] {{
         for tag in [AsnOpt::None, AsnOpt::Some(0b10101u8)] {{
             let msg_u = {c_unr}::BandCombLike {{
-                fallback: if fb {{ AsnOpt::Some({c_unr}::FlagSupported::Supported) }} else {{ AsnOpt::None }},
+                fallback: if fb {{ OptUnitFlag::some({c_unr}::FlagSupported::Supported) }} else {{ OptUnitFlag::none() }},
                 items: &items_slice,
                 tag,
             }};
@@ -2037,7 +2037,7 @@ fn main() {{
 
     // 5. Out-of-range constraint check on empty SeqOf must return InvalidConstraint.
     let bad_bc = {c_unr}::BandCombLike {{
-        fallback: AsnOpt::None,
+        fallback: OptUnitFlag::none(),
         items: &[],
         tag: AsnOpt::None,
     }};
@@ -2138,8 +2138,8 @@ fn e2e_uper_2e_nested_leaf_cold_outline_and_reg_window_loop_bit_exact() {
             && bp14_impl.contains("__encode_reg_window")
             && bp14_impl.contains("__decode_cold_opts")
             && bp14_impl.contains("__encode_cold_opts")
-            && bp14_impl.contains("AsnOpt::write_zero_enum_flag_at"),
-        "BandParam1430Like must emit reg-window + cold-outline + 16-bit flag write:\n{bp14_impl}"
+            && bp14_impl.contains("OptUnitFlag::write_flag_at"),
+        "BandParam1430Like must emit reg-window + cold-outline + 1-byte OptUnitFlag write:\n{bp14_impl}"
     );
     let bp15_impl = extract_impl_block(&gen_auto.source, "BandParam1530Like");
     assert!(
@@ -2147,8 +2147,9 @@ fn e2e_uper_2e_nested_leaf_cold_outline_and_reg_window_loop_bit_exact() {
             && bp15_impl.contains("__encode_reg_window")
             && bp15_impl.contains("__decode_cold_opts")
             && bp15_impl.contains("__encode_cold_opts")
-            && bp15_impl.contains("AsnOpt::write_zero_enum_flag_at"),
-        "BandParam1530Like must emit reg-window + cold-outline + 16-bit flag write:\n{bp15_impl}"
+            && bp15_impl.contains("unpack_flag_run_6")
+            && bp15_impl.contains("pack_flag_run_6"),
+        "BandParam1530Like must emit reg-window + cold-outline + SWAR 6-flag unpack/pack:\n{bp15_impl}"
     );
     let enum_impl = extract_impl_block(&gen_auto.source, "EnumElemLike");
     assert!(
@@ -2176,7 +2177,7 @@ extern crate vasn_codec_uper;
 extern crate win2ab_tbl;
 extern crate win2ab_auto;
 
-use vasn_codec_uper::{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor};
+use vasn_codec_uper::{AsnOpt, BumpArena, CodecError, OpenTypeLenPredictor, OptSlice, OptUnitFlag};
 
 fn roundtrip_check(msg: &win2ab_auto::WinRoot<'_>) -> Vec<u8> {
     let mut pred = OpenTypeLenPredictor::new();
@@ -2212,16 +2213,16 @@ fn main() {
     for i in 0..32usize {
         let tm9 = if (i & 1) != 0 {
             AsnOpt::Some(win2ab_auto::InnerTm {
-                csi_np: if (i & 2) != 0 { AsnOpt::Some(win2ab_auto::FlagSup::Supported) } else { AsnOpt::None },
-                csi_adv: if (i & 4) != 0 { AsnOpt::Some(win2ab_auto::FlagSup::Supported) } else { AsnOpt::None },
+                csi_np: if (i & 2) != 0 { OptUnitFlag::some(win2ab_auto::FlagSup::Supported) } else { OptUnitFlag::none() },
+                csi_adv: if (i & 4) != 0 { OptUnitFlag::some(win2ab_auto::FlagSup::Supported) } else { OptUnitFlag::none() },
             })
         } else {
             AsnOpt::None
         };
         let tm10 = if (i & 8) != 0 {
             AsnOpt::Some(win2ab_auto::InnerTm {
-                csi_np: AsnOpt::Some(win2ab_auto::FlagSup::Supported),
-                csi_adv: AsnOpt::None,
+                csi_np: OptUnitFlag::some(win2ab_auto::FlagSup::Supported),
+                csi_adv: OptUnitFlag::none(),
             })
         } else {
             AsnOpt::None
@@ -2233,9 +2234,9 @@ fn main() {
         };
         l14.push(win2ab_auto::BandParam1430Like {
             dl_mimo,
-            ul_256qam: if (i & 4) != 0 { AsnOpt::Some(win2ab_auto::FlagSup::Supported) } else { AsnOpt::None },
-            cold_a: if i == 11 || i == 31 { AsnOpt::Some(&heavy_a) } else { AsnOpt::None },
-            cold_b: if i == 19 || i == 31 { AsnOpt::Some(&heavy_b) } else { AsnOpt::None },
+            ul_256qam: if (i & 4) != 0 { OptUnitFlag::some(win2ab_auto::FlagSup::Supported) } else { OptUnitFlag::none() },
+            cold_a: if i == 11 || i == 31 { OptSlice::some(&heavy_a) } else { OptSlice::none() },
+            cold_b: if i == 19 || i == 31 { OptSlice::some(&heavy_b) } else { OptSlice::none() },
         });
     }
 
@@ -2243,14 +2244,14 @@ fn main() {
     for i in 0..25usize {
         let f = |bit: usize| {
             if ((i >> bit) & 1) != 0 {
-                AsnOpt::Some(win2ab_auto::FlagSup::Supported)
+                OptUnitFlag::some(win2ab_auto::FlagSup::Supported)
             } else {
-                AsnOpt::None
+                OptUnitFlag::none()
             }
         };
         l15.push(win2ab_auto::BandParam1530Like {
             f0: f(0), f1: f(1), f2: f(2), f3: f(3), f4: f(4), f5: f(0),
-            cold_tail: if i == 0 || i == 13 || i == 24 { AsnOpt::Some(&heavy_a) } else { AsnOpt::None },
+            cold_tail: if i == 0 || i == 13 || i == 24 { OptSlice::some(&heavy_a) } else { OptSlice::none() },
         });
     }
 
@@ -2263,19 +2264,19 @@ fn main() {
 
     let combs_full = [
         win2ab_auto::WinComb {
-            list1430: AsnOpt::Some(&l14),
-            list1530: AsnOpt::Some(&l15),
-            enums: AsnOpt::Some(&enums),
+            list1430: OptSlice::some(&l14),
+            list1530: OptSlice::some(&l15),
+            enums: OptSlice::some(&enums),
         },
         win2ab_auto::WinComb {
-            list1430: AsnOpt::None,
-            list1530: AsnOpt::None,
-            enums: AsnOpt::None,
+            list1430: OptSlice::none(),
+            list1530: OptSlice::none(),
+            enums: OptSlice::none(),
         },
         win2ab_auto::WinComb {
-            list1430: AsnOpt::Some(&l14[..1]),
-            list1530: AsnOpt::Some(&l15[1..2]),
-            enums: AsnOpt::Some(&enums[..1]),
+            list1430: OptSlice::some(&l14[..1]),
+            list1530: OptSlice::some(&l15[1..2]),
+            enums: OptSlice::some(&enums[..1]),
         },
     ];
     let full_wire = roundtrip_check(&win2ab_auto::WinRoot { combs: &combs_full });

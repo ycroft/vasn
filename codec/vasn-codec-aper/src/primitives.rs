@@ -5,7 +5,10 @@
 
 use vasn_ir::{AlphabetEntry, IocDispatchKind, IocLookupResult, IocSetId, IocTables, TypeKind};
 use vasn_simd::ops::{char_str, ioc_u16, preamble};
-use vasn_simd::{BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor};
+use vasn_simd::{
+    BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor, SmallBitStorage,
+    SmallBitString,
+};
 
 /// Result of decoding or encoding one ITU-T X.691 §11.9.3.5–§11.9.3.8 unconstrained APER
 /// length determinant header.
@@ -1004,8 +1007,10 @@ pub fn encode_bit_string_slice(
     ub: Option<u32>,
     extensible: bool,
 ) -> Result<(), CodecError> {
-    let bit_len = bits.bit_len as usize;
-    if bit_len > bits.bytes.len().saturating_mul(8) {
+    let bit_len_u32 = bits.bit_len();
+    let bit_len = bit_len_u32 as usize;
+    let raw_bytes = bits.as_bytes();
+    if bit_len > raw_bytes.len().saturating_mul(8) {
         return Err(CodecError::InvalidConstraint);
     }
 
@@ -1014,9 +1019,9 @@ pub fn encode_bit_string_slice(
             if lb > u {
                 return Err(CodecError::InvalidConstraint);
             }
-            bits.bit_len >= lb && bits.bit_len <= u
+            bit_len_u32 >= lb && bit_len_u32 <= u
         }
-        None => bits.bit_len >= lb,
+        None => bit_len_u32 >= lb,
     };
 
     let effective_ub = if extensible {
@@ -1041,17 +1046,17 @@ pub fn encode_bit_string_slice(
                     return Ok(());
                 }
                 if u <= 16 {
-                    return write_bit_payload(writer, bits.bytes, bit_len, false);
+                    return write_bit_payload(writer, raw_bytes, bit_len, false);
                 }
                 writer.align_to_octet_zero()?;
-                return write_bit_payload(writer, bits.bytes, bit_len, true);
+                return write_bit_payload(writer, raw_bytes, bit_len, true);
             }
-            encode_length_constrained(writer, bits.bit_len, lb, u)?;
+            encode_length_constrained(writer, bit_len_u32, lb, u)?;
             if bit_len == 0 {
                 return Ok(());
             }
             writer.align_to_octet_zero()?;
-            return write_bit_payload(writer, bits.bytes, bit_len, true);
+            return write_bit_payload(writer, raw_bytes, bit_len, true);
         }
     }
 
@@ -1062,16 +1067,71 @@ pub fn encode_bit_string_slice(
         match encode_length_unconstrained(writer, rem_bits)? {
             UnconstrainedLen::Fragment(chunk_bits) => {
                 let chunk_bytes = chunk_bits >> 3;
-                writer.write_aligned_bytes(&bits.bytes[byte_off..byte_off + chunk_bytes])?;
+                writer.write_aligned_bytes(&raw_bytes[byte_off..byte_off + chunk_bytes])?;
                 byte_off += chunk_bytes;
                 rem_bits -= chunk_bits;
             }
             UnconstrainedLen::Complete(last_bits) => {
-                write_bit_payload(writer, &bits.bytes[byte_off..], last_bits, true)?;
+                write_bit_payload(writer, &raw_bytes[byte_off..], last_bits, true)?;
                 return Ok(());
             }
         }
     }
+}
+
+/// Decodes a non-extensible variable-length APER `BIT STRING (SIZE(lb..ub))` (`lb < ub <= 64`,
+/// `X.691 §16.11`) inline into a [`SmallBitString<T>`] with zero `BumpArena` allocation.
+#[inline(always)]
+pub fn decode_small_bit_string<T: SmallBitStorage>(
+    reader: &mut BitReader<'_>,
+    lb: u8,
+    ub: u8,
+) -> Result<SmallBitString<T>, CodecError> {
+    if lb >= ub || ub > T::MAX_BITS {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let bit_len = decode_length_constrained(reader, lb as u32, ub as u32)?;
+    if bit_len == 0 {
+        return Ok(SmallBitString::from_parts_unchecked(T::ZERO, 0));
+    }
+    // X.691 §16.11: non-empty variable-length constrained BIT STRING aligns to octet boundary.
+    reader.align_to_octet()?;
+    let bits = reader.read_bits(bit_len)?;
+    Ok(SmallBitString::from_parts_unchecked(
+        T::from_u64(bits),
+        bit_len as u8,
+    ))
+}
+
+/// Encodes a non-extensible variable-length APER `BIT STRING (SIZE(lb..ub))` (`lb < ub <= 64`,
+/// `X.691 §16.11`) directly from an inline [`SmallBitString<T>`].
+#[inline(always)]
+pub fn encode_small_bit_string<T: SmallBitStorage>(
+    writer: &mut BitWriter<'_>,
+    val: SmallBitString<T>,
+    lb: u8,
+    ub: u8,
+) -> Result<(), CodecError> {
+    if lb >= ub || ub > T::MAX_BITS {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let bit_len = val.bit_len();
+    if bit_len < lb || bit_len > ub {
+        return Err(CodecError::InvalidConstraint);
+    }
+    encode_length_constrained(writer, bit_len as u32, lb as u32, ub as u32)?;
+    if bit_len == 0 {
+        return Ok(());
+    }
+    // X.691 §16.11: non-empty variable-length constrained BIT STRING aligns to octet boundary.
+    writer.align_to_octet_zero()?;
+    let bl = bit_len as u32;
+    let mask = if bl == 64 {
+        u64::MAX
+    } else {
+        (1u64 << bl) - 1
+    };
+    writer.write_bits(val.bits_u64() & mask, bl)
 }
 
 // ---------------------------------------------------------------------------

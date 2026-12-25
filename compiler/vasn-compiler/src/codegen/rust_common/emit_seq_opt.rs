@@ -12,12 +12,12 @@ use crate::codegen::decide::{
     DecodePrefixItem, DecodePrefixTail, EncodePackItem, SeqOfDecision, SeqRootSegment,
     UperDecodePrefixPlan, UperEncodePackPlan, UperSeqHdrKind, ZeroBitOptKind,
 };
-use crate::codegen::ir_view::bit_string_scalar;
-use crate::codegen::model::{EdgeStorage, LogicalType, StructModel};
+use crate::codegen::ir_view::{bit_string_scalar, small_bit_string_type_name};
+use crate::codegen::model::{EdgeStorage, FieldModel, LogicalType, OptionalRepr, StructModel};
 use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::emit_seq_window::emit_nested_leaf_encode;
 use crate::codegen::rust_common::{
-    SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode,
+    SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode, rust_type_expr,
 };
 
 /// Renders the Rust constant expression (`"()"` or `"EnumName::Variant0"`) for a Phase 2
@@ -34,7 +34,7 @@ pub(super) fn render_zero_bit_val(ctx: &impl SharedEmitHooks, kind: ZeroBitOptKi
 }
 
 /// Emits a branchless zero-wire-bit optional initialization into `(*dst_expr).{fname}`:
-/// `AsnOpt::write_zero_enum_flag_at` (single 16-bit store) for 1-variant `#[repr(u8)]` enums, or
+/// `OptUnitFlag::write_flag_at` (single 8-bit store) for 1-variant non-extensible enums, or
 /// `AsnOpt::write_flag_at(..., ())` (single 8-bit store) for `OPTIONAL NULL`.
 pub(super) fn emit_zero_bit_opt_write(
     out: &mut String,
@@ -48,13 +48,250 @@ pub(super) fn emit_zero_bit_opt_write(
         ZeroBitOptKind::UnitEnum(_) => {
             let _ = writeln!(
                 out,
-                "{indent}/* SAFETY: `{dst_expr}` is aligned and writable; single-variant `#[repr(u8)]` enum has discriminant `0`. */ unsafe {{ AsnOpt::write_zero_enum_flag_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), {pres_cond}); }}"
+                "{indent}/* SAFETY: `{dst_expr}` is aligned and writable; `OptUnitFlag` stores 0/1 in 1 byte. */ unsafe {{ OptUnitFlag::write_flag_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), {pres_cond}); }}"
             );
         }
         ZeroBitOptKind::Null => {
             let _ = writeln!(
                 out,
                 "{indent}/* SAFETY: `{dst_expr}` is aligned and writable; branchless 0-bit optional init. */ unsafe {{ AsnOpt::write_flag_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), {pres_cond}, ()); }}"
+            );
+        }
+    }
+}
+
+/// Emits SWAR `unpack_flag_run_{8,6,4}` for contiguous preamble runs of `OptUnitFlag` fields
+/// (guaranteed contiguous in alignment-sorted `#[repr(C)]` struct layout) and scalar
+/// [`emit_zero_bit_opt_write`] for remaining zero-bit fields (`Null` or runs < 4).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_zero_bit_opt_batch_writes(
+    out: &mut String,
+    dst_expr: &str,
+    field_names: &[String],
+    preamble_var: &str,
+    opt_count: usize,
+    opt_pos_map: &BTreeMap<usize, usize>,
+    items: &[(usize, ZeroBitOptKind)],
+    indent: &str,
+) {
+    let mut idx = 0usize;
+    while idx < items.len() {
+        if opt_count <= 64 && matches!(items[idx].1, ZeroBitOptKind::UnitEnum(_)) {
+            let base_pos = opt_pos_map[&items[idx].0];
+            let mut run = 1usize;
+            while idx + run < items.len()
+                && matches!(items[idx + run].1, ZeroBitOptKind::UnitEnum(_))
+                && opt_pos_map[&items[idx + run].0] == base_pos + run
+            {
+                run += 1;
+            }
+            if run >= 4 {
+                while run >= 4 {
+                    let chunk = if run >= 8 {
+                        8
+                    } else if run >= 6 {
+                        6
+                    } else {
+                        4
+                    };
+                    let first_fname = &field_names[items[idx].0];
+                    let last_fname = &field_names[items[idx + chunk - 1].0];
+                    let cur_pos = opt_pos_map[&items[idx].0];
+                    let shift = opt_count - cur_pos - chunk;
+                    let mask = (1u64 << chunk) - 1;
+                    let bits_expr = if shift == 0 {
+                        format!("{preamble_var} & 0x{mask:x}u64")
+                    } else {
+                        format!("({preamble_var} >> {shift}) & 0x{mask:x}u64")
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{indent}debug_assert_eq!((unsafe {{ core::ptr::addr_of!((*{dst_expr}).{last_fname}) }} as usize) - (unsafe {{ core::ptr::addr_of!((*{dst_expr}).{first_fname}) }} as usize), {});",
+                        chunk - 1
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{indent}/* SAFETY: `{dst_expr}` is aligned/writable; alignment-sorted `#[repr(C)]` places consecutive root `OptUnitFlag`s contiguously at 1-byte stride. */ unsafe {{ unpack_flag_run_{chunk}(core::ptr::addr_of_mut!((*{dst_expr}).{first_fname}).cast::<u8>(), {bits_expr}); }}"
+                    );
+                    idx += chunk;
+                    run -= chunk;
+                }
+                continue;
+            }
+        }
+        let (m_idx, kind) = items[idx];
+        let fname = &field_names[m_idx];
+        let pres = if opt_count <= 64 {
+            let shift = opt_count - 1 - opt_pos_map[&m_idx];
+            format!("(({preamble_var} >> {shift}) & 1) != 0")
+        } else {
+            let p = opt_pos_map[&m_idx];
+            format!("(({preamble_var}[{}] >> {}) & 1) != 0", p >> 3, 7 - (p & 7))
+        };
+        emit_zero_bit_opt_write(out, dst_expr, fname, &pres, kind, indent);
+        idx += 1;
+    }
+}
+
+/// Emits an absent (`None`) initialization statement for `(*dst_expr).{fname}` inside an existing
+/// `unsafe { ... }` block, dispatching on the field's canonical [`OptionalRepr`].
+pub(super) fn emit_opt_write_none_stmt(
+    out: &mut String,
+    opt_repr: OptionalRepr,
+    dst_expr: &str,
+    fname: &str,
+    indent: &str,
+) {
+    match opt_repr {
+        OptionalRepr::ArenaRef => {
+            let _ = writeln!(
+                out,
+                "{indent}core::ptr::addr_of_mut!((*{dst_expr}).{fname}).write(None);"
+            );
+        }
+        OptionalRepr::OptSlice => {
+            let _ = writeln!(
+                out,
+                "{indent}OptSlice::write_none_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}));"
+            );
+        }
+        OptionalRepr::OptStr => {
+            let _ = writeln!(
+                out,
+                "{indent}OptStr::write_none_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}));"
+            );
+        }
+        OptionalRepr::OptBitSlice => {
+            let _ = writeln!(
+                out,
+                "{indent}OptBitSlice::write_none_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}));"
+            );
+        }
+        OptionalRepr::OptSmallBits(_) => {
+            let _ = writeln!(
+                out,
+                "{indent}OptSmallBitString::write_none_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}));"
+            );
+        }
+        OptionalRepr::OptUnitFlag => {
+            let _ = writeln!(
+                out,
+                "{indent}OptUnitFlag::write_flag_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), false);"
+            );
+        }
+        OptionalRepr::AsnOpt | OptionalRepr::Mandatory | OptionalRepr::MandatoryArenaRef => {
+            let _ = writeln!(
+                out,
+                "{indent}AsnOpt::write_none_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}));"
+            );
+        }
+    }
+}
+
+/// Formats a self-contained `{ ... }` block that decodes a **present** optional field into
+/// `(*dst_expr).{fname}` using `emit_into(target_ptr, force_unboxed)`.
+pub(super) fn format_opt_decode_present_block<F>(
+    ctx: &impl SharedEmitHooks,
+    f: &FieldModel,
+    dst_expr: &str,
+    fname: &str,
+    emit_into: F,
+) -> String
+where
+    F: FnOnce(&str, bool) -> String,
+{
+    match f.opt_repr {
+        OptionalRepr::ArenaRef => {
+            let inner_ty =
+                rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), f.type_id, false, "'a");
+            let inner_stmt = emit_into("__p", true);
+            format!(
+                "{{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} /* SAFETY: `{dst_expr}` is aligned/writable and `__p` is initialized in `arena` for `'a`. */ unsafe {{ core::ptr::addr_of_mut!((*{dst_expr}).{fname}).write(Some(&*__p)); }} }}"
+            )
+        }
+        OptionalRepr::OptSlice => {
+            let inner_ty =
+                rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), f.type_id, false, "'a");
+            let inner_stmt = emit_into("__val_ptr", false);
+            format!(
+                "{{ let mut __tmp = core::mem::MaybeUninit::<{inner_ty}>::uninit(); let __val_ptr = __tmp.as_mut_ptr(); {inner_stmt} /* SAFETY: `__tmp` was initialized above and `{dst_expr}` is aligned/writable. */ unsafe {{ OptSlice::write_some_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), __tmp.assume_init()); }} }}"
+            )
+        }
+        OptionalRepr::OptStr => {
+            let inner_stmt = emit_into("__val_ptr", false);
+            format!(
+                "{{ let mut __tmp = core::mem::MaybeUninit::<&'a str>::uninit(); let __val_ptr = __tmp.as_mut_ptr(); {inner_stmt} /* SAFETY: `__tmp` was initialized above and `{dst_expr}` is aligned/writable. */ unsafe {{ OptStr::write_some_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), __tmp.assume_init()); }} }}"
+            )
+        }
+        OptionalRepr::OptBitSlice => {
+            let inner_stmt = emit_into("__val_ptr", false);
+            format!(
+                "{{ let mut __tmp = core::mem::MaybeUninit::<BitSlice<'a>>::uninit(); let __val_ptr = __tmp.as_mut_ptr(); {inner_stmt} /* SAFETY: `__tmp` was initialized above and `{dst_expr}` is aligned/writable. */ unsafe {{ OptBitSlice::write_some_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), __tmp.assume_init()); }} }}"
+            )
+        }
+        OptionalRepr::OptSmallBits(width_bucket) => {
+            let inner_ty = small_bit_string_type_name(width_bucket);
+            let inner_stmt = emit_into("__val_ptr", false);
+            format!(
+                "{{ let mut __tmp = core::mem::MaybeUninit::<{inner_ty}>::uninit(); let __val_ptr = __tmp.as_mut_ptr(); {inner_stmt} /* SAFETY: `__tmp` was initialized above and `{dst_expr}` is aligned/writable. */ unsafe {{ OptSmallBitString::write_some_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), __tmp.assume_init()); }} }}"
+            )
+        }
+        OptionalRepr::OptUnitFlag => {
+            format!(
+                "{{ /* SAFETY: `{dst_expr}` is aligned/writable; `OptUnitFlag` stores 1 in 1 byte. */ unsafe {{ OptUnitFlag::write_flag_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}), true); }} }}"
+            )
+        }
+        OptionalRepr::AsnOpt | OptionalRepr::Mandatory | OptionalRepr::MandatoryArenaRef => {
+            let inner_stmt = emit_into("__val_ptr", false);
+            format!(
+                "{{ let __slot = /* SAFETY: `{dst_expr}` is aligned/writable. */ unsafe {{ core::ptr::addr_of_mut!((*{dst_expr}).{fname}) }}; let __val_ptr = /* SAFETY: `__slot` points to `AsnOpt`. */ unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {inner_stmt} /* SAFETY: Payload was initialized above. */ unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
+            )
+        }
+    }
+}
+
+/// Formats the `if let Some(...) = ...` header binding `v` to a reference (`&T`, or `&&'a T` for
+/// `BoxedRef`/`ArenaRef`) matching `emit_encode_value_stmt(..., indirect, "v", ...)`.
+pub(super) fn opt_if_let_some_head(opt_repr: OptionalRepr, field_expr: &str) -> String {
+    match opt_repr {
+        OptionalRepr::OptSlice
+        | OptionalRepr::OptStr
+        | OptionalRepr::OptBitSlice
+        | OptionalRepr::OptSmallBits(_)
+        | OptionalRepr::OptUnitFlag => format!("if let Some(ref v) = {field_expr}.get()"),
+        OptionalRepr::AsnOpt
+        | OptionalRepr::ArenaRef
+        | OptionalRepr::Mandatory
+        | OptionalRepr::MandatoryArenaRef => format!("if let Some(v) = {field_expr}.as_ref()"),
+    }
+}
+
+/// Emits a `let v = ...` unwrap for a mandatory member inside an extension addition group.
+pub(super) fn emit_opt_unwrap_let_stmt(
+    out: &mut String,
+    opt_repr: OptionalRepr,
+    field_expr: &str,
+    indent: &str,
+) {
+    match opt_repr {
+        OptionalRepr::OptSlice
+        | OptionalRepr::OptStr
+        | OptionalRepr::OptBitSlice
+        | OptionalRepr::OptSmallBits(_)
+        | OptionalRepr::OptUnitFlag => {
+            let _ = writeln!(
+                out,
+                "{indent}let __opt_v = {field_expr}.get().ok_or(CodecError::InvalidConstraint)?;"
+            );
+            let _ = writeln!(out, "{indent}let v = &__opt_v;");
+        }
+        OptionalRepr::AsnOpt
+        | OptionalRepr::ArenaRef
+        | OptionalRepr::Mandatory
+        | OptionalRepr::MandatoryArenaRef => {
+            let _ = writeln!(
+                out,
+                "{indent}let v = {field_expr}.as_ref().ok_or(CodecError::InvalidConstraint)?;"
             );
         }
     }
@@ -79,8 +316,49 @@ pub(super) fn opt_pres_cond(
     }
 }
 
-/// Shared encode header helper: emits `let has_extensions = self.<ext0>.is_some() || ...;` for
-/// structs with non-empty `ext_items`.
+/// Formats a branchless `bool` expression testing whether ANY field in `fields` is present.
+///
+/// Groups 1-byte discriminant fields (`AsnOpt`/`OptUnitFlag`/`OptSmallBits`) as `u8` bitwise OR
+/// (enabling 16/32-byte AVX2/NEON vectorization over contiguous extension tails) and pointer-niche
+/// fields (`ArenaRef`/`OptSlice`/`OptStr`/`OptBitSlice`) as `usize` bitwise OR (avoiding
+/// per-pointer `cmp + setne` chains).
+pub(super) fn format_any_present_expr(fields: &[(OptionalRepr, String)]) -> String {
+    if fields.len() == 1 {
+        return format!("{}.is_some()", fields[0].1);
+    }
+    let mut byte_terms: Vec<String> = Vec::new();
+    let mut ptr_terms: Vec<String> = Vec::new();
+    for (opt_repr, expr) in fields {
+        match opt_repr {
+            OptionalRepr::ArenaRef => {
+                ptr_terms.push(format!("{expr}.map_or(0usize, |p| p as *const _ as usize)"));
+            }
+            OptionalRepr::OptSlice | OptionalRepr::OptStr | OptionalRepr::OptBitSlice => {
+                ptr_terms.push(format!("{expr}.raw_presence_word()"));
+            }
+            OptionalRepr::AsnOpt
+            | OptionalRepr::OptSmallBits(_)
+            | OptionalRepr::OptUnitFlag
+            | OptionalRepr::Mandatory
+            | OptionalRepr::MandatoryArenaRef => {
+                byte_terms.push(format!("({expr}.is_some() as u8)"));
+            }
+        }
+    }
+    match (byte_terms.is_empty(), ptr_terms.is_empty()) {
+        (true, true) => "false".to_owned(),
+        (false, true) => format!("({}) != 0u8", byte_terms.join(" | ")),
+        (true, false) => format!("({}) != 0usize", ptr_terms.join(" | ")),
+        (false, false) => format!(
+            "((({}) as usize) | ({})) != 0usize",
+            byte_terms.join(" | "),
+            ptr_terms.join(" | ")
+        ),
+    }
+}
+
+/// Shared encode header helper: emits `let has_extensions = ...;` for structs with non-empty
+/// `ext_items`.
 pub(super) fn emit_ext_presence_binding(
     out: &mut String,
     s: &StructModel,
@@ -88,15 +366,76 @@ pub(super) fn emit_ext_presence_binding(
 ) {
     let root_cnt = s.root_fields.len();
     let total = s.total_field_count;
-    let any_parts: Vec<String> = field_names[root_cnt..total]
+    // Emit fields in struct layout order (matching contiguous memory order) so LLVM merges
+    // adjacent loads into wide vector/SWAR loads.
+    let ext_fields: Vec<(OptionalRepr, String)> = s
+        .layout_order
         .iter()
-        .map(|fname| format!("self.{fname}.is_some()"))
+        .copied()
+        .filter(|&mo| mo >= root_cnt && mo < total)
+        .map(|mo| {
+            let opt_repr = s
+                .field_by_offset(mo)
+                .map_or(OptionalRepr::AsnOpt, |f| f.opt_repr);
+            (opt_repr, format!("self.{}", field_names[mo]))
+        })
         .collect();
-    let _ = writeln!(
-        out,
-        "        let has_extensions = {};",
-        any_parts.join(" || ")
-    );
+    let cond = format_any_present_expr(&ext_fields);
+    let _ = writeln!(out, "        let has_extensions = {cond};");
+}
+
+/// Accumulates `opt_root_offsets` presence bits MSB-first into `var_name`, fusing contiguous runs
+/// of `>= 4` root `OptUnitFlag`s via SWAR `pack_flag_run_{8,6,4}`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_u64_preamble_accumulate(
+    out: &mut String,
+    s: &StructModel,
+    self_expr: &str,
+    field_names: &[String],
+    opt_root_offsets: &[usize],
+    var_name: &str,
+    indent: &str,
+) {
+    let mut idx = 0usize;
+    while idx < opt_root_offsets.len() {
+        let mut run = 0usize;
+        while idx + run < opt_root_offsets.len()
+            && s.root_fields[opt_root_offsets[idx + run]].opt_repr == OptionalRepr::OptUnitFlag
+        {
+            run += 1;
+        }
+        if run >= 4 {
+            while run >= 4 {
+                let chunk = if run >= 8 {
+                    8
+                } else if run >= 6 {
+                    6
+                } else {
+                    4
+                };
+                let first_fname = &field_names[opt_root_offsets[idx]];
+                let last_fname = &field_names[opt_root_offsets[idx + chunk - 1]];
+                let _ = writeln!(
+                    out,
+                    "{indent}debug_assert_eq!((core::ptr::addr_of!(({self_expr}).{last_fname}) as usize) - (core::ptr::addr_of!(({self_expr}).{first_fname}) as usize), {});",
+                    chunk - 1
+                );
+                let _ = writeln!(
+                    out,
+                    "{indent}/* SAFETY: alignment-sorted `#[repr(C)]` places consecutive root `OptUnitFlag`s contiguously at 1-byte stride. */ {var_name} = ({var_name} << {chunk}) | unsafe {{ pack_flag_run_{chunk}(core::ptr::addr_of!(({self_expr}).{first_fname}).cast::<u8>()) }};"
+                );
+                idx += chunk;
+                run -= chunk;
+            }
+            continue;
+        }
+        let fname = &field_names[opt_root_offsets[idx]];
+        let _ = writeln!(
+            out,
+            "{indent}{var_name} = ({var_name} << 1) | (({self_expr}).{fname}.is_some() as u64);"
+        );
+        idx += 1;
+    }
 }
 
 /// Shared encode header helper: emits `let mut preamble: u64 = ...;` (optionally seeded with
@@ -115,13 +454,7 @@ pub(super) fn emit_u64_preamble_binding(
     } else {
         let _ = writeln!(out, "        let mut preamble: u64 = 0;");
     }
-    for &m_idx in opt_root_offsets {
-        let fname = &field_names[m_idx];
-        let _ = writeln!(
-            out,
-            "        preamble = (preamble << 1) | (self.{fname}.is_some() as u64);"
-        );
-    }
+    emit_u64_preamble_accumulate(out, s, "self", field_names, opt_root_offsets, "preamble", "        ");
 }
 
 // ===========================================================================

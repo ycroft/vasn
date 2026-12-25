@@ -20,7 +20,11 @@ pub use primitives::*;
 pub use table::*;
 pub use vasn_simd::{
     AsnOpt, BitReader, BitSlice, BitWriter, BumpArena, CodecError, FixedVec, MAX_NESTING_DEPTH,
-    OpenTypeLenPredictor, PaddedSlice,
+    OpenTypeLenPredictor, OptBitSlice, OptSlice, OptSmallBitString, OptSmallBitString8,
+    OptSmallBitString16, OptSmallBitString32, OptSmallBitString64, OptStr, OptUnitFlag,
+    PaddedSlice, SmallBitStorage, SmallBitString, SmallBitString8, SmallBitString16,
+    SmallBitString32, SmallBitString64, ZeroUnitEnum, pack_flag_run_4, pack_flag_run_6,
+    pack_flag_run_8, unpack_flag_run_4, unpack_flag_run_6, unpack_flag_run_8,
 };
 
 /// Active compile-time SIMD backend compiled into the APER codec runtime.

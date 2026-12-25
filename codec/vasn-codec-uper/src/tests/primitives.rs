@@ -233,8 +233,8 @@ fn unaligned_fragmentation_16k_32k_64k_and_exact_terminator() {
         let mut r = BitReader::new(encoded);
         assert_eq!(r.read_bits(3).unwrap(), 0b101);
         let dec = decode_bit_string_slice(&mut r, &mut arena, 0, None, false).unwrap();
-        assert_eq!(dec.bit_len, bit_len as u32);
-        assert_eq!(dec.bytes, raw.as_slice());
+        assert_eq!(dec.bit_len(), bit_len as u32);
+        assert_eq!(dec.as_bytes(), raw.as_slice());
         assert_eq!(r.read_bits(5).unwrap(), 0b11001);
     }
 }
@@ -310,7 +310,7 @@ fn containing_bit_string_vs_containing_octet_string_and_empty_pdu() {
     // Verify raw BIT STRING bit_len is 1 (NOT 8!).
     let mut reb = BitReader::new(enc_eb);
     let raw_bs = decode_bit_string_slice(&mut reb, &mut arena, 0, None, false).unwrap();
-    assert_eq!(raw_bs.bit_len, 1);
+    assert_eq!(raw_bs.bit_len(), 1);
     assert!(!raw_bs.get_bit(0));
 
     // OCTET STRING (CONTAINING InnerEmpty) -> X.691 §11.1.3.1: 1 zero octet -> `01 00` (8 bits!).
@@ -1019,9 +1019,127 @@ fn decode_open_type_reader_aligned_padded_unaligned_and_fragmented() {
     }
 }
 
+#[test]
+fn small_bit_string_uper_parity_and_boundaries() {
+    fn check_case<T: SmallBitStorage>(lb: u8, ub: u8, len: u8, val: u64) {
+        let mask = if len == 0 {
+            0u64
+        } else if len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+        let masked = val & mask;
+        let sb = SmallBitString::<T>::new(T::from_u64(masked), len);
+
+        // Build canonical MSB-first BitSlice bytes for parity against `encode_bit_string_slice`.
+        let byte_len = (len as usize).div_ceil(8);
+        let mut bit_bytes = [0u8; 8];
+        if len > 0 {
+            let shifted = masked << (64 - len as u32);
+            bit_bytes.copy_from_slice(&shifted.to_be_bytes());
+        }
+        let ref_bs = BitSlice::from_bytes(&bit_bytes[..byte_len], len as u32);
+
+        for lead_bits in 0u32..8 {
+            let lead_val = if lead_bits == 0 {
+                0
+            } else {
+                0xA5u64 & ((1u64 << lead_bits) - 1)
+            };
+
+            let mut buf_small = [0u8; 24];
+            let mut ws = BitWriter::new(&mut buf_small);
+            ws.write_bits(lead_val, lead_bits).unwrap();
+            encode_small_bit_string(&mut ws, sb, lb, ub).unwrap();
+            ws.write_bits(0b101, 3).unwrap();
+            let (enc_small, bits_small) = ws.finish_bit_len().unwrap();
+
+            let mut buf_ref = [0u8; 24];
+            let mut wr = BitWriter::new(&mut buf_ref);
+            wr.write_bits(lead_val, lead_bits).unwrap();
+            encode_bit_string_slice(&mut wr, ref_bs, lb as usize, Some(ub as usize), false).unwrap();
+            wr.write_bits(0b101, 3).unwrap();
+            let (enc_ref, bits_ref) = wr.finish_bit_len().unwrap();
+
+            assert_eq!(bits_small, bits_ref, "lb={lb} ub={ub} len={len} lead={lead_bits}");
+            assert_eq!(enc_small, enc_ref, "lb={lb} ub={ub} len={len} lead={lead_bits}");
+
+            // Tight unpadded near-EOF decode (no trailing sentinel)
+            let mut tight_buf = [0u8; 24];
+            let mut wt = BitWriter::new(&mut tight_buf);
+            wt.write_bits(lead_val, lead_bits).unwrap();
+            encode_small_bit_string(&mut wt, sb, lb, ub).unwrap();
+            let (enc_tight, _) = wt.finish_bit_len().unwrap();
+
+            let mut rt = BitReader::new(enc_tight);
+            assert_eq!(rt.read_bits(lead_bits).unwrap(), lead_val);
+            let dec_tight: SmallBitString<T> = decode_small_bit_string(&mut rt, lb, ub).unwrap();
+            assert_eq!(dec_tight, sb, "tight decode lb={lb} ub={ub} len={len} lead={lead_bits}");
+
+            // Padded reader with trailing sentinel
+            let mut padded_vec = enc_small.to_vec();
+            padded_vec.resize(enc_small.len() + 8, 0);
+            let padded = PaddedSlice::from_padded(&padded_vec, enc_small.len()).unwrap();
+            let mut rp = BitReader::from_padded(padded);
+            assert_eq!(rp.read_bits(lead_bits).unwrap(), lead_val);
+            let dec_p: SmallBitString<T> = decode_small_bit_string(&mut rp, lb, ub).unwrap();
+            assert_eq!(dec_p, sb);
+            assert_eq!(rp.read_bits(3).unwrap(), 0b101);
+            for i in 0..len as usize {
+                assert_eq!(dec_p.get_bit(i), ref_bs.get_bit(i));
+            }
+        }
+    }
+
+    // u8 bucket: 0..1, 1..8, 0..8
+    check_case::<u8>(0, 1, 0, 0);
+    check_case::<u8>(0, 1, 1, 1);
+    check_case::<u8>(1, 8, 1, 1);
+    check_case::<u8>(1, 8, 5, 0b1_0110);
+    check_case::<u8>(1, 8, 8, 0xA5);
+    check_case::<u8>(0, 8, 0, 0);
+    // u16 bucket: 1..16, 2..15
+    check_case::<u16>(1, 16, 1, 1);
+    check_case::<u16>(1, 16, 11, 0x5AD);
+    check_case::<u16>(1, 16, 16, 0xBEEF);
+    check_case::<u16>(2, 15, 7, 0x55);
+    // u32 bucket: 1..32 (LTE RRC bit strings), 0..24
+    check_case::<u32>(1, 32, 1, 1);
+    check_case::<u32>(1, 32, 17, 0x1_ABCD);
+    check_case::<u32>(1, 32, 32, 0xDEAD_BEEF);
+    check_case::<u32>(0, 24, 0, 0);
+    // u64 bucket: fast single-window edge (len_bits + ub <= 56) & slow path (57..=64)
+    check_case::<u64>(1, 50, 50, 0x0003_ABCD_1234_5678);
+    check_case::<u64>(1, 56, 33, 0x0001_55AA_33CC_00FF);
+    check_case::<u64>(1, 58, 58, 0x03FF_1234_5678_9ABC);
+    check_case::<u64>(0, 64, 0, 0);
+    check_case::<u64>(0, 64, 64, 0xFEDC_BA98_7654_3210);
+    check_case::<u64>(1, 64, 64, 0x8000_0000_0000_0001);
+
+    // Invalid wire length (raw offset > ub - lb): for (1..=6), range=6 (3 bits), raw=6 -> invalid
+    let mut r_bad = BitReader::new(&[0b1100_0000, 0x00]);
+    assert_eq!(
+        decode_small_bit_string::<u8>(&mut r_bad, 1, 6),
+        Err(CodecError::InvalidConstraint)
+    );
+    // Encode rejects out-of-range length
+    let mut enc = [0u8; 8];
+    let mut w_bad = BitWriter::new(&mut enc);
+    assert_eq!(
+        encode_small_bit_string(&mut w_bad, SmallBitString8::new(0, 0), 1, 8),
+        Err(CodecError::InvalidConstraint)
+    );
+    assert_eq!(
+        encode_small_bit_string(&mut w_bad, SmallBitString8::new(0, 7), 1, 6),
+        Err(CodecError::InvalidConstraint)
+    );
+}
+
 // -----------------------------------------------------------------------
 // 7. REAL `tshark 4.2.2` LTE RRC `RRCConnectionRequest` (`412deadbeef6`)
 //    AND NR RRC `RRCSetupRequest` (`154aaccef108`) — BOTH Direct UPER
 //    Primitives AND table-mode `#[repr(C)]` `offset_of!` Table Engine!
 // -----------------------------------------------------------------------
+
 

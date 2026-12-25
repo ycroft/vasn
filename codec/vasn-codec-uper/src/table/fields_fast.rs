@@ -9,7 +9,8 @@ use vasn_ir::{
 use vasn_simd::ops::ioc_u16::find_u16_sorted;
 use vasn_simd::{
     AsnOpt, BitReader, BitSlice, BitWriter, BumpArena, CodecError, MAX_NESTING_DEPTH,
-    OpenTypeLenPredictor,
+    OpenTypeLenPredictor, OptSmallBitString8, OptSmallBitString16, OptSmallBitString32,
+    OptSmallBitString64, SmallBitString8, SmallBitString16, SmallBitString32, SmallBitString64,
 };
 
 use crate::primitives::{
@@ -18,16 +19,16 @@ use crate::primitives::{
     decode_bool, decode_constrained_int, decode_custom_alphabet_string, decode_enumerated,
     decode_known_multiplier_string, decode_length_constrained, decode_length_unconstrained,
     decode_normally_small_length, decode_normally_small_nonneg_int, decode_octet_string_slice,
-    decode_open_type_slice, decode_semi_constrained_int_i128, decode_unconstrained_int_i128,
-    decode_utf8_string, decode_wide_constrained_int, encode_batch_constrained_u8,
-    encode_batch_constrained_u16, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
-    encode_bit_string_slice, encode_bool, encode_constrained_int, encode_custom_alphabet_string,
-    encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
-    encode_length_constrained, encode_length_unconstrained, encode_normally_small_length,
-    encode_normally_small_nonneg_int, encode_octet_string_slice, encode_open_type_empty,
-    encode_open_type_predicted_dyn, encode_open_type_raw, encode_semi_constrained_int_i128,
-    encode_unconstrained_int_i128, encode_utf8_string, encode_wide_constrained_int,
-    skip_open_type, skip_unknown_extensions,
+    decode_open_type_slice, decode_semi_constrained_int_i128, decode_small_bit_string,
+    decode_unconstrained_int_i128, decode_utf8_string, decode_wide_constrained_int,
+    encode_batch_constrained_u8, encode_batch_constrained_u16, encode_bit_string_fixed_u64,
+    encode_bit_string_fixed_u128, encode_bit_string_slice, encode_bool, encode_constrained_int,
+    encode_custom_alphabet_string, encode_enumerated, encode_extensible_int,
+    encode_known_multiplier_string, encode_length_constrained, encode_length_unconstrained,
+    encode_normally_small_length, encode_normally_small_nonneg_int, encode_octet_string_slice,
+    encode_open_type_empty, encode_open_type_predicted_dyn, encode_open_type_raw,
+    encode_semi_constrained_int_i128, encode_small_bit_string, encode_unconstrained_int_i128,
+    encode_utf8_string, encode_wide_constrained_int, skip_open_type, skip_unknown_extensions,
 };
 use super::choice::*;
 use super::fields_ir::*;
@@ -90,6 +91,13 @@ pub(super) unsafe fn decode_field_trusted<'a>(
         | FieldStorageKind::FastExtEnum => {
             // SAFETY: Caller guarantees `dst` is aligned and writable for `kind`.
             unsafe { decode_fast_primitive(reader, field, kind, dst) }
+        }
+        FieldStorageKind::FastSmallBitsU8
+        | FieldStorageKind::FastSmallBitsU16
+        | FieldStorageKind::FastSmallBitsU32
+        | FieldStorageKind::FastSmallBitsU64 => {
+            // SAFETY: Caller guarantees `dst` is aligned and writable for `kind`.
+            unsafe { decode_fast_small_bits(reader, field, kind, dst) }
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `dst` and all slots in `bit_window_runs[aux_idx]` are valid.
@@ -208,6 +216,13 @@ pub(super) unsafe fn encode_field_trusted(
         | FieldStorageKind::FastExtEnum => {
             // SAFETY: Caller guarantees `src` points to an initialized value for `kind`.
             unsafe { encode_fast_primitive(writer, field, kind, src) }
+        }
+        FieldStorageKind::FastSmallBitsU8
+        | FieldStorageKind::FastSmallBitsU16
+        | FieldStorageKind::FastSmallBitsU32
+        | FieldStorageKind::FastSmallBitsU64 => {
+            // SAFETY: Caller guarantees `src` points to an initialized value for `kind`.
+            unsafe { encode_fast_small_bits(writer, field, kind, src) }
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `src` and all slots in `bit_window_runs[aux_idx]` are valid.
@@ -498,8 +513,75 @@ pub(super) unsafe fn decode_fast_primitive(
     }
 }
 
-/// Encodes a pre-baked fast primitive (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`)
-/// with ZERO IR table lookups.
+/// Out-of-line decoder for inline variable-size `SmallBitString{8,16,32,64}` /
+/// `OptSmallBitString{8,16,32,64}` fields.
+///
+/// Kept out-of-line from [`decode_fast_primitive`] so the main primitive jump table retains its
+/// minimal callee-saved register footprint (3 pushes, 16B stack frame).
+///
+/// # Safety
+/// `dst` must be aligned and writable for the `(Opt)SmallBitString` matching `kind` and `field.is_opt_small_bits()`.
+#[inline(never)]
+pub(super) unsafe fn decode_fast_small_bits(
+    reader: &mut BitReader<'_>,
+    field: &FieldLayoutEntry,
+    kind: FieldStorageKind,
+    dst: *mut u8,
+) -> Result<(), CodecError> {
+    let lb = (field.aux_idx >> 8) as u8;
+    let ub = (field.aux_idx & 0xFF) as u8;
+    let is_opt = field.is_opt_small_bits();
+    match kind {
+        FieldStorageKind::FastSmallBitsU8 => {
+            let v: SmallBitString8 = decode_small_bit_string(reader, lb, ub)?;
+            if is_opt {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `OptSmallBitString8`.
+                unsafe { OptSmallBitString8::write_some_at(dst.cast::<OptSmallBitString8>(), v) };
+            } else {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `SmallBitString8`.
+                unsafe { dst.cast::<SmallBitString8>().write(v) };
+            }
+            Ok(())
+        }
+        FieldStorageKind::FastSmallBitsU16 => {
+            let v: SmallBitString16 = decode_small_bit_string(reader, lb, ub)?;
+            if is_opt {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `OptSmallBitString16`.
+                unsafe { OptSmallBitString16::write_some_at(dst.cast::<OptSmallBitString16>(), v) };
+            } else {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `SmallBitString16`.
+                unsafe { dst.cast::<SmallBitString16>().write(v) };
+            }
+            Ok(())
+        }
+        FieldStorageKind::FastSmallBitsU32 => {
+            let v: SmallBitString32 = decode_small_bit_string(reader, lb, ub)?;
+            if is_opt {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `OptSmallBitString32`.
+                unsafe { OptSmallBitString32::write_some_at(dst.cast::<OptSmallBitString32>(), v) };
+            } else {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `SmallBitString32`.
+                unsafe { dst.cast::<SmallBitString32>().write(v) };
+            }
+            Ok(())
+        }
+        FieldStorageKind::FastSmallBitsU64 => {
+            let v: SmallBitString64 = decode_small_bit_string(reader, lb, ub)?;
+            if is_opt {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `OptSmallBitString64`.
+                unsafe { OptSmallBitString64::write_some_at(dst.cast::<OptSmallBitString64>(), v) };
+            } else {
+                // SAFETY: Caller guarantees `dst` is aligned and writable for `SmallBitString64`.
+                unsafe { dst.cast::<SmallBitString64>().write(v) };
+            }
+            Ok(())
+        }
+        _ => Err(CodecError::InvalidLayout),
+    }
+}
+
+/// Encodes a pre-baked fast primitive (`FastRootEnum*`, `FastFixedBits*`, `FastConstrained*`,
+/// `FastSmallBits*`) with ZERO IR table lookups.
 ///
 /// # Safety
 /// `src` must point to an initialized, aligned scalar corresponding to `kind`.
@@ -615,6 +697,78 @@ pub(super) unsafe fn encode_fast_primitive(
                 return Err(CodecError::InvalidEnumIndex);
             };
             encode_enumerated(writer, root_count as u32, true, idx)
+        }
+        _ => Err(CodecError::InvalidLayout),
+    }
+}
+
+/// Out-of-line encoder for inline variable-size `SmallBitString{8,16,32,64}` /
+/// `OptSmallBitString{8,16,32,64}` fields.
+///
+/// Kept out-of-line from [`encode_fast_primitive`] so the main primitive jump table retains its
+/// zero-spill register allocation.
+///
+/// # Safety
+/// `src` must point to an initialized, aligned `(Opt)SmallBitString` matching `kind` and
+/// `field.is_opt_small_bits()`.
+#[inline(never)]
+pub(super) unsafe fn encode_fast_small_bits(
+    writer: &mut BitWriter<'_>,
+    field: &FieldLayoutEntry,
+    kind: FieldStorageKind,
+    src: *const u8,
+) -> Result<(), CodecError> {
+    let lb = (field.aux_idx >> 8) as u8;
+    let ub = (field.aux_idx & 0xFF) as u8;
+    let is_opt = field.is_opt_small_bits();
+    match kind {
+        FieldStorageKind::FastSmallBitsU8 => {
+            let v = if is_opt {
+                // SAFETY: Caller guarantees `src` points to a present `OptSmallBitString8`.
+                unsafe { src.cast::<OptSmallBitString8>().read() }
+                    .get()
+                    .ok_or(CodecError::InvalidLayout)?
+            } else {
+                // SAFETY: Caller guarantees `src` points to an initialized `SmallBitString8`.
+                unsafe { src.cast::<SmallBitString8>().read() }
+            };
+            encode_small_bit_string(writer, v, lb, ub)
+        }
+        FieldStorageKind::FastSmallBitsU16 => {
+            let v = if is_opt {
+                // SAFETY: Caller guarantees `src` points to a present `OptSmallBitString16`.
+                unsafe { src.cast::<OptSmallBitString16>().read() }
+                    .get()
+                    .ok_or(CodecError::InvalidLayout)?
+            } else {
+                // SAFETY: Caller guarantees `src` points to an initialized `SmallBitString16`.
+                unsafe { src.cast::<SmallBitString16>().read() }
+            };
+            encode_small_bit_string(writer, v, lb, ub)
+        }
+        FieldStorageKind::FastSmallBitsU32 => {
+            let v = if is_opt {
+                // SAFETY: Caller guarantees `src` points to a present `OptSmallBitString32`.
+                unsafe { src.cast::<OptSmallBitString32>().read() }
+                    .get()
+                    .ok_or(CodecError::InvalidLayout)?
+            } else {
+                // SAFETY: Caller guarantees `src` points to an initialized `SmallBitString32`.
+                unsafe { src.cast::<SmallBitString32>().read() }
+            };
+            encode_small_bit_string(writer, v, lb, ub)
+        }
+        FieldStorageKind::FastSmallBitsU64 => {
+            let v = if is_opt {
+                // SAFETY: Caller guarantees `src` points to a present `OptSmallBitString64`.
+                unsafe { src.cast::<OptSmallBitString64>().read() }
+                    .get()
+                    .ok_or(CodecError::InvalidLayout)?
+            } else {
+                // SAFETY: Caller guarantees `src` points to an initialized `SmallBitString64`.
+                unsafe { src.cast::<SmallBitString64>().read() }
+            };
+            encode_small_bit_string(writer, v, lb, ub)
         }
         _ => Err(CodecError::InvalidLayout),
     }

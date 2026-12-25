@@ -407,9 +407,19 @@ pub(super) fn emit_aper_table_schema(out: &mut String, ctx: &AperEmitter<'_>) {
             img.struct_exts.len()
         );
         for se in &img.struct_exts {
+            let ext_off_expr = if let Some(first_mo) = se.first_ext_member {
+                let sname_static =
+                    rust_type_expr(ctx.ir, ctx.model, ctx.names, se.struct_tid, false, "'static");
+                let fname = &ctx.names.field_names[&se.struct_tid][first_mo];
+                format!(
+                    "{{ let __o = core::mem::offset_of!({sname_static}, {fname}); if __o < u16::MAX as usize {{ __o as u16 }} else {{ u16::MAX }} }}"
+                )
+            } else {
+                "u16::MAX".to_owned()
+            };
             let _ = writeln!(
                 out,
-                "    StructExtDesc {{ items_start: {}, item_count: {}, _pad: 0 }},",
+                "    StructExtDesc {{ items_start: {}, item_count: {}, ext_tail_offset: {ext_off_expr} }},",
                 se.items_start, se.item_count,
             );
         }
@@ -924,6 +934,20 @@ fn aper_op_tuple(op: FieldStorageOp) -> (&'static str, u32, String) {
             };
             (sk, u32::from(bits), "TypeId::INVALID".to_owned())
         }
+        FieldStorageOp::FastSmallBits {
+            width_bucket,
+            lb,
+            ub,
+        } => {
+            let sk = match width_bucket {
+                8 => "FieldStorageKind::FastSmallBitsU8",
+                16 => "FieldStorageKind::FastSmallBitsU16",
+                32 => "FieldStorageKind::FastSmallBitsU32",
+                _ => "FieldStorageKind::FastSmallBitsU64",
+            };
+            let aux = (u32::from(lb) << 8) | u32::from(ub);
+            (sk, aux, "TypeId::INVALID".to_owned())
+        }
         FieldStorageOp::InlineBytes { len } => (
             "FieldStorageKind::InlineBytes",
             u32::from(len),
@@ -1028,10 +1052,19 @@ fn render_aper_field_entry(out: &mut String, ctx: &AperEmitter<'_>, f: &LoweredF
     let (sk_str, aux, type_id_expr) = aper_op_tuple(f.op);
     let opt_flag = match f.optional_mode {
         FieldOptionalMode::Mandatory => "FieldOptionalKind::MANDATORY",
-        FieldOptionalMode::Optional => "FieldOptionalKind::OPTIONAL",
-        FieldOptionalMode::ExtGroupMandatory => "FieldOptionalKind::EXT_GROUP_MANDATORY",
-        FieldOptionalMode::OptArenaRef => "FieldOptionalKind::OPT_ARENA_REF",
         FieldOptionalMode::MandatoryArenaRef => "FieldOptionalKind::MANDATORY_ARENA_REF",
+        FieldOptionalMode::Optional => "FieldOptionalKind::OPTIONAL",
+        FieldOptionalMode::OptArenaRef => "FieldOptionalKind::OPT_ARENA_REF",
+        FieldOptionalMode::OptNicheSlice => "FieldOptionalKind::OPT_NICHE_SLICE",
+        FieldOptionalMode::OptNicheBitSlice => "FieldOptionalKind::OPT_NICHE_BIT_SLICE",
+        FieldOptionalMode::OptSmallBits => "FieldOptionalKind::OPT_SMALL_BITS",
+        FieldOptionalMode::OptUnitFlag => "FieldOptionalKind::OPT_UNIT_FLAG",
+        FieldOptionalMode::ExtGroupMandatory => "FieldOptionalKind::EXT_GROUP_MANDATORY",
+        FieldOptionalMode::ExtGroupArenaRef => "FieldOptionalKind::EXT_GROUP_ARENA_REF",
+        FieldOptionalMode::ExtGroupNicheSlice => "FieldOptionalKind::EXT_GROUP_NICHE_SLICE",
+        FieldOptionalMode::ExtGroupNicheBitSlice => "FieldOptionalKind::EXT_GROUP_NICHE_BIT_SLICE",
+        FieldOptionalMode::ExtGroupSmallBits => "FieldOptionalKind::EXT_GROUP_SMALL_BITS",
+        FieldOptionalMode::ExtGroupUnitFlag => "FieldOptionalKind::EXT_GROUP_UNIT_FLAG",
     };
 
     let (offset_expr, opt_val_off) = match f.target {

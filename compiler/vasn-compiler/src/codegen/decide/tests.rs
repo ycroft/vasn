@@ -21,6 +21,7 @@ fn compile_and_decide(
         rule,
         roots: roots.iter().map(|s| (*s).to_owned()).collect(),
         flatten_protocol_ie: flatten,
+        arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
     };
     let model = build_data_model(&tables, &mcfg).expect("build model");
     let ir = RuleIrView::new(&tables, rule);
@@ -327,6 +328,7 @@ fn unknown_and_unreachable_hot_types_error_across_all_policies() {
             rule: CodegenRule::Uper,
             roots: vec!["Root".to_owned()],
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
         },
     )
     .expect("build model");
@@ -434,6 +436,7 @@ fn flat_suppressed_hot_type_is_gracefully_skipped() {
             rule: CodegenRule::Aper,
             roots: vec!["MyMsg".to_owned()],
             flatten_protocol_ie: true,
+            arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
         },
     )
     .expect("build flat model");
@@ -545,6 +548,7 @@ fn fixpoint_promotion_is_independent_of_type_id_order() {
             rule: CodegenRule::Uper,
             roots: vec!["Root".to_owned()],
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
         },
     )
     .expect("build model");
@@ -600,6 +604,7 @@ fn fixpoint_promotion_is_independent_of_type_id_order() {
             rule: CodegenRule::Uper,
             roots: vec!["OuterGateBlocked".to_owned()],
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
         },
     )
     .expect("build cascade model");
@@ -783,6 +788,7 @@ fn seq_of_loop_body_promotes_small_optional_elem_and_bounded_children() {
         rule: CodegenRule::Uper,
         roots: vec!["Root".to_owned()],
         flatten_protocol_ie: false,
+        arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
     };
     let model_off = build_data_model(&tables_off, &mcfg).unwrap();
     let ir_off = RuleIrView::new(&tables_off, CodegenRule::Uper);
@@ -970,6 +976,7 @@ fn root_envelope_and_auto_choice_promote_envelopes_without_tail_bloat() {
             rule: CodegenRule::Uper,
             roots: vec!["WrapperPdu".to_owned(), "DirectChoicePdu".to_owned()],
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
         },
     )
     .unwrap();

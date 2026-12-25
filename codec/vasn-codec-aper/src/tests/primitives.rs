@@ -641,8 +641,84 @@ fn x691_aper_example2_and_skip_unknown_extensions() {
     assert_eq!(r.remaining_bits(), 0);
 }
 
+#[test]
+fn small_bit_string_aper_parity_and_boundaries() {
+    fn check_case<T: SmallBitStorage>(lb: u8, ub: u8, len: u8, val: u64) {
+        let mask = if len == 0 {
+            0u64
+        } else if len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+        let masked = val & mask;
+        let sb = SmallBitString::<T>::new(T::from_u64(masked), len);
+
+        let byte_len = (len as usize).div_ceil(8);
+        let mut bit_bytes = [0u8; 8];
+        if len > 0 {
+            let shifted = masked << (64 - len as u32);
+            bit_bytes.copy_from_slice(&shifted.to_be_bytes());
+        }
+        let ref_bs = BitSlice::from_bytes(&bit_bytes[..byte_len], len as u32);
+
+        for lead_bits in 0u32..8 {
+            let lead_val = if lead_bits == 0 {
+                0
+            } else {
+                0xA5u64 & ((1u64 << lead_bits) - 1)
+            };
+
+            let mut buf_small = [0u8; 24];
+            let mut ws = BitWriter::new(&mut buf_small);
+            ws.write_bits(lead_val, lead_bits).unwrap();
+            encode_small_bit_string(&mut ws, sb, lb, ub).unwrap();
+            ws.write_bits(0b101, 3).unwrap();
+            let (enc_small, bits_small) = ws.finish_bit_len().unwrap();
+
+            let mut buf_ref = [0u8; 24];
+            let mut wr = BitWriter::new(&mut buf_ref);
+            wr.write_bits(lead_val, lead_bits).unwrap();
+            encode_bit_string_slice(&mut wr, ref_bs, lb as u32, Some(ub as u32), false).unwrap();
+            wr.write_bits(0b101, 3).unwrap();
+            let (enc_ref, bits_ref) = wr.finish_bit_len().unwrap();
+
+            assert_eq!(bits_small, bits_ref, "lb={lb} ub={ub} len={len} lead={lead_bits}");
+            assert_eq!(enc_small, enc_ref, "lb={lb} ub={ub} len={len} lead={lead_bits}");
+
+            let mut r = BitReader::new(enc_small);
+            assert_eq!(r.read_bits(lead_bits).unwrap(), lead_val);
+            let dec: SmallBitString<T> = decode_small_bit_string(&mut r, lb, ub).unwrap();
+            assert_eq!(dec, sb, "APER decode lb={lb} ub={ub} len={len} lead={lead_bits}");
+            assert_eq!(r.read_bits(3).unwrap(), 0b101);
+            for i in 0..len as usize {
+                assert_eq!(dec.get_bit(i), ref_bs.get_bit(i));
+            }
+        }
+    }
+
+    // X.691 §16.11: len == 0 MUST NOT align; len > 0 MUST align before bit payload!
+    check_case::<u8>(0, 1, 0, 0);
+    check_case::<u8>(0, 1, 1, 1);
+    check_case::<u8>(1, 8, 5, 0b1_0110);
+    check_case::<u16>(1, 16, 13, 0x1A5B);
+    check_case::<u32>(0, 32, 0, 0);
+    check_case::<u32>(1, 32, 20, 0xA_BCDE);
+    check_case::<u64>(0, 64, 0, 0);
+    check_case::<u64>(1, 64, 64, 0xFEDC_BA98_7654_3210);
+
+    // Encode rejects out-of-range length
+    let mut enc = [0u8; 8];
+    let mut w_bad = BitWriter::new(&mut enc);
+    assert_eq!(
+        encode_small_bit_string(&mut w_bad, SmallBitString8::new(0, 0), 1, 8),
+        Err(CodecError::InvalidConstraint)
+    );
+}
+
 // -----------------------------------------------------------------------
 // Real 35-byte `tshark 4.2.2` S1AP `S1SetupRequest` decode & bit-exact
 // re-encode via BOTH direct APER primitives AND table-engine `table::*` structs!
 // -----------------------------------------------------------------------
+
 

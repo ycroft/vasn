@@ -13,10 +13,11 @@ use crate::codegen::decide::{
     UperDecodeWindowPlan, UperEncodePackPlan, UperSeqHdrKind,
 };
 use crate::codegen::ir_view::bit_string_scalar;
-use crate::codegen::model::{EdgeStorage, LogicalType, StructModel};
+use crate::codegen::model::{LogicalType, StructModel};
 use crate::codegen::rust_common::emit_seq_opt::{
-    emit_ext_presence_binding, emit_u64_preamble_binding, emit_zero_bit_opt_write, opt_pres_cond,
-    render_zero_bit_val,
+    emit_ext_presence_binding, emit_opt_write_none_stmt, emit_u64_preamble_accumulate,
+    emit_u64_preamble_binding, emit_zero_bit_opt_batch_writes, emit_zero_bit_opt_write,
+    opt_pres_cond, render_zero_bit_val,
 };
 use crate::codegen::rust_common::{
     SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode,
@@ -49,15 +50,13 @@ pub(super) fn emit_nested_leaf_encode(
 
     if leaf.opt_count > 0 {
         let _ = writeln!(out, "{indent}let mut {p_var}: u64 = 0;");
-        for f in &cs.root_fields {
-            if f.has_preamble_bit {
-                let fname = &cfields[f.member_offset];
-                let _ = writeln!(
-                    out,
-                    "{indent}{p_var} = ({p_var} << 1) | (({val_expr}).{fname}.is_some() as u64);"
-                );
-            }
-        }
+        let opt_offsets: Vec<usize> = cs
+            .root_fields
+            .iter()
+            .filter(|f| f.has_preamble_bit)
+            .map(|f| f.member_offset)
+            .collect();
+        emit_u64_preamble_accumulate(out, cs, val_expr, cfields, &opt_offsets, &p_var, indent);
         let _ = writeln!(
             out,
             "{indent}{w_var} = ({w_var} << {}) | {p_var};",
@@ -678,8 +677,11 @@ fn emit_nested_leaf_decode(
 
     // Emit 2A zero-bit fields first when all-opt fast-skip is active.
     if leaf.all_opt_payload_mask != 0 {
+        let mut zb_items = Vec::new();
         for item in &leaf.items {
-            if item.is_zero_bit() {
+            if let RegWindowItem::ZeroBitOpt { m_idx, kind } = *item {
+                zb_items.push((m_idx, kind));
+            } else if item.is_zero_bit() {
                 emit_reg_window_decode_item(
                     out,
                     ctx,
@@ -697,20 +699,34 @@ fn emit_nested_leaf_decode(
                 );
             }
         }
+        emit_zero_bit_opt_batch_writes(
+            out,
+            dst_expr,
+            cfields,
+            &p_var,
+            leaf.opt_count as usize,
+            &c_opt_map,
+            &zb_items,
+            indent,
+        );
         let _ = writeln!(
             out,
             "{indent}if ({p_var} & 0x{:x}u64) == 0 {{",
             leaf.all_opt_payload_mask
         );
         let _ = writeln!(out, "{indent}    unsafe {{");
+        let none_ind = format!("{indent}        ");
         for item in &leaf.items {
             if !item.is_zero_bit()
                 && let Some(m_idx) = item.member_offset()
             {
                 let fname = &cfields[m_idx];
-                let _ = writeln!(
+                emit_opt_write_none_stmt(
                     out,
-                    "{indent}        AsnOpt::write_none_at(core::ptr::addr_of_mut!((*{dst_expr}).{fname}));"
+                    cs.root_fields[m_idx].opt_repr,
+                    dst_expr,
+                    fname,
+                    &none_ind,
                 );
             }
         }
@@ -738,22 +754,83 @@ fn emit_nested_leaf_decode(
         }
         let _ = writeln!(out, "{indent}}}");
     } else {
-        for item in &leaf.items {
+        emit_reg_window_decode_items(
+            out,
+            ctx,
+            dst_expr,
+            cfields,
+            &[],
+            &p_var,
+            leaf.opt_count as usize,
+            &c_opt_map,
+            buf_var,
+            left_var,
+            &leaf.items,
+            indent,
+            depth,
+        );
+    }
+}
+
+/// Emits a sequence of [`RegWindowItem`] decodes, batching any contiguous run of
+/// [`RegWindowItem::ZeroBitOpt`] items through [`emit_zero_bit_opt_batch_writes`] so 4/6/8-flag
+/// runs lower to single-instruction SWAR `unpack_flag_run_{4,6,8}` writes even when 2B fast-skip
+/// is inactive (e.g. `BandParameters-v1530` with 6 flags + 1 cold tail).
+#[allow(clippy::too_many_arguments)]
+fn emit_reg_window_decode_items(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    dst_expr: &str,
+    field_names: &[String],
+    segments: &[SeqRootSegment],
+    preamble_var: &str,
+    opt_count: usize,
+    opt_pos_map: &BTreeMap<usize, usize>,
+    buf_var: &str,
+    left_var: &str,
+    items: &[RegWindowItem],
+    indent: &str,
+    depth: usize,
+) {
+    let mut i = 0usize;
+    while i < items.len() {
+        if matches!(items[i], RegWindowItem::ZeroBitOpt { .. }) {
+            let mut zb_run = Vec::new();
+            while i < items.len() {
+                if let RegWindowItem::ZeroBitOpt { m_idx, kind } = items[i] {
+                    zb_run.push((m_idx, kind));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            emit_zero_bit_opt_batch_writes(
+                out,
+                dst_expr,
+                field_names,
+                preamble_var,
+                opt_count,
+                opt_pos_map,
+                &zb_run,
+                indent,
+            );
+        } else {
             emit_reg_window_decode_item(
                 out,
                 ctx,
                 dst_expr,
-                cfields,
-                &[],
-                &p_var,
-                leaf.opt_count as usize,
-                &c_opt_map,
+                field_names,
+                segments,
+                preamble_var,
+                opt_count,
+                opt_pos_map,
                 buf_var,
                 left_var,
-                item,
+                &items[i],
                 indent,
                 depth,
             );
+            i += 1;
         }
     }
 }
@@ -824,8 +901,11 @@ pub(super) fn emit_uper_decode_window(
     // 2. Extract window items (with 2B fast-skip guard when >= 2 optional payload items).
     let use_fast_skip = plan.prefix_payload_mask.count_ones() >= 2;
     if use_fast_skip {
+        let mut zb_items = Vec::new();
         for item in &plan.items {
-            if item.is_zero_bit() {
+            if let RegWindowItem::ZeroBitOpt { m_idx, kind } = *item {
+                zb_items.push((m_idx, kind));
+            } else if item.is_zero_bit() {
                 emit_reg_window_decode_item(
                     out,
                     ctx,
@@ -843,6 +923,16 @@ pub(super) fn emit_uper_decode_window(
                 );
             }
         }
+        emit_zero_bit_opt_batch_writes(
+            out,
+            "dst",
+            field_names,
+            "preamble",
+            opt_count,
+            opt_pos_map,
+            &zb_items,
+            "        ",
+        );
         let _ = writeln!(
             out,
             "        if (preamble & 0x{:x}u64) == 0 {{",
@@ -854,9 +944,12 @@ pub(super) fn emit_uper_decode_window(
                 && let Some(m_idx) = item.member_offset()
             {
                 let fname = &field_names[m_idx];
-                let _ = writeln!(
+                emit_opt_write_none_stmt(
                     out,
-                    "                AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
+                    s.root_fields[m_idx].opt_repr,
+                    "dst",
+                    fname,
+                    "                ",
                 );
             }
         }
@@ -883,23 +976,21 @@ pub(super) fn emit_uper_decode_window(
         }
         let _ = writeln!(out, "        }}");
     } else {
-        for item in &plan.items {
-            emit_reg_window_decode_item(
-                out,
-                ctx,
-                "dst",
-                field_names,
-                segments,
-                "preamble",
-                opt_count,
-                opt_pos_map,
-                buf_var,
-                left_var,
-                item,
-                "        ",
-                0,
-            );
-        }
+        emit_reg_window_decode_items(
+            out,
+            ctx,
+            "dst",
+            field_names,
+            segments,
+            "preamble",
+            opt_count,
+            opt_pos_map,
+            buf_var,
+            left_var,
+            &plan.items,
+            "        ",
+            0,
+        );
     }
 
     // 3. Emit trailing SeqOfLen (standalone prefix mode only) or commit window.
@@ -985,17 +1076,13 @@ pub(super) fn emit_cold_opt_decode_guard(
     let _ = writeln!(out, "            unsafe {{");
     for &m_idx in &cold.cold_members {
         let fname = &field_names[m_idx];
-        if s.root_fields[m_idx].storage == EdgeStorage::ArenaRef {
-            let _ = writeln!(
-                out,
-                "                core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "                AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
-            );
-        }
+        emit_opt_write_none_stmt(
+            out,
+            s.root_fields[m_idx].opt_repr,
+            "dst",
+            fname,
+            "                ",
+        );
     }
     let _ = writeln!(out, "            }}");
     let _ = writeln!(out, "        }} else {{");

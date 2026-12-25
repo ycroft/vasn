@@ -86,11 +86,13 @@ impl core::error::Error for CodecError {}
 /// must guarantee no previously allocated `'buf` references remain live).
 #[derive(Debug)]
 pub struct BumpArena<'buf> {
-    /// Base pointer derived once from the `'buf` backing slice so subsequent `&mut self` calls do
-    /// not re-assert unique access over already-handed-out disjoint sub-slices.
+    /// Current bump cursor within `[base, end]`. Stored first so `alloc_raw` / `alloc_uninit_ptr`
+    /// only loads `(cur, end)` (2 loads instead of 3) without recomputing `base + offset`.
+    cur: *mut u8,
+    /// Exclusive end pointer of the backing `'buf` slice (`base + cap`).
+    end: *mut u8,
+    /// Base pointer retained for O(1) `reset()`, `capacity()`, and `used()` queries.
     base: *mut u8,
-    cap: usize,
-    offset: usize,
     _marker: PhantomData<&'buf mut [u8]>,
 }
 
@@ -102,10 +104,14 @@ impl<'buf> BumpArena<'buf> {
     /// Creates a new `BumpArena` backed by `buf`.
     #[inline]
     pub fn new(buf: &'buf mut [u8]) -> Self {
+        let len = buf.len();
+        let base = buf.as_mut_ptr();
+        // SAFETY: `buf` is a valid single allocation of `len` bytes, so `base.add(len)` is valid.
+        let end = unsafe { base.add(len) };
         Self {
-            base: buf.as_mut_ptr(),
-            cap: buf.len(),
-            offset: 0,
+            cur: base,
+            end,
+            base,
             _marker: PhantomData,
         }
     }
@@ -119,25 +125,28 @@ impl<'buf> BumpArena<'buf> {
     /// create a new `BumpArena::new(&mut backing)`.
     #[inline]
     pub unsafe fn reset(&mut self) {
-        self.offset = 0;
+        self.cur = self.base;
     }
 
     /// Returns the total backing buffer capacity in bytes.
     #[inline]
     pub const fn capacity(&self) -> usize {
-        self.cap
+        // SAFETY: `self.base` and `self.end` bound the same `&'buf mut [u8]` allocation (`end >= base`).
+        unsafe { self.end.offset_from(self.base) as usize }
     }
 
     /// Returns the number of bytes currently consumed from the backing buffer.
     #[inline]
     pub const fn used(&self) -> usize {
-        self.offset
+        // SAFETY: `self.base <= self.cur <= self.end` within one allocation.
+        unsafe { self.cur.offset_from(self.base) as usize }
     }
 
     /// Returns the number of unallocated bytes remaining in the backing buffer.
     #[inline]
     pub const fn remaining(&self) -> usize {
-        self.cap - self.offset
+        // SAFETY: `self.base <= self.cur <= self.end` within one allocation.
+        unsafe { self.end.offset_from(self.cur) as usize }
     }
 
     /// Allocates `size` raw bytes aligned to `align` (must be a power of two).
@@ -151,23 +160,21 @@ impl<'buf> BumpArena<'buf> {
         if size == 0 {
             return Ok(ptr::without_provenance_mut(align));
         }
-        // Invariant: `self.offset <= self.cap` within one valid allocation (`<= isize::MAX`),
-        // so `base_addr + offset` cannot wrap the address space.
-        let cur_addr = (self.base as usize).wrapping_add(self.offset);
+        let cur_addr = self.cur as usize;
+        let end_addr = self.end as usize;
         let pad = cur_addr.wrapping_neg() & (align - 1);
-        let avail = self.cap - self.offset;
+        let avail = end_addr - cur_addr;
         let need = size.checked_add(pad).ok_or(CodecError::ArenaOom)?;
         if need > avail {
             return Err(CodecError::ArenaOom);
         }
-        let start = self.offset + pad;
-        self.offset += need;
-        // SAFETY: `pad <= need <= avail = self.cap - self.offset`, so
-        // `start = old_offset + pad <= old_offset + need <= self.cap` with zero overflow, and
-        // `self.base` points to a single valid allocation of `self.cap` bytes derived from
-        // `&'buf mut [u8]`. Therefore `self.base.add(start)` is in-bounds, aligned to `align`,
-        // and disjoint from all prior allocations.
-        Ok(unsafe { self.base.add(start) })
+        // SAFETY: `pad <= need <= avail = end - cur`, so both `self.cur.add(pad)` and
+        // `self.cur.add(need)` remain strictly within `[base, end]`, aligned to `align`, and
+        // disjoint from all prior allocations.
+        let start = unsafe { self.cur.add(pad) };
+        // SAFETY: Same bounds proof (`need <= avail`).
+        self.cur = unsafe { self.cur.add(need) };
+        Ok(start)
     }
 
     /// Allocates an uninitialized byte slice of `len` bytes aligned to `align` and zero-fills it.
@@ -275,7 +282,7 @@ impl<'buf> BumpArena<'buf> {
         if len == 0 {
             return Ok(&mut []);
         }
-        let saved_offset = self.offset;
+        let saved_cur = self.cur;
         let elem_size = mem::size_of::<T>();
         let total_size = len.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;
         let raw = if total_size == 0 {
@@ -286,7 +293,7 @@ impl<'buf> BumpArena<'buf> {
 
         struct RollbackGuard<'a, 'buf, T> {
             arena: &'a mut BumpArena<'buf>,
-            saved_offset: usize,
+            saved_cur: *mut u8,
             ptr: *mut T,
             initialized: usize,
         }
@@ -299,13 +306,13 @@ impl<'buf> BumpArena<'buf> {
                     let slice_ptr = ptr::slice_from_raw_parts_mut(self.ptr, self.initialized);
                     ptr::drop_in_place(slice_ptr);
                 }
-                self.arena.offset = self.saved_offset;
+                self.arena.cur = self.saved_cur;
             }
         }
 
         let mut guard = RollbackGuard {
             arena: self,
-            saved_offset,
+            saved_cur,
             ptr: raw,
             initialized: 0,
         };
@@ -812,14 +819,30 @@ impl<T: fmt::Debug> fmt::Debug for AsnOpt<T> {
     }
 }
 
-/// `#[repr(C)]` zero-copy borrowed MSB-first bit slice.
+/// Compact 16-byte `#[repr(C)]` zero-copy borrowed MSB-first bit slice.
+///
+/// Stores only `(ptr, bit_len)` (16 bytes, `align = 8`), deriving `byte_len = ceil(bit_len / 8)`
+/// without storing a redundant 8-byte slice length. `ptr` is guaranteed non-null and valid for
+/// `byte_len` bytes over `'a` so [`OptBitSlice`] can share the exact same 16-byte layout using
+/// `ptr.is_null()` as its `None` niche.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct BitSlice<'a> {
-    /// Backing byte slice holding bits in MSB-first order (bit 0 = MSB of `bytes[0]`).
-    pub bytes: &'a [u8],
-    /// Exact number of valid bits in `bytes`.
-    pub bit_len: u32,
+    ptr: *const u8,
+    bit_len: u32,
+    _marker: PhantomData<&'a [u8]>,
+}
+
+// SAFETY: `BitSlice<'a>` is a shared immutable borrow equivalent to `(&'a [u8], u32)`.
+unsafe impl<'a> Send for BitSlice<'a> {}
+// SAFETY: `BitSlice<'a>` is a shared immutable borrow equivalent to `(&'a [u8], u32)`.
+unsafe impl<'a> Sync for BitSlice<'a> {}
+
+impl<'a> Copy for BitSlice<'a> {}
+impl<'a> Clone for BitSlice<'a> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<'a> BitSlice<'a> {
@@ -827,8 +850,9 @@ impl<'a> BitSlice<'a> {
     #[inline]
     pub const fn empty() -> Self {
         Self {
-            bytes: &[],
+            ptr: ptr::NonNull::<u8>::dangling().as_ptr(),
             bit_len: 0,
+            _marker: PhantomData,
         }
     }
 
@@ -842,7 +866,11 @@ impl<'a> BitSlice<'a> {
             (bit_len as usize) <= bytes.len().saturating_mul(8),
             "BitSlice bit_len exceeds backing byte slice length"
         );
-        Self { bytes, bit_len }
+        Self {
+            ptr: bytes.as_ptr(),
+            bit_len,
+            _marker: PhantomData,
+        }
     }
 
     /// Fallible constructor validating that `bytes` contains at least `bit_len` bits.
@@ -851,34 +879,1203 @@ impl<'a> BitSlice<'a> {
         if (bit_len as usize) > bytes.len().saturating_mul(8) {
             return Err(CodecError::UnexpectedEof);
         }
-        Ok(Self { bytes, bit_len })
+        Ok(Self {
+            ptr: bytes.as_ptr(),
+            bit_len,
+            _marker: PhantomData,
+        })
     }
 
-    /// Returns the MSB-first bit at `idx`, or `false` if `idx >= self.bit_len as usize` or if
-    /// `idx` exceeds the backing `bytes` slice.
+    /// Returns the exact number of valid bits in this bit slice.
+    #[inline(always)]
+    pub const fn bit_len(&self) -> u32 {
+        self.bit_len
+    }
+
+    /// Returns the minimum number of octets required to store `bit_len` bits (`ceil(bit_len / 8)`).
+    #[inline(always)]
+    pub const fn byte_len(&self) -> usize {
+        (self.bit_len as usize).div_ceil(8)
+    }
+
+    /// Returns the backing byte slice (`ceil(bit_len / 8)` bytes, MSB-first).
+    #[inline(always)]
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        // SAFETY: All `BitSlice` constructors guarantee `self.ptr` is non-null (using
+        // `NonNull::dangling()` when `bit_len == 0`) and valid for reads of `ceil(bit_len / 8)`
+        // bytes over `'a` (1-byte aligned).
+        unsafe { slice::from_raw_parts(self.ptr, self.byte_len()) }
+    }
+
+    /// Returns the MSB-first bit at `idx`, or `false` if `idx >= self.bit_len as usize`.
     #[inline]
     pub fn get_bit(&self, idx: usize) -> bool {
         if idx >= self.bit_len as usize {
             return false;
         }
-        match self.bytes.get(idx >> 3) {
-            Some(&byte) => ((byte >> (7 - (idx & 7))) & 1) != 0,
-            None => false,
+        let byte = self.as_bytes()[idx >> 3];
+        ((byte >> (7 - (idx & 7))) & 1) != 0
+    }
+}
+
+impl<'a> PartialEq for BitSlice<'a> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.bit_len == other.bit_len && self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl<'a> Eq for BitSlice<'a> {}
+
+impl<'a> fmt::Debug for BitSlice<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BitSlice")
+            .field("bytes", &self.as_bytes())
+            .field("bit_len", &self.bit_len)
+            .finish()
+    }
+}
+
+/// Compact 16-byte `#[repr(C)]` optional [`BitSlice<'a>`] using `ptr.is_null()` as `None`.
+///
+/// Replaces 32-byte `AsnOpt<BitSlice<'a>>` for variable `BIT STRING`s with `ub > 64` or
+/// extensible/unbounded size constraints. Shares the exact `#[repr(C)]` field layout of
+/// [`BitSlice<'a>`] so Table VM codecs read/write `Some` directly at byte offset 0.
+#[repr(C)]
+pub struct OptBitSlice<'a> {
+    ptr: *const u8,
+    bit_len: u32,
+    _marker: PhantomData<&'a [u8]>,
+}
+
+// SAFETY: `OptBitSlice<'a>` is equivalent to `Option<BitSlice<'a>>`.
+unsafe impl<'a> Send for OptBitSlice<'a> {}
+// SAFETY: `OptBitSlice<'a>` is equivalent to `Option<BitSlice<'a>>`.
+unsafe impl<'a> Sync for OptBitSlice<'a> {}
+
+impl<'a> Copy for OptBitSlice<'a> {}
+impl<'a> Clone for OptBitSlice<'a> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a> OptBitSlice<'a> {
+    /// Creates an absent (`None`) optional bit slice.
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self {
+            ptr: ptr::null(),
+            bit_len: 0,
+            _marker: PhantomData,
         }
     }
 
-    /// Returns the minimum number of octets required to store `bit_len` bits (`ceil(bit_len / 8)`),
-    /// clamped to `self.bytes.len()` so callers cannot index out of bounds on a forged `BitSlice`.
-    #[inline]
-    pub const fn byte_len(&self) -> usize {
-        let raw = (self.bit_len as usize).div_ceil(8);
-        if raw <= self.bytes.len() {
-            raw
+    /// Creates a present (`Some(bits)`) optional bit slice.
+    #[inline(always)]
+    pub const fn some(bits: BitSlice<'a>) -> Self {
+        Self {
+            ptr: bits.ptr,
+            bit_len: bits.bit_len,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns `true` if a bit slice is present.
+    #[inline(always)]
+    pub const fn is_some(&self) -> bool {
+        !self.ptr.is_null()
+    }
+
+    /// Returns `true` if absent.
+    #[inline(always)]
+    pub const fn is_none(&self) -> bool {
+        self.ptr.is_null()
+    }
+
+    /// Returns `0` when absent and a non-zero word when present, enabling branchless bitwise-OR
+    /// presence aggregation across multiple optional fields without `test`/`sete` chains.
+    #[inline(always)]
+    pub fn raw_presence_word(&self) -> usize {
+        self.ptr as usize
+    }
+
+    /// Extracts the inner [`BitSlice<'a>`] if present.
+    #[inline(always)]
+    pub const fn get(&self) -> Option<BitSlice<'a>> {
+        if self.ptr.is_null() {
+            None
         } else {
-            self.bytes.len()
+            Some(BitSlice {
+                ptr: self.ptr,
+                bit_len: self.bit_len,
+                _marker: PhantomData,
+            })
+        }
+    }
+
+    /// Alias of [`Self::get`] matching `AsnOpt::as_ref` ergonomics for `Copy` bit slices.
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<BitSlice<'a>> {
+        self.get()
+    }
+
+    /// Converts into `Option<BitSlice<'a>>`.
+    #[inline(always)]
+    pub const fn into_option(self) -> Option<BitSlice<'a>> {
+        self.get()
+    }
+
+    /// Initializes an uninitialized `OptBitSlice` slot as `None`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptBitSlice<'a>`.
+    #[inline(always)]
+    pub unsafe fn write_none_at(slot: *mut Self) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::none());
+        }
+    }
+
+    /// Initializes an uninitialized `OptBitSlice` slot as `Some(bits)`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptBitSlice<'a>`.
+    #[inline(always)]
+    pub unsafe fn write_some_at(slot: *mut Self, bits: BitSlice<'a>) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::some(bits));
         }
     }
 }
+
+impl<'a> Default for OptBitSlice<'a> {
+    #[inline]
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl<'a> From<Option<BitSlice<'a>>> for OptBitSlice<'a> {
+    #[inline]
+    fn from(opt: Option<BitSlice<'a>>) -> Self {
+        match opt {
+            Some(v) => Self::some(v),
+            None => Self::none(),
+        }
+    }
+}
+
+impl<'a> From<OptBitSlice<'a>> for Option<BitSlice<'a>> {
+    #[inline]
+    fn from(opt: OptBitSlice<'a>) -> Self {
+        opt.get()
+    }
+}
+
+impl<'a> PartialEq for OptBitSlice<'a> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl<'a> Eq for OptBitSlice<'a> {}
+
+impl<'a> fmt::Debug for OptBitSlice<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// Compact 16-byte `#[repr(transparent)]` optional slice (`Option<&'a [T]>`) using a null data
+/// pointer inside `*const [T]` as `None`.
+///
+/// Replaces 24-byte `AsnOpt<&'a [T]>` (eliminating the 1-byte discriminant + 7-byte alignment
+/// padding). `Some(&[])` stores a non-null dangling aligned pointer (`(&[]).as_ptr()`), strictly
+/// distinguishing an empty present slice from `None` (`ptr == null`).
+///
+/// Because `OptSlice<'a, T>` is `#[repr(transparent)]` over `*const [T]`, its in-memory layout is
+/// guaranteed identical to `&'a [T]` when present, allowing Table VM decoders and encoders to
+/// read/write directly in place with zero stack temporaries.
+#[repr(transparent)]
+pub struct OptSlice<'a, T> {
+    raw: *const [T],
+    _marker: PhantomData<&'a [T]>,
+}
+
+// SAFETY: `OptSlice<'a, T>` is semantically equivalent to `Option<&'a [T]>`.
+unsafe impl<'a, T: Sync> Send for OptSlice<'a, T> {}
+// SAFETY: `OptSlice<'a, T>` is semantically equivalent to `Option<&'a [T]>`.
+unsafe impl<'a, T: Sync> Sync for OptSlice<'a, T> {}
+
+impl<'a, T> Copy for OptSlice<'a, T> {}
+impl<'a, T> Clone for OptSlice<'a, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T> OptSlice<'a, T> {
+    /// Creates an absent (`None`) optional slice.
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self {
+            raw: ptr::slice_from_raw_parts(ptr::null(), 0),
+            _marker: PhantomData,
+        }
+    }
+
+    /// Creates a present (`Some(slice)`) optional slice.
+    #[inline(always)]
+    pub const fn some(slice: &'a [T]) -> Self {
+        Self {
+            raw: slice as *const [T],
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns `true` if a slice is present.
+    #[inline(always)]
+    pub const fn is_some(&self) -> bool {
+        !self.raw.cast::<T>().is_null()
+    }
+
+    /// Returns `true` if absent.
+    #[inline(always)]
+    pub const fn is_none(&self) -> bool {
+        self.raw.cast::<T>().is_null()
+    }
+
+    /// Returns `0` when absent and a non-zero word when present, enabling branchless bitwise-OR
+    /// presence aggregation across multiple optional fields without `test`/`sete` chains.
+    #[inline(always)]
+    pub fn raw_presence_word(&self) -> usize {
+        self.raw.cast::<u8>() as usize
+    }
+
+    /// Borrows the inner slice if present.
+    #[inline(always)]
+    pub const fn as_slice(&self) -> Option<&'a [T]> {
+        if self.raw.cast::<T>().is_null() {
+            None
+        } else {
+            // SAFETY: Non-null `raw` came from a valid `&'a [T]`.
+            Some(unsafe { &*self.raw })
+        }
+    }
+
+    /// Alias of [`Self::as_slice`].
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<&'a [T]> {
+        self.as_slice()
+    }
+
+    /// Alias of [`Self::as_slice`].
+    #[inline(always)]
+    pub const fn get(&self) -> Option<&'a [T]> {
+        self.as_slice()
+    }
+
+    /// Converts into `Option<&'a [T]>`.
+    #[inline(always)]
+    pub const fn into_option(self) -> Option<&'a [T]> {
+        self.as_slice()
+    }
+
+    /// Returns the raw data pointer (`null` when absent).
+    #[inline(always)]
+    pub const fn as_raw_ptr(&self) -> *const T {
+        self.raw.cast::<T>()
+    }
+
+    /// Returns the stored element count (`0` when absent).
+    #[inline(always)]
+    pub const fn raw_len(&self) -> usize {
+        self.raw.len()
+    }
+
+    /// Initializes an uninitialized `OptSlice` slot as `None`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptSlice<'a, T>`.
+    #[inline(always)]
+    pub unsafe fn write_none_at(slot: *mut Self) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::none());
+        }
+    }
+
+    /// Initializes an uninitialized `OptSlice` slot as `Some(slice)`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptSlice<'a, T>`.
+    #[inline(always)]
+    pub unsafe fn write_some_at(slot: *mut Self, slice: &'a [T]) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::some(slice));
+        }
+    }
+
+    /// Initializes an uninitialized `OptSlice` slot from raw `(ptr, len)` parts for Table VM codecs.
+    ///
+    /// # Safety
+    /// - `slot` must be valid for writes and properly aligned for `OptSlice<'a, T>`.
+    /// - `ptr` must be non-null, aligned for `T`, and valid for reads of `len` initialized `T`
+    ///   values over `'a` (or `NonNull::dangling().as_ptr()` when `len == 0`).
+    #[inline(always)]
+    pub unsafe fn write_raw_some_at(slot: *mut Self, ptr: *const T, len: usize) {
+        debug_assert!(!ptr.is_null());
+        // SAFETY: Caller upholds alignment, writability of `slot`, and slice validity of `(ptr, len)`.
+        unsafe {
+            slot.write(Self {
+                raw: ptr::slice_from_raw_parts(ptr, len),
+                _marker: PhantomData,
+            });
+        }
+    }
+
+    /// Reads raw `(ptr, len)` parts from an initialized `OptSlice` slot for Table VM encoders.
+    ///
+    /// # Safety
+    /// `slot` must be properly aligned and point to an initialized `OptSlice<'a, T>`.
+    #[inline(always)]
+    pub unsafe fn read_raw_parts_at(slot: *const Self) -> (*const T, usize) {
+        // SAFETY: Caller guarantees `slot` is aligned and points to an initialized `Self`.
+        let v = unsafe { slot.read() };
+        (v.raw.cast::<T>(), v.raw.len())
+    }
+}
+
+impl<'a, T> Default for OptSlice<'a, T> {
+    #[inline]
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl<'a, T> From<Option<&'a [T]>> for OptSlice<'a, T> {
+    #[inline]
+    fn from(opt: Option<&'a [T]>) -> Self {
+        match opt {
+            Some(s) => Self::some(s),
+            None => Self::none(),
+        }
+    }
+}
+
+impl<'a, T> From<OptSlice<'a, T>> for Option<&'a [T]> {
+    #[inline]
+    fn from(opt: OptSlice<'a, T>) -> Self {
+        opt.as_slice()
+    }
+}
+
+impl<'a, T: PartialEq> PartialEq for OptSlice<'a, T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<'a, T: Eq> Eq for OptSlice<'a, T> {}
+
+impl<'a, T: fmt::Debug> fmt::Debug for OptSlice<'a, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+/// Compact 16-byte `#[repr(transparent)]` optional UTF-8 string slice (`Option<&'a str>`) using a
+/// null data pointer inside `*const str` as `None`.
+///
+/// Shares the exact wide-pointer layout of `&'a str` and [`OptSlice<'a, u8>`] so Table VM codecs
+/// read/write directly in place with zero stack temporaries.
+#[repr(transparent)]
+pub struct OptStr<'a> {
+    raw: *const str,
+    _marker: PhantomData<&'a str>,
+}
+
+// SAFETY: `OptStr<'a>` is semantically equivalent to `Option<&'a str>`.
+unsafe impl<'a> Send for OptStr<'a> {}
+// SAFETY: `OptStr<'a>` is semantically equivalent to `Option<&'a str>`.
+unsafe impl<'a> Sync for OptStr<'a> {}
+
+impl<'a> Copy for OptStr<'a> {}
+impl<'a> Clone for OptStr<'a> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a> OptStr<'a> {
+    /// Creates an absent (`None`) optional string slice.
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self {
+            raw: ptr::slice_from_raw_parts(ptr::null::<u8>(), 0) as *const str,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Creates a present (`Some(s)`) optional string slice.
+    #[inline(always)]
+    pub const fn some(s: &'a str) -> Self {
+        Self {
+            raw: s as *const str,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns `true` if a string slice is present.
+    #[inline(always)]
+    pub const fn is_some(&self) -> bool {
+        !self.raw.cast::<u8>().is_null()
+    }
+
+    /// Returns `true` if absent.
+    #[inline(always)]
+    pub const fn is_none(&self) -> bool {
+        self.raw.cast::<u8>().is_null()
+    }
+
+    /// Returns `0` when absent and a non-zero word when present, enabling branchless bitwise-OR
+    /// presence aggregation across multiple optional fields without `test`/`sete` chains.
+    #[inline(always)]
+    pub fn raw_presence_word(&self) -> usize {
+        self.raw.cast::<u8>() as usize
+    }
+
+    /// Borrows the inner `&'a str` if present.
+    #[inline(always)]
+    pub const fn as_str(&self) -> Option<&'a str> {
+        if self.raw.cast::<u8>().is_null() {
+            None
+        } else {
+            // SAFETY: Non-null `raw` came from a valid UTF-8 `&'a str`.
+            Some(unsafe { &*self.raw })
+        }
+    }
+
+    /// Alias of [`Self::as_str`].
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<&'a str> {
+        self.as_str()
+    }
+
+    /// Alias of [`Self::as_str`].
+    #[inline(always)]
+    pub const fn get(&self) -> Option<&'a str> {
+        self.as_str()
+    }
+
+    /// Converts into `Option<&'a str>`.
+    #[inline(always)]
+    pub const fn into_option(self) -> Option<&'a str> {
+        self.as_str()
+    }
+
+    /// Initializes an uninitialized `OptStr` slot as `None`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptStr<'a>`.
+    #[inline(always)]
+    pub unsafe fn write_none_at(slot: *mut Self) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::none());
+        }
+    }
+
+    /// Initializes an uninitialized `OptStr` slot as `Some(s)`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptStr<'a>`.
+    #[inline(always)]
+    pub unsafe fn write_some_at(slot: *mut Self, s: &'a str) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::some(s));
+        }
+    }
+}
+
+// Compile-time layout proof: `OptSlice`, `OptStr`, and `OptBitSlice` share exact size, alignment,
+// all-zero `None`, and byte-offset-0 data pointer with `&[T]`, `&str`, and `BitSlice` so Table VM
+// engines can check offset-0 nullness and decode/encode present values directly in place.
+const _: () = {
+    assert!(mem::size_of::<OptSlice<'static, u8>>() == mem::size_of::<&'static [u8]>());
+    assert!(mem::align_of::<OptSlice<'static, u8>>() == mem::align_of::<&'static [u8]>());
+    assert!(mem::size_of::<OptStr<'static>>() == mem::size_of::<&'static str>());
+    assert!(mem::align_of::<OptStr<'static>>() == mem::align_of::<&'static str>());
+    assert!(mem::size_of::<OptBitSlice<'static>>() == mem::size_of::<BitSlice<'static>>());
+    assert!(mem::align_of::<OptBitSlice<'static>>() == mem::align_of::<BitSlice<'static>>());
+    // SAFETY: `OptSlice<'static, u8>` is 2 `usize` words with data ptr at offset 0 on this target.
+    let probe: [usize; 2] = unsafe {
+        mem::transmute::<*const [u8], [usize; 2]>(ptr::slice_from_raw_parts(
+            ptr::without_provenance::<u8>(1),
+            0,
+        ))
+    };
+    assert!(probe[0] == 1 && probe[1] == 0);
+};
+
+impl<'a> Default for OptStr<'a> {
+    #[inline]
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl<'a> From<Option<&'a str>> for OptStr<'a> {
+    #[inline]
+    fn from(opt: Option<&'a str>) -> Self {
+        match opt {
+            Some(s) => Self::some(s),
+            None => Self::none(),
+        }
+    }
+}
+
+impl<'a> From<OptStr<'a>> for Option<&'a str> {
+    #[inline]
+    fn from(opt: OptStr<'a>) -> Self {
+        opt.as_str()
+    }
+}
+
+impl<'a> PartialEq for OptStr<'a> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl<'a> Eq for OptStr<'a> {}
+
+impl<'a> fmt::Debug for OptStr<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
+/// Backing unsigned integer storage trait for inline variable-length [`SmallBitString`] values.
+pub trait SmallBitStorage: Copy + Eq + fmt::Debug + Default {
+    /// Maximum representable bit count (`8`, `16`, `32`, or `64`).
+    const MAX_BITS: u8;
+    /// Zero value.
+    const ZERO: Self;
+    /// Widens the right-aligned bit payload to `u64`.
+    fn to_u64(self) -> u64;
+    /// Narrows a right-aligned `u64` bit payload into `Self`.
+    fn from_u64(v: u64) -> Self;
+    /// Masks `self` to keep only the low `bit_len` (`0..=MAX_BITS`) bits.
+    fn mask_low_bits(self, bit_len: u8) -> Self;
+}
+
+impl SmallBitStorage for u8 {
+    const MAX_BITS: u8 = 8;
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v as u8
+    }
+    #[inline(always)]
+    fn mask_low_bits(self, bit_len: u8) -> Self {
+        if bit_len == 0 {
+            0
+        } else if bit_len >= 8 {
+            self
+        } else {
+            self & ((1u8 << bit_len) - 1)
+        }
+    }
+}
+
+impl SmallBitStorage for u16 {
+    const MAX_BITS: u8 = 16;
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v as u16
+    }
+    #[inline(always)]
+    fn mask_low_bits(self, bit_len: u8) -> Self {
+        if bit_len == 0 {
+            0
+        } else if bit_len >= 16 {
+            self
+        } else {
+            self & ((1u16 << bit_len) - 1)
+        }
+    }
+}
+
+impl SmallBitStorage for u32 {
+    const MAX_BITS: u8 = 32;
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        u64::from(self)
+    }
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v as u32
+    }
+    #[inline(always)]
+    fn mask_low_bits(self, bit_len: u8) -> Self {
+        if bit_len == 0 {
+            0
+        } else if bit_len >= 32 {
+            self
+        } else {
+            self & ((1u32 << bit_len) - 1)
+        }
+    }
+}
+
+impl SmallBitStorage for u64 {
+    const MAX_BITS: u8 = 64;
+    const ZERO: Self = 0;
+    #[inline(always)]
+    fn to_u64(self) -> u64 {
+        self
+    }
+    #[inline(always)]
+    fn from_u64(v: u64) -> Self {
+        v
+    }
+    #[inline(always)]
+    fn mask_low_bits(self, bit_len: u8) -> Self {
+        if bit_len == 0 {
+            0
+        } else if bit_len >= 64 {
+            self
+        } else {
+            self & ((1u64 << bit_len) - 1)
+        }
+    }
+}
+
+/// Inline `#[repr(C)]` variable-length `BIT STRING (SIZE(lb..ub))` (`ub <= 64`, non-extensible).
+///
+/// Stores `bit_len` at offset 0 and the `bit_len` bits right-aligned in the low bits of `bits`
+/// (bit 0 of the ASN.1 bit string is bit `bit_len - 1`, matching fixed-size inline bit strings
+/// and `BitReader::read_bits`), eliminating all `BumpArena` allocations and `memcpy` PLT calls.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct SmallBitString<T: SmallBitStorage> {
+    bit_len: u8,
+    bits: T,
+}
+
+impl<T: SmallBitStorage> SmallBitString<T> {
+    /// Byte offset of `bit_len` inside `SmallBitString<T>` (`0`).
+    pub const LEN_OFFSET: usize = 0;
+
+    /// Constructs a `SmallBitString` masking `bits` to its low `bit_len` bits.
+    ///
+    /// # Panics
+    /// Panics if `bit_len > T::MAX_BITS`.
+    #[inline]
+    pub fn new(bits: T, bit_len: u8) -> Self {
+        assert!(
+            bit_len <= T::MAX_BITS,
+            "SmallBitString bit_len exceeds storage width"
+        );
+        Self {
+            bit_len,
+            bits: bits.mask_low_bits(bit_len),
+        }
+    }
+
+    /// Fallible constructor returning [`CodecError::InvalidConstraint`] if `bit_len > T::MAX_BITS`.
+    #[inline]
+    pub fn try_new(bits: T, bit_len: u8) -> Result<Self, CodecError> {
+        if bit_len > T::MAX_BITS {
+            return Err(CodecError::InvalidConstraint);
+        }
+        Ok(Self {
+            bit_len,
+            bits: bits.mask_low_bits(bit_len),
+        })
+    }
+
+    /// Fast unchecked constructor for codecs that already verified `bit_len <= T::MAX_BITS` and
+    /// masked high bits to 0.
+    #[inline(always)]
+    pub const fn from_parts_unchecked(bits: T, bit_len: u8) -> Self {
+        Self { bit_len, bits }
+    }
+
+    /// Returns the right-aligned raw bit payload.
+    #[inline(always)]
+    pub const fn bits(&self) -> T {
+        self.bits
+    }
+
+    /// Returns the exact valid bit count (`0..=T::MAX_BITS`).
+    #[inline(always)]
+    pub const fn bit_len(&self) -> u8 {
+        self.bit_len
+    }
+
+    /// Returns the bit payload widened to `u64`.
+    #[inline(always)]
+    pub fn bits_u64(&self) -> u64 {
+        self.bits.to_u64()
+    }
+
+    /// Returns the MSB-first ASN.1 bit at index `idx` (`0..self.bit_len`), or `false` if out of range.
+    #[inline]
+    pub fn get_bit(&self, idx: usize) -> bool {
+        if idx >= self.bit_len as usize {
+            return false;
+        }
+        let shift = (self.bit_len as usize) - 1 - idx;
+        ((self.bits.to_u64() >> shift) & 1) != 0
+    }
+}
+
+/// Optional inline `#[repr(C)]` [`SmallBitString<T>`] using `raw_len == 0` at offset 0 as `None`.
+///
+/// Present values store `raw_len = bit_len + 1` (`1..=65`) so all-zero memory is valid `None`
+/// and byte offset 0 serves as the uniform `!= 0` presence indicator matching `AsnOpt` and
+/// `OptUnitFlag`. Occupies `2 / 4 / 8 / 16 B` (vs 32-byte `AsnOpt<BitSlice<'a>>`).
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct OptSmallBitString<T: SmallBitStorage> {
+    raw_len: u8,
+    bits: T,
+}
+
+impl<T: SmallBitStorage> OptSmallBitString<T> {
+    /// Byte offset of `raw_len` (`0 = None`, `1..=65 = Some(bit_len + 1)`) inside `OptSmallBitString<T>`.
+    pub const LEN_OFFSET: usize = 0;
+
+    /// Creates an absent (`None`) value (all-zero representation).
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self {
+            raw_len: 0,
+            bits: T::ZERO,
+        }
+    }
+
+    /// Creates a present (`Some(val)`) value (`val.bit_len <= 64`, so `bit_len + 1 <= 65`).
+    #[inline(always)]
+    pub const fn some(val: SmallBitString<T>) -> Self {
+        Self {
+            raw_len: val.bit_len.wrapping_add(1),
+            bits: val.bits,
+        }
+    }
+
+    /// Convenience constructor equivalent to `Self::some(SmallBitString::new(bits, bit_len))`.
+    #[inline]
+    pub fn from_bits(bits: T, bit_len: u8) -> Self {
+        Self::some(SmallBitString::new(bits, bit_len))
+    }
+
+    /// Returns `true` if a value is present.
+    #[inline(always)]
+    pub const fn is_some(&self) -> bool {
+        self.raw_len != 0
+    }
+
+    /// Returns `true` if absent.
+    #[inline(always)]
+    pub const fn is_none(&self) -> bool {
+        self.raw_len == 0
+    }
+
+    /// Extracts the inner [`SmallBitString<T>`] if present.
+    #[inline(always)]
+    pub const fn get(&self) -> Option<SmallBitString<T>> {
+        if self.raw_len == 0 {
+            None
+        } else {
+            Some(SmallBitString {
+                bit_len: self.raw_len - 1,
+                bits: self.bits,
+            })
+        }
+    }
+
+    /// Alias of [`Self::get`].
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<SmallBitString<T>> {
+        self.get()
+    }
+
+    /// Converts into `Option<SmallBitString<T>>`.
+    #[inline(always)]
+    pub const fn into_option(self) -> Option<SmallBitString<T>> {
+        self.get()
+    }
+
+    /// Initializes an uninitialized `OptSmallBitString` slot as `None`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptSmallBitString<T>`.
+    #[inline(always)]
+    pub unsafe fn write_none_at(slot: *mut Self) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::none());
+        }
+    }
+
+    /// Initializes an uninitialized `OptSmallBitString` slot as `Some(val)`.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptSmallBitString<T>`.
+    #[inline(always)]
+    pub unsafe fn write_some_at(slot: *mut Self, val: SmallBitString<T>) {
+        // SAFETY: Caller guarantees `slot` is aligned and writable for `Self`.
+        unsafe {
+            slot.write(Self::some(val));
+        }
+    }
+}
+
+impl<T: SmallBitStorage> Default for OptSmallBitString<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl<T: SmallBitStorage> From<Option<SmallBitString<T>>> for OptSmallBitString<T> {
+    #[inline]
+    fn from(opt: Option<SmallBitString<T>>) -> Self {
+        match opt {
+            Some(v) => Self::some(v),
+            None => Self::none(),
+        }
+    }
+}
+
+impl<T: SmallBitStorage> From<OptSmallBitString<T>> for Option<SmallBitString<T>> {
+    #[inline]
+    fn from(opt: OptSmallBitString<T>) -> Self {
+        opt.get()
+    }
+}
+
+impl<T: SmallBitStorage> PartialEq for OptSmallBitString<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.get() == other.get()
+    }
+}
+
+impl<T: SmallBitStorage> Eq for OptSmallBitString<T> {}
+
+impl<T: SmallBitStorage> fmt::Debug for OptSmallBitString<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// 2-byte inline variable-length `BIT STRING (SIZE(lb..ub))` with `ub <= 8`.
+pub type SmallBitString8 = SmallBitString<u8>;
+/// 4-byte inline variable-length `BIT STRING (SIZE(lb..ub))` with `9 <= ub <= 16`.
+pub type SmallBitString16 = SmallBitString<u16>;
+/// 8-byte inline variable-length `BIT STRING (SIZE(lb..ub))` with `17 <= ub <= 32`.
+pub type SmallBitString32 = SmallBitString<u32>;
+/// 16-byte inline variable-length `BIT STRING (SIZE(lb..ub))` with `33 <= ub <= 64`.
+pub type SmallBitString64 = SmallBitString<u64>;
+
+/// 2-byte optional inline `BIT STRING (SIZE(lb..ub))` with `ub <= 8`.
+pub type OptSmallBitString8 = OptSmallBitString<u8>;
+/// 4-byte optional inline `BIT STRING (SIZE(lb..ub))` with `9 <= ub <= 16`.
+pub type OptSmallBitString16 = OptSmallBitString<u16>;
+/// 8-byte optional inline `BIT STRING (SIZE(lb..ub))` with `17 <= ub <= 32`.
+pub type OptSmallBitString32 = OptSmallBitString<u32>;
+/// 16-byte optional inline `BIT STRING (SIZE(lb..ub))` with `33 <= ub <= 64`.
+pub type OptSmallBitString64 = OptSmallBitString<u64>;
+
+/// Marker trait implemented by compiler-emitted single-variant non-extensible `ENUMERATED` types
+/// (e.g., `ENUMERATED { supported }`) so [`OptUnitFlag<T>`] can recover `Some(T::VALUE)` safely in
+/// 1 byte without storing a redundant constant-zero discriminant byte.
+pub trait ZeroUnitEnum: Copy {
+    /// The sole valid variant of this single-variant ASN.1 enumeration.
+    const VALUE: Self;
+}
+
+/// 1-byte `#[repr(transparent)]` optional wrapper for single-variant `ENUMERATED { supported }`.
+///
+/// Replaces 2-byte `AsnOpt<UnitEnum>` (`0u8` = `None`, `1u8` = `Some(T::VALUE)`), halving storage
+/// and enabling contiguous SWAR/SIMD flag-run packing on both decode and encode.
+#[repr(transparent)]
+pub struct OptUnitFlag<T>(u8, PhantomData<T>);
+
+impl<T> Copy for OptUnitFlag<T> {}
+impl<T> Clone for OptUnitFlag<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> OptUnitFlag<T> {
+    /// Creates an absent (`None`) flag.
+    #[inline(always)]
+    pub const fn none() -> Self {
+        Self(0, PhantomData)
+    }
+
+    /// Creates a present (`Some`) flag for `val`.
+    #[inline(always)]
+    pub const fn some(_val: T) -> Self
+    where
+        T: Copy,
+    {
+        Self(1, PhantomData)
+    }
+
+    /// Constructs from a boolean presence indicator (`false` = `None`, `true` = `Some`).
+    #[inline(always)]
+    pub const fn from_bool(present: bool) -> Self {
+        Self(present as u8, PhantomData)
+    }
+
+    /// Returns `true` if present.
+    #[inline(always)]
+    pub const fn is_some(&self) -> bool {
+        self.0 != 0
+    }
+
+    /// Returns `true` if absent.
+    #[inline(always)]
+    pub const fn is_none(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns the raw `0u8`/`1u8` presence byte.
+    #[inline(always)]
+    pub const fn as_u8(&self) -> u8 {
+        self.0
+    }
+
+    /// Recovers `Option<T>` using [`ZeroUnitEnum::VALUE`].
+    #[inline(always)]
+    pub const fn get(&self) -> Option<T>
+    where
+        T: ZeroUnitEnum,
+    {
+        if self.0 != 0 {
+            Some(T::VALUE)
+        } else {
+            None
+        }
+    }
+
+    /// Alias of [`Self::get`].
+    #[inline(always)]
+    pub const fn as_ref(&self) -> Option<T>
+    where
+        T: ZeroUnitEnum,
+    {
+        self.get()
+    }
+
+    /// Converts into `Option<T>`.
+    #[inline(always)]
+    pub const fn into_option(self) -> Option<T>
+    where
+        T: ZeroUnitEnum,
+    {
+        self.get()
+    }
+
+    /// Initializes an uninitialized `OptUnitFlag<T>` slot branchlessly via a single 1-byte store.
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptUnitFlag<T>`.
+    #[inline(always)]
+    pub unsafe fn write_flag_at(slot: *mut Self, present: bool) {
+        // SAFETY: `OptUnitFlag<T>` is `#[repr(transparent)]` over `u8`.
+        unsafe {
+            slot.cast::<u8>().write(present as u8);
+        }
+    }
+
+    /// Initializes an uninitialized `OptUnitFlag<T>` slot as `None` (`0u8`).
+    ///
+    /// # Safety
+    /// `slot` must be valid for writes and properly aligned for `OptUnitFlag<T>`.
+    #[inline(always)]
+    pub unsafe fn write_none_at(slot: *mut Self) {
+        // SAFETY: `OptUnitFlag<T>` is `#[repr(transparent)]` over `u8`.
+        unsafe {
+            slot.cast::<u8>().write(0u8);
+        }
+    }
+}
+
+impl<T> Default for OptUnitFlag<T> {
+    #[inline]
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl<T: ZeroUnitEnum> From<Option<T>> for OptUnitFlag<T> {
+    #[inline]
+    fn from(opt: Option<T>) -> Self {
+        Self::from_bool(opt.is_some())
+    }
+}
+
+impl<T: ZeroUnitEnum> From<OptUnitFlag<T>> for Option<T> {
+    #[inline]
+    fn from(flag: OptUnitFlag<T>) -> Self {
+        flag.get()
+    }
+}
+
+impl<T> PartialEq for OptUnitFlag<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        (self.0 != 0) == (other.0 != 0)
+    }
+}
+
+impl<T> Eq for OptUnitFlag<T> {}
+
+impl<T: ZeroUnitEnum + fmt::Debug> fmt::Debug for OptUnitFlag<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+/// Packs 4 contiguous `0u8`/`1u8` [`OptUnitFlag`] bytes at `ptr` into a 4-bit MSB-first `u64`
+/// (`(b0 << 3) | (b1 << 2) | (b2 << 1) | b3`) in 2 SWAR instructions (zero carry across lanes).
+///
+/// # Safety
+/// `ptr` must be valid for reads of 4 initialized `0u8`/`1u8` bytes.
+#[inline(always)]
+pub unsafe fn pack_flag_run_4(ptr: *const u8) -> u64 {
+    // SAFETY: Caller guarantees 4 readable initialized `0/1` bytes at `ptr`.
+    let w = u32::from_le_bytes(unsafe { ptr.cast::<[u8; 4]>().read_unaligned() });
+    u64::from(w.wrapping_mul(0x0804_0201) >> 24)
+}
+
+/// Packs 6 contiguous `0u8`/`1u8` [`OptUnitFlag`] bytes at `ptr` into a 6-bit MSB-first `u64`
+/// (`b0..=b5`) using exact 4B+2B loads (never touches trailing struct padding bytes).
+///
+/// # Safety
+/// `ptr` must be valid for reads of 6 initialized `0u8`/`1u8` bytes.
+#[inline(always)]
+pub unsafe fn pack_flag_run_6(ptr: *const u8) -> u64 {
+    // SAFETY: Caller guarantees 6 readable initialized `0/1` bytes at `ptr`.
+    let lo = u64::from(u32::from_le_bytes(unsafe {
+        ptr.cast::<[u8; 4]>().read_unaligned()
+    }));
+    // SAFETY: Bytes `4..6` lie within the 6-byte initialized run at `ptr`.
+    let hi = u64::from(u16::from_le_bytes(unsafe {
+        ptr.add(4).cast::<[u8; 2]>().read_unaligned()
+    }));
+    let w = lo | (hi << 32);
+    w.wrapping_mul(0x8040_2010_0804_0201) >> 58
+}
+
+/// Packs 8 contiguous `0u8`/`1u8` [`OptUnitFlag`] bytes at `ptr` into an 8-bit MSB-first `u64`
+/// (`b0..=b7`) in 2 SWAR instructions (zero carry across lanes).
+///
+/// # Safety
+/// `ptr` must be valid for reads of 8 initialized `0u8`/`1u8` bytes.
+#[inline(always)]
+pub unsafe fn pack_flag_run_8(ptr: *const u8) -> u64 {
+    // SAFETY: Caller guarantees 8 readable initialized `0/1` bytes at `ptr`.
+    let w = u64::from_le_bytes(unsafe { ptr.cast::<[u8; 8]>().read_unaligned() });
+    w.wrapping_mul(0x8040_2010_0804_0201) >> 56
+}
+
+/// Unpacks the low 4 MSB-first bits of `bits` (`b0` = bit 3 .. `b3` = bit 0) into 4 contiguous
+/// `0u8`/`1u8` [`OptUnitFlag`] bytes at `ptr` via a single 32-bit store.
+///
+/// # Safety
+/// `ptr` must be valid for writes of 4 bytes.
+#[inline(always)]
+pub unsafe fn unpack_flag_run_4(ptr: *mut u8, bits: u64) {
+    let w = (((bits as u32) & 0xF).wrapping_mul(0x0804_0201) >> 3) & 0x0101_0101;
+    // SAFETY: Caller guarantees 4 writable bytes at `ptr`.
+    unsafe {
+        ptr.cast::<[u8; 4]>().write_unaligned(w.to_le_bytes());
+    }
+}
+
+/// Unpacks the low 6 MSB-first bits of `bits` (`b0` = bit 5 .. `b5` = bit 0) into 6 contiguous
+/// `0u8`/`1u8` [`OptUnitFlag`] bytes at `ptr` using exact 4B+2B stores (zero padding overwrite).
+///
+/// # Safety
+/// `ptr` must be valid for writes of 6 bytes.
+#[inline(always)]
+pub unsafe fn unpack_flag_run_6(ptr: *mut u8, bits: u64) {
+    let w = (((bits & 0x3F) << 2).wrapping_mul(0x8040_2010_0804_0201) >> 7) & 0x0101_0101_0101_0101;
+    let le = w.to_le_bytes();
+    // SAFETY: Caller guarantees 6 writable bytes at `ptr`.
+    unsafe {
+        ptr.cast::<[u8; 4]>()
+            .write_unaligned([le[0], le[1], le[2], le[3]]);
+        ptr.add(4).cast::<[u8; 2]>().write_unaligned([le[4], le[5]]);
+    }
+}
+
+/// Unpacks the low 8 MSB-first bits of `bits` (`b0` = bit 7 .. `b7` = bit 0) into 8 contiguous
+/// `0u8`/`1u8` [`OptUnitFlag`] bytes at `ptr` via a single 64-bit store.
+///
+/// # Safety
+/// `ptr` must be valid for writes of 8 bytes.
+#[inline(always)]
+pub unsafe fn unpack_flag_run_8(ptr: *mut u8, bits: u64) {
+    let w = ((bits & 0xFF).wrapping_mul(0x8040_2010_0804_0201) >> 7) & 0x0101_0101_0101_0101;
+    // SAFETY: Caller guarantees 8 writable bytes at `ptr`.
+    unsafe {
+        ptr.cast::<[u8; 8]>().write_unaligned(w.to_le_bytes());
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<BitSlice<'static>>() == 16);
+    assert!(mem::align_of::<BitSlice<'static>>() == 8);
+    assert!(mem::size_of::<OptBitSlice<'static>>() == 16);
+    assert!(mem::align_of::<OptBitSlice<'static>>() == 8);
+    assert!(mem::size_of::<OptSlice<'static, u8>>() == 16);
+    assert!(mem::align_of::<OptSlice<'static, u8>>() == 8);
+    assert!(mem::size_of::<OptStr<'static>>() == 16);
+    assert!(mem::align_of::<OptStr<'static>>() == 8);
+    assert!(mem::size_of::<SmallBitString8>() == 2);
+    assert!(mem::size_of::<SmallBitString16>() == 4);
+    assert!(mem::size_of::<SmallBitString32>() == 8);
+    assert!(mem::size_of::<SmallBitString64>() == 16);
+    assert!(mem::size_of::<OptSmallBitString8>() == 2);
+    assert!(mem::size_of::<OptSmallBitString16>() == 4);
+    assert!(mem::size_of::<OptSmallBitString32>() == 8);
+    assert!(mem::size_of::<OptSmallBitString64>() == 16);
+    assert!(mem::size_of::<OptUnitFlag<u8>>() == 1);
+    assert!(mem::align_of::<OptUnitFlag<u8>>() == 1);
+};
+
 
 /// Compact 128-byte (1024-entry, 1-bit) adaptive Open Type length-determinant predictor.
 ///

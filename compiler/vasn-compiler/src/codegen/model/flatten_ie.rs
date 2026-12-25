@@ -24,7 +24,7 @@ use vasn_ir::{
 };
 
 use crate::codegen::ir_view::{IntScalar, RuleIrView};
-use crate::codegen::model::{BoxEdge, ChoiceArmModel, EdgeStorage};
+use crate::codegen::model::{BoxEdge, ChoiceArmModel, EdgeStorage, OptionalRepr};
 use crate::codegen::profile::CodegenRule;
 
 /// Optional IE byte-size threshold above which optional IEs inside a flattened L2/L3 container
@@ -49,6 +49,8 @@ pub struct FlatIeEntry {
     pub key_name: Option<String>,
     /// `true` if stored behind an 8-byte arena reference (`Option<&'a T>` or `&'a T`).
     pub use_arena_ref: bool,
+    /// Canonical compact wrapper representation for this entry (finalized in Phase 1 layout pass).
+    pub opt_repr: OptionalRepr,
 }
 
 /// Flattened L2 `ProtocolIE-Container` (collapsed onto outer 1-field wrapper `SEQUENCE` or
@@ -67,6 +69,8 @@ pub struct FlatIeContainerPlan {
     pub is_ext_container: bool,
     /// Known IEs in **strict ASN.1 object-set declaration order** (3GPP TS 36.413 §9.3.0 / 38.413 §9.4.0).
     pub entries: Vec<FlatIeEntry>,
+    /// Entry indices (`0..entries.len()`) sorted by alignment descending for compact `#[repr(C)]` emission.
+    pub layout_order: Vec<usize>,
 }
 
 /// Flattened L1 `SEQUENCE OF ProtocolIE-SingleContainer` unwrapped directly to `&'a [Inner<'a>]`.
@@ -352,6 +356,11 @@ fn extract_ioc_flat_entries(
                 target_tid,
                 key_name,
                 use_arena_ref: false,
+                opt_repr: if is_mandatory {
+                    OptionalRepr::Mandatory
+                } else {
+                    OptionalRepr::AsnOpt
+                },
             },
         ));
     }
@@ -400,6 +409,7 @@ pub(super) fn analyze_flat_ie(
             if let Some(entries) = extract_ioc_flat_entries(tables, shape.sid, true, true) {
                 if entries.len() <= FLAT_IE_MAX_ENTRIES && (!entries.is_empty() || shape.extensible)
                 {
+                    let layout_order = (0..entries.len()).collect();
                     l2_seq_of_candidates.insert(
                         tid,
                         FlatIeContainerPlan {
@@ -409,6 +419,7 @@ pub(super) fn analyze_flat_ie(
                             extensible: shape.extensible,
                             is_ext_container: false,
                             entries,
+                            layout_order,
                         },
                     );
                 }
@@ -419,6 +430,7 @@ pub(super) fn analyze_flat_ie(
                 if entries.is_empty() {
                     plan.empty_exts.insert(tid);
                 } else if entries.len() <= FLAT_IE_MAX_ENTRIES {
+                    let layout_order = (0..entries.len()).collect();
                     plan.containers.insert(
                         tid,
                         FlatIeContainerPlan {
@@ -428,6 +440,7 @@ pub(super) fn analyze_flat_ie(
                             extensible: shape.extensible,
                             is_ext_container: true,
                             entries,
+                            layout_order,
                         },
                     );
                 }
@@ -1327,6 +1340,7 @@ mod tests {
             rule: CodegenRule::Aper,
             roots: vec![root.to_owned()],
             flatten_protocol_ie: true,
+            arena_ref_opt_bytes: crate::codegen::profile::DEFAULT_ARENA_REF_OPT_BYTES,
         };
         let model = build_data_model(&tables, &cfg).expect("build flat model");
         (compiled, model)

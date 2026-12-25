@@ -8,10 +8,13 @@ use std::fmt::Write as _;
 
 use vasn_ir::{TypeId, TypeKind};
 
-use crate::codegen::ir_view::{RuleIrView, bit_string_scalar};
+use crate::codegen::ir_view::{
+    RuleIrView, bit_string_scalar, opt_small_bit_string_type_name, small_bit_string_size_align,
+    small_bit_string_type_name,
+};
 use crate::codegen::model::{
     ChoiceModel, DataModel, EdgeStorage, EnumModel, FlatChoiceExtPlan, FlatIeContainerPlan,
-    FlatPduEnvelopePlan, LogicalType, OpenTypeModel, StructModel,
+    FlatPduEnvelopePlan, LogicalType, OpenTypeModel, OptionalRepr, StructModel,
 };
 use crate::codegen::rust_common::naming::NameRegistry;
 
@@ -31,6 +34,64 @@ pub fn rust_type_expr(
         format!("&{lt} {inner}")
     } else {
         inner
+    }
+}
+
+/// Formats the exact compact Rust field type for a `SEQUENCE`/`SET` field or `FlatIeContainer`
+/// entry given its resolved Phase 1 [`EdgeStorage`] and [`OptionalRepr`].
+pub fn rust_field_type_expr(
+    ir: &RuleIrView<'_>,
+    model: &DataModel,
+    names: &NameRegistry,
+    raw_tid: TypeId,
+    storage: EdgeStorage,
+    opt_repr: OptionalRepr,
+    lt: &str,
+) -> String {
+    match opt_repr {
+        OptionalRepr::Mandatory => {
+            rust_type_expr(ir, model, names, raw_tid, storage == EdgeStorage::BoxedRef, lt)
+        }
+        OptionalRepr::MandatoryArenaRef => {
+            let base = rust_type_expr(ir, model, names, raw_tid, false, lt);
+            format!("&{lt} {base}")
+        }
+        OptionalRepr::ArenaRef => {
+            let base = rust_type_expr(ir, model, names, raw_tid, false, lt);
+            format!("Option<&{lt} {base}>")
+        }
+        OptionalRepr::OptSlice => {
+            let concrete = ir.resolve_alias(raw_tid);
+            let elem_ty = match model.logical_type(concrete) {
+                Some(LogicalType::SeqOf(so)) => rust_type_expr(
+                    ir,
+                    model,
+                    names,
+                    so.elem_tid,
+                    so.elem_storage == EdgeStorage::BoxedRef,
+                    lt,
+                ),
+                Some(LogicalType::FlatSingleIeList(single)) => {
+                    rust_type_expr(ir, model, names, single.inner_tid, false, lt)
+                }
+                _ => "u8".to_owned(),
+            };
+            format!("OptSlice<{lt}, {elem_ty}>")
+        }
+        OptionalRepr::OptStr => format!("OptStr<{lt}>"),
+        OptionalRepr::OptBitSlice => format!("OptBitSlice<{lt}>"),
+        OptionalRepr::OptSmallBits(width_bucket) => {
+            opt_small_bit_string_type_name(width_bucket).to_owned()
+        }
+        OptionalRepr::OptUnitFlag => {
+            let base = rust_type_expr(ir, model, names, raw_tid, false, lt);
+            format!("OptUnitFlag<{base}>")
+        }
+        OptionalRepr::AsnOpt => {
+            let base =
+                rust_type_expr(ir, model, names, raw_tid, storage == EdgeStorage::BoxedRef, lt);
+            format!("AsnOpt<{base}>")
+        }
     }
 }
 
@@ -91,6 +152,8 @@ fn rust_unboxed_type_expr(
             TypeKind::BitString => {
                 if let Some(bits) = ir.inline_bit_string(tid) {
                     bit_string_scalar(bits).to_owned()
+                } else if let Some((_, _, width_bucket)) = ir.inline_small_bit_string(tid) {
+                    small_bit_string_type_name(width_bucket).to_owned()
                 } else {
                     format!("BitSlice<{lt}>")
                 }
@@ -184,17 +247,36 @@ fn emit_flat_container_struct_def(
     let _ = writeln!(out, "#[repr(C)]");
     let _ = writeln!(out, "#[derive(Clone, Debug, PartialEq, Eq)]");
     let _ = writeln!(out, "pub struct {name}{lt_decl} {{");
-    for (entry, fname) in c.entries.iter().zip(field_names.iter()) {
-        let base_ty = rust_type_expr(ir, model, names, entry.target_tid, false, "'a");
-        let full_ty = match (entry.is_mandatory, entry.use_arena_ref) {
-            (true, false) => base_ty,
-            (true, true) => format!("&'a {base_ty}"),
-            (false, true) => format!("Option<&'a {base_ty}>"),
-            (false, false) => format!("AsnOpt<{base_ty}>"),
+    let mut emitted_unknown = !c.extensible;
+    for &idx in &c.layout_order {
+        let entry = &c.entries[idx];
+        let fname = &field_names[idx];
+        let storage = if entry.use_arena_ref {
+            EdgeStorage::ArenaRef
+        } else {
+            EdgeStorage::Inline
         };
+        let entry_align = match entry.opt_repr {
+            OptionalRepr::MandatoryArenaRef
+            | OptionalRepr::ArenaRef
+            | OptionalRepr::OptSlice
+            | OptionalRepr::OptStr
+            | OptionalRepr::OptBitSlice => 8,
+            OptionalRepr::OptSmallBits(w) => small_bit_string_size_align(w).1,
+            OptionalRepr::OptUnitFlag => 1,
+            OptionalRepr::Mandatory | OptionalRepr::AsnOpt => {
+                model.type_layout(ir.resolve_alias(entry.target_tid)).1
+            }
+        };
+        if !emitted_unknown && entry_align < 8 {
+            let _ = writeln!(out, "    pub unknown_ies: &'a [RawProtocolIe<'a>],");
+            emitted_unknown = true;
+        }
+        let full_ty =
+            rust_field_type_expr(ir, model, names, entry.target_tid, storage, entry.opt_repr, "'a");
         let _ = writeln!(out, "    pub {fname}: {full_ty},");
     }
-    if c.extensible {
+    if !emitted_unknown {
         let _ = writeln!(out, "    pub unknown_ies: &'a [RawProtocolIe<'a>],");
     }
     let _ = writeln!(out, "}}\n");
@@ -338,7 +420,14 @@ fn emit_enum_def(
     }
     let _ = writeln!(out, "        }}");
     let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "}}\n");
+    let _ = writeln!(out, "}}");
+    if !extensible && root_cnt == 1 && ext_cnt == 0 {
+        let v0 = &variants[0];
+        let _ = writeln!(out, "impl ZeroUnitEnum for {name} {{");
+        let _ = writeln!(out, "    const VALUE: Self = Self::{v0};");
+        let _ = writeln!(out, "}}");
+    }
+    out.push('\n');
 }
 
 fn emit_struct_def(
@@ -357,35 +446,13 @@ fn emit_struct_def(
     let _ = writeln!(out, "pub struct {name}{lt_decl} {{");
 
     let field_names = &names.field_names[&tid];
-    for f in s.all_fields() {
-        let fname = &field_names[f.member_offset];
-        let is_opt = f.has_preamble_bit || f.is_extension;
-        let full_ty = match f.storage {
-            EdgeStorage::ArenaRef => {
-                let base_ty = rust_type_expr(ir, model, names, f.type_id, false, "'a");
-                if is_opt {
-                    format!("Option<&'a {base_ty}>")
-                } else {
-                    format!("&'a {base_ty}")
-                }
-            }
-            EdgeStorage::BoxedRef => {
-                let base_ty = rust_type_expr(ir, model, names, f.type_id, true, "'a");
-                if is_opt {
-                    format!("AsnOpt<{base_ty}>")
-                } else {
-                    base_ty
-                }
-            }
-            EdgeStorage::Inline => {
-                let base_ty = rust_type_expr(ir, model, names, f.type_id, false, "'a");
-                if is_opt {
-                    format!("AsnOpt<{base_ty}>")
-                } else {
-                    base_ty
-                }
-            }
+    for &mo in &s.layout_order {
+        let Some(f) = s.field_by_offset(mo) else {
+            continue;
         };
+        let fname = &field_names[f.member_offset];
+        let full_ty =
+            rust_field_type_expr(ir, model, names, f.type_id, f.storage, f.opt_repr, "'a");
         let _ = writeln!(out, "    pub {fname}: {full_ty},");
     }
     let _ = writeln!(out, "}}\n");

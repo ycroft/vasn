@@ -17,7 +17,13 @@ pub mod ops;
 pub mod rt;
 
 pub use bitstream::{BitReader, BitWriter, MAX_NESTING_DEPTH, PaddedSlice};
-pub use rt::{AsnOpt, BitSlice, BumpArena, CodecError, FixedVec, OpenTypeLenPredictor};
+pub use rt::{
+    AsnOpt, BitSlice, BumpArena, CodecError, FixedVec, OpenTypeLenPredictor, OptBitSlice, OptSlice,
+    OptSmallBitString, OptSmallBitString8, OptSmallBitString16, OptSmallBitString32,
+    OptSmallBitString64, OptStr, OptUnitFlag, SmallBitStorage, SmallBitString, SmallBitString8,
+    SmallBitString16, SmallBitString32, SmallBitString64, ZeroUnitEnum, pack_flag_run_4,
+    pack_flag_run_6, pack_flag_run_8, unpack_flag_run_4, unpack_flag_run_6, unpack_flag_run_8,
+};
 
 /// Compile-time selected SIMD/SWAR backend identifier.
 pub const ACTIVE_BACKEND: &str = {
@@ -534,33 +540,131 @@ mod tests {
     }
 
     #[test]
-    fn forged_bit_slice_cannot_cause_oob_or_panic() {
-        let forged_empty = BitSlice {
-            bytes: &[],
-            bit_len: 64,
-        };
-        assert_eq!(forged_empty.byte_len(), 0);
-        assert!(!forged_empty.get_bit(0));
-        assert!(!forged_empty.get_bit(63));
-        let mut r_empty = BitReader::from_bit_slice(forged_empty);
+    fn compact_bit_slice_validates_bounds_and_roundtrips() {
+        assert_eq!(BitSlice::try_from_bytes(&[], 64), Err(CodecError::UnexpectedEof));
+        assert_eq!(
+            BitSlice::try_from_bytes(&[0xAA], 64),
+            Err(CodecError::UnexpectedEof)
+        );
+        let empty = BitSlice::empty();
+        assert_eq!(empty.bit_len(), 0);
+        assert_eq!(empty.byte_len(), 0);
+        assert_eq!(empty.as_bytes(), &[]);
+        assert!(!empty.get_bit(0));
+        let mut r_empty = BitReader::from_bit_slice(empty);
         assert_eq!(r_empty.remaining_bits(), 0);
-        assert_eq!(r_empty.read_bits(64), Err(CodecError::UnexpectedEof));
         assert_eq!(r_empty.read_bit(), Err(CodecError::UnexpectedEof));
 
-        let forged_short = BitSlice {
-            bytes: &[0xAA],
-            bit_len: 64,
-        };
-        assert_eq!(forged_short.byte_len(), 1);
-        assert!(forged_short.get_bit(0));
-        assert!(!forged_short.get_bit(1));
-        assert!(!forged_short.get_bit(8));
-        assert!(!forged_short.get_bit(63));
-        let mut r_short = BitReader::from_bit_slice(forged_short);
-        assert_eq!(r_short.remaining_bits(), 8);
-        assert_eq!(r_short.read_bits(64), Err(CodecError::UnexpectedEof));
-        assert_eq!(r_short.read_bits(8), Ok(0xAA));
-        assert_eq!(r_short.read_bit(), Err(CodecError::UnexpectedEof));
+        let bs = BitSlice::from_bytes(&[0xAA, 0xFF], 8);
+        assert_eq!(bs.bit_len(), 8);
+        assert_eq!(bs.byte_len(), 1);
+        assert_eq!(bs.as_bytes(), &[0xAA]);
+        assert!(bs.get_bit(0));
+        assert!(!bs.get_bit(1));
+        assert!(!bs.get_bit(8));
+        let mut r = BitReader::from_bit_slice(bs);
+        assert_eq!(r.remaining_bits(), 8);
+        assert_eq!(r.read_bits(8), Ok(0xAA));
+        assert_eq!(r.read_bit(), Err(CodecError::UnexpectedEof));
+
+        let obs_none: OptBitSlice<'_> = OptBitSlice::none();
+        assert!(obs_none.is_none());
+        assert_eq!(obs_none.get(), None);
+        let obs_empty = OptBitSlice::some(BitSlice::empty());
+        assert!(obs_empty.is_some());
+        assert_eq!(obs_empty.get(), Some(BitSlice::empty()));
+        let obs_some = OptBitSlice::some(bs);
+        assert_eq!(obs_some.get(), Some(bs));
+    }
+
+    #[test]
+    fn compact_opt_slice_str_small_bits_and_unit_flags() {
+        // OptSlice distinguishes None vs Some(&[]) vs Some(&[..]).
+        let s_none: OptSlice<'_, u32> = OptSlice::none();
+        let s_empty: OptSlice<'_, u32> = OptSlice::some(&[]);
+        let data = [10u32, 20, 30];
+        let s_some: OptSlice<'_, u32> = OptSlice::some(&data);
+        assert!(s_none.is_none());
+        assert_eq!(s_none.as_slice(), None);
+        assert!(s_empty.is_some());
+        assert_eq!(s_empty.as_slice(), Some(&[][..]));
+        assert_eq!(s_some.as_slice(), Some(&data[..]));
+        assert_ne!(s_none, s_empty);
+
+        // OptStr distinguishes None vs Some("") vs Some("ok").
+        let st_none = OptStr::none();
+        let st_empty = OptStr::some("");
+        let st_some = OptStr::some("vasn");
+        assert_eq!(st_none.as_str(), None);
+        assert_eq!(st_empty.as_str(), Some(""));
+        assert_eq!(st_some.as_str(), Some("vasn"));
+        assert_ne!(st_none, st_empty);
+
+        // SmallBitString / OptSmallBitString across all 4 widths.
+        let sb8 = SmallBitString8::new(0b1010_1111, 5);
+        assert_eq!(sb8.bit_len(), 5);
+        assert_eq!(sb8.bits(), 0b0_1111);
+        assert!(!sb8.get_bit(0));
+        assert!(sb8.get_bit(1));
+        assert!(sb8.get_bit(4));
+        assert!(!sb8.get_bit(5));
+        let osb32_none = OptSmallBitString32::none();
+        let osb32_zero = OptSmallBitString32::from_bits(0, 0);
+        let osb32_some = OptSmallBitString32::from_bits(0xA5, 8);
+        assert!(osb32_none.is_none());
+        assert!(osb32_zero.is_some());
+        assert_eq!(osb32_zero.get().unwrap().bit_len(), 0);
+        assert_eq!(osb32_some.get().unwrap().bits(), 0xA5);
+        assert_ne!(osb32_none, osb32_zero);
+
+        // OptUnitFlag + ZeroUnitEnum.
+        #[repr(u8)]
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        enum Supported {
+            Supported = 0,
+        }
+        impl ZeroUnitEnum for Supported {
+            const VALUE: Self = Self::Supported;
+        }
+        let f0: OptUnitFlag<Supported> = OptUnitFlag::none();
+        let f1: OptUnitFlag<Supported> = OptUnitFlag::some(Supported::Supported);
+        assert_eq!(f0.get(), None);
+        assert_eq!(f1.get(), Some(Supported::Supported));
+
+        // Exhaustive verification of SWAR pack/unpack flag-run helpers (4, 6, 8 bits).
+        for pat in 0u64..16 {
+            let mut buf = [0xAAu8; 4];
+            // SAFETY: `buf` provides 4 writable bytes.
+            unsafe { unpack_flag_run_4(buf.as_mut_ptr(), pat) };
+            for (i, &b) in buf.iter().enumerate() {
+                assert_eq!(b, ((pat >> (3 - i)) & 1) as u8);
+            }
+            // SAFETY: `buf` contains 4 initialized `0/1` bytes.
+            let got = unsafe { pack_flag_run_4(buf.as_ptr()) };
+            assert_eq!(got, pat);
+        }
+        for pat in 0u64..64 {
+            let mut buf = [0xAAu8; 6];
+            // SAFETY: `buf` provides 6 writable bytes.
+            unsafe { unpack_flag_run_6(buf.as_mut_ptr(), pat) };
+            for (i, &b) in buf.iter().enumerate() {
+                assert_eq!(b, ((pat >> (5 - i)) & 1) as u8);
+            }
+            // SAFETY: `buf` contains 6 initialized `0/1` bytes.
+            let got = unsafe { pack_flag_run_6(buf.as_ptr()) };
+            assert_eq!(got, pat);
+        }
+        for pat in 0u64..256 {
+            let mut buf = [0xAAu8; 8];
+            // SAFETY: `buf` provides 8 writable bytes.
+            unsafe { unpack_flag_run_8(buf.as_mut_ptr(), pat) };
+            for (i, &b) in buf.iter().enumerate() {
+                assert_eq!(b, ((pat >> (7 - i)) & 1) as u8);
+            }
+            // SAFETY: `buf` contains 8 initialized `0/1` bytes.
+            let got = unsafe { pack_flag_run_8(buf.as_ptr()) };
+            assert_eq!(got, pat);
+        }
     }
 
     #[test]

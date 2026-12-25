@@ -121,6 +121,11 @@ impl ApiExportPolicy {
     }
 }
 
+/// Default optional/extension composite size threshold (bytes) at or above which
+/// `SEQUENCE`/`SET` optional/extension `Struct`/`Choice` members auto-box into an 8-byte
+/// `Option<&'a T>` (`EdgeStorage::ArenaRef`). Set to `0` to disable general auto-boxing.
+pub const DEFAULT_ARENA_REF_OPT_BYTES: usize = 64;
+
 /// Declarative `.vasn-profile` configuration controlling `Table` vs `Unrolled` code generation.
 ///
 /// Orthogonal axes:
@@ -129,7 +134,9 @@ impl ApiExportPolicy {
 /// - `hot_types` + `hot_depth`: optional **Hot-Guided** overlay (`UnrollReason::HOT`) that
 ///   composes cleanly on top of either `unroll = none` or `unroll = auto`;
 /// - `api_export`: public `encode`/`decode` API export policy (`roots` default, or `all`);
-/// - `flatten_protocol_ie`: opt-in 3GPP ProtocolIE structural flattening (APER).
+/// - `flatten_protocol_ie`: opt-in 3GPP ProtocolIE structural flattening (APER);
+/// - `arena_ref_opt_bytes`: Phase 1 ABI threshold (default `64`, `0` disables) for auto-boxing
+///   optional/extension composite fields into `Option<&'a T>`.
 ///
 /// Format example:
 /// ```text
@@ -157,6 +164,10 @@ pub struct CodegenProfile {
     /// Opt-in 3GPP ProtocolIE / SingleContainer / ProtocolExtensionContainer structural
     /// flattening for APER codegen (default: `false`, preserving pure ASN.1 transfer-syntax types).
     pub flatten_protocol_ie: bool,
+    /// Phase 1 ABI byte-size threshold (`>= threshold`) for auto-boxing optional/extension
+    /// composite fields (`SEQUENCE`/`SET`/`CHOICE`) into 8-byte `Option<&'a T>`
+    /// (default: [`DEFAULT_ARENA_REF_OPT_BYTES`] = `64`; `0` disables general auto-boxing).
+    pub arena_ref_opt_bytes: usize,
     /// Centralized Phase 2 optimization & inlining cost thresholds (`cost.<field> = <value>`).
     pub cost: CostModel,
 }
@@ -170,6 +181,7 @@ impl Default for CodegenProfile {
             hot_depth: 4,
             api_export: ApiExportPolicy::Roots,
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: DEFAULT_ARENA_REF_OPT_BYTES,
             cost: CostModel::default(),
         }
     }
@@ -292,6 +304,22 @@ impl CodegenProfile {
                         }
                     };
                 }
+                "arena_ref_opt_bytes" => {
+                    let parsed =
+                        val.parse::<usize>().map_err(|_| CodegenError::ProfileParse {
+                            line: line_no,
+                            message: format!("invalid `arena_ref_opt_bytes` integer `{val}`"),
+                        })?;
+                    if parsed > 4096 {
+                        return Err(CodegenError::ProfileParse {
+                            line: line_no,
+                            message: format!(
+                                "`arena_ref_opt_bytes` must be in 0..=4096 (got {parsed})"
+                            ),
+                        });
+                    }
+                    profile.arena_ref_opt_bytes = parsed;
+                }
                 k if k.starts_with("cost.") => {
                     let field = &k["cost.".len()..];
                     profile
@@ -306,7 +334,7 @@ impl CodegenProfile {
                     return Err(CodegenError::ProfileParse {
                         line: line_no,
                         message: format!(
-                            "unknown profile directive `{other}` (expected roots, unroll, hot, hot_depth, api, flatten_protocol_ie, or cost.<field>)"
+                            "unknown profile directive `{other}` (expected roots, unroll, hot, hot_depth, api, flatten_protocol_ie, arena_ref_opt_bytes, or cost.<field>)"
                         ),
                     });
                 }

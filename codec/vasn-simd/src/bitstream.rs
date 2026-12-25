@@ -100,32 +100,20 @@ impl<'a> BitReader<'a> {
     }
 
     /// Creates a `BitReader` restricted to the valid bit length of `slice`.
-    ///
-    /// Unconditionally clamps `slice.bit_len` to `slice.bytes.len() * 8` so that even a manually
-    /// constructed [`BitSlice`] with an oversized `bit_len` preserves `data_len <= buf.len()`.
     #[inline]
     pub const fn from_bit_slice(slice: BitSlice<'a>) -> Self {
-        let max_bits = slice.bytes.len().saturating_mul(8);
-        let raw_bits = slice.bit_len as usize;
-        let total_bits = if raw_bits <= max_bits {
-            raw_bits
-        } else {
-            max_bits
-        };
-        let data_len = total_bits.div_ceil(8);
-        let has_tail_pad = match data_len.checked_add(PaddedSlice::PAD_BYTES) {
-            Some(min_len) => slice.bytes.len() >= min_len,
-            None => false,
-        };
+        let bytes = slice.as_bytes();
+        let total_bits = slice.bit_len() as usize;
+        let data_len = bytes.len();
         Self {
-            buf: slice.bytes,
+            buf: bytes,
             data_len,
             byte_pos: 0,
             bit_buf: 0,
             bits_left: 0,
             total_bits,
             loaded_bits: 0,
-            has_tail_pad,
+            has_tail_pad: false,
             depth: 0,
         }
     }

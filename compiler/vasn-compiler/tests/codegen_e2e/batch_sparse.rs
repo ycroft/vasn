@@ -572,7 +572,7 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
         };
         let driver = format!(
             r#"
-            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor}};
+            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor, OptSlice}};
 
             macro_rules! make_cfg {{
                 ($m:ident, $opt:ident, $some:expr, $none:expr, $mode:expr) => {{{{
@@ -580,28 +580,28 @@ fn e2e_sparse_preamble_and_fixed_window_composition_aper_and_uper() {
                         // 0 = all-None
                         0 => $m::HybridSparseConfig {{
                             m0: true, m1: 9, m2: 5,
-                            o0: $none, o1: $none, o2: $none, o3: $none,
+                            o0: $none, o1: $none, o2: OptSlice::none(), o3: $none,
                             o4: $none, o5: $none, o6: $none, o7: $none,
-                            o8: $none, o9: $none, o10: $none, o11: $none,
-                            o12: $none, o13: $none, o14: $none, o15: $none,
+                            o8: OptSlice::none(), o9: $none, o10: $none, o11: $none,
+                            o12: $none, o13: $none, o14: OptSlice::none(), o15: $none,
                             t0: false, t1: 27,
                         }},
                         // 1 = sparse (3 fields: o0, o8, o15)
                         1 => $m::HybridSparseConfig {{
                             m0: false, m1: 15, m2: 0,
-                            o0: $some(42), o1: $none, o2: $none, o3: $none,
+                            o0: $some(42), o1: $none, o2: OptSlice::none(), o3: $none,
                             o4: $none, o5: $none, o6: $none, o7: $none,
-                            o8: $some(&[0xCA, 0xFE][..]), o9: $none, o10: $none, o11: $none,
-                            o12: $none, o13: $none, o14: $none, o15: $some(199),
+                            o8: OptSlice::some(&[0xCA, 0xFE][..]), o9: $none, o10: $none, o11: $none,
+                            o12: $none, o13: $none, o14: OptSlice::none(), o15: $some(199),
                             t0: true, t1: 31,
                         }},
                         // 2 = dense (all 16 fields set, including NULL o4!)
                         _ => $m::HybridSparseConfig {{
                             m0: true, m1: 3, m2: 7,
-                            o0: $some(1), o1: $some(true), o2: $some(&[0x11][..]), o3: $some(63),
+                            o0: $some(1), o1: $some(true), o2: OptSlice::some(&[0x11][..]), o3: $some(63),
                             o4: $some(()), o5: $some(55), o6: $some(false), o7: $some(14),
-                            o8: $some(&[0x22, 0x33][..]), o9: $some(99), o10: $some(true), o11: $some(17),
-                            o12: $some(200), o13: $some(false), o14: $some(&[0x44, 0x55, 0x66][..]), o15: $some(255),
+                            o8: OptSlice::some(&[0x22, 0x33][..]), o9: $some(99), o10: $some(true), o11: $some(17),
+                            o12: $some(200), o13: $some(false), o14: OptSlice::some(&[0x44, 0x55, 0x66][..]), o15: $some(255),
                             t0: true, t1: 12,
                         }},
                     }}

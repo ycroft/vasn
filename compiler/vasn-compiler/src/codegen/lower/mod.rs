@@ -123,6 +123,7 @@ mod tests {
             rule,
             roots: roots.iter().map(|s| (*s).to_owned()).collect(),
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
         };
         let model = build_data_model(&tables, &mcfg).expect("build model");
         let ir = RuleIrView::new(&tables, rule);
@@ -226,6 +227,7 @@ mod tests {
             rule: CodegenRule::Uper,
             roots: vec!["Root".into()],
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: crate::codegen::DEFAULT_ARENA_REF_OPT_BYTES,
         };
         let model = build_data_model(&tables, &mcfg).expect("build model");
         let ir = RuleIrView::new(&tables, CodegenRule::Uper);

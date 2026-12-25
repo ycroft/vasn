@@ -9,7 +9,9 @@ use vasn_ir::{
 use vasn_simd::ops::ioc_u16::find_u16_sorted;
 use vasn_simd::{
     AsnOpt, BitReader, BitSlice, BitWriter, BumpArena, CodecError, MAX_NESTING_DEPTH,
-    OpenTypeLenPredictor,
+    OpenTypeLenPredictor, OptBitSlice, OptSlice, OptSmallBitString8, OptSmallBitString16,
+    OptSmallBitString32, OptSmallBitString64, SmallBitString8, SmallBitString16, SmallBitString32,
+    SmallBitString64,
 };
 
 use crate::primitives::{
@@ -18,16 +20,16 @@ use crate::primitives::{
     decode_bool, decode_constrained_int, decode_custom_alphabet_string, decode_enumerated,
     decode_known_multiplier_string, decode_length_constrained, decode_length_unconstrained,
     decode_normally_small_length, decode_normally_small_nonneg_int, decode_octet_string_slice,
-    decode_open_type_slice, decode_semi_constrained_int_i128, decode_unconstrained_int_i128,
-    decode_utf8_string, decode_wide_constrained_int, encode_batch_constrained_u8,
-    encode_batch_constrained_u16, encode_bit_string_fixed_u64, encode_bit_string_fixed_u128,
-    encode_bit_string_slice, encode_bool, encode_constrained_int, encode_custom_alphabet_string,
-    encode_enumerated, encode_extensible_int, encode_known_multiplier_string,
-    encode_length_constrained, encode_length_unconstrained, encode_normally_small_length,
-    encode_normally_small_nonneg_int, encode_octet_string_slice, encode_open_type_empty,
-    encode_open_type_predicted_dyn, encode_open_type_raw, encode_semi_constrained_int_i128,
-    encode_unconstrained_int_i128, encode_utf8_string, encode_wide_constrained_int,
-    skip_open_type, skip_unknown_extensions,
+    decode_open_type_slice, decode_semi_constrained_int_i128, decode_small_bit_string,
+    decode_unconstrained_int_i128, decode_utf8_string, decode_wide_constrained_int,
+    encode_batch_constrained_u8, encode_batch_constrained_u16, encode_bit_string_fixed_u64,
+    encode_bit_string_fixed_u128, encode_bit_string_slice, encode_bool, encode_constrained_int,
+    encode_custom_alphabet_string, encode_enumerated, encode_extensible_int,
+    encode_known_multiplier_string, encode_length_constrained, encode_length_unconstrained,
+    encode_normally_small_length, encode_normally_small_nonneg_int, encode_octet_string_slice,
+    encode_open_type_empty, encode_open_type_predicted_dyn, encode_open_type_raw,
+    encode_semi_constrained_int_i128, encode_small_bit_string, encode_unconstrained_int_i128,
+    encode_utf8_string, encode_wide_constrained_int, skip_open_type, skip_unknown_extensions,
 };
 
 /// Rust in-memory field storage kind inside a `#[repr(C)]` UPER `SEQUENCE` struct.
@@ -111,6 +113,14 @@ pub enum FieldStorageKind {
     KeyedOpenType = 36,
     /// Extensible `#[repr(C, u16)]` `ENUMERATED` with `UnknownExt(u32)` (`aux_idx` = `root_count`, 8B / align 4).
     FastExtEnum = 37,
+    /// Non-extensible variable-length `BIT STRING (SIZE(lb..ub))` (`ub <= 8`) stored inline in `SmallBitString8`/`OptSmallBitString8` (`aux_idx = (lb << 8) | ub`).
+    FastSmallBitsU8 = 38,
+    /// Non-extensible variable-length `BIT STRING (SIZE(lb..ub))` (`9 <= ub <= 16`) stored inline in `SmallBitString16`/`OptSmallBitString16` (`aux_idx = (lb << 8) | ub`).
+    FastSmallBitsU16 = 39,
+    /// Non-extensible variable-length `BIT STRING (SIZE(lb..ub))` (`17 <= ub <= 32`) stored inline in `SmallBitString32`/`OptSmallBitString32` (`aux_idx = (lb << 8) | ub`).
+    FastSmallBitsU32 = 40,
+    /// Non-extensible variable-length `BIT STRING (SIZE(lb..ub))` (`33 <= ub <= 64`) stored inline in `SmallBitString64`/`OptSmallBitString64` (`aux_idx = (lb << 8) | ub`).
+    FastSmallBitsU64 = 41,
 }
 
 impl FieldStorageKind {
@@ -156,6 +166,10 @@ impl FieldStorageKind {
             35 => Some(Self::Choice),
             36 => Some(Self::KeyedOpenType),
             37 => Some(Self::FastExtEnum),
+            38 => Some(Self::FastSmallBitsU8),
+            39 => Some(Self::FastSmallBitsU16),
+            40 => Some(Self::FastSmallBitsU32),
+            41 => Some(Self::FastSmallBitsU64),
             _ => None,
         }
     }
@@ -171,24 +185,52 @@ impl FieldStorageKind {
 pub struct FieldLayoutFlags;
 
 impl FieldLayoutFlags {
-    /// Mandatory root field (no `AsnOpt` wrapper, no preamble bitmap bit).
+    /// Mandatory root field (no optional wrapper, no preamble bitmap bit).
     pub const NONE: u8 = 0;
-    /// Field is `OPTIONAL`, wrapped in [`AsnOpt<F>`], occupying 1 bit in the root or group preamble bitmap.
+    /// Field is `OPTIONAL`, occupying 1 bit in the root or group preamble bitmap.
     pub const OPTIONAL: u8 = 1 << 0;
-    /// Field has a `DEFAULT`, wrapped in [`AsnOpt<F>`], occupying 1 bit in the root or group preamble bitmap.
+    /// Field has a `DEFAULT`, occupying 1 bit in the root or group preamble bitmap.
     pub const HAS_DEFAULT: u8 = 1 << 1;
     /// Field is an extension addition after `...`.
     pub const EXT_ADDITION: u8 = 1 << 2;
     /// Mandatory member inside an `[[ ... ]]` extension addition group: occupies NO group preamble
-    /// bit, yet is stored inside [`AsnOpt<F>`] in the parent struct (`value_rel_offset` valid).
+    /// bit, yet is stored inside an optional wrapper in the parent struct.
     pub const EXT_GROUP_MANDATORY: u8 = 1 << 3;
+    /// Bit shift for the 3-bit compact optional/reference representation in bits `4..=6`.
+    pub const OPT_REPR_SHIFT: u8 = 4;
+    /// Bit mask for the 3-bit compact optional/reference representation in bits `4..=6`.
+    pub const OPT_REPR_MASK: u8 = 0b0111_0000;
+    /// Bit 7 (`0x80`): presence is checked via offset-0 pointer non-null (`Option<&'a F>`,
+    /// `OptSlice`, `OptStr`, `OptBitSlice`), enabling a single-instruction sign-bit test.
+    pub const PTR_NICHE: u8 = 1 << 7;
+    /// Default representation: `AsnOpt<F>` (when optional/ext-group) or inline `F` (when mandatory).
+    pub const OPT_REPR_ASN_OPT: u8 = 0;
+    /// 8-byte arena reference: `Option<&'a F>` (when optional/ext-group) or `&'a F` (when mandatory).
+    pub const OPT_REPR_ARENA_REF: u8 = 1;
+    /// 16-byte niche optional slice (`OptSlice<'a, T>` or `OptStr<'a>`, `ptr == null` = `None`).
+    pub const OPT_REPR_NICHE_SLICE: u8 = 2;
+    /// 16-byte niche optional bit slice (`OptBitSlice<'a>`, `ptr == null` = `None`).
+    pub const OPT_REPR_NICHE_BIT_SLICE: u8 = 3;
+    /// Inline optional variable-length bit string (`OptSmallBitString<T>`, `raw_len == 0` = `None`).
+    pub const OPT_REPR_SMALL_BITS: u8 = 4;
+    /// 1-byte optional single-variant unit enum flag (`OptUnitFlag<T>`, `0/1`, 0 wire bits).
+    pub const OPT_REPR_UNIT_FLAG: u8 = 5;
+
+    #[inline(always)]
+    const fn ptr_niche_flag(opt_repr: u8) -> u8 {
+        if opt_repr >= Self::OPT_REPR_ARENA_REF && opt_repr <= Self::OPT_REPR_NICHE_BIT_SLICE {
+            Self::PTR_NICHE
+        } else {
+            0
+        }
+    }
 }
 
 /// Compact 16-byte `#[repr(C)]` field layout descriptor baked with `core::mem::offset_of!`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct FieldLayoutEntry {
-    /// Byte offset of the field (or of the [`AsnOpt<F>`] wrapper if optional/default) within the
+    /// Byte offset of the field (or of the optional wrapper if optional/default) within the
     /// enclosing `#[repr(C)]` struct.
     pub byte_offset: u32,
     /// Target UPER type descriptor index in `schema.ir.uper_types`.
@@ -197,9 +239,10 @@ pub struct FieldLayoutEntry {
     /// - [`FieldStorageKind::NestedStruct`]: index into `schema.structs`
     /// - [`FieldStorageKind::Custom`]: index into `schema.custom_meta`
     /// - [`FieldStorageKind::InlineBytes`]: exact fixed byte array length `N`
+    /// - [`FieldStorageKind::FastSmallBitsU8`]..`U64`: `(lb << 8) | ub`
     pub aux_idx: u16,
     /// Relative byte offset of the inner `value` inside [`AsnOpt<F>`] (`AsnOpt::<F>::VALUE_OFFSET`)
-    /// when `OPTIONAL`/`HAS_DEFAULT`; `0` for mandatory fields.
+    /// when `OPT_REPR_ASN_OPT` optional/ext-group; `0` for mandatory and compact niche wrappers.
     pub value_rel_offset: u16,
     /// Discriminant of [`FieldStorageKind`].
     pub storage_kind: u8,
@@ -233,6 +276,28 @@ impl FieldLayoutEntry {
         }
     }
 
+    /// Constructs a mandatory root field stored behind an 8-byte arena reference `&'a F`.
+    #[inline]
+    pub const fn mandatory_arena_ref(
+        byte_offset: usize,
+        type_id: TypeId,
+        kind: FieldStorageKind,
+        field_align: usize,
+        aux_idx: u16,
+    ) -> Self {
+        Self {
+            byte_offset: byte_offset as u32,
+            type_id,
+            aux_idx,
+            value_rel_offset: 0,
+            storage_kind: kind.as_u8(),
+            flags: FieldLayoutFlags::PTR_NICHE
+                | (FieldLayoutFlags::OPT_REPR_ARENA_REF << FieldLayoutFlags::OPT_REPR_SHIFT),
+            field_align: field_align as u8,
+            _pad: 0,
+        }
+    }
+
     /// Constructs an `OPTIONAL` root field layout entry wrapped in `AsnOpt<F>`.
     #[inline]
     pub const fn optional(
@@ -250,6 +315,32 @@ impl FieldLayoutEntry {
             value_rel_offset: value_rel_offset as u16,
             storage_kind: kind.as_u8(),
             flags: FieldLayoutFlags::OPTIONAL,
+            field_align: field_align as u8,
+            _pad: 0,
+        }
+    }
+
+    /// Constructs an `OPTIONAL` root field layout entry using a compact niche/reference wrapper
+    /// (`OPT_REPR_ARENA_REF` / `OPT_REPR_NICHE_SLICE` / `OPT_REPR_NICHE_BIT_SLICE` /
+    /// `OPT_REPR_SMALL_BITS` / `OPT_REPR_UNIT_FLAG`).
+    #[inline]
+    pub const fn optional_compact(
+        byte_offset: usize,
+        type_id: TypeId,
+        kind: FieldStorageKind,
+        field_align: usize,
+        aux_idx: u16,
+        opt_repr: u8,
+    ) -> Self {
+        Self {
+            byte_offset: byte_offset as u32,
+            type_id,
+            aux_idx,
+            value_rel_offset: 0,
+            storage_kind: kind.as_u8(),
+            flags: FieldLayoutFlags::OPTIONAL
+                | FieldLayoutFlags::ptr_niche_flag(opt_repr)
+                | (opt_repr << FieldLayoutFlags::OPT_REPR_SHIFT),
             field_align: field_align as u8,
             _pad: 0,
         }
@@ -277,15 +368,42 @@ impl FieldLayoutEntry {
         }
     }
 
-    /// Returns `true` if this field has a root or group preamble bitmap bit and is stored inside `AsnOpt<F>`.
+    /// Constructs a mandatory member inside an `[[ ... ]]` extension addition group stored with a
+    /// compact optional wrapper (`OPT_REPR_*`).
     #[inline]
+    pub const fn ext_group_mandatory_compact(
+        byte_offset: usize,
+        type_id: TypeId,
+        kind: FieldStorageKind,
+        field_align: usize,
+        aux_idx: u16,
+        opt_repr: u8,
+    ) -> Self {
+        Self {
+            byte_offset: byte_offset as u32,
+            type_id,
+            aux_idx,
+            value_rel_offset: 0,
+            storage_kind: kind.as_u8(),
+            flags: FieldLayoutFlags::EXT_ADDITION
+                | FieldLayoutFlags::EXT_GROUP_MANDATORY
+                | FieldLayoutFlags::ptr_niche_flag(opt_repr)
+                | (opt_repr << FieldLayoutFlags::OPT_REPR_SHIFT),
+            field_align: field_align as u8,
+            _pad: 0,
+        }
+    }
+
+    /// Returns `true` if this field has a root or group preamble bitmap bit.
+    #[inline(always)]
     pub const fn has_preamble_bit(&self) -> bool {
         (self.flags & (FieldLayoutFlags::OPTIONAL | FieldLayoutFlags::HAS_DEFAULT)) != 0
     }
 
-    /// Returns `true` if this field is stored inside an [`AsnOpt<F>`] wrapper (optional/default or
-    /// mandatory member of an extension addition group).
-    #[inline]
+    /// Returns `true` if this field is stored inside any optional wrapper (either `AsnOpt<F>` or a
+    /// compact niche/reference/flag wrapper: optional/default or mandatory member of an extension
+    /// addition group).
+    #[inline(always)]
     pub const fn is_asn_opt_wrapped(&self) -> bool {
         (self.flags
             & (FieldLayoutFlags::OPTIONAL
@@ -294,8 +412,51 @@ impl FieldLayoutEntry {
             != 0
     }
 
+    /// Extracts the 3-bit compact representation code (`FieldLayoutFlags::OPT_REPR_*`).
+    #[inline(always)]
+    pub const fn opt_repr(&self) -> u8 {
+        (self.flags & FieldLayoutFlags::OPT_REPR_MASK) >> FieldLayoutFlags::OPT_REPR_SHIFT
+    }
+
+    /// Returns `true` if this field is stored behind an 8-byte arena reference (`Option<&'a F>` or `&'a F`).
+    #[inline(always)]
+    pub const fn is_arena_ref(&self) -> bool {
+        self.opt_repr() == FieldLayoutFlags::OPT_REPR_ARENA_REF
+    }
+
+    /// Returns `true` if this field is stored in a 16-byte `OptSlice<'a, T>` / `OptStr<'a>`.
+    #[inline(always)]
+    pub const fn is_opt_niche_slice(&self) -> bool {
+        self.opt_repr() == FieldLayoutFlags::OPT_REPR_NICHE_SLICE
+    }
+
+    /// Returns `true` if this field is stored in a 16-byte `OptBitSlice<'a>`.
+    #[inline(always)]
+    pub const fn is_opt_niche_bit_slice(&self) -> bool {
+        self.opt_repr() == FieldLayoutFlags::OPT_REPR_NICHE_BIT_SLICE
+    }
+
+    /// Returns `true` if this field is stored in an inline `OptSmallBitString<T>`.
+    #[inline(always)]
+    pub const fn is_opt_small_bits(&self) -> bool {
+        self.opt_repr() == FieldLayoutFlags::OPT_REPR_SMALL_BITS
+    }
+
+    /// Returns `true` if this field is stored in a 1-byte `OptUnitFlag<T>` (0 wire bits).
+    #[inline(always)]
+    pub const fn is_opt_unit_flag(&self) -> bool {
+        self.opt_repr() == FieldLayoutFlags::OPT_REPR_UNIT_FLAG
+    }
+
+    /// Returns `true` if presence is determined by a non-null pointer at byte offset 0
+    /// (`Option<&'a F>`, `OptSlice<'a, T>`, `OptStr<'a>`, `OptBitSlice<'a>`).
+    #[inline(always)]
+    pub const fn is_ptr_niche(&self) -> bool {
+        (self.flags & FieldLayoutFlags::PTR_NICHE) != 0
+    }
+
     /// Decodes [`Self::storage_kind`] into [`FieldStorageKind`].
-    #[inline]
+    #[inline(always)]
     pub const fn kind(&self) -> Option<FieldStorageKind> {
         FieldStorageKind::try_from_u8(self.storage_kind)
     }
@@ -312,6 +473,10 @@ impl StructLayoutFlags {
     pub const NONE: u8 = 0;
     /// Extensible `SEQUENCE` (`...`, X.691 §19.1) — has a leading 1-bit extension marker.
     pub const EXTENSIBLE: u8 = 1 << 0;
+    /// Every known extension addition/group field uses a 1-byte `0u8 = None` tag at offset 0 (`!is_ptr_niche()`).
+    pub const ALL_EXT_BYTE_TAG: u8 = 1 << 1;
+    /// All `ext_items` of `ext_desc_idx` occupy one contiguous range in `schema.fields`.
+    pub const CONTIGUOUS_EXT_FIELDS: u8 = 1 << 2;
 }
 
 /// Compact 20-byte `#[repr(C)]` struct layout descriptor for a table-mode UPER `SEQUENCE`.
@@ -340,9 +505,21 @@ pub struct StructLayout {
 
 impl StructLayout {
     /// Returns `true` if this `SEQUENCE` has an extension marker `...` (X.691 §19.1).
-    #[inline]
+    #[inline(always)]
     pub const fn is_extensible(&self) -> bool {
         (self.flags & StructLayoutFlags::EXTENSIBLE) != 0
+    }
+
+    /// Returns `true` if all known extension fields use a 1-byte presence tag at offset 0.
+    #[inline(always)]
+    pub const fn all_ext_byte_tag(&self) -> bool {
+        (self.flags & StructLayoutFlags::ALL_EXT_BYTE_TAG) != 0
+    }
+
+    /// Returns `true` if all extension items form a single contiguous range in `schema.fields`.
+    #[inline(always)]
+    pub const fn has_contiguous_ext_fields(&self) -> bool {
+        (self.flags & StructLayoutFlags::CONTIGUOUS_EXT_FIELDS) != 0
     }
 }
 
@@ -641,8 +818,10 @@ pub struct StructExtDesc {
     pub items_start: u32,
     /// Number of known extension items in canonical X.691 §19.7 order.
     pub item_count: u16,
-    /// Explicit zero padding.
-    pub _pad: u16,
+    /// Byte offset of the first extension field inside the `#[repr(C)]` struct when all extension
+    /// fields occupy a contiguous tail `ext_tail_offset..struct_size` whose `None` representation
+    /// is all-zero; `u16::MAX` falls back to per-field `write_opt_none_unchecked`.
+    pub ext_tail_offset: u16,
 }
 
 /// `#[repr(C)]` payload layout of a `CHOICE`'s `UnknownExt { index: u64, raw: &'a [u8] }` variant.
@@ -988,6 +1167,22 @@ pub(super) fn field_inner_size_align(
             (ioc.enum_size as usize, ioc.enum_align())
         }
         FieldStorageKind::FastExtEnum => (8, 4),
+        FieldStorageKind::FastSmallBitsU8 => (
+            mem::size_of::<SmallBitString8>(),
+            mem::align_of::<SmallBitString8>(),
+        ),
+        FieldStorageKind::FastSmallBitsU16 => (
+            mem::size_of::<SmallBitString16>(),
+            mem::align_of::<SmallBitString16>(),
+        ),
+        FieldStorageKind::FastSmallBitsU32 => (
+            mem::size_of::<SmallBitString32>(),
+            mem::align_of::<SmallBitString32>(),
+        ),
+        FieldStorageKind::FastSmallBitsU64 => (
+            mem::size_of::<SmallBitString64>(),
+            mem::align_of::<SmallBitString64>(),
+        ),
     };
     if !align.is_power_of_two() {
         return Err(CodecError::InvalidLayout);
@@ -1010,38 +1205,120 @@ pub(super) fn validate_field_offsets(
         return Err(CodecError::InvalidLayout);
     }
     let (inner_size, inner_align) = field_inner_size_align(field, schema)?;
-    if inner_align > struct_align {
-        return Err(CodecError::InvalidLayout);
-    }
-
-    if field.is_asn_opt_wrapped() && field.kind() == Some(FieldStorageKind::BitWindowRun) {
-        return Err(CodecError::InvalidLayout);
-    }
-
     let base_off = field.byte_offset as usize;
-    let val_off = if field.is_asn_opt_wrapped() {
-        // `AsnOpt<F>` (`#[repr(C, u8)]`) stores its `0u8`/`1u8` discriminant at relative offset 0
-        // (size 1), so `value` MUST reside at a strictly non-zero relative offset (`>= 1`).
-        if base_off >= struct_size || field.value_rel_offset == 0 {
-            return Err(CodecError::InvalidLayout);
-        }
-        base_off
-            .checked_add(field.value_rel_offset as usize)
-            .ok_or(CodecError::InvalidLayout)?
-    } else {
-        base_off
-    };
+    let opt_repr = field.opt_repr();
 
-    if (val_off & (inner_align - 1)) != 0 {
+    if (field.is_asn_opt_wrapped() || opt_repr != FieldLayoutFlags::OPT_REPR_ASN_OPT)
+        && field.kind() == Some(FieldStorageKind::BitWindowRun)
+    {
         return Err(CodecError::InvalidLayout);
     }
-    let val_end = val_off
-        .checked_add(inner_size)
-        .ok_or(CodecError::InvalidLayout)?;
-    if val_end > struct_size {
-        return Err(CodecError::InvalidLayout);
+
+    match opt_repr {
+        FieldLayoutFlags::OPT_REPR_ARENA_REF => {
+            let slot_size = mem::size_of::<*const u8>();
+            let slot_align = mem::align_of::<*const u8>();
+            if slot_align > struct_align || (base_off & (slot_align - 1)) != 0 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let end = base_off.checked_add(slot_size).ok_or(CodecError::InvalidLayout)?;
+            if end > struct_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            Ok((base_off, base_off))
+        }
+        FieldLayoutFlags::OPT_REPR_NICHE_SLICE => {
+            if !field.is_asn_opt_wrapped() {
+                return Err(CodecError::InvalidLayout);
+            }
+            let slot_size = mem::size_of::<OptSlice<'static, u8>>();
+            let slot_align = mem::align_of::<OptSlice<'static, u8>>();
+            if slot_align > struct_align || (base_off & (slot_align - 1)) != 0 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let end = base_off.checked_add(slot_size).ok_or(CodecError::InvalidLayout)?;
+            if end > struct_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            Ok((base_off, base_off))
+        }
+        FieldLayoutFlags::OPT_REPR_NICHE_BIT_SLICE => {
+            if !field.is_asn_opt_wrapped() {
+                return Err(CodecError::InvalidLayout);
+            }
+            let slot_size = mem::size_of::<OptBitSlice<'static>>();
+            let slot_align = mem::align_of::<OptBitSlice<'static>>();
+            if slot_align > struct_align || (base_off & (slot_align - 1)) != 0 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let end = base_off.checked_add(slot_size).ok_or(CodecError::InvalidLayout)?;
+            if end > struct_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            Ok((base_off, base_off))
+        }
+        FieldLayoutFlags::OPT_REPR_SMALL_BITS => {
+            if !field.is_asn_opt_wrapped()
+                || !matches!(
+                    field.kind(),
+                    Some(
+                        FieldStorageKind::FastSmallBitsU8
+                            | FieldStorageKind::FastSmallBitsU16
+                            | FieldStorageKind::FastSmallBitsU32
+                            | FieldStorageKind::FastSmallBitsU64
+                    )
+                )
+            {
+                return Err(CodecError::InvalidLayout);
+            }
+            if inner_align > struct_align || (base_off & (inner_align - 1)) != 0 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let end = base_off.checked_add(inner_size).ok_or(CodecError::InvalidLayout)?;
+            if end > struct_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            Ok((base_off, base_off))
+        }
+        FieldLayoutFlags::OPT_REPR_UNIT_FLAG => {
+            if !field.is_asn_opt_wrapped() {
+                return Err(CodecError::InvalidLayout);
+            }
+            if base_off >= struct_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            Ok((base_off, base_off))
+        }
+        FieldLayoutFlags::OPT_REPR_ASN_OPT => {
+            if inner_align > struct_align {
+                return Err(CodecError::InvalidLayout);
+            }
+            let val_off = if field.is_asn_opt_wrapped() {
+                // `AsnOpt<F>` (`#[repr(C, u8)]`) stores its `0u8`/`1u8` discriminant at relative offset 0
+                // (size 1), so `value` MUST reside at a strictly non-zero relative offset (`>= 1`).
+                if base_off >= struct_size || field.value_rel_offset == 0 {
+                    return Err(CodecError::InvalidLayout);
+                }
+                base_off
+                    .checked_add(field.value_rel_offset as usize)
+                    .ok_or(CodecError::InvalidLayout)?
+            } else {
+                base_off
+            };
+
+            if (val_off & (inner_align - 1)) != 0 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let val_end = val_off
+                .checked_add(inner_size)
+                .ok_or(CodecError::InvalidLayout)?;
+            if val_end > struct_size {
+                return Err(CodecError::InvalidLayout);
+            }
+            Ok((base_off, val_off))
+        }
+        _ => Err(CodecError::InvalidLayout),
     }
-    Ok((base_off, val_off))
 }
 
 /// Resolves `TypeKind::Alias` chains up to 16 hops and returns the concrete [`UperTypeDesc`].

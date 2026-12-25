@@ -11,7 +11,8 @@ use vasn_ir::{
 };
 use vasn_simd::ops::{batch_int, bit_bool, bit_window, char_str, ioc_u16};
 use vasn_simd::{
-    BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor,
+    BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor, SmallBitStorage,
+    SmallBitString,
 };
 
 /// Decoded or encoded unit count from an X.691 §11.9.4.2 unconstrained length determinant.
@@ -906,18 +907,19 @@ fn encode_bit_string_unconstrained(
     writer: &mut BitWriter<'_>,
     bits: BitSlice<'_>,
 ) -> Result<(), CodecError> {
-    let total_bits = bits.bit_len as usize;
+    let total_bits = bits.bit_len() as usize;
+    let raw_bytes = bits.as_bytes();
     let mut bit_off = 0usize;
     loop {
         match encode_length_unconstrained(writer, total_bits - bit_off)? {
             LengthDeterminant::Complete(tail) => {
-                write_raw_bits_from_bytes(writer, &bits.bytes[bit_off >> 3..], tail)?;
+                write_raw_bits_from_bytes(writer, &raw_bytes[bit_off >> 3..], tail)?;
                 return Ok(());
             }
             LengthDeterminant::Fragment(chunk) => {
                 let byte_off = bit_off >> 3;
                 let chunk_bytes = chunk >> 3;
-                writer.write_unaligned_bytes(&bits.bytes[byte_off..byte_off + chunk_bytes])?;
+                writer.write_unaligned_bytes(&raw_bytes[byte_off..byte_off + chunk_bytes])?;
                 bit_off += chunk;
             }
         }
@@ -932,8 +934,9 @@ pub fn encode_bit_string_slice(
     ub: Option<usize>,
     extensible: bool,
 ) -> Result<(), CodecError> {
-    let bit_len = bits.bit_len as usize;
-    if bit_len > bits.bytes.len().saturating_mul(8) {
+    let bit_len = bits.bit_len() as usize;
+    let raw_bytes = bits.as_bytes();
+    if bit_len > raw_bytes.len().saturating_mul(8) {
         return Err(CodecError::InvalidConstraint);
     }
     if let Some(u) = ub {
@@ -962,9 +965,103 @@ pub fn encode_bit_string_slice(
             if lb < u {
                 encode_length_constrained(writer, lb, u, bit_len)?;
             }
-            write_raw_bits_from_bytes(writer, bits.bytes, bit_len)
+            write_raw_bits_from_bytes(writer, raw_bytes, bit_len)
         }
         _ => encode_bit_string_unconstrained(writer, bits),
+    }
+}
+
+/// Decodes a non-extensible variable-length UPER `BIT STRING (SIZE(lb..ub))` (`lb < ub <= 64`)
+/// inline into a [`SmallBitString<T>`] with zero `BumpArena` allocation and zero `memcpy`.
+///
+/// Uses a single-refill register-window fast path whenever `len_bits + ub <= 56` (covering all
+/// 3GPP LTE/NR RRC `SIZE(1..32)` bandwidth combination bitmaps in ~6 instructions).
+#[inline(always)]
+pub fn decode_small_bit_string<T: SmallBitStorage>(
+    reader: &mut BitReader<'_>,
+    lb: u8,
+    ub: u8,
+) -> Result<SmallBitString<T>, CodecError> {
+    if lb >= ub || ub > T::MAX_BITS {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let range = (ub - lb) as u32 + 1;
+    let len_bits = 32 - (range - 1).leading_zeros();
+    let max_total = len_bits + (ub as u32);
+    if max_total <= 56 {
+        reader.refill_for_window(max_total);
+        let (bb, bl) = reader.snapshot_window();
+        if bl >= len_bits {
+            let off = (bb >> (64 - len_bits)) as u32;
+            if off >= range {
+                return Err(CodecError::InvalidConstraint);
+            }
+            let bit_len = (lb as u32) + off;
+            let total = len_bits + bit_len;
+            if bl >= total {
+                let bits = if bit_len == 0 {
+                    0u64
+                } else {
+                    (bb << len_bits) >> (64 - bit_len)
+                };
+                reader.commit_window(bb << total, bl - total);
+                return Ok(SmallBitString::from_parts_unchecked(
+                    T::from_u64(bits),
+                    bit_len as u8,
+                ));
+            }
+        }
+        return Err(CodecError::UnexpectedEof);
+    }
+
+    let bit_len = decode_length_constrained(reader, lb as usize, ub as usize)?;
+    let bits = if bit_len == 0 {
+        0u64
+    } else {
+        reader.read_bits(bit_len as u32)?
+    };
+    Ok(SmallBitString::from_parts_unchecked(
+        T::from_u64(bits),
+        bit_len as u8,
+    ))
+}
+
+/// Encodes a non-extensible variable-length UPER `BIT STRING (SIZE(lb..ub))` (`lb < ub <= 64`)
+/// directly from an inline [`SmallBitString<T>`] (fusing length determinant + bit payload into a
+/// single `BitWriter::write_bits` call whenever `len_bits + bit_len <= 64`).
+#[inline(always)]
+pub fn encode_small_bit_string<T: SmallBitStorage>(
+    writer: &mut BitWriter<'_>,
+    val: SmallBitString<T>,
+    lb: u8,
+    ub: u8,
+) -> Result<(), CodecError> {
+    if lb >= ub || ub > T::MAX_BITS {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let bit_len = val.bit_len();
+    if bit_len < lb || bit_len > ub {
+        return Err(CodecError::InvalidConstraint);
+    }
+    let range = (ub - lb) as u32 + 1;
+    let len_bits = 32 - (range - 1).leading_zeros();
+    let off = (bit_len - lb) as u64;
+    let bits = val.bits_u64();
+    let bl = bit_len as u32;
+    if bl == 0 {
+        return writer.write_bits(off, len_bits);
+    }
+    let total = len_bits + bl;
+    if total <= 64 {
+        let mask = if bl == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bl) - 1
+        };
+        writer.write_bits((off << bl) | (bits & mask), total)
+    } else {
+        writer.write_bits(off, len_bits)?;
+        writer.write_bits(bits, bl)
     }
 }
 

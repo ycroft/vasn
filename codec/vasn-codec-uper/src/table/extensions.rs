@@ -32,6 +32,10 @@ use crate::primitives::{
 use super::fields_fast::*;
 use super::fields_ir::*;
 use super::schema::*;
+use super::sequence::{
+    decode_opt_present_slot, encode_opt_present_slot, read_opt_present_unchecked,
+    write_opt_none_unchecked,
+};
 
 /// Reads a UPER bitmap of `bit_count` bits into either `small: u64` (`<= 64`) or `large_buf`.
 #[inline]
@@ -101,6 +105,7 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
     has_extensions: bool,
     depth: usize,
 ) -> Result<(), CodecError> {
+    let struct_size = layout.struct_size as usize;
     let ext_desc = schema
         .struct_exts
         .get(layout.ext_desc_idx as usize)
@@ -125,12 +130,12 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                 .get(fstart..fend)
                 .ok_or(CodecError::InvalidLayout)?;
             for field in item_fields {
-                let (present_off, _) = validate_field_offsets(layout, field, schema)?;
+                let _ = validate_field_offsets(layout, field, schema)?;
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
-                // SAFETY: `validate_field_offsets` proved `present_off < struct_size`.
-                unsafe { base.add(present_off).write(0u8) };
+                // SAFETY: `validate_field_offsets` proved the optional slot is valid.
+                unsafe { write_opt_none_unchecked(base, field) };
             }
         }
         return Ok(());
@@ -156,12 +161,12 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
         let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
         if !is_present {
             for field in item_fields {
-                let (present_off, _) = validate_field_offsets(layout, field, schema)?;
+                let _ = validate_field_offsets(layout, field, schema)?;
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
-                // SAFETY: `validate_field_offsets` proved `present_off < struct_size`.
-                unsafe { base.add(present_off).write(0u8) };
+                // SAFETY: `validate_field_offsets` proved the optional slot is valid.
+                unsafe { write_opt_none_unchecked(base, field) };
             }
             continue;
         }
@@ -177,21 +182,18 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
             if !field.is_asn_opt_wrapped() {
                 return Err(CodecError::InvalidLayout);
             }
-            let (present_off, val_off) = validate_field_offsets(layout, field, schema)?;
-            // SAFETY: `validate_field_offsets` proved `val_off` and `present_off` are valid.
+            let _ = validate_field_offsets(layout, field, schema)?;
+            // SAFETY: `validate_field_offsets` proved the optional slot is valid.
             unsafe {
-                decode_field_raw(
+                decode_opt_present_slot::<false>(
                     &mut sub,
                     arena,
                     schema,
                     field,
                     base,
-                    layout.struct_size as usize,
-                    base.add(val_off),
-                    (layout.struct_size as usize) - val_off,
+                    struct_size,
                     depth,
                 )?;
-                base.add(present_off).write(1u8);
             }
         } else {
             let pb = item.preamble_bits as usize;
@@ -202,7 +204,7 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                 if !field.is_asn_opt_wrapped() {
                     return Err(CodecError::InvalidLayout);
                 }
-                let (present_off, val_off) = validate_field_offsets(layout, field, schema)?;
+                let _ = validate_field_offsets(layout, field, schema)?;
                 if field.has_preamble_bit() {
                     if g_opt >= pb {
                         return Err(CodecError::InvalidLayout);
@@ -210,25 +212,22 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
                     let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
                     g_opt += 1;
                     if !present {
-                        // SAFETY: `present_off < struct_size`.
-                        unsafe { base.add(present_off).write(0u8) };
+                        // SAFETY: `validate_field_offsets` proved the optional slot is valid.
+                        unsafe { write_opt_none_unchecked(base, field) };
                         continue;
                     }
                 }
-                // SAFETY: `validate_field_offsets` proved `val_off` and `present_off` are valid.
+                // SAFETY: `validate_field_offsets` proved the optional slot is valid.
                 unsafe {
-                    decode_field_raw(
+                    decode_opt_present_slot::<false>(
                         &mut sub,
                         arena,
                         schema,
                         field,
                         base,
-                        layout.struct_size as usize,
-                        base.add(val_off),
-                        (layout.struct_size as usize) - val_off,
+                        struct_size,
                         depth,
                     )?;
-                    base.add(present_off).write(1u8);
                 }
             }
             if g_opt != pb {
@@ -259,6 +258,7 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     has_extensions: bool,
     depth: usize,
 ) -> Result<(), CodecError> {
+    let struct_size = layout.struct_size as usize;
     debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
     // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
     let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
@@ -268,8 +268,17 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
     let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
 
-    if !has_extensions {
-        // 95% hot path (`ext_bit == 0`): zero-tag every extension `AsnOpt` discriminant only!
+    let tail_off = ext_desc.ext_tail_offset as usize;
+    let zeroed_tail = ext_desc.ext_tail_offset != u16::MAX && tail_off <= struct_size;
+    if zeroed_tail {
+        // SAFETY: Compiler-generated `#[repr(C)]` structs lay out all extension fields contiguously
+        // in `tail_off..struct_size`, and every optional wrapper's `None` is valid all-zero.
+        unsafe { ptr::write_bytes(dst.add(tail_off), 0, struct_size - tail_off) };
+        if !has_extensions {
+            return Ok(());
+        }
+    } else if !has_extensions {
+        // Fallback for non-contiguous hand-crafted layouts: clear each extension slot individually.
         for item in items {
             let fstart = item.fields_start as usize;
             let fend = fstart + item.field_count as usize;
@@ -277,8 +286,8 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
             // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
             let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
             for field in item_fields {
-                // SAFETY: Caller guarantees `field.byte_offset` is the `AsnOpt` discriminant byte.
-                unsafe { dst.add(field.byte_offset as usize).write(0u8) };
+                // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
+                unsafe { write_opt_none_unchecked(dst, field) };
             }
         }
         return Ok(());
@@ -300,9 +309,11 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
         let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
         let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
         if !is_present {
-            for field in item_fields {
-                // SAFETY: Caller guarantees `field.byte_offset` is the `AsnOpt` discriminant byte.
-                unsafe { dst.add(field.byte_offset as usize).write(0u8) };
+            if !zeroed_tail {
+                for field in item_fields {
+                    // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
+                    unsafe { write_opt_none_unchecked(dst, field) };
+                }
             }
             continue;
         }
@@ -314,12 +325,17 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
             debug_assert_eq!(item_fields.len(), 1);
             // SAFETY: Standalone item has `field_count == 1`.
             let field = unsafe { item_fields.get_unchecked(0) };
-            let present_off = field.byte_offset as usize;
-            let val_off = present_off + field.value_rel_offset as usize;
-            // SAFETY: Caller guarantees `val_off` and `present_off` match `AsnOpt<F>` in `dst`.
+            // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
             unsafe {
-                decode_field_trusted(&mut sub, arena, schema, field, dst, dst.add(val_off), depth)?;
-                dst.add(present_off).write(1u8);
+                decode_opt_present_slot::<true>(
+                    &mut sub,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    struct_size,
+                    depth,
+                )?;
             }
         } else {
             let pb = item.preamble_bits as usize;
@@ -327,29 +343,28 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
             let (grp_small, grp_arena, _) = read_uper_bitmap(&mut sub, arena, pb, &mut grp_stack)?;
             let mut g_opt = 0usize;
             for field in item_fields {
-                let present_off = field.byte_offset as usize;
                 if field.has_preamble_bit() {
                     let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
                     g_opt += 1;
                     if !present {
-                        // SAFETY: `present_off` is the `AsnOpt` discriminant byte.
-                        unsafe { dst.add(present_off).write(0u8) };
+                        if !zeroed_tail {
+                            // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
+                            unsafe { write_opt_none_unchecked(dst, field) };
+                        }
                         continue;
                     }
                 }
-                let val_off = present_off + field.value_rel_offset as usize;
-                // SAFETY: Caller guarantees `val_off` and `present_off` match `AsnOpt<F>` in `dst`.
+                // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
                 unsafe {
-                    decode_field_trusted(
+                    decode_opt_present_slot::<true>(
                         &mut sub,
                         arena,
                         schema,
                         field,
                         dst,
-                        dst.add(val_off),
+                        struct_size,
                         depth,
                     )?;
-                    dst.add(present_off).write(1u8);
                 }
             }
         }
@@ -414,14 +429,41 @@ pub(super) unsafe fn scan_struct_extensions_checked(
             if !field.is_asn_opt_wrapped() {
                 return Err(CodecError::InvalidLayout);
             }
-            let (present_off, _) = validate_field_offsets(layout, field, schema)?;
-            // SAFETY: `present_off < struct_size` and `base` points to an initialized struct.
-            if unsafe { *base.add(present_off) != 0 } {
+            let _ = validate_field_offsets(layout, field, schema)?;
+            // SAFETY: `validate_field_offsets` proved the optional slot is aligned and in bounds.
+            if unsafe { read_opt_present_unchecked(base, field) } {
                 any = true;
             }
         }
     }
     Ok(any)
+}
+
+/// Cold fallback for hand-crafted non-contiguous `ext_items` layouts.
+///
+/// # Safety
+/// Caller guarantees `items` and all referenced field layouts match `src`.
+#[cold]
+#[inline(never)]
+unsafe fn scan_struct_extensions_noncontig(
+    schema: &UperTableSchema<'_>,
+    items: &[ExtItemDesc],
+    src: *const u8,
+) -> bool {
+    for item in items {
+        let fstart = item.fields_start as usize;
+        let fend = fstart + item.field_count as usize;
+        debug_assert!(fend <= schema.fields.len());
+        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
+        for field in item_fields {
+            // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+            if unsafe { read_opt_present_unchecked(src, field) } {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Trusted scan for whether any known extension item of `layout` is present in `src`.
@@ -443,17 +485,38 @@ pub(super) unsafe fn scan_struct_extensions_trusted(
     // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
     let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
 
-    for item in items {
-        let fstart = item.fields_start as usize;
-        let fend = fstart + item.field_count as usize;
-        debug_assert!(fend <= schema.fields.len());
-        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
-        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
-        for field in item_fields {
-            // SAFETY: `field.byte_offset` points to `AsnOpt`'s `0u8`/`1u8` discriminant byte.
+    if items.is_empty() {
+        return false;
+    }
+
+    if !layout.has_contiguous_ext_fields() {
+        // SAFETY: Caller guarantees `items` and all referenced field layouts match `src`.
+        return unsafe { scan_struct_extensions_noncontig(schema, items, src) };
+    }
+
+    // SAFETY: `items` is non-empty (`!items.is_empty()` checked above).
+    let first = unsafe { items.get_unchecked(0) };
+    // SAFETY: `items` is non-empty so `items.len() - 1 < items.len()`.
+    let last = unsafe { items.get_unchecked(items.len() - 1) };
+    let fstart = first.fields_start as usize;
+    let fend = last.fields_start as usize + last.field_count as usize;
+    debug_assert!(fend <= schema.fields.len());
+    // SAFETY: Caller guarantees `fstart..fend` is in bounds of `schema.fields`.
+    let ext_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
+    if layout.all_ext_byte_tag() {
+        for field in ext_fields {
+            debug_assert!(!field.is_ptr_niche());
+            // SAFETY: `ALL_EXT_BYTE_TAG` guarantees a `0u8 = None` tag at `byte_offset`.
             if unsafe { *src.add(field.byte_offset as usize) != 0 } {
                 return true;
             }
+        }
+        return false;
+    }
+    for field in ext_fields {
+        // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+        if unsafe { read_opt_present_unchecked(src, field) } {
+            return true;
         }
     }
     false
@@ -474,6 +537,7 @@ pub(super) unsafe fn encode_struct_extensions(
     depth: usize,
     trusted: bool,
 ) -> Result<(), CodecError> {
+    let struct_size = layout.struct_size as usize;
     let ext_desc = schema
         .struct_exts
         .get(layout.ext_desc_idx as usize)
@@ -504,8 +568,8 @@ pub(super) unsafe fn encode_struct_extensions(
             .get(fstart..fend)
             .ok_or(CodecError::InvalidLayout)?;
         for field in item_fields {
-            // SAFETY: Caller guarantees `field.byte_offset` points to `AsnOpt`'s discriminant byte.
-            if unsafe { *src.add(field.byte_offset as usize) != 0 } {
+            // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+            if unsafe { read_opt_present_unchecked(src, field) } {
                 return Ok(true);
             }
         }
@@ -553,20 +617,29 @@ pub(super) unsafe fn encode_struct_extensions(
                     return Err(CodecError::InvalidLayout);
                 }
                 let field = &item_fields[0];
-                let val_off = (field.byte_offset as usize) + (field.value_rel_offset as usize);
                 if trusted {
-                    // SAFETY: Item is present so payload at `val_off` is initialized.
-                    unsafe { encode_field_trusted(sub, pred, schema, field, src.add(val_off), depth) }
-                } else {
-                    // SAFETY: Item is present and `val_off` was validated by `scan_struct_extensions_checked`.
+                    // SAFETY: Item is present and matches `layout`.
                     unsafe {
-                        encode_field_raw(
+                        encode_opt_present_slot::<true>(
                             sub,
                             pred,
                             schema,
                             field,
-                            src.add(val_off),
-                            (layout.struct_size as usize) - val_off,
+                            src,
+                            struct_size,
+                            depth,
+                        )
+                    }
+                } else {
+                    // SAFETY: Item is present and validated by `scan_struct_extensions_checked`.
+                    unsafe {
+                        encode_opt_present_slot::<false>(
+                            sub,
+                            pred,
+                            schema,
+                            field,
+                            src,
+                            struct_size,
                             depth,
                         )
                     }
@@ -577,8 +650,8 @@ pub(super) unsafe fn encode_struct_extensions(
                     let mut gp = 0u64;
                     for field in item_fields {
                         if field.has_preamble_bit() {
-                            // SAFETY: `field.byte_offset` points to `AsnOpt`'s discriminant byte.
-                            let p = unsafe { *src.add(field.byte_offset as usize) != 0 };
+                            // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+                            let p = unsafe { read_opt_present_unchecked(src, field) };
                             gp = (gp << 1) | (p as u64);
                         }
                     }
@@ -586,16 +659,15 @@ pub(super) unsafe fn encode_struct_extensions(
                 } else if pb > 64 {
                     for field in item_fields {
                         if field.has_preamble_bit() {
-                            // SAFETY: `field.byte_offset` points to `AsnOpt`'s discriminant byte.
-                            let p = unsafe { *src.add(field.byte_offset as usize) != 0 };
+                            // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+                            let p = unsafe { read_opt_present_unchecked(src, field) };
                             sub.write_bit(p)?;
                         }
                     }
                 }
                 for field in item_fields {
-                    let present_off = field.byte_offset as usize;
-                    // SAFETY: `present_off` points to `AsnOpt`'s discriminant byte.
-                    let is_set = unsafe { *src.add(present_off) != 0 };
+                    // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+                    let is_set = unsafe { read_opt_present_unchecked(src, field) };
                     if field.has_preamble_bit() {
                         if !is_set {
                             continue;
@@ -603,22 +675,29 @@ pub(super) unsafe fn encode_struct_extensions(
                     } else if !is_set {
                         return Err(CodecError::InvalidConstraint);
                     }
-                    let val_off = present_off + (field.value_rel_offset as usize);
                     if trusted {
-                        // SAFETY: `is_set == true` guarantees payload at `val_off` is initialized.
+                        // SAFETY: `is_set == true` guarantees field is initialized.
                         unsafe {
-                            encode_field_trusted(sub, pred, schema, field, src.add(val_off), depth)?;
-                        }
-                    } else {
-                        // SAFETY: `is_set == true` and `val_off` was validated.
-                        unsafe {
-                            encode_field_raw(
+                            encode_opt_present_slot::<true>(
                                 sub,
                                 pred,
                                 schema,
                                 field,
-                                src.add(val_off),
-                                (layout.struct_size as usize) - val_off,
+                                src,
+                                struct_size,
+                                depth,
+                            )?;
+                        }
+                    } else {
+                        // SAFETY: `is_set == true` and validated by `scan_struct_extensions_checked`.
+                        unsafe {
+                            encode_opt_present_slot::<false>(
+                                sub,
+                                pred,
+                                schema,
+                                field,
+                                src,
+                                struct_size,
                                 depth,
                             )?;
                         }

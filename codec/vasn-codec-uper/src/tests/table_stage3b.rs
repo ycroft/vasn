@@ -381,7 +381,7 @@ fn stage3b_uper_seq_exts_choice_ioc_and_fast_ext_enum() {
     let struct_exts = [StructExtDesc {
         items_start: 0,
         item_count: 2,
-        _pad: 0,
+        ext_tail_offset: u16::MAX,
     }];
     let choices = [
         ChoiceLayout {

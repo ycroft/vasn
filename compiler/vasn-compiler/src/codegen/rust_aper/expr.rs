@@ -2,7 +2,9 @@
 
 use vasn_ir::{AperRegime, AperTypeDesc, NO_PAYLOAD, TypeId, TypeKind, WideRangeId};
 
-use crate::codegen::ir_view::{RuleIrView, bit_string_scalar};
+use crate::codegen::ir_view::{
+    RuleIrView, bit_string_scalar, small_bit_string_storage_scalar,
+};
 use crate::codegen::model::{EdgeStorage, LogicalType};
 use crate::codegen::rust_common::{fmt_opt_u32, rust_type_expr};
 
@@ -182,6 +184,9 @@ pub(super) fn emit_decode_unboxed_expr(
                     } else {
                         format!("decode_bit_string_fixed_u128({reader}, {bits})?")
                     }
+                } else if let Some((lb, ub, width_bucket)) = ctx.ir.inline_small_bit_string(tid) {
+                    let scalar = small_bit_string_storage_scalar(width_bucket);
+                    format!("decode_small_bit_string::<{scalar}>({reader}, {lb}, {ub})?")
                 } else {
                     let (lb, ub, ext) = ctx.ir.size_bounds(tid);
                     format!(
@@ -453,6 +458,8 @@ pub(super) fn emit_encode_value_stmt(
                     } else {
                         format!("encode_bit_string_fixed_u128({writer}, *{inner_ref}, {bits})?;")
                     }
+                } else if let Some((lb, ub, _)) = ctx.ir.inline_small_bit_string(tid) {
+                    format!("encode_small_bit_string({writer}, *{inner_ref}, {lb}, {ub})?;")
                 } else {
                     let (lb, ub, ext) = ctx.ir.size_bounds(tid);
                     format!(

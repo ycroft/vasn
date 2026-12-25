@@ -34,74 +34,39 @@ use super::fields_ir::*;
 use super::flat_ie::*;
 use super::schema::*;
 
-/// Writes `None` to an extension field slot (`AsnOpt` or `Option<&V>`) with bounds/alignment checks.
+/// Writes `None` to an extension field slot (any compact optional wrapper) with bounds/align checks.
 ///
 /// # Safety
 /// `dst` must span `struct_size` writable bytes.
-#[inline]
+#[inline(always)]
 unsafe fn write_ext_none_checked(
     dst: *mut u8,
     struct_size: usize,
     field: &FieldLayoutEntry,
 ) -> Result<(), CodecError> {
-    if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
-        // SAFETY: `dst` spans `struct_size` writable bytes.
-        let p = unsafe {
-            checked_mut_ptr(
-                dst,
-                struct_size,
-                field.offset as usize,
-                mem::size_of::<*const u8>(),
-                mem::align_of::<*const u8>(),
-            )?
-        };
-        // SAFETY: `p` is aligned and writable for `Option<&V>`.
-        unsafe { p.cast::<*const u8>().write(ptr::null()) };
-    } else {
-        // SAFETY: `dst` spans `struct_size` writable bytes.
-        let p = unsafe { checked_mut_ptr(dst, struct_size, field.offset as usize, 1, 1)? };
-        // SAFETY: `p` is within `dst..dst + struct_size`.
-        unsafe { p.write(0u8) };
-    }
-    Ok(())
+    // SAFETY: Caller guarantees `dst` spans `struct_size` writable bytes.
+    unsafe { write_optional_none_checked(dst, struct_size, field) }
 }
 
-/// Reads presence of an extension field slot (`AsnOpt` or `Option<&V>`) with bounds/alignment checks.
+/// Reads presence of an extension field slot (any compact optional wrapper) with bounds/align checks.
 ///
 /// # Safety
 /// `src` must span `struct_size` readable initialized bytes.
-#[inline]
+#[inline(always)]
 unsafe fn read_ext_present_checked(
     src: *const u8,
     struct_size: usize,
     field: &FieldLayoutEntry,
 ) -> Result<bool, CodecError> {
-    if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
-        // SAFETY: `src` spans `struct_size` readable bytes.
-        let p = unsafe {
-            checked_const_ptr(
-                src,
-                struct_size,
-                field.offset as usize,
-                mem::size_of::<*const u8>(),
-                mem::align_of::<*const u8>(),
-            )?
-        };
-        // SAFETY: `p` points to an initialized `Option<&V>`.
-        Ok(unsafe { !p.cast::<*const u8>().read().is_null() })
-    } else {
-        // SAFETY: `src` spans `struct_size` readable bytes.
-        let p = unsafe { checked_const_ptr(src, struct_size, field.offset as usize, 1, 1)? };
-        // SAFETY: `p` points to `AsnOpt`'s discriminant byte.
-        Ok(unsafe { *p != 0 })
-    }
+    // SAFETY: Caller guarantees `src` spans `struct_size` readable initialized bytes.
+    unsafe { read_optional_present_checked(src, struct_size, field) }
 }
 
-/// Decodes a present extension field (`AsnOpt<V>` or `Option<&'a V>`) into `dst`.
+/// Decodes a present extension field slot (any compact optional wrapper) into `dst`.
 ///
 /// # Safety
 /// `dst` must span `struct_size` writable bytes valid for `'a`.
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn decode_ext_field_slot<'a, const TRUSTED: bool>(
     reader: &mut BitReader<'a>,
@@ -112,62 +77,15 @@ unsafe fn decode_ext_field_slot<'a, const TRUSTED: bool>(
     struct_size: usize,
     depth: usize,
 ) -> Result<(), CodecError> {
-    let present_off = field.offset as usize;
-    if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
-        let ptr_slot = if TRUSTED {
-            // SAFETY: Caller guarantees `dst.add(present_off)` is aligned and writable for `Option<&'a V>`.
-            unsafe { dst.add(present_off) }
-        } else {
-            // SAFETY: `dst` spans `struct_size` writable bytes.
-            unsafe {
-                checked_mut_ptr(
-                    dst,
-                    struct_size,
-                    present_off,
-                    mem::size_of::<*const u8>(),
-                    mem::align_of::<*const u8>(),
-                )?
-            }
-        };
-        // SAFETY: `ptr_slot` is aligned and writable for `Option<&'a V>`.
-        return unsafe {
-            decode_arena_ref_value::<TRUSTED>(reader, arena, schema, field, ptr_slot, depth)
-        };
-    }
-    let val_off = present_off + field.opt_value_offset as usize;
-    if TRUSTED {
-        // SAFETY: Caller guarantees `val_off` and `present_off` match `AsnOpt<V>` in `dst`.
-        unsafe {
-            decode_field_trusted(reader, arena, schema, field, dst, struct_size, val_off, depth)?;
-            dst.add(present_off).write(1u8);
-        }
-    } else {
-        let skind =
-            FieldStorageKind::try_from_u8(field.storage_kind).ok_or(CodecError::InvalidLayout)?;
-        // SAFETY: `dst` spans `struct_size` writable bytes; `decode_field_value` checks bounds/align.
-        unsafe {
-            decode_field_value(
-                reader,
-                arena,
-                schema,
-                field,
-                skind,
-                dst,
-                struct_size,
-                val_off,
-                depth,
-            )?;
-            dst.add(present_off).write(1u8);
-        }
-    }
-    Ok(())
+    // SAFETY: Caller guarantees `dst` spans `struct_size` writable bytes valid for `'a`.
+    unsafe { decode_opt_present_slot::<TRUSTED>(reader, arena, schema, field, dst, struct_size, depth) }
 }
 
-/// Encodes a present extension field (`AsnOpt<V>` or `Option<&'a V>`) from `src`.
+/// Encodes a present extension field slot (any compact optional wrapper) from `src`.
 ///
 /// # Safety
 /// `src` must point to an initialized struct of size `struct_size` with `field` present.
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn encode_ext_field_slot(
     writer: &mut BitWriter<'_>,
@@ -179,59 +97,15 @@ unsafe fn encode_ext_field_slot(
     depth: usize,
     trusted: bool,
 ) -> Result<(), CodecError> {
-    let present_off = field.offset as usize;
-    if field.is_optional == FieldOptionalKind::OPT_ARENA_REF {
-        if trusted {
-            // SAFETY: Caller guarantees `src.add(present_off)` holds a non-null `&V`.
-            return unsafe {
-                encode_arena_ref_value::<true>(
-                    writer,
-                    predictor,
-                    schema,
-                    field,
-                    src.add(present_off),
-                    depth,
-                )
-            };
-        } else {
-            // SAFETY: `src` spans `struct_size` readable bytes.
-            let ptr_slot = unsafe {
-                checked_const_ptr(
-                    src,
-                    struct_size,
-                    present_off,
-                    mem::size_of::<*const u8>(),
-                    mem::align_of::<*const u8>(),
-                )?
-            };
-            // SAFETY: `ptr_slot` holds a non-null `&V`.
-            return unsafe {
-                encode_arena_ref_value::<false>(writer, predictor, schema, field, ptr_slot, depth)
-            };
-        }
-    }
-    let val_off = present_off + (field.opt_value_offset as usize);
     if trusted {
-        // SAFETY: Item is present so payload at `val_off` is initialized.
+        // SAFETY: Caller guarantees `src` matches `schema` and `field` is present.
         unsafe {
-            encode_field_trusted(writer, predictor, schema, field, src, struct_size, val_off, depth)
+            encode_opt_present_slot::<true>(writer, predictor, schema, field, src, struct_size, depth)
         }
     } else {
-        let skind =
-            FieldStorageKind::try_from_u8(field.storage_kind).ok_or(CodecError::InvalidLayout)?;
-        // SAFETY: `src` spans `struct_size` initialized bytes; `encode_field_value` checks bounds/align.
+        // SAFETY: `src` spans `struct_size` readable bytes and `field` is present.
         unsafe {
-            encode_field_value(
-                writer,
-                predictor,
-                schema,
-                field,
-                skind,
-                src,
-                struct_size,
-                val_off,
-                depth,
-            )
+            encode_opt_present_slot::<false>(writer, predictor, schema, field, src, struct_size, depth)
         }
     }
 }
@@ -457,7 +331,16 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
     let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
 
-    if !has_extensions {
+    let tail_off = ext_desc.ext_tail_offset as usize;
+    let zeroed_tail = ext_desc.ext_tail_offset != u16::MAX && tail_off <= struct_size;
+    if zeroed_tail {
+        // SAFETY: Compiler-generated `#[repr(C)]` structs lay out all extension fields contiguously
+        // in `tail_off..struct_size`, and every optional wrapper's `None` is valid all-zero.
+        unsafe { ptr::write_bytes(dst.add(tail_off), 0, struct_size - tail_off) };
+        if !has_extensions {
+            return Ok(());
+        }
+    } else if !has_extensions {
         for item in items {
             let fstart = item.fields_start as usize;
             let fend = fstart + item.field_count as usize;
@@ -488,9 +371,11 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
         let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
         let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
         if !is_present {
-            for field in item_fields {
-                // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
-                unsafe { write_optional_none_unchecked(dst, field) };
+            if !zeroed_tail {
+                for field in item_fields {
+                    // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
+                    unsafe { write_optional_none_unchecked(dst, field) };
+                }
             }
             continue;
         }
@@ -516,8 +401,10 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
                     let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
                     g_opt += 1;
                     if !present {
-                        // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
-                        unsafe { write_optional_none_unchecked(dst, field) };
+                        if !zeroed_tail {
+                            // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
+                            unsafe { write_optional_none_unchecked(dst, field) };
+                        }
                         continue;
                     }
                 }

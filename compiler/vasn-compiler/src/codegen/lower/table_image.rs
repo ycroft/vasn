@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use vasn_ir::TypeId;
 
 use crate::codegen::ir_view::{IntScalar, TableBitWindowSlotSpec, TableIocKeyKind};
+use crate::codegen::model::OptionalRepr;
 
 /// Strongly typed runtime `FieldStorageKind` operation + associated payload indices.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -44,6 +45,15 @@ pub enum FieldStorageOp {
         width_bucket: u8,
         /// Exact wire bit count (`1..=64`).
         bits: u8,
+    },
+    /// Inline zero-IR non-extensible variable `BIT STRING (SIZE(lb..ub))` (`lb < ub <= 64`).
+    FastSmallBits {
+        /// Storage bucket width (`8`, `16`, `32`, or `64`).
+        width_bucket: u8,
+        /// Inclusive lower bound (`0..64`).
+        lb: u8,
+        /// Inclusive upper bound (`1..=64`).
+        ub: u8,
     },
     /// Inline zero-IR fixed `OCTET STRING (SIZE(n))` (`[u8; n]`, `n <= 16`).
     InlineBytes {
@@ -135,19 +145,62 @@ pub enum FieldStorageOp {
     },
 }
 
-/// Optionality / indirection representation of a lowered `FieldLayoutEntry`.
+/// Optionality / compact wrapper representation of a lowered `FieldLayoutEntry`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum FieldOptionalMode {
     /// Mandatory inline value `T`.
     Mandatory,
-    /// Optional inline value `AsnOpt<T>`.
-    Optional,
-    /// Mandatory member inside an `[[ ... ]]` extension addition group (`AsnOpt<T>`).
-    ExtGroupMandatory,
-    /// Optional 8-byte arena reference `Option<&'a T>`.
-    OptArenaRef,
     /// Mandatory 8-byte arena reference `&'a T`.
     MandatoryArenaRef,
+    /// Optional inline value `AsnOpt<T>`.
+    Optional,
+    /// Optional 8-byte arena reference `Option<&'a T>`.
+    OptArenaRef,
+    /// Optional 16-byte pointer-niche slice/string (`OptSlice<'a, T>` / `OptStr<'a>`).
+    OptNicheSlice,
+    /// Optional 16-byte pointer-niche bit slice (`OptBitSlice<'a>`).
+    OptNicheBitSlice,
+    /// Optional inline small bit string (`OptSmallBitString<T>`).
+    OptSmallBits,
+    /// Optional 1-byte single-variant unit enum (`OptUnitFlag<T>`).
+    OptUnitFlag,
+    /// Mandatory member inside an `[[ ... ]]` extension addition group (`AsnOpt<T>`).
+    ExtGroupMandatory,
+    /// Extension-group mandatory 8-byte `Option<&'a T>`.
+    ExtGroupArenaRef,
+    /// Extension-group mandatory 16-byte `OptSlice`/`OptStr`.
+    ExtGroupNicheSlice,
+    /// Extension-group mandatory 16-byte `OptBitSlice`.
+    ExtGroupNicheBitSlice,
+    /// Extension-group mandatory inline `OptSmallBitString<T>`.
+    ExtGroupSmallBits,
+    /// Extension-group mandatory 1-byte `OptUnitFlag<T>`.
+    ExtGroupUnitFlag,
+}
+
+impl FieldOptionalMode {
+    /// Maps a Phase 1 [`OptionalRepr`] and extension-group mandatory flag to [`FieldOptionalMode`].
+    #[inline]
+    pub const fn from_opt_repr(opt_repr: OptionalRepr, is_ext_group_mandatory: bool) -> Self {
+        match (opt_repr, is_ext_group_mandatory) {
+            (OptionalRepr::Mandatory, false) => Self::Mandatory,
+            (OptionalRepr::MandatoryArenaRef, false) => Self::MandatoryArenaRef,
+            (OptionalRepr::AsnOpt, false) => Self::Optional,
+            (OptionalRepr::AsnOpt, true) => Self::ExtGroupMandatory,
+            (OptionalRepr::ArenaRef, false) => Self::OptArenaRef,
+            (OptionalRepr::ArenaRef, true) => Self::ExtGroupArenaRef,
+            (OptionalRepr::OptSlice | OptionalRepr::OptStr, false) => Self::OptNicheSlice,
+            (OptionalRepr::OptSlice | OptionalRepr::OptStr, true) => Self::ExtGroupNicheSlice,
+            (OptionalRepr::OptBitSlice, false) => Self::OptNicheBitSlice,
+            (OptionalRepr::OptBitSlice, true) => Self::ExtGroupNicheBitSlice,
+            (OptionalRepr::OptSmallBits(_), false) => Self::OptSmallBits,
+            (OptionalRepr::OptSmallBits(_), true) => Self::ExtGroupSmallBits,
+            (OptionalRepr::OptUnitFlag, false) => Self::OptUnitFlag,
+            (OptionalRepr::OptUnitFlag, true) => Self::ExtGroupUnitFlag,
+            (OptionalRepr::Mandatory, true) => Self::ExtGroupMandatory,
+            (OptionalRepr::MandatoryArenaRef, true) => Self::ExtGroupArenaRef,
+        }
+    }
 }
 
 /// Identifies the concrete Rust struct field or enum payload slot targeted by a [`LoweredFieldEntry`],
@@ -251,10 +304,15 @@ pub struct LoweredStructLayout {
 /// One lowered entry in `{APER,UPER}_STRUCT_EXTS`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LoweredStructExt {
+    /// Enclosing `SEQUENCE` struct [`TypeId`].
+    pub struct_tid: TypeId,
     /// Starting index in `TableImage::ext_items`.
     pub items_start: u32,
     /// Number of extension items (standalone additions + extension addition groups).
     pub item_count: u16,
+    /// Member offset of the first extension field in `#[repr(C)]` layout order when all
+    /// extension fields form a contiguous zero-init-valid tail (`ext_tail_offset..struct_size`).
+    pub first_ext_member: Option<usize>,
 }
 
 /// One lowered entry in `{APER,UPER}_EXT_ITEMS`.

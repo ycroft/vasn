@@ -21,7 +21,9 @@ use vasn_ir::{
     StorageRepr, TypeId, TypeKind,
 };
 
-use crate::codegen::ir_view::{RuleIrView, non_ext_enum_repr_bits};
+use crate::codegen::ir_view::{
+    IntScalar, RuleIrView, non_ext_enum_repr_bits, small_bit_string_size_align,
+};
 use crate::codegen::profile::{CodegenConfig, CodegenError, CodegenRule};
 
 pub use flatten_ie::{
@@ -42,6 +44,9 @@ pub struct ModelConfig {
     pub roots: Vec<String>,
     /// Opt-in 3GPP ProtocolIE structural flattening (APER-only).
     pub flatten_protocol_ie: bool,
+    /// Byte-size threshold (`>= threshold`) for auto-boxing optional/extension composite fields
+    /// (`SEQUENCE`/`SET`/`CHOICE`) behind 8-byte `Option<&'a T>` (`0` disables general auto-boxing).
+    pub arena_ref_opt_bytes: usize,
 }
 
 impl ModelConfig {
@@ -58,6 +63,7 @@ impl ModelConfig {
             rule: config.rule,
             roots,
             flatten_protocol_ie: config.profile.flatten_protocol_ie,
+            arena_ref_opt_bytes: config.profile.arena_ref_opt_bytes,
         }
     }
 }
@@ -76,13 +82,64 @@ pub(super) enum BoxEdge {
 /// Unified indirection storage strategy for a parent->child edge in [`DataModel`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EdgeStorage {
-    /// Embedded inline by value (optional members use `AsnOpt<T>`).
+    /// Embedded inline by value (optional members use compact wrappers or `AsnOpt<T>`).
     Inline,
     /// Cycle-broken arena reference `&'a T` (optional members stay `AsnOpt<&'a T>`).
     BoxedRef,
-    /// Niche-optimized 8-byte arena reference (`Option<&'a T>` when optional, `&'a T` when mandatory;
-    /// used by Flat-IE L3 and ready for future `M7 / P0-1B` sparse optional/extension externalization).
+    /// Niche-optimized 8-byte arena reference (`Option<&'a T>` when optional, `&'a T` when mandatory).
     ArenaRef,
+}
+
+/// Canonical compact wrapper representation for a `SEQUENCE`/`SET` field or `FlatIeContainer` entry.
+///
+/// Computed once in Phase 1 ([`build_data_model`]) and consumed read-only across Phases 2–4 so
+/// struct definitions, Table VM descriptors, and Unrolled codecs agree on every field ABI.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OptionalRepr {
+    /// Mandatory inline value `T` (or cycle-broken `&'a T` when `BoxedRef`; no optional wrapper).
+    Mandatory,
+    /// Mandatory 8-byte arena reference `&'a T` (no optional wrapper).
+    MandatoryArenaRef,
+    /// General optional wrapper `AsnOpt<T>` (`#[repr(C)] { present: u8, value: MaybeUninit<T> }`).
+    AsnOpt,
+    /// Optional 8-byte arena reference `Option<&'a T>` (`null` = `None`).
+    ArenaRef,
+    /// Optional 16-byte borrowed slice `OptSlice<'a, Elem>` (`ptr == null` = `None`).
+    OptSlice,
+    /// Optional 16-byte borrowed UTF-8 string `OptStr<'a>` (`ptr == null` = `None`).
+    OptStr,
+    /// Optional 16-byte bit slice `OptBitSlice<'a>` (`ptr == null` = `None`).
+    OptBitSlice,
+    /// Optional inline small bit string `OptSmallBitString{8,16,32,64}` (`raw_len == 0` = `None`).
+    OptSmallBits(u8),
+    /// Optional 1-byte single-variant non-extensible `ENUMERATED` `OptUnitFlag<T>` (`0 = None, 1 = Some`).
+    OptUnitFlag,
+}
+
+impl OptionalRepr {
+    /// Returns `true` if the field is wrapped in an optional container in Rust.
+    #[inline]
+    pub const fn is_optional_wrapper(self) -> bool {
+        !matches!(self, Self::Mandatory | Self::MandatoryArenaRef)
+    }
+
+    /// Returns `true` if the field is stored behind an 8-byte arena reference (`&'a T` or `Option<&'a T>`).
+    #[inline]
+    pub const fn is_arena_ref(self) -> bool {
+        matches!(self, Self::ArenaRef | Self::MandatoryArenaRef)
+    }
+
+    /// Returns `true` if the field uses a 16-byte pointer-niche slice/string wrapper (`OptSlice`/`OptStr`).
+    #[inline]
+    pub const fn is_niche_slice(self) -> bool {
+        matches!(self, Self::OptSlice | Self::OptStr)
+    }
+
+    /// Returns `true` if the field uses a 1-byte `OptUnitFlag<T>` wrapper.
+    #[inline]
+    pub const fn is_opt_unit_flag(self) -> bool {
+        matches!(self, Self::OptUnitFlag)
+    }
 }
 
 /// Keyed `OpenType` binding on a `SEQUENCE`/`SET` member (X.682 component relation constraint).
@@ -113,6 +170,8 @@ pub struct FieldModel {
     pub is_extension: bool,
     /// Storage indirection strategy (`Inline` / `BoxedRef` / `ArenaRef`).
     pub storage: EdgeStorage,
+    /// Canonical compact Rust wrapper representation (finalized in Phase 1 layout pass).
+    pub opt_repr: OptionalRepr,
     /// Keyed `OpenType` sibling binding, if this member is a table-constrained open type.
     pub keyed_open_type: Option<KeyedOpenTypeRef>,
 }
@@ -154,6 +213,9 @@ pub struct StructModel {
     pub total_field_count: usize,
     /// Number of root `OPTIONAL`/`DEFAULT` members (`root_fields` with `has_preamble_bit`).
     pub opt_root_count: usize,
+    /// Member offsets (`0..total_field_count`) sorted by alignment descending (with `OptUnitFlag`
+    /// grouped contiguously at the tail in ASN.1 preamble order) for compact `#[repr(C)]` emission.
+    pub layout_order: Vec<usize>,
 }
 
 impl StructModel {
@@ -163,6 +225,25 @@ impl StructModel {
             ExtItemModel::Standalone(f) => core::slice::from_ref(f).iter(),
             ExtItemModel::Group { fields, .. } => fields.iter(),
         }))
+    }
+
+    /// Returns the [`FieldModel`] for `member_offset` (`0..total_field_count`), if valid.
+    pub fn field_by_offset(&self, member_offset: usize) -> Option<&FieldModel> {
+        if member_offset < self.root_fields.len() {
+            return self.root_fields.get(member_offset);
+        }
+        for item in &self.ext_items {
+            match item {
+                ExtItemModel::Standalone(f) if f.member_offset == member_offset => return Some(f),
+                ExtItemModel::Group { fields, .. } => {
+                    if let Some(f) = fields.iter().find(|f| f.member_offset == member_offset) {
+                        return Some(f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 }
 
@@ -354,6 +435,9 @@ pub struct DataModel {
     pub recursive_types: BTreeSet<TypeId>,
     /// Reachable [`TypeId`]s whose generated Rust type requires a lifetime parameter `<'a>`.
     pub needs_lifetime: BTreeSet<TypeId>,
+    /// Estimated 64-bit C ABI `(size, align)` for every active [`TypeId`] (after alignment sorting
+    /// and optional/extension `ArenaRef` auto-boxing).
+    pub type_layouts: BTreeMap<TypeId, (usize, usize)>,
 }
 
 impl DataModel {
@@ -391,6 +475,12 @@ impl DataModel {
     #[inline]
     pub fn has_lifetime(&self, tid: TypeId) -> bool {
         self.needs_lifetime.contains(&tid)
+    }
+
+    /// Returns the estimated 64-bit `(size, align)` for `tid` (`(8, 8)` fallback if absent).
+    #[inline]
+    pub fn type_layout(&self, tid: TypeId) -> (usize, usize) {
+        self.type_layouts.get(&tid).copied().unwrap_or((8, 8))
     }
 
     /// Summarizes 3GPP ProtocolIE flattening statistics directly from `self.types` and `suppressed_types`.
@@ -468,7 +558,7 @@ pub fn build_data_model(
         .map_or_else(BTreeSet::new, |fp| fp.suppressed_types.clone());
 
     // 6. Materialize unified self-contained `LogicalType` graph for all active types.
-    let types = build_logical_types(
+    let mut types = build_logical_types(
         tables,
         &ir,
         &reachable,
@@ -477,7 +567,13 @@ pub fn build_data_model(
         flat_ie.as_ref(),
     );
 
-    // 7. Compute lifetime `'a` fixed-point directly over the unified `LogicalType` graph.
+    // 7. Bottom-up topological layout sizing, optional/extension `ArenaRef` auto-boxing
+    //    (`est_size >= arena_ref_opt_bytes`), canonical `OptionalRepr` classification, and
+    //    alignment-descending `layout_order` computation (must precede `compute_lifetimes` so
+    //    newly arena-boxed fields propagate `<'a>` to their enclosing types).
+    let type_layouts = compute_est_layout_and_arena_refs(&ir, &mut types, config.arena_ref_opt_bytes);
+
+    // 8. Compute lifetime `'a` fixed-point directly over the finalized `LogicalType` graph.
     let needs_lifetime = compute_lifetimes(&ir, &types);
 
     Ok(DataModel {
@@ -488,6 +584,7 @@ pub fn build_data_model(
         suppressed_types,
         recursive_types,
         needs_lifetime,
+        type_layouts,
     })
 }
 
@@ -870,6 +967,11 @@ fn build_logical_types(
                         has_preamble_bit: m.has_preamble_bit(),
                         is_extension: m.is_extension(),
                         storage,
+                        opt_repr: if m.has_preamble_bit() || m.is_extension() {
+                            OptionalRepr::AsnOpt
+                        } else {
+                            OptionalRepr::Mandatory
+                        },
                         keyed_open_type,
                     }
                 };
@@ -929,6 +1031,7 @@ fn build_logical_types(
                     ext_items,
                     total_field_count: total,
                     opt_root_count,
+                    layout_order: (0..total).collect(),
                 })
             }
             TypeKind::Choice => {
@@ -1038,6 +1141,558 @@ fn build_logical_types(
     out
 }
 
+#[inline]
+const fn align_up(offset: usize, align: usize) -> usize {
+    let a = if align == 0 { 1 } else { align };
+    (offset + a - 1) & !(a - 1)
+}
+
+#[inline]
+const fn asn_opt_size_align(inner_sz: usize, inner_al: usize) -> (usize, usize) {
+    let al = if inner_al == 0 { 1 } else { inner_al };
+    let val_off = align_up(1, al);
+    (align_up(val_off.saturating_add(inner_sz), al), al)
+}
+
+fn c_struct_size_align(fields: &[(usize, usize)]) -> (usize, usize) {
+    let mut off = 0usize;
+    let mut max_align = 1usize;
+    for &(sz, al) in fields {
+        let a = al.max(1);
+        off = align_up(off, a);
+        off = off.saturating_add(sz);
+        max_align = max_align.max(a);
+    }
+    (align_up(off, max_align), max_align)
+}
+
+fn c_enum_u16_size_align(variants: &[(usize, usize)], has_payload: bool) -> (usize, usize) {
+    if !has_payload {
+        return (2, 2);
+    }
+    let mut max_align = 2usize;
+    let mut max_payload = 0usize;
+    for &(sz, al) in variants {
+        max_align = max_align.max(al.max(1));
+        max_payload = max_payload.max(sz);
+    }
+    let payload_off = align_up(2, max_align);
+    (align_up(payload_off.saturating_add(max_payload), max_align), max_align)
+}
+
+/// Classifies the canonical compact wrapper [`OptionalRepr`] for a `SEQUENCE`/`SET` field or
+/// `FlatIeContainer` entry.
+fn classify_optional_repr(
+    ir: &RuleIrView<'_>,
+    types: &BTreeMap<TypeId, LogicalType>,
+    concrete_tid: TypeId,
+    is_opt: bool,
+    storage: EdgeStorage,
+    is_keyed_open_type: bool,
+) -> OptionalRepr {
+    if !is_opt {
+        return if storage == EdgeStorage::ArenaRef {
+            OptionalRepr::MandatoryArenaRef
+        } else {
+            OptionalRepr::Mandatory
+        };
+    }
+    match storage {
+        EdgeStorage::ArenaRef => return OptionalRepr::ArenaRef,
+        EdgeStorage::BoxedRef => return OptionalRepr::AsnOpt,
+        EdgeStorage::Inline => {}
+    }
+    if is_keyed_open_type {
+        return OptionalRepr::AsnOpt;
+    }
+    match types.get(&concrete_tid) {
+        Some(LogicalType::SeqOf(so)) if so.static_cap == 0 => OptionalRepr::OptSlice,
+        Some(LogicalType::FlatSingleIeList(_)) => OptionalRepr::OptSlice,
+        Some(LogicalType::Leaf(TypeKind::OctetString))
+            if ir.inline_octet_string(concrete_tid).is_none() =>
+        {
+            OptionalRepr::OptSlice
+        }
+        Some(LogicalType::Leaf(
+            TypeKind::OpenType
+            | TypeKind::ObjectIdentifier
+            | TypeKind::RelativeOid
+            | TypeKind::Real
+            | TypeKind::External,
+        )) => OptionalRepr::OptSlice,
+        Some(LogicalType::Leaf(k)) if k.is_character_string() => OptionalRepr::OptStr,
+        Some(LogicalType::Leaf(TypeKind::BitString)) => {
+            if ir.inline_bit_string(concrete_tid).is_some() {
+                OptionalRepr::AsnOpt
+            } else if let Some((_, _, width_bucket)) = ir.inline_small_bit_string(concrete_tid) {
+                OptionalRepr::OptSmallBits(width_bucket)
+            } else {
+                OptionalRepr::OptBitSlice
+            }
+        }
+        Some(LogicalType::Enum(e)) if !e.extensible && e.root_count == 1 && e.ext_count == 0 => {
+            OptionalRepr::OptUnitFlag
+        }
+        _ => OptionalRepr::AsnOpt,
+    }
+}
+
+/// Returns `(field_size, field_align)` for one field given its resolved [`OptionalRepr`] and
+/// inner concrete `(size, align)`.
+#[inline]
+const fn field_slot_size_align(
+    opt_repr: OptionalRepr,
+    storage: EdgeStorage,
+    child_layout: (usize, usize),
+) -> (usize, usize) {
+    match opt_repr {
+        OptionalRepr::Mandatory => {
+            if matches!(storage, EdgeStorage::BoxedRef | EdgeStorage::ArenaRef) {
+                (8, 8)
+            } else {
+                child_layout
+            }
+        }
+        OptionalRepr::MandatoryArenaRef | OptionalRepr::ArenaRef => (8, 8),
+        OptionalRepr::OptSlice | OptionalRepr::OptStr | OptionalRepr::OptBitSlice => (16, 8),
+        OptionalRepr::OptSmallBits(width_bucket) => small_bit_string_size_align(width_bucket),
+        OptionalRepr::OptUnitFlag => (1, 1),
+        OptionalRepr::AsnOpt => {
+            if matches!(storage, EdgeStorage::BoxedRef) {
+                asn_opt_size_align(8, 8)
+            } else {
+                asn_opt_size_align(child_layout.0, child_layout.1)
+            }
+        }
+    }
+}
+
+/// Bottom-up topological layout sizing, optional/extension `ArenaRef` auto-boxing
+/// (`est_size >= arena_ref_opt_bytes`), canonical `OptionalRepr` classification, and
+/// alignment-descending `layout_order` computation.
+fn compute_est_layout_and_arena_refs(
+    ir: &RuleIrView<'_>,
+    types: &mut BTreeMap<TypeId, LogicalType>,
+    arena_ref_opt_bytes: usize,
+) -> BTreeMap<TypeId, (usize, usize)> {
+    let nodes: Vec<TypeId> = types.keys().copied().collect();
+    let n = nodes.len();
+    let node_to_idx: BTreeMap<TypeId, usize> =
+        nodes.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+
+    // Build value-containment dependency graph (unboxed edges only).
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, &tid) in nodes.iter().enumerate() {
+        let Some(lt) = types.get(&tid) else {
+            continue;
+        };
+        let mut add_dep = |target: TypeId| {
+            if target != tid {
+                if let Some(&j) = node_to_idx.get(&target) {
+                    adj[i].push(j);
+                }
+            }
+        };
+        match lt {
+            LogicalType::Alias { concrete, .. } => add_dep(*concrete),
+            LogicalType::Struct(s) => {
+                for f in s.all_fields() {
+                    if f.storage == EdgeStorage::Inline {
+                        add_dep(f.concrete_tid);
+                    }
+                }
+            }
+            LogicalType::Choice(c) => {
+                for arm in c.root_arms.iter().chain(c.ext_arms.iter()) {
+                    if arm.storage == EdgeStorage::Inline {
+                        add_dep(arm.concrete_tid);
+                    }
+                }
+            }
+            LogicalType::KeyedOpenType(ot) => {
+                for e in &ot.entries {
+                    if e.storage == EdgeStorage::Inline {
+                        add_dep(e.concrete_tid);
+                    }
+                }
+            }
+            LogicalType::SeqOf(so) => {
+                if so.static_cap > 0 && so.elem_storage == EdgeStorage::Inline {
+                    add_dep(so.elem_concrete);
+                }
+            }
+            LogicalType::FlatIeContainer(c) => {
+                for e in &c.entries {
+                    if !e.use_arena_ref {
+                        add_dep(ir.resolve_alias(e.target_tid));
+                    }
+                }
+            }
+            LogicalType::FlatChoiceExt(ch) => {
+                for arm in &ch.regular_arms {
+                    if arm.storage == EdgeStorage::Inline {
+                        add_dep(arm.concrete_tid);
+                    }
+                }
+                for e in &ch.ext_entries {
+                    if !e.use_arena_ref {
+                        add_dep(ir.resolve_alias(e.target_tid));
+                    }
+                }
+            }
+            LogicalType::FlatPduEnvelope(env) => {
+                for e in &env.entries {
+                    if !e.use_arena_ref {
+                        add_dep(ir.resolve_alias(e.target_tid));
+                    }
+                }
+            }
+            LogicalType::Enum(_)
+            | LogicalType::FlatSingleIeList(_)
+            | LogicalType::FlatEmptyExt
+            | LogicalType::Leaf(_) => {}
+        }
+    }
+
+    // Iterative Tarjan SCC: emits SCCs in reverse topological order (children before parents).
+    let mut next_index = 0u32;
+    let mut disc: Vec<u32> = vec![u32::MAX; n];
+    let mut low: Vec<u32> = vec![0; n];
+    let mut on_stack: Vec<bool> = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut eval_order: Vec<TypeId> = Vec::with_capacity(n);
+
+    for start in 0..n {
+        if disc[start] != u32::MAX {
+            continue;
+        }
+        let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
+        disc[start] = next_index;
+        low[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+
+        while let Some((v, edge_pos)) = call_stack.last_mut() {
+            let v = *v;
+            if *edge_pos < adj[v].len() {
+                let w = adj[v][*edge_pos];
+                *edge_pos += 1;
+                if disc[w] == u32::MAX {
+                    disc[w] = next_index;
+                    low[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    low[v] = low[v].min(disc[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == disc[v] {
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        eval_order.push(nodes[w]);
+                        if w == v {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut layouts: BTreeMap<TypeId, (usize, usize)> = BTreeMap::new();
+
+    for tid in eval_order {
+        // Temporarily remove `tid` so we can mutate it while inspecting finalized child entries.
+        let Some(mut node) = types.remove(&tid) else {
+            continue;
+        };
+
+        let layout = match &mut node {
+            LogicalType::Leaf(kind) => match *kind {
+                TypeKind::Null => (0, 1),
+                TypeKind::Boolean => (1, 1),
+                TypeKind::Integer => match ir.int_scalar_for(tid) {
+                    IntScalar::U8 | IntScalar::I8 => (1, 1),
+                    IntScalar::U16 | IntScalar::I16 => (2, 2),
+                    IntScalar::U32 | IntScalar::I32 => (4, 4),
+                    IntScalar::U64 | IntScalar::I64 => (8, 8),
+                    IntScalar::I128 => (16, 16),
+                },
+                TypeKind::BitString => {
+                    if let Some(bits) = ir.inline_bit_string(tid) {
+                        if bits <= 8 {
+                            (1, 1)
+                        } else if bits <= 16 {
+                            (2, 2)
+                        } else if bits <= 32 {
+                            (4, 4)
+                        } else if bits <= 64 {
+                            (8, 8)
+                        } else {
+                            (16, 16)
+                        }
+                    } else if let Some((_, _, width_bucket)) = ir.inline_small_bit_string(tid) {
+                        small_bit_string_size_align(width_bucket)
+                    } else {
+                        (16, 8)
+                    }
+                }
+                TypeKind::OctetString => {
+                    if let Some(len) = ir.inline_octet_string(tid) {
+                        (len, 1)
+                    } else {
+                        (16, 8)
+                    }
+                }
+                k if k.is_character_string() => (16, 8),
+                TypeKind::ObjectIdentifier
+                | TypeKind::RelativeOid
+                | TypeKind::Real
+                | TypeKind::External
+                | TypeKind::OpenType => (16, 8),
+                _ => (0, 1),
+            },
+            LogicalType::Enum(e) => {
+                if !e.extensible {
+                    match e.repr_bits {
+                        8 => (1, 1),
+                        16 => (2, 2),
+                        _ => (4, 4),
+                    }
+                } else {
+                    (8, 4)
+                }
+            }
+            LogicalType::FlatEmptyExt | LogicalType::FlatSingleIeList(_) => (16, 8),
+            LogicalType::Alias { concrete, .. } => {
+                if *concrete == tid {
+                    (0, 1)
+                } else {
+                    layouts.get(concrete).copied().unwrap_or((8, 8))
+                }
+            }
+            LogicalType::SeqOf(so) => {
+                if so.static_cap == 0 {
+                    (16, 8)
+                } else {
+                    let elem = if so.elem_storage != EdgeStorage::Inline {
+                        (8, 8)
+                    } else {
+                        layouts.get(&so.elem_concrete).copied().unwrap_or((8, 8))
+                    };
+                    let al = elem.1.max(2);
+                    let data_off = align_up(2, al);
+                    let total = data_off.saturating_add(elem.0.saturating_mul(usize::from(so.static_cap)));
+                    (align_up(total, al), al)
+                }
+            }
+            LogicalType::Choice(c) => {
+                let mut variants = Vec::with_capacity(
+                    c.root_arms.len() + c.ext_arms.len() + usize::from(c.extensible),
+                );
+                let mut has_payload = c.extensible;
+                for arm in c.root_arms.iter().chain(c.ext_arms.iter()) {
+                    let lay = if arm.storage != EdgeStorage::Inline {
+                        (8, 8)
+                    } else {
+                        layouts.get(&arm.concrete_tid).copied().unwrap_or((8, 8))
+                    };
+                    if lay.0 > 0 {
+                        has_payload = true;
+                    }
+                    variants.push(lay);
+                }
+                if c.extensible {
+                    variants.push((24, 8));
+                }
+                c_enum_u16_size_align(&variants, has_payload)
+            }
+            LogicalType::KeyedOpenType(ot) => {
+                let mut variants =
+                    Vec::with_capacity(ot.entries.len() + usize::from(ot.extensible));
+                let mut has_payload = ot.extensible;
+                for e in &ot.entries {
+                    let lay = if e.storage != EdgeStorage::Inline {
+                        (8, 8)
+                    } else {
+                        layouts.get(&e.concrete_tid).copied().unwrap_or((8, 8))
+                    };
+                    if lay.0 > 0 {
+                        has_payload = true;
+                    }
+                    variants.push(lay);
+                }
+                if ot.extensible {
+                    variants.push((24, 8));
+                }
+                c_enum_u16_size_align(&variants, has_payload)
+            }
+            LogicalType::FlatChoiceExt(ch) => {
+                let mut variants = Vec::with_capacity(ch.regular_arms.len() + ch.ext_entries.len() + 1);
+                for arm in &ch.regular_arms {
+                    let lay = if arm.storage != EdgeStorage::Inline {
+                        (8, 8)
+                    } else {
+                        layouts.get(&arm.concrete_tid).copied().unwrap_or((8, 8))
+                    };
+                    variants.push(lay);
+                }
+                for e in &ch.ext_entries {
+                    let lay = if e.use_arena_ref {
+                        (8, 8)
+                    } else {
+                        let c = ir.resolve_alias(e.target_tid);
+                        layouts.get(&c).copied().unwrap_or((8, 8))
+                    };
+                    variants.push(lay);
+                }
+                variants.push((24, 8)); // UnknownExt(RawProtocolIe)
+                c_enum_u16_size_align(&variants, true)
+            }
+            LogicalType::FlatPduEnvelope(env) => {
+                let mut variants = Vec::with_capacity(env.entries.len() + 1);
+                for e in &env.entries {
+                    let lay = if e.use_arena_ref {
+                        (8, 8)
+                    } else {
+                        let c = ir.resolve_alias(e.target_tid);
+                        layouts.get(&c).copied().unwrap_or((8, 8))
+                    };
+                    variants.push(lay);
+                }
+                variants.push((24, 8)); // Unknown(RawProtocolIe)
+                c_enum_u16_size_align(&variants, true)
+            }
+            LogicalType::FlatIeContainer(c) => {
+                let mut sortable: Vec<(usize, usize, bool, usize)> =
+                    Vec::with_capacity(c.entries.len());
+                for (idx, e) in c.entries.iter_mut().enumerate() {
+                    let concrete = ir.resolve_alias(e.target_tid);
+                    let storage = if e.use_arena_ref {
+                        EdgeStorage::ArenaRef
+                    } else {
+                        EdgeStorage::Inline
+                    };
+                    e.opt_repr =
+                        classify_optional_repr(ir, types, concrete, !e.is_mandatory, storage, false);
+                    let child_lay = layouts.get(&concrete).copied().unwrap_or((8, 8));
+                    let (fsz, fal) = field_slot_size_align(e.opt_repr, storage, child_lay);
+                    sortable.push((idx, fal, e.opt_repr.is_opt_unit_flag(), fsz));
+                }
+                // Sort alignment descending; group OptUnitFlag at tail of align-1 in decl order.
+                sortable.sort_by_key(|&(idx, fal, is_uflag, _)| (core::cmp::Reverse(fal), is_uflag, idx));
+                c.layout_order = sortable.iter().map(|&(idx, _, _, _)| idx).collect();
+                let mut field_lays: Vec<(usize, usize)> =
+                    Vec::with_capacity(sortable.len() + usize::from(c.extensible));
+                let mut inserted_unknown = !c.extensible;
+                for &(_, fal, _, fsz) in &sortable {
+                    if !inserted_unknown && fal < 8 {
+                        field_lays.push((16, 8));
+                        inserted_unknown = true;
+                    }
+                    field_lays.push((fsz, fal));
+                }
+                if !inserted_unknown {
+                    field_lays.push((16, 8));
+                }
+                c_struct_size_align(&field_lays)
+            }
+            LogicalType::Struct(s) => {
+                let process_field = |f: &mut FieldModel,
+                                     sortable: &mut Vec<(usize, usize, bool, usize)>| {
+                    let is_opt = f.has_preamble_bit || f.is_extension;
+                    let child_lay = layouts.get(&f.concrete_tid).copied().unwrap_or((8, 8));
+
+                    // Auto-box optional/extension composite fields (`Struct | Choice | Flat*`)
+                    // whose finalized size >= `arena_ref_opt_bytes` into 8-byte `Option<&'a T>`.
+                    if arena_ref_opt_bytes > 0
+                        && is_opt
+                        && f.storage == EdgeStorage::Inline
+                        && f.keyed_open_type.is_none()
+                        && child_lay.0 >= arena_ref_opt_bytes
+                        && child_lay.0 > 0
+                        && matches!(
+                            types.get(&f.concrete_tid),
+                            Some(
+                                LogicalType::Struct(_)
+                                    | LogicalType::Choice(_)
+                                    | LogicalType::FlatIeContainer(_)
+                                    | LogicalType::FlatChoiceExt(_)
+                                    | LogicalType::FlatPduEnvelope(_)
+                            )
+                        )
+                    {
+                        f.storage = EdgeStorage::ArenaRef;
+                    }
+
+                    f.opt_repr = classify_optional_repr(
+                        ir,
+                        types,
+                        f.concrete_tid,
+                        is_opt,
+                        f.storage,
+                        f.keyed_open_type.is_some(),
+                    );
+                    let (fsz, fal) = field_slot_size_align(f.opt_repr, f.storage, child_lay);
+                    sortable.push((f.member_offset, fal, f.opt_repr.is_opt_unit_flag(), fsz));
+                };
+
+                let mut root_sortable: Vec<(usize, usize, bool, usize)> =
+                    Vec::with_capacity(s.root_fields.len());
+                for f in &mut s.root_fields {
+                    process_field(f, &mut root_sortable);
+                }
+                let mut ext_sortable: Vec<(usize, usize, bool, usize)> =
+                    Vec::with_capacity(s.total_field_count.saturating_sub(s.root_fields.len()));
+                for item in &mut s.ext_items {
+                    match item {
+                        ExtItemModel::Standalone(f) => process_field(f, &mut ext_sortable),
+                        ExtItemModel::Group { fields, .. } => {
+                            for f in fields {
+                                process_field(f, &mut ext_sortable);
+                            }
+                        }
+                    }
+                }
+
+                // Alignment-descending layout order within root and extension regions separately:
+                // keeps hot root fields packed in leading cache lines, preserves contiguous root
+                // `OptUnitFlag` runs for SWAR preamble packing, and keeps extension fields
+                // contiguous at the tail for vectorized `has_extensions` scanning.
+                root_sortable.sort_by_key(|&(mo, fal, is_uflag, _)| {
+                    (core::cmp::Reverse(fal), is_uflag, mo)
+                });
+                ext_sortable.sort_by_key(|&(mo, fal, is_uflag, _)| {
+                    (core::cmp::Reverse(fal), is_uflag, mo)
+                });
+                s.layout_order = root_sortable
+                    .iter()
+                    .chain(ext_sortable.iter())
+                    .map(|&(mo, _, _, _)| mo)
+                    .collect();
+                let field_lays: Vec<(usize, usize)> = root_sortable
+                    .iter()
+                    .chain(ext_sortable.iter())
+                    .map(|&(_, fal, _, fsz)| (fsz, fal))
+                    .collect();
+                c_struct_size_align(&field_lays)
+            }
+        };
+
+        layouts.insert(tid, layout);
+        types.insert(tid, node);
+    }
+
+    layouts
+}
+
 fn resolve_seq_member_open_type_key(
     tables: &IrTables<'_>,
     ir: &RuleIrView<'_>,
@@ -1110,7 +1765,10 @@ fn compute_lifetimes(
                 }
             }
             LogicalType::Leaf(kind) => match *kind {
-                TypeKind::BitString => ir.inline_bit_string(tid).is_none(),
+                TypeKind::BitString => {
+                    ir.inline_bit_string(tid).is_none()
+                        && ir.inline_small_bit_string(tid).is_none()
+                }
                 TypeKind::OctetString => ir.inline_octet_string(tid).is_none(),
                 k if k.is_character_string() => true,
                 TypeKind::ObjectIdentifier
@@ -1163,6 +1821,7 @@ fn compute_lifetimes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codegen::profile::DEFAULT_ARENA_REF_OPT_BYTES;
     use crate::{CompilerConfig, compile_sources};
 
     #[test]
@@ -1190,6 +1849,7 @@ END
             rule: CodegenRule::Uper,
             roots: vec!["Root".to_owned()],
             flatten_protocol_ie: false,
+            arena_ref_opt_bytes: DEFAULT_ARENA_REF_OPT_BYTES,
         };
         let model = build_data_model(&tables, &cfg).expect("build model");
         let ir = RuleIrView::new(&tables, CodegenRule::Uper);
@@ -1224,5 +1884,83 @@ END
             model.logical_type(leaf_tid),
             Some(LogicalType::Struct(s)) if s.root_fields.len() == 2
         ));
+    }
+
+    #[test]
+    fn compact_abi_layout_arena_ref_threshold_and_opt_repr_classification() {
+        let src = r#"
+TestCompactAbi DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+    Supported ::= ENUMERATED { supported }
+    SmallChild ::= SEQUENCE {
+        a INTEGER (0..255),
+        b INTEGER (0..65535),
+        c OCTET STRING (SIZE(16))
+    }
+    HeavyChild ::= SEQUENCE {
+        b0 OCTET STRING (SIZE(16)),
+        b1 OCTET STRING (SIZE(16)),
+        b2 OCTET STRING (SIZE(16)),
+        b3 OCTET STRING (SIZE(16))
+    }
+    Container ::= SEQUENCE {
+        flagA Supported OPTIONAL,
+        optSmall SmallChild OPTIONAL,
+        optHeavy HeavyChild OPTIONAL,
+        optOctets OCTET STRING OPTIONAL,
+        optText IA5String OPTIONAL,
+        optSmallBits BIT STRING (SIZE(1..32)) OPTIONAL,
+        optLongBits BIT STRING (SIZE(1..128)) OPTIONAL,
+        flagB Supported OPTIONAL,
+        optList SEQUENCE (SIZE(1..8)) OF INTEGER (0..255) OPTIONAL,
+        inlineBits BIT STRING (SIZE(1..16))
+    }
+END
+"#;
+        let compiled = compile_sources(&[("compact.asn", src)], &CompilerConfig::default())
+            .expect("compile TestCompactAbi");
+        let tables = compiled.tables.as_view();
+        let cfg = ModelConfig {
+            rule: CodegenRule::Uper,
+            roots: vec!["Container".to_owned()],
+            flatten_protocol_ie: false,
+            arena_ref_opt_bytes: DEFAULT_ARENA_REF_OPT_BYTES,
+        };
+        let model = build_data_model(&tables, &cfg).expect("build model");
+        let ir = RuleIrView::new(&tables, CodegenRule::Uper);
+        let find = |name: &str| {
+            model
+                .reachable
+                .iter()
+                .copied()
+                .find(|&t| ir.type_name(t) == Some(name))
+                .expect(name)
+        };
+
+        let small_tid = find("SmallChild");
+        let heavy_tid = find("HeavyChild");
+        let cont_tid = find("Container");
+        assert!(model.type_layout(small_tid).0 < 64);
+        assert_eq!(model.type_layout(heavy_tid), (64, 1));
+        assert!(!model.has_lifetime(heavy_tid));
+        assert!(model.has_lifetime(cont_tid));
+
+        let Some(LogicalType::Struct(s)) = model.logical_type(cont_tid) else {
+            panic!("Container must be Struct");
+        };
+        assert_eq!(s.root_fields[0].opt_repr, OptionalRepr::OptUnitFlag);
+        assert_eq!(s.root_fields[1].storage, EdgeStorage::Inline);
+        assert_eq!(s.root_fields[1].opt_repr, OptionalRepr::AsnOpt);
+        assert_eq!(s.root_fields[2].storage, EdgeStorage::ArenaRef);
+        assert_eq!(s.root_fields[2].opt_repr, OptionalRepr::ArenaRef);
+        assert_eq!(s.root_fields[3].opt_repr, OptionalRepr::OptSlice);
+        assert_eq!(s.root_fields[4].opt_repr, OptionalRepr::OptStr);
+        assert_eq!(s.root_fields[5].opt_repr, OptionalRepr::OptSmallBits(32));
+        assert_eq!(s.root_fields[6].opt_repr, OptionalRepr::OptBitSlice);
+        assert_eq!(s.root_fields[7].opt_repr, OptionalRepr::OptUnitFlag);
+        assert_eq!(s.root_fields[8].opt_repr, OptionalRepr::OptSlice);
+        assert_eq!(s.root_fields[9].opt_repr, OptionalRepr::Mandatory);
+
+        // Alignment-sorted layout places the two OptUnitFlag fields (0, 7) contiguously at the tail.
+        assert_eq!(&s.layout_order[s.layout_order.len() - 2..], &[0, 7]);
     }
 }

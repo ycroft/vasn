@@ -274,7 +274,7 @@ pub(crate) fn analyze_seq_of_loop_body(
             continue;
         };
         for f in &s.root_fields {
-            if f.storage != EdgeStorage::Inline || f.is_extension {
+            if f.storage == EdgeStorage::BoxedRef || f.is_extension {
                 continue;
             }
             let child_tid = f.concrete_tid;

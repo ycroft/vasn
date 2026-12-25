@@ -39,7 +39,7 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use vasn_codec_aper::{AsnOpt, BumpArena, OpenTypeLenPredictor};
+use vasn_codec_aper::{BumpArena, OpenTypeLenPredictor, OptSlice};
 
 /// Number of timed rounds for canonical replay benchmarks (`median_ns` = `p50`).
 const ROUNDS: usize = 11;
@@ -625,22 +625,22 @@ impl<'a, 's, T> Drop for ScopedSlicePatch<'a, 's, T> {
     }
 }
 
-/// Same scoped patch for `AsnOpt<&'a [u8]>` fields (e.g. `InitialContextSetupRequest::ue_radio_capability`).
+/// Same scoped patch for `OptSlice<'a, u8>` fields (e.g. `InitialContextSetupRequest::ue_radio_capability`).
 struct ScopedOptBytesPatch<'a, 's> {
-    slot: *mut AsnOpt<&'a [u8]>,
-    orig: AsnOpt<&'a [u8]>,
+    slot: *mut OptSlice<'a, u8>,
+    orig: OptSlice<'a, u8>,
     _pin_src: PhantomData<&'s [u8]>,
 }
 
 impl<'a, 's> ScopedOptBytesPatch<'a, 's> {
     #[inline]
-    fn new(slot: &mut AsnOpt<&'a [u8]>, temp: &'s [u8]) -> Self {
+    fn new(slot: &mut OptSlice<'a, u8>, temp: &'s [u8]) -> Self {
         let orig = *slot;
         // SAFETY: `slot` is exclusively borrowed and restored in `Drop` before `'s` ends.
         let temp_ext: &'a [u8] = unsafe { core::slice::from_raw_parts(temp.as_ptr(), temp.len()) };
-        *slot = AsnOpt::some(temp_ext);
+        *slot = OptSlice::some(temp_ext);
         Self {
-            slot: slot as *mut AsnOpt<&'a [u8]>,
+            slot: slot as *mut OptSlice<'a, u8>,
             orig,
             _pin_src: PhantomData,
         }
@@ -650,7 +650,7 @@ impl<'a, 's> ScopedOptBytesPatch<'a, 's> {
 impl<'a, 's> Drop for ScopedOptBytesPatch<'a, 's> {
     #[inline]
     fn drop(&mut self) {
-        // SAFETY: `self.slot` came from a valid `&mut AsnOpt<&'a [u8]>` and is unaliased on drop.
+        // SAFETY: `self.slot` came from a valid `&mut OptSlice<'a, u8>` and is unaliased on drop.
         unsafe {
             *self.slot = self.orig;
         }
@@ -1036,9 +1036,9 @@ fn decode_msg<'a>(
             let inner = if deep {
                 match &*pdu {
                     s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::InitialContextSetupRequest(req)) => {
-                        match req.ue_radio_capability {
-                            AsnOpt::Some(cap_bytes) => decode_s1_ue_radio_cap_deep(cap_bytes, arena),
-                            AsnOpt::None => DecodedInner::None,
+                        match req.ue_radio_capability.get() {
+                            Some(cap_bytes) => decode_s1_ue_radio_cap_deep(cap_bytes, arena),
+                            None => DecodedInner::None,
                         }
                     }
                     s1ap::S1apPdu::InitiatingMessage(s1ap::InitiatingMessage::UeCapabilityInfoIndication(ind)) => {

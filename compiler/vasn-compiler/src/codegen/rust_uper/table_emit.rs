@@ -443,9 +443,19 @@ pub(super) fn emit_uper_table_schema(out: &mut String, ctx: &UperEmitter<'_>) {
             img.struct_exts.len()
         );
         for se in &img.struct_exts {
+            let ext_off_expr = if let Some(first_mo) = se.first_ext_member {
+                let sname_static =
+                    rust_type_expr(ctx.ir, ctx.model, ctx.names, se.struct_tid, false, "'static");
+                let fname = &ctx.names.field_names[&se.struct_tid][first_mo];
+                format!(
+                    "{{ let __o = core::mem::offset_of!({sname_static}, {fname}); if __o < u16::MAX as usize {{ __o as u16 }} else {{ u16::MAX }} }}"
+                )
+            } else {
+                "u16::MAX".to_owned()
+            };
             let _ = writeln!(
                 out,
-                "    StructExtDesc {{ items_start: {}, item_count: {}, _pad: 0 }},",
+                "    StructExtDesc {{ items_start: {}, item_count: {}, ext_tail_offset: {ext_off_expr} }},",
                 se.items_start, se.item_count,
             );
         }
@@ -613,10 +623,52 @@ pub(super) fn emit_uper_table_schema(out: &mut String, ctx: &UperEmitter<'_>) {
                 Some(idx) => format!("{idx}"),
                 None => "NO_EXT_DESC".to_owned(),
             };
-            let sflags = if s.extensible {
-                "StructLayoutFlags::EXTENSIBLE"
+            let is_ptr_niche_mode = |m: FieldOptionalMode| {
+                matches!(
+                    m,
+                    FieldOptionalMode::OptArenaRef
+                        | FieldOptionalMode::OptNicheSlice
+                        | FieldOptionalMode::OptNicheBitSlice
+                        | FieldOptionalMode::ExtGroupArenaRef
+                        | FieldOptionalMode::ExtGroupNicheSlice
+                        | FieldOptionalMode::ExtGroupNicheBitSlice
+                )
+            };
+            let (all_ext_byte_tag, contiguous_ext_fields) = match s.ext_desc_idx {
+                Some(idx) => {
+                    let ed = &img.struct_exts[idx as usize];
+                    let istart = ed.items_start as usize;
+                    let iend = istart + ed.item_count as usize;
+                    let ext_slice = &img.ext_items[istart..iend];
+                    let all_byte = ext_slice.iter().all(|it| {
+                        let fs = it.fields_start as usize;
+                        let fe = fs + it.field_count as usize;
+                        img.fields[fs..fe]
+                            .iter()
+                            .all(|f| !is_ptr_niche_mode(f.optional_mode))
+                    });
+                    let contig = !ext_slice.is_empty()
+                        && ext_slice.windows(2).all(|w| {
+                            w[0].fields_start + u32::from(w[0].field_count) == w[1].fields_start
+                        });
+                    (all_byte, contig)
+                }
+                None => (true, false),
+            };
+            let mut sflag_parts: Vec<&'static str> = Vec::new();
+            if s.extensible {
+                sflag_parts.push("StructLayoutFlags::EXTENSIBLE");
+            }
+            if all_ext_byte_tag {
+                sflag_parts.push("StructLayoutFlags::ALL_EXT_BYTE_TAG");
+            }
+            if contiguous_ext_fields {
+                sflag_parts.push("StructLayoutFlags::CONTIGUOUS_EXT_FIELDS");
+            }
+            let sflags = if sflag_parts.is_empty() {
+                "StructLayoutFlags::NONE".to_owned()
             } else {
-                "StructLayoutFlags::NONE"
+                sflag_parts.join(" | ")
             };
             let _ = writeln!(
                 out,
@@ -755,6 +807,20 @@ fn uper_op_tuple(op: FieldStorageOp) -> (&'static str, u16, String) {
             };
             (sk, u16::from(bits), "TypeId::INVALID".to_owned())
         }
+        FieldStorageOp::FastSmallBits {
+            width_bucket,
+            lb,
+            ub,
+        } => {
+            let sk = match width_bucket {
+                8 => "FieldStorageKind::FastSmallBitsU8",
+                16 => "FieldStorageKind::FastSmallBitsU16",
+                32 => "FieldStorageKind::FastSmallBitsU32",
+                _ => "FieldStorageKind::FastSmallBitsU64",
+            };
+            let aux = (u16::from(lb) << 8) | u16::from(ub);
+            (sk, aux, "TypeId::INVALID".to_owned())
+        }
         FieldStorageOp::InlineBytes { len } => (
             "FieldStorageKind::InlineBytes",
             u16::from(len),
@@ -876,10 +942,46 @@ fn render_uper_field_entry(out: &mut String, ctx: &UperEmitter<'_>, f: &LoweredF
                         "    FieldLayoutEntry::mandatory(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),"
                     );
                 }
+                FieldOptionalMode::MandatoryArenaRef => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::mandatory_arena_ref(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),"
+                    );
+                }
                 FieldOptionalMode::Optional => {
                     let _ = writeln!(
                         out,
                         "    FieldLayoutEntry::optional(core::mem::offset_of!({sname_static}, {fname}), AsnOpt::<{field_ty_static}>::VALUE_OFFSET, {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),"
+                    );
+                }
+                FieldOptionalMode::OptArenaRef => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::optional_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_ARENA_REF),"
+                    );
+                }
+                FieldOptionalMode::OptNicheSlice => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::optional_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_NICHE_SLICE),"
+                    );
+                }
+                FieldOptionalMode::OptNicheBitSlice => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::optional_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_NICHE_BIT_SLICE),"
+                    );
+                }
+                FieldOptionalMode::OptSmallBits => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::optional_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_SMALL_BITS),"
+                    );
+                }
+                FieldOptionalMode::OptUnitFlag => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::optional_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, 1, {aux}, FieldLayoutFlags::OPT_REPR_UNIT_FLAG),"
                     );
                 }
                 FieldOptionalMode::ExtGroupMandatory => {
@@ -888,8 +990,35 @@ fn render_uper_field_entry(out: &mut String, ctx: &UperEmitter<'_>, f: &LoweredF
                         "    FieldLayoutEntry::ext_group_mandatory(core::mem::offset_of!({sname_static}, {fname}), AsnOpt::<{field_ty_static}>::VALUE_OFFSET, {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}),"
                     );
                 }
-                FieldOptionalMode::OptArenaRef | FieldOptionalMode::MandatoryArenaRef => {
-                    unreachable!("ArenaRef optional modes are APER Flat-IE only")
+                FieldOptionalMode::ExtGroupArenaRef => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::ext_group_mandatory_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_ARENA_REF),"
+                    );
+                }
+                FieldOptionalMode::ExtGroupNicheSlice => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::ext_group_mandatory_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_NICHE_SLICE),"
+                    );
+                }
+                FieldOptionalMode::ExtGroupNicheBitSlice => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::ext_group_mandatory_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_NICHE_BIT_SLICE),"
+                    );
+                }
+                FieldOptionalMode::ExtGroupSmallBits => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::ext_group_mandatory_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, core::mem::align_of::<{field_ty_static}>(), {aux}, FieldLayoutFlags::OPT_REPR_SMALL_BITS),"
+                    );
+                }
+                FieldOptionalMode::ExtGroupUnitFlag => {
+                    let _ = writeln!(
+                        out,
+                        "    FieldLayoutEntry::ext_group_mandatory_compact(core::mem::offset_of!({sname_static}, {fname}), {type_id_expr}, {sk_str}, 1, {aux}, FieldLayoutFlags::OPT_REPR_UNIT_FLAG),"
+                    );
                 }
             }
         }

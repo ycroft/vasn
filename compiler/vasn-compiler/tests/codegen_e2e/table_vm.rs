@@ -142,7 +142,7 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
         };
         let driver = format!(
             r#"
-            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor}};
+            use {codec_crate}::{{AsnOpt, BumpArena, OpenTypeLenPredictor, OptSlice}};
 
             fn main() {{
                 let mut pred = OpenTypeLenPredictor::new();
@@ -166,7 +166,7 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
                     }}),
                     ch2: {tbl_crate}::SharedChoice::B(false),
                     ke2: {tbl_crate}::KnownExtEnum::UnknownExt(5),
-                    extra_raw: AsnOpt::some(&[0xCA, 0xFE]),
+                    extra_raw: OptSlice::some(&[0xCA, 0xFE]),
                 }};
                 let v1 = {unr_crate}::RootMsg {{
                     first: {unr_crate}::ChildWithOpen {{
@@ -183,7 +183,7 @@ fn e2e_stage1b_zero_reloc_custom_dispatch_open_type_slice_and_ir_pruning() {
                     }}),
                     ch2: {unr_crate}::SharedChoice::B(false),
                     ke2: {unr_crate}::KnownExtEnum::UnknownExt(5),
-                    extra_raw: AsnOpt::some(&[0xCA, 0xFE]),
+                    extra_raw: OptSlice::some(&[0xCA, 0xFE]),
                 }};
 
                 let w0 = v0.encode_pdu(&mut b0, &mut pred).unwrap();
@@ -763,6 +763,351 @@ fn e2e_stage3b_pure_table_ext_choice_ioc_and_fast_ext_enum() {
             &[
                 (&tbl_crate, lib_tbl.as_path()),
                 (&unr_crate, lib_unr.as_path()),
+            ],
+        );
+    }
+}
+
+#[test]
+fn e2e_compact_arena_abi_all_wrappers_sizes_and_parity_aper_and_uper() {
+    let asn = r#"
+        Compact-Abi-E2E DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+        SupFlag ::= ENUMERATED { supported }
+
+        SmallChild ::= SEQUENCE {
+            a INTEGER (0..255),
+            b BOOLEAN
+        }
+
+        HeavyChild ::= SEQUENCE {
+            p0 OCTET STRING (SIZE(16)),
+            p1 OCTET STRING (SIZE(16)),
+            p2 OCTET STRING (SIZE(16)),
+            p3 OCTET STRING (SIZE(16)),
+            tag INTEGER (0..65535)
+        }
+
+        HeavyChoice ::= CHOICE {
+            empty NULL,
+            heavy HeavyChild
+        }
+
+        FlagRun8 ::= SEQUENCE {
+            f0 SupFlag OPTIONAL,
+            f1 SupFlag OPTIONAL,
+            f2 SupFlag OPTIONAL,
+            f3 SupFlag OPTIONAL,
+            f4 SupFlag OPTIONAL,
+            f5 SupFlag OPTIONAL,
+            f6 SupFlag OPTIONAL,
+            f7 SupFlag OPTIONAL,
+            heavy-opt HeavyChild OPTIONAL
+        }
+
+        CompactPdu ::= SEQUENCE {
+            -- Deliberately interleaved alignments to verify alignment-descending layout sorting
+            tiny-a    INTEGER (0..255),
+            opt-bytes OCTET STRING (SIZE(0..32)) OPTIONAL,
+            opt-str   IA5String (SIZE(0..16)) OPTIONAL,
+            opt-list  SEQUENCE (SIZE(0..8)) OF INTEGER (0..1023) OPTIONAL,
+            mand-bits BIT STRING (SIZE(0..128)),
+            opt-bits  BIT STRING (SIZE(0..128)) OPTIONAL,
+            sb8       BIT STRING (SIZE(0..6)),
+            opt-sb8   BIT STRING (SIZE(0..6)) OPTIONAL,
+            sb16      BIT STRING (SIZE(1..16)),
+            opt-sb16  BIT STRING (SIZE(1..16)) OPTIONAL,
+            sb32      BIT STRING (SIZE(1..32)),
+            opt-sb32  BIT STRING (SIZE(1..32)) OPTIONAL,
+            sb64      BIT STRING (SIZE(1..64)),
+            opt-sb64  BIT STRING (SIZE(1..64)) OPTIONAL,
+            small-opt SmallChild OPTIONAL,
+            heavy-opt HeavyChild OPTIONAL,
+            heavy-ch  HeavyChoice OPTIONAL,
+            flags     FlagRun8,
+            ...,
+            ext-heavy HeavyChild OPTIONAL,
+            [[
+                eg-heavy HeavyChild,
+                eg-sb16  BIT STRING (SIZE(1..16)) OPTIONAL,
+                eg-flag  SupFlag OPTIONAL,
+                eg-bytes OCTET STRING (SIZE(0..8)) OPTIONAL
+            ]]
+        }
+        END
+    "#;
+
+    let schema = compile_sources(&[("compact_abi.asn", asn)], &CompilerConfig::default())
+        .expect("compile Compact-Abi-E2E");
+    let view = schema.tables.as_view();
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("compact_abi_e2e");
+
+    for (rule, suffix) in [(CodegenRule::Aper, "aper"), (CodegenRule::Uper, "uper")] {
+        let roots = vec!["CompactPdu".to_owned()];
+        let tbl_gen = generate_rust(
+            &view,
+            &CodegenConfig {
+                rule,
+                roots: roots.clone(),
+                profile: CodegenProfile::pure_table(),
+                no_std_header: true,
+            },
+        )
+        .expect("gen table");
+        let auto_gen = generate_rust(
+            &view,
+            &CodegenConfig {
+                rule,
+                roots: roots.clone(),
+                profile: CodegenProfile::auto_unroll(),
+                no_std_header: true,
+            },
+        )
+        .expect("gen auto");
+        let unr_gen = generate_rust(
+            &view,
+            &CodegenConfig {
+                rule,
+                roots: roots.clone(),
+                profile: CodegenProfile::full_unroll(),
+                no_std_header: true,
+            },
+        )
+        .expect("gen unrolled");
+
+        // Verify `arena_ref_opt_bytes = 0` disables ArenaRef auto-boxing on HeavyChild.
+        let mut no_box_profile = CodegenProfile::pure_table();
+        no_box_profile.arena_ref_opt_bytes = 0;
+        let nobox_gen = generate_rust(
+            &view,
+            &CodegenConfig {
+                rule,
+                roots,
+                profile: no_box_profile,
+                no_std_header: true,
+            },
+        )
+        .expect("gen nobox");
+        assert!(
+            nobox_gen.source.contains("pub heavy_opt: AsnOpt<HeavyChild>"),
+            "{suffix}: arena_ref_opt_bytes=0 must keep heavy_opt inline as AsnOpt<HeavyChild>"
+        );
+        assert!(
+            tbl_gen.source.contains("pub heavy_opt: Option<&'a HeavyChild>"),
+            "{suffix}: default arena_ref_opt_bytes=64 must auto-box heavy_opt to Option<&'a HeavyChild>"
+        );
+
+        let c_tbl = format!("cabi_{suffix}_tbl");
+        let c_auto = format!("cabi_{suffix}_auto");
+        let c_unr = format!("cabi_{suffix}_unr");
+        let lib_tbl = compile_generated_lib(&tmp.path, &c_tbl, &tbl_gen.source, rule, &rlib_dir);
+        let lib_auto = compile_generated_lib(&tmp.path, &c_auto, &auto_gen.source, rule, &rlib_dir);
+        let lib_unr = compile_generated_lib(&tmp.path, &c_unr, &unr_gen.source, rule, &rlib_dir);
+
+        let codec_crate = match rule {
+            CodegenRule::Aper => "vasn_codec_aper",
+            CodegenRule::Uper => "vasn_codec_uper",
+        };
+        let driver = format!(
+            r#"
+            use core::mem::size_of;
+            use {codec_crate}::{{
+                AsnOpt, BitSlice, BumpArena, CodecError, OpenTypeLenPredictor,
+                OptBitSlice, OptSlice, OptSmallBitString16, OptSmallBitString32,
+                OptSmallBitString64, OptSmallBitString8, OptStr, OptUnitFlag,
+                SmallBitString16, SmallBitString32, SmallBitString64, SmallBitString8,
+            }};
+
+            fn main() {{
+                // 1. Verify exact compact wrapper sizes and struct size shrinkage.
+                assert_eq!(size_of::<BitSlice<'static>>(), 16);
+                assert_eq!(size_of::<OptBitSlice<'static>>(), 16);
+                assert_eq!(size_of::<OptSlice<'static, u8>>(), 16);
+                assert_eq!(size_of::<OptStr<'static>>(), 16);
+                assert_eq!(size_of::<SmallBitString8>(), 2);
+                assert_eq!(size_of::<OptSmallBitString8>(), 2);
+                assert_eq!(size_of::<SmallBitString16>(), 4);
+                assert_eq!(size_of::<OptSmallBitString16>(), 4);
+                assert_eq!(size_of::<SmallBitString32>(), 8);
+                assert_eq!(size_of::<OptSmallBitString32>(), 8);
+                assert_eq!(size_of::<SmallBitString64>(), 16);
+                assert_eq!(size_of::<OptSmallBitString64>(), 16);
+                assert_eq!(size_of::<OptUnitFlag<{c_tbl}::SupFlag>>(), 1);
+                // FlagRun8 has 1 Option<&HeavyChild> (8B) + 8 OptUnitFlag (8B) = 16B!
+                assert_eq!(size_of::<{c_tbl}::FlagRun8<'static>>(), 16);
+                assert_eq!(size_of::<{c_tbl}::FlagRun8<'static>>(), size_of::<{c_auto}::FlagRun8<'static>>());
+                assert_eq!(size_of::<{c_tbl}::FlagRun8<'static>>(), size_of::<{c_unr}::FlagRun8<'static>>());
+                // CompactPdu must stay compact (all 4 HeavyChild/HeavyChoice optionals boxed to 8B each).
+                assert!(size_of::<{c_tbl}::CompactPdu<'static>>() <= 224, "CompactPdu unexpectedly large: {{}}", size_of::<{c_tbl}::CompactPdu<'static>>());
+                assert_eq!(size_of::<{c_tbl}::CompactPdu<'static>>(), size_of::<{c_auto}::CompactPdu<'static>>());
+                assert_eq!(size_of::<{c_tbl}::CompactPdu<'static>>(), size_of::<{c_unr}::CompactPdu<'static>>());
+
+                let mut pred = OpenTypeLenPredictor::new();
+                let mut b0 = [0u8; 512];
+                let mut b1 = [0u8; 512];
+                let mut b2 = [0u8; 512];
+                let mut a0_mem = [0u8; 8192];
+                let mut a1_mem = [0u8; 8192];
+                let mut a2_mem = [0u8; 8192];
+
+                let heavy_val = {c_unr}::HeavyChild {{
+                    p0: [0x11; 16], p1: [0x22; 16], p2: [0x33; 16], p3: [0x44; 16], tag: 0xBEEF,
+                }};
+                let heavy_choice_val = {c_unr}::HeavyChoice::Heavy(heavy_val.clone());
+                let empty_u8: &[u8] = &[];
+                let empty_u16: &[u16] = &[];
+                let non_empty_u16: &[u16] = &[0, 511, 1023];
+                let bit_bytes_70: &[u8] = &[0xAA, 0x55, 0xF0, 0x0F, 0x12, 0x34, 0x56, 0x78, 0xFC];
+                let bit_bytes_13: &[u8] = &[0xA5, 0xB8];
+
+                // 2. Test 4 thorough cases:
+                //    (0) all-None optionals + 0-bit BitSlice + 0-bit SmallBitString8
+                //    (1) Some(empty) on OptSlice/OptStr/OptBitSlice/OptSmallBitString8 (proves None != Some(empty)!)
+                //    (2) All root optionals populated (including ArenaRef HeavyChild & HeavyChoice + 8-flag mask 0xA5)
+                //    (3) Root + standalone ArenaRef extension + [[...]] extension group (ArenaRef + OptSmallBitString16 + OptUnitFlag + OptSlice)
+                for case in 0..4usize {{
+                    let mask: u8 = match case {{ 0 => 0x00, 1 => 0xFF, 2 => 0xA5, _ => 0x5A }};
+                    let mk_f = |bit: u8| if ((mask >> bit) & 1) != 0 {{
+                        OptUnitFlag::some({c_unr}::SupFlag::Supported)
+                    }} else {{
+                        OptUnitFlag::none()
+                    }};
+                    let pdu = {c_unr}::CompactPdu {{
+                        tiny_a: (case as u8) * 17,
+                        opt_bytes: match case {{
+                            0 => OptSlice::none(),
+                            1 => OptSlice::some(empty_u8),
+                            _ => OptSlice::some(&[0xDE, 0xAD, 0xBE, 0xEF]),
+                        }},
+                        opt_str: match case {{
+                            0 => OptStr::none(),
+                            1 => OptStr::some(""),
+                            _ => OptStr::some("vasn-compact"),
+                        }},
+                        opt_list: match case {{
+                            0 => OptSlice::none(),
+                            1 => OptSlice::some(empty_u16),
+                            _ => OptSlice::some(non_empty_u16),
+                        }},
+                        mand_bits: match case {{
+                            0 => BitSlice::empty(),
+                            1 => BitSlice::from_bytes(bit_bytes_13, 13),
+                            _ => BitSlice::from_bytes(bit_bytes_70, 70),
+                        }},
+                        opt_bits: match case {{
+                            0 => OptBitSlice::none(),
+                            1 => OptBitSlice::some(BitSlice::empty()),
+                            2 => OptBitSlice::some(BitSlice::from_bytes(bit_bytes_13, 13)),
+                            _ => OptBitSlice::some(BitSlice::from_bytes(bit_bytes_70, 70)),
+                        }},
+                        sb8: SmallBitString8::new(if case == 0 {{ 0 }} else {{ 0b1010_1100 }}, if case == 0 {{ 0 }} else {{ 6 }}),
+                        opt_sb8: match case {{
+                            0 => OptSmallBitString8::none(),
+                            1 => OptSmallBitString8::some(SmallBitString8::new(0, 0)),
+                            _ => OptSmallBitString8::some(SmallBitString8::new(0b1101_0000, 5)),
+                        }},
+                        sb16: SmallBitString16::new(0xA5C0, 11),
+                        opt_sb16: match case {{
+                            0 => OptSmallBitString16::none(),
+                            1 => OptSmallBitString16::some(SmallBitString16::new(0x8000, 1)),
+                            _ => OptSmallBitString16::some(SmallBitString16::new(0xBEEF, 16)),
+                        }},
+                        sb32: SmallBitString32::new(0xDEAD_BEE0, 27),
+                        opt_sb32: if case >= 2 {{ OptSmallBitString32::some(SmallBitString32::new(0xCAFE_BABE, 32)) }} else {{ OptSmallBitString32::none() }},
+                        sb64: SmallBitString64::new(0x0123_4567_89AB_CDEF, 64),
+                        opt_sb64: if case >= 1 {{ OptSmallBitString64::some(SmallBitString64::new(0xF000_0000_0000_0000, 4)) }} else {{ OptSmallBitString64::none() }},
+                        small_opt: if case >= 2 {{ AsnOpt::some({c_unr}::SmallChild {{ a: 77, b: true }}) }} else {{ AsnOpt::none() }},
+                        heavy_opt: if case >= 2 {{ Some(&heavy_val) }} else {{ None }},
+                        heavy_ch: if case >= 2 {{ Some(&heavy_choice_val) }} else {{ None }},
+                        flags: {c_unr}::FlagRun8 {{
+                            f0: mk_f(7), f1: mk_f(6), f2: mk_f(5), f3: mk_f(4),
+                            f4: mk_f(3), f5: mk_f(2), f6: mk_f(1), f7: mk_f(0),
+                            heavy_opt: if case == 3 {{ Some(&heavy_val) }} else {{ None }},
+                        }},
+                        ext_heavy: if case == 3 {{ Some(&heavy_val) }} else {{ None }},
+                        eg_heavy: if case == 3 {{ Some(&heavy_val) }} else {{ None }},
+                        eg_sb16: if case == 3 {{ OptSmallBitString16::some(SmallBitString16::new(0xABCD, 16)) }} else {{ OptSmallBitString16::none() }},
+                        eg_flag: if case == 3 {{ OptUnitFlag::some({c_unr}::SupFlag::Supported) }} else {{ OptUnitFlag::none() }},
+                        eg_bytes: if case == 3 {{ OptSlice::some(&[1, 2, 3]) }} else {{ OptSlice::none() }},
+                    }};
+
+                    let w_unr = pdu.encode_pdu(&mut b2, &mut pred).expect("unrolled encode");
+
+                    let mut a0 = BumpArena::new(&mut a0_mem);
+                    let dec_tbl = {c_tbl}::CompactPdu::decode_pdu(w_unr, &mut a0).expect("table decode");
+                    let w_tbl = dec_tbl.encode_pdu(&mut b0, &mut pred).expect("table encode");
+                    assert_eq!(w_tbl, w_unr, "{suffix}: case={{case}} Table vs Unrolled wire mismatch");
+
+                    let mut a1 = BumpArena::new(&mut a1_mem);
+                    let dec_auto = {c_auto}::CompactPdu::decode_pdu(w_unr, &mut a1).expect("auto decode");
+                    let w_auto = dec_auto.encode_pdu(&mut b1, &mut pred).expect("auto encode");
+                    assert_eq!(w_auto, w_unr, "{suffix}: case={{case}} Auto vs Unrolled wire mismatch");
+
+                    let mut a2 = BumpArena::new(&mut a2_mem);
+                    let dec_unr = {c_unr}::CompactPdu::decode_pdu(w_tbl, &mut a2).expect("unrolled decode");
+                    assert_eq!(*dec_unr, pdu, "{suffix}: case={{case}} roundtrip struct mismatch");
+                    if case == 0 {{
+                        assert!(dec_unr.opt_bytes.is_none());
+                        assert!(dec_unr.opt_str.is_none());
+                        assert!(dec_unr.opt_list.is_none());
+                        assert!(dec_unr.opt_bits.is_none());
+                        assert!(dec_unr.opt_sb8.is_none());
+                    }} else if case == 1 {{
+                        assert_eq!(dec_unr.opt_bytes.get(), Some(empty_u8));
+                        assert_eq!(dec_unr.opt_str.get(), Some(""));
+                        assert_eq!(dec_unr.opt_list.get(), Some(empty_u16));
+                        assert_eq!(dec_unr.opt_bits.get(), Some(BitSlice::empty()));
+                        assert_eq!(dec_unr.opt_sb8.get(), Some(SmallBitString8::new(0, 0)));
+                    }}
+                }}
+
+                // 3. Invalid SmallBitString length (> ub) must reject cleanly with InvalidConstraint.
+                let bad_pdu = {c_unr}::CompactPdu {{
+                    tiny_a: 0,
+                    opt_bytes: OptSlice::none(),
+                    opt_str: OptStr::none(),
+                    opt_list: OptSlice::none(),
+                    mand_bits: BitSlice::empty(),
+                    opt_bits: OptBitSlice::none(),
+                    sb8: SmallBitString8::new(0, 7), // ub = 6!
+                    opt_sb8: OptSmallBitString8::none(),
+                    sb16: SmallBitString16::new(0, 1),
+                    opt_sb16: OptSmallBitString16::none(),
+                    sb32: SmallBitString32::new(0, 1),
+                    opt_sb32: OptSmallBitString32::none(),
+                    sb64: SmallBitString64::new(0, 1),
+                    opt_sb64: OptSmallBitString64::none(),
+                    small_opt: AsnOpt::none(),
+                    heavy_opt: None,
+                    heavy_ch: None,
+                    flags: {c_unr}::FlagRun8 {{
+                        f0: OptUnitFlag::none(), f1: OptUnitFlag::none(),
+                        f2: OptUnitFlag::none(), f3: OptUnitFlag::none(),
+                        f4: OptUnitFlag::none(), f5: OptUnitFlag::none(),
+                        f6: OptUnitFlag::none(), f7: OptUnitFlag::none(),
+                        heavy_opt: None,
+                    }},
+                    ext_heavy: None,
+                    eg_heavy: None,
+                    eg_sb16: OptSmallBitString16::none(),
+                    eg_flag: OptUnitFlag::none(),
+                    eg_bytes: OptSlice::none(),
+                }};
+                assert_eq!(bad_pdu.encode_pdu(&mut b2, &mut pred), Err(CodecError::InvalidConstraint));
+            }}
+            "#
+        );
+
+        compile_and_run_driver(
+            &tmp.path,
+            &format!("run_cabi_{suffix}"),
+            &driver,
+            rule,
+            &rlib_dir,
+            &[
+                (&c_tbl, lib_tbl.as_path()),
+                (&c_auto, lib_auto.as_path()),
+                (&c_unr, lib_unr.as_path()),
             ],
         );
     }

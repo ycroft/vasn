@@ -113,7 +113,7 @@ pub(crate) fn collect_struct_child_choices(
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for f in &s.root_fields {
-        if f.storage != EdgeStorage::Inline || f.is_extension {
+        if f.storage == EdgeStorage::BoxedRef || f.is_extension {
             continue;
         }
         let child = f.concrete_tid;
@@ -354,7 +354,7 @@ fn enqueue_root_body_children(
     queue: &mut VecDeque<(TypeId, usize, usize)>,
 ) {
     for f in &st.root_fields {
-        if f.storage != EdgeStorage::Inline || f.is_extension {
+        if f.storage == EdgeStorage::BoxedRef || f.is_extension {
             continue;
         }
         let child = f.concrete_tid;

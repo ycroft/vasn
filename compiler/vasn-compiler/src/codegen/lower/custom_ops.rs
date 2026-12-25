@@ -21,6 +21,8 @@ pub enum CanonicalTypeKey {
     Unit,
     /// Primitive integer or inline `BIT STRING` scalar (`u8..u128`, `i8..i128`).
     Scalar(u8),
+    /// `SmallBitString{8,16,32,64}` (`8 | 16 | 32 | 64`).
+    SmallBitString(u8),
     /// `BitSlice<'a>`
     BitSlice,
     /// `[u8; N]`
@@ -307,6 +309,11 @@ enum LeafWireKey {
     },
     Nominal(TypeId),
     BitStringInline(u32),
+    BitStringSmall {
+        lb: u8,
+        ub: u8,
+        width_bucket: u8,
+    },
     BitStringSlice {
         lb: u32,
         ub: Option<u32>,
@@ -893,6 +900,8 @@ pub(crate) fn canonical_type_key(
             TypeKind::BitString => {
                 if let Some(bits) = ir.inline_bit_string(tid) {
                     CanonicalTypeKey::Scalar(bit_string_scalar_tag(bits))
+                } else if let Some((_, _, width_bucket)) = ir.inline_small_bit_string(tid) {
+                    CanonicalTypeKey::SmallBitString(width_bucket)
                 } else {
                     CanonicalTypeKey::BitSlice
                 }
@@ -1021,6 +1030,12 @@ fn build_leaf_wire_key(
             TypeKind::BitString => {
                 if let Some(bits) = ir.inline_bit_string(concrete) {
                     LeafWireKey::BitStringInline(bits)
+                } else if let Some((lb, ub, width_bucket)) = ir.inline_small_bit_string(concrete) {
+                    LeafWireKey::BitStringSmall {
+                        lb,
+                        ub,
+                        width_bucket,
+                    }
                 } else {
                     let (lb, ub, ext) = ir.size_bounds(concrete);
                     LeafWireKey::BitStringSlice { lb, ub, ext }

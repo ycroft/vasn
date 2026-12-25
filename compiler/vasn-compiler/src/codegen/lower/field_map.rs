@@ -179,19 +179,8 @@ impl TableLowerer<'_> {
                     preamble_bits += 1;
                 }
                 let boxed = f.storage == EdgeStorage::BoxedRef;
-                let arena_ref = f.storage == EdgeStorage::ArenaRef;
                 let op = self.resolve_seq_member_op(tid, f);
-                let optional_mode = if arena_ref {
-                    if f.has_preamble_bit {
-                        FieldOptionalMode::OptArenaRef
-                    } else {
-                        FieldOptionalMode::MandatoryArenaRef
-                    }
-                } else if f.has_preamble_bit {
-                    FieldOptionalMode::Optional
-                } else {
-                    FieldOptionalMode::Mandatory
-                };
+                let optional_mode = FieldOptionalMode::from_opt_repr(f.opt_repr, false);
 
                 self.image.fields.push(LoweredFieldEntry {
                     target: FieldTarget::StructMember {
@@ -228,13 +217,9 @@ impl TableLowerer<'_> {
                     match item {
                         ExtItemModel::Standalone(f) => {
                             let boxed = f.storage == EdgeStorage::BoxedRef;
-                            let arena_ref = f.storage == EdgeStorage::ArenaRef;
                             let op = self.resolve_seq_member_op(tid, f);
-                            let optional_mode = if arena_ref {
-                                FieldOptionalMode::OptArenaRef
-                            } else {
-                                FieldOptionalMode::Optional
-                            };
+                            let optional_mode =
+                                FieldOptionalMode::from_opt_repr(f.opt_repr, false);
                             self.image.fields.push(LoweredFieldEntry {
                                 target: FieldTarget::StructMember {
                                     struct_tid: tid,
@@ -259,15 +244,11 @@ impl TableLowerer<'_> {
                         } => {
                             for f in fields {
                                 let boxed = f.storage == EdgeStorage::BoxedRef;
-                                let arena_ref = f.storage == EdgeStorage::ArenaRef;
                                 let op = self.resolve_seq_member_op(tid, f);
-                                let optional_mode = if arena_ref {
-                                    FieldOptionalMode::OptArenaRef
-                                } else if f.has_preamble_bit {
-                                    FieldOptionalMode::Optional
-                                } else {
-                                    FieldOptionalMode::ExtGroupMandatory
-                                };
+                                let optional_mode = FieldOptionalMode::from_opt_repr(
+                                    f.opt_repr,
+                                    !f.has_preamble_bit,
+                                );
                                 self.image.fields.push(LoweredFieldEntry {
                                     target: FieldTarget::StructMember {
                                         struct_tid: tid,
@@ -289,9 +270,21 @@ impl TableLowerer<'_> {
                     }
                 }
                 let ext_idx = self.image.struct_exts.len() as u32;
+                let root_cnt = s.root_fields.len();
+                let first_ext_member = s.layout_order.get(root_cnt).copied().filter(|_| {
+                    s.all_fields().skip(root_cnt).all(|f| {
+                        !matches!(
+                            f.opt_repr,
+                            crate::codegen::model::OptionalRepr::Mandatory
+                                | crate::codegen::model::OptionalRepr::MandatoryArenaRef
+                        )
+                    })
+                });
                 self.image.struct_exts.push(LoweredStructExt {
+                    struct_tid: tid,
                     items_start,
                     item_count: s.ext_items.len() as u16,
+                    first_ext_member,
                 });
                 Some(ext_idx)
             } else {
@@ -458,12 +451,7 @@ impl TableLowerer<'_> {
                     mandatory_mask |= 1u64 << idx;
                 }
                 let op = self.resolve_field_op(entry.target_tid, false);
-                let optional_mode = match (entry.is_mandatory, entry.use_arena_ref) {
-                    (true, false) => FieldOptionalMode::Mandatory,
-                    (true, true) => FieldOptionalMode::MandatoryArenaRef,
-                    (false, true) => FieldOptionalMode::OptArenaRef,
-                    (false, false) => FieldOptionalMode::Optional,
-                };
+                let optional_mode = FieldOptionalMode::from_opt_repr(entry.opt_repr, false);
                 self.image.fields.push(LoweredFieldEntry {
                     target: FieldTarget::FlatContainerField {
                         container_tid: tid,
@@ -1002,6 +990,14 @@ impl TableLowerer<'_> {
                                 bits: bits as u8,
                                 rt_tid,
                             }
+                        }
+                    } else if let Some((lb, ub, width_bucket)) =
+                        self.ir.inline_small_bit_string(concrete)
+                    {
+                        FieldStorageOp::FastSmallBits {
+                            width_bucket,
+                            lb,
+                            ub,
                         }
                     } else {
                         let rt_tid = self.register_rt_type(field_tid);

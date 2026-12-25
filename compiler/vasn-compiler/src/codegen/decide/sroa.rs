@@ -37,7 +37,7 @@ pub(crate) fn is_pure_leaf_uper_seq(
         return false;
     }
     for f in &s.root_fields {
-        if f.storage == EdgeStorage::BoxedRef
+        if f.storage != EdgeStorage::Inline
             || f.keyed_open_type.is_some()
             || !ir.is_uper_pure_leaf_prim(f.concrete_tid)
         {
@@ -78,7 +78,7 @@ fn is_pure_uper_bitwriter_type(
                 return false;
             }
             for f in &s.root_fields {
-                if f.storage == EdgeStorage::BoxedRef || f.keyed_open_type.is_some() {
+                if f.storage != EdgeStorage::Inline || f.keyed_open_type.is_some() {
                     return false;
                 }
                 if !is_pure_uper_bitwriter_type(
@@ -104,7 +104,7 @@ fn is_pure_uper_bitwriter_type(
                 return false;
             }
             for arm in &c.root_arms {
-                if arm.storage == EdgeStorage::BoxedRef {
+                if arm.storage != EdgeStorage::Inline {
                     return false;
                 }
                 if !is_pure_uper_bitwriter_type(
@@ -151,7 +151,7 @@ pub(crate) fn choice_sroa_split_arms(
     let mut pure_arms = Vec::new();
     let mut non_pure_cnt = usize::from(c.extensible);
     for arm in &c.root_arms {
-        if arm.storage != EdgeStorage::BoxedRef
+        if arm.storage == EdgeStorage::Inline
             && is_pure_uper_bitwriter_type(
                 model,
                 ir,
@@ -211,7 +211,7 @@ fn seq_sroa_delegate_inner(
         return None;
     }
     let f0 = &s.root_fields[0];
-    if f0.has_preamble_bit || f0.storage == EdgeStorage::BoxedRef || f0.keyed_open_type.is_some() {
+    if f0.has_preamble_bit || f0.storage != EdgeStorage::Inline || f0.keyed_open_type.is_some() {
         return None;
     }
     if sroa_choices.contains_key(&f0.concrete_tid)

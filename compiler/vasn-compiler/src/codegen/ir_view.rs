@@ -182,6 +182,50 @@ pub const fn bit_string_scalar(bit_len: u32) -> &'static str {
     }
 }
 
+/// Returns the Rust type alias (`SmallBitString8/16/32/64`) for a width bucket (`8 | 16 | 32 | 64`).
+#[inline]
+pub const fn small_bit_string_type_name(width_bucket: u8) -> &'static str {
+    match width_bucket {
+        8 => "SmallBitString8",
+        16 => "SmallBitString16",
+        32 => "SmallBitString32",
+        _ => "SmallBitString64",
+    }
+}
+
+/// Returns the Rust optional type alias (`OptSmallBitString8/16/32/64`) for a width bucket.
+#[inline]
+pub const fn opt_small_bit_string_type_name(width_bucket: u8) -> &'static str {
+    match width_bucket {
+        8 => "OptSmallBitString8",
+        16 => "OptSmallBitString16",
+        32 => "OptSmallBitString32",
+        _ => "OptSmallBitString64",
+    }
+}
+
+/// Returns the underlying unsigned storage scalar (`"u8"`..`"u64"`) for a width bucket.
+#[inline]
+pub const fn small_bit_string_storage_scalar(width_bucket: u8) -> &'static str {
+    match width_bucket {
+        8 => "u8",
+        16 => "u16",
+        32 => "u32",
+        _ => "u64",
+    }
+}
+
+/// Returns `(size, align)` of `SmallBitString<T>` / `OptSmallBitString<T>` for a width bucket.
+#[inline]
+pub const fn small_bit_string_size_align(width_bucket: u8) -> (usize, usize) {
+    match width_bucket {
+        8 => (2, 1),
+        16 => (4, 2),
+        32 => (8, 4),
+        _ => (16, 8),
+    }
+}
+
 /// Returns the compact discriminant width (`8`, `16`, or `32` bits) for a non-extensible
 /// `ENUMERATED` with `root_cnt` variants.
 #[inline]
@@ -564,6 +608,39 @@ impl<'a> RuleIrView<'a> {
         let ub = desc.range_or_ub;
         if lb == ub && lb <= 128 && desc.storage == Some(StorageRepr::InlineScalar) {
             Some(lb)
+        } else {
+            None
+        }
+    }
+
+    /// Returns `Some((lb, ub, width_bucket))` (`width_bucket` in `{8, 16, 32, 64}`) if `tid` is a
+    /// non-extensible variable-length `BIT STRING (SIZE(lb..ub))` with `lb < ub && ub <= 64`,
+    /// stored inline in `SmallBitString{8,16,32,64}` / `OptSmallBitString{8,16,32,64}`.
+    pub fn inline_small_bit_string(&self, tid: TypeId) -> Option<(u8, u8, u8)> {
+        let concrete = self.resolve_alias(tid);
+        let desc = self.common_desc(concrete)?;
+        if desc.kind != Some(TypeKind::BitString) {
+            return None;
+        }
+        if desc.is_extensible()
+            || desc.payload_start != NO_PAYLOAD
+            || !TypeFlags::has(desc.flags, TypeFlags::HAS_SIZE_CONSTRAINT)
+        {
+            return None;
+        }
+        let lb = u8::try_from(desc.lb_or_aux).ok()?;
+        let ub = u8::try_from(desc.range_or_ub).ok()?;
+        if lb < ub && ub <= 64 {
+            let bucket = if ub <= 8 {
+                8
+            } else if ub <= 16 {
+                16
+            } else if ub <= 32 {
+                32
+            } else {
+                64
+            };
+            Some((lb, ub, bucket))
         } else {
             None
         }

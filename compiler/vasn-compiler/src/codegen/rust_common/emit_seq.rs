@@ -12,13 +12,15 @@ use vasn_ir::TypeId;
 
 use crate::codegen::decide::{
     FusedBitField, RegWindowElemInfo, SeqCodegenOptPlan, SeqRootSegment, StructBodyPlan,
-    ZeroBitOptSet,
+    ZeroBitOptKind, ZeroBitOptSet,
 };
 use crate::codegen::model::{EdgeStorage, ExtItemModel, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::emit_seq_opt::{
-    emit_ext_presence_binding, emit_u64_preamble_binding, emit_uper_decode_fused_prefix,
-    emit_uper_encode_packed_prefix, emit_zero_bit_opt_write, opt_pres_cond, render_zero_bit_val,
+    emit_ext_presence_binding, emit_opt_unwrap_let_stmt, emit_opt_write_none_stmt,
+    emit_u64_preamble_binding, emit_uper_decode_fused_prefix, emit_uper_encode_packed_prefix,
+    emit_zero_bit_opt_batch_writes, emit_zero_bit_opt_write, format_any_present_expr,
+    format_opt_decode_present_block, opt_if_let_some_head, opt_pres_cond, render_zero_bit_val,
 };
 use crate::codegen::rust_common::emit_seq_window::{
     emit_uper_decode_window, emit_uper_encode_reg_window_body,
@@ -428,15 +430,21 @@ fn emit_seq_all_opt_fast_skip_decode(
 ) {
     let s = meta.s;
     let zero_bit_opts = &meta.seq_opt.zero_bit_opts;
-    // 2B decode fast-skip: emit all 2A branchless 0-bit fields first, then guard all
-    // remaining payload optional fields behind a single `(preamble & payload_mask) == 0` check.
-    for (i, _f) in s.root_fields.iter().enumerate() {
-        if let Some(kind) = zero_bit_opts.get(i) {
-            let fname = &meta.field_names[i];
-            let pres = opt_pres_cond(opt_count, &meta.opt_pos_map, i);
-            emit_zero_bit_opt_write(out, "dst", fname, &pres, kind, "        ");
-        }
-    }
+    // 2B decode fast-skip: emit all 2A branchless 0-bit fields first (SWAR batched where contiguous),
+    // then guard all remaining payload optional fields behind a single `(preamble & payload_mask) == 0`.
+    let zb_items: Vec<(usize, ZeroBitOptKind)> = (0..s.root_fields.len())
+        .filter_map(|i| zero_bit_opts.get(i).map(|k| (i, k)))
+        .collect();
+    emit_zero_bit_opt_batch_writes(
+        out,
+        "dst",
+        meta.field_names,
+        "preamble",
+        opt_count,
+        &meta.opt_pos_map,
+        &zb_items,
+        "        ",
+    );
     let _ = writeln!(
         out,
         "        if (preamble & 0x{payload_mask:x}u64) == 0 {{"
@@ -449,17 +457,7 @@ fn emit_seq_all_opt_fast_skip_decode(
     for (i, f) in s.root_fields.iter().enumerate() {
         if !zero_bit_opts.contains(i) {
             let fname = &meta.field_names[i];
-            if f.storage == EdgeStorage::ArenaRef {
-                let _ = writeln!(
-                    out,
-                    "                core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "                AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
-                );
-            }
+            emit_opt_write_none_stmt(out, f.opt_repr, "dst", fname, "                ");
         }
     }
     let _ = writeln!(out, "            }}");
@@ -491,30 +489,35 @@ fn emit_seq_ext_slots_init_and_decode(
     let rule = ctx.rule();
     let root_cnt = s.root_fields.len();
 
-    if root_cnt < s.total_field_count {
-        let safety_line = match rule {
-            CodegenRule::Aper => {
-                "        // SAFETY: `dst` is aligned and writable; initialize each extension slot as absent."
-            }
-            CodegenRule::Uper => {
-                "        // SAFETY: `dst` is aligned and writable; `write_none_at` initializes each extension slot as `None` in 1 byte."
-            }
-        };
-        let _ = writeln!(out, "{safety_line}");
+    let ext_field_count = s.total_field_count.saturating_sub(root_cnt);
+    if ext_field_count >= 4
+        && let Some(&first_mo) = s.layout_order.get(root_cnt)
+        && s.all_fields().skip(root_cnt).all(|f| {
+            !matches!(
+                f.opt_repr,
+                crate::codegen::model::OptionalRepr::Mandatory
+                    | crate::codegen::model::OptionalRepr::MandatoryArenaRef
+            )
+        })
+    {
+        let first_fname = &meta.field_names[first_mo];
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `dst` is aligned and writable; all extension slots occupy the contiguous tail from `{first_fname}` and every optional wrapper's `None` is all-zero."
+        );
+        let _ = writeln!(
+            out,
+            "        unsafe {{ core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).{first_fname}).cast::<u8>(), 0, core::mem::size_of::<Self>() - core::mem::offset_of!(Self, {first_fname})); }}"
+        );
+    } else if root_cnt < s.total_field_count {
+        let _ = writeln!(
+            out,
+            "        // SAFETY: `dst` is aligned and writable; initialize each extension slot as absent."
+        );
         let _ = writeln!(out, "        unsafe {{");
         for ext_f in s.all_fields().skip(root_cnt) {
             let fname = &meta.field_names[ext_f.member_offset];
-            if ext_f.storage == EdgeStorage::ArenaRef {
-                let _ = writeln!(
-                    out,
-                    "            core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
-                );
-            }
+            emit_opt_write_none_stmt(out, ext_f.opt_repr, "dst", fname, "            ");
         }
         let _ = writeln!(out, "        }}");
     }
@@ -664,8 +667,11 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
         }
 
         // Encode present extension additions (X.691 §19.7–§19.9).
+        // Always outline large extension tails (`>= 4` items) on encode so LLVM never CSE-hoists
+        // dozens of extension presence loads into the root prologue and spills them across root encoding.
+        let outline_ext_encode = meta.outline_ext || s.ext_items.len() >= 4;
         if s.extensible && !s.ext_items.is_empty() {
-            if meta.outline_ext {
+            if outline_ext_encode {
                 let _ = writeln!(out, "        if has_extensions {{");
                 let _ = writeln!(
                     out,
@@ -708,7 +714,8 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
         let _ = writeln!(out, "    }}");
     }
 
-    if meta.outline_ext && s.extensible && !s.ext_items.is_empty() {
+    let outline_ext_encode = meta.outline_ext || s.ext_items.len() >= 4;
+    if outline_ext_encode && s.extensible && !s.ext_items.is_empty() {
         let _ = writeln!(out, "\n    #[cold]");
         let _ = writeln!(out, "    #[inline(never)]");
         let _ = writeln!(
@@ -816,7 +823,6 @@ fn emit_seq_decode_segment(
     zero_bit_opts: &ZeroBitOptSet,
     seg: &SeqRootSegment,
 ) {
-    let rule = ctx.rule();
     match seg {
         SeqRootSegment::FusedBitWindow(run) => {
             let shift = 64 - run.total_bits;
@@ -836,30 +842,21 @@ fn emit_seq_decode_segment(
             }
         }
         SeqRootSegment::SparsePreamble(srun) => {
-            let safety_line = match rule {
-                CodegenRule::Aper => {
-                    "        // SAFETY: `dst` is aligned and writable; initialize optional slots as absent."
-                }
-                CodegenRule::Uper => {
-                    "        // SAFETY: `dst` is aligned and writable; `write_none_at` writes only the 1-byte discriminant."
-                }
-            };
-            let _ = writeln!(out, "{safety_line}");
+            let _ = writeln!(
+                out,
+                "        // SAFETY: `dst` is aligned and writable; initialize optional slots as absent."
+            );
             let _ = writeln!(out, "        unsafe {{");
             for k in 0..srun.member_count {
                 let m_idx = srun.member_start + k;
                 let fname = &field_names[m_idx];
-                if s.root_fields[m_idx].storage == EdgeStorage::ArenaRef {
-                    let _ = writeln!(
-                        out,
-                        "            core::ptr::addr_of_mut!((*dst).{fname}).write(None);"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "            AsnOpt::write_none_at(core::ptr::addr_of_mut!((*dst).{fname}));"
-                    );
-                }
+                emit_opt_write_none_stmt(
+                    out,
+                    s.root_fields[m_idx].opt_repr,
+                    "dst",
+                    fname,
+                    "            ",
+                );
             }
             let _ = writeln!(out, "        }}");
 
@@ -977,7 +974,7 @@ fn emit_single_member_decode(
     let f = &s.root_fields[i];
     let fname = &field_names[i];
 
-    // 2A: zero-wire-bit optional unit-enum / NULL -> branchless `AsnOpt::write_zero_enum_flag_at` / `write_flag_at`.
+    // 2A: zero-wire-bit optional unit-enum / NULL -> branchless `OptUnitFlag::write_flag_at` / `AsnOpt::write_flag_at`.
     if let Some(kind) = zero_bit_opts.get(i) {
         let pres_cond = opt_pres_cond(opt_count, opt_pos_map, i);
         emit_zero_bit_opt_write(out, "dst", fname, &pres_cond, kind, indent);
@@ -1015,20 +1012,16 @@ fn emit_single_member_decode(
 
     if f.has_preamble_bit {
         let pres_cond = opt_pres_cond(opt_count, opt_pos_map, i);
-        if arena_ref {
-            let inner_ty = rust_type_expr(ir, model, names, f.type_id, false, "'a");
-            let inner_stmt = emit_field_into("__p", true);
-            let _ = writeln!(
-                out,
-                "{indent}{{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; if {pres_cond} {{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ __slot.write(Some(&*__p)); }} }} else {{ unsafe {{ __slot.write(None); }} }} }}"
-            );
-        } else {
-            let into_stmt = emit_field_into("__val_ptr", false);
-            let _ = writeln!(
-                out,
-                "{indent}{{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; if {pres_cond} {{ let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }} else {{ unsafe {{ AsnOpt::write_none_at(__slot); }} }} }}"
-            );
-        }
+        let present_blk = format_opt_decode_present_block(ctx, f, "dst", fname, emit_field_into);
+        let _ = writeln!(out, "{indent}if {pres_cond} {present_blk} else {{");
+        let _ = writeln!(
+            out,
+            "{indent}    /* SAFETY: `dst` is aligned and writable. */ unsafe {{"
+        );
+        let none_ind = format!("{indent}        ");
+        emit_opt_write_none_stmt(out, f.opt_repr, "dst", fname, &none_ind);
+        let _ = writeln!(out, "{indent}    }}");
+        let _ = writeln!(out, "{indent}}}");
     } else {
         let into_stmt = emit_field_into("__slot", false);
         let _ = writeln!(
@@ -1132,9 +1125,10 @@ fn emit_seq_encode_segment(
                     if stmt.is_empty() {
                         let _ = writeln!(out, "{indent}        {k} => {{}}");
                     } else {
+                        let if_head = opt_if_let_some_head(f.opt_repr, &format!("self.{fname}"));
                         let _ = writeln!(
                             out,
-                            "{indent}        {k} => {{ if let Some(v) = self.{fname}.as_ref() {{ {stmt} }} }}"
+                            "{indent}        {k} => {{ {if_head} {{ {stmt} }} }}"
                         );
                     }
                 }
@@ -1197,9 +1191,10 @@ fn emit_seq_encode_segment(
                     if stmt.is_empty() {
                         let _ = writeln!(out, "{arm_base}    {k} => {{}}");
                     } else {
+                        let if_head = opt_if_let_some_head(f.opt_repr, &format!("self.{fname}"));
                         let _ = writeln!(
                             out,
-                            "{arm_base}    {k} => {{ if let Some(v) = self.{fname}.as_ref() {{ {stmt} }} }}"
+                            "{arm_base}    {k} => {{ {if_head} {{ {stmt} }} }}"
                         );
                     }
                 }
@@ -1226,7 +1221,8 @@ fn emit_seq_encode_segment(
                 let key_f = &s.root_fields[kot.key_member_offset];
                 let key_expr = open_type_key_expr(ir, key_fname, key_f, true);
                 if f.has_preamble_bit {
-                    let _ = writeln!(out, "{indent}if let Some(v) = self.{fname}.as_ref() {{");
+                    let if_head = opt_if_let_some_head(f.opt_repr, &format!("self.{fname}"));
+                    let _ = writeln!(out, "{indent}{if_head} {{");
                     let _ = writeln!(
                         out,
                         "{indent}    v.encode_with_key(writer, predictor, {key_expr})?;"
@@ -1247,7 +1243,8 @@ fn emit_seq_encode_segment(
                     "predictor",
                 );
                 if !stmt.is_empty() {
-                    let _ = writeln!(out, "{indent}if let Some(v) = self.{fname}.as_ref() {{");
+                    let if_head = opt_if_let_some_head(f.opt_repr, &format!("self.{fname}"));
+                    let _ = writeln!(out, "{indent}{if_head} {{");
                     let _ = writeln!(out, "{indent}    {stmt}");
                     let _ = writeln!(out, "{indent}}}");
                 }
@@ -1271,34 +1268,36 @@ fn emit_sparse_decode_arm(
     f: &FieldModel,
     fname: &str,
     k: usize,
-    zero_bit_kind: Option<crate::codegen::decide::ZeroBitOptKind>,
+    zero_bit_kind: Option<ZeroBitOptKind>,
     indent: &str,
 ) {
     if let Some(kind) = zero_bit_kind {
-        let unit_val = render_zero_bit_val(ctx, kind);
-        let _ = writeln!(
-            out,
-            "{indent}{k} => {{ unsafe {{ AsnOpt::write_some_at(core::ptr::addr_of_mut!((*dst).{fname}), {unit_val}); }} }}"
-        );
+        match kind {
+            ZeroBitOptKind::UnitEnum(_) => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{k} => {{ /* SAFETY: `dst` is aligned/writable; `OptUnitFlag` stores 1 in 1 byte. */ unsafe {{ OptUnitFlag::write_flag_at(core::ptr::addr_of_mut!((*dst).{fname}), true); }} }}"
+                );
+            }
+            ZeroBitOptKind::Null => {
+                let unit_val = render_zero_bit_val(ctx, kind);
+                let _ = writeln!(
+                    out,
+                    "{indent}{k} => {{ unsafe {{ AsnOpt::write_some_at(core::ptr::addr_of_mut!((*dst).{fname}), {unit_val}); }} }}"
+                );
+            }
+        }
         return;
     }
-    if f.storage == EdgeStorage::ArenaRef {
-        let inner_ty = rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), f.type_id, false, "'a");
-        let inner_stmt =
-            ctx.emit_decode_unboxed_into_stmt(f.concrete_tid, "__p", "reader", "arena");
-        let _ = writeln!(
-            out,
-            "{indent}{k} => {{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(Some(&*__p)); }} }}"
-        );
-    } else {
-        let boxed = f.storage == EdgeStorage::BoxedRef;
-        let into_stmt =
-            ctx.emit_decode_into_stmt(f.type_id, boxed, "__val_ptr", "reader", "arena");
-        let _ = writeln!(
-            out,
-            "{indent}{k} => {{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
-        );
-    }
+    let boxed = f.storage == EdgeStorage::BoxedRef;
+    let blk = format_opt_decode_present_block(ctx, f, "dst", fname, |target_ptr, force_unboxed| {
+        if force_unboxed {
+            ctx.emit_decode_unboxed_into_stmt(f.concrete_tid, target_ptr, "reader", "arena")
+        } else {
+            ctx.emit_decode_into_stmt(f.type_id, boxed, target_ptr, "reader", "arena")
+        }
+    });
+    let _ = writeln!(out, "{indent}{k} => {blk}");
 }
 
 fn emit_batch_struct_window_methods(
@@ -1407,22 +1406,19 @@ fn emit_seq_extensions_decode_inner(
 
     let emit_ext_member_decode = |f: &FieldModel| -> String {
         let fname = &field_names[f.member_offset];
-        if f.storage == EdgeStorage::ArenaRef {
-            let inner_ty =
-                rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), f.type_id, false, "'a");
-            let inner_stmt =
-                ctx.emit_decode_unboxed_into_stmt(f.concrete_tid, "__p", "&mut __sub", "arena");
-            format!(
-                "{{ let __p = arena.alloc_uninit_ptr::<{inner_ty}>()?; {inner_stmt} unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(Some(&*__p)); }} }}"
-            )
-        } else {
-            let boxed = f.storage == EdgeStorage::BoxedRef;
-            let into_stmt =
-                ctx.emit_decode_into_stmt(f.type_id, boxed, "__val_ptr", "&mut __sub", "arena");
-            format!(
-                "{{ let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }}; let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }}; {into_stmt} unsafe {{ AsnOpt::mark_some_at(__slot); }} }}"
-            )
-        }
+        let boxed = f.storage == EdgeStorage::BoxedRef;
+        format_opt_decode_present_block(ctx, f, "dst", fname, |target_ptr, force_unboxed| {
+            if force_unboxed {
+                ctx.emit_decode_unboxed_into_stmt(
+                    f.concrete_tid,
+                    target_ptr,
+                    "&mut __sub",
+                    "arena",
+                )
+            } else {
+                ctx.emit_decode_into_stmt(f.type_id, boxed, target_ptr, "&mut __sub", "arena")
+            }
+        })
     };
 
     for (idx, item) in s.ext_items.iter().enumerate() {
@@ -1437,30 +1433,8 @@ fn emit_seq_extensions_decode_inner(
         );
         match item {
             ExtItemModel::Standalone(f) => {
-                if rule == CodegenRule::Uper {
-                    let fname = &field_names[f.member_offset];
-                    let boxed = f.storage == EdgeStorage::BoxedRef;
-                    let into_stmt = ctx.emit_decode_into_stmt(
-                        f.type_id,
-                        boxed,
-                        "__val_ptr",
-                        "&mut __sub",
-                        "arena",
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{indent}    let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }};"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{indent}    let __val_ptr = unsafe {{ AsnOpt::some_payload_ptr(__slot) }};"
-                    );
-                    let _ = writeln!(out, "{indent}    {into_stmt}");
-                    let _ = writeln!(out, "{indent}    unsafe {{ AsnOpt::mark_some_at(__slot); }}");
-                } else {
-                    let stmt = emit_ext_member_decode(f);
-                    let _ = writeln!(out, "{indent}    {stmt}");
-                }
+                let stmt = emit_ext_member_decode(f);
+                let _ = writeln!(out, "{indent}    {stmt}");
             }
             ExtItemModel::Group {
                 fields,
@@ -1514,15 +1488,12 @@ fn emit_seq_extensions_encode_body(
                 let _ = writeln!(out, "{indent}__ext_present[{idx}] = self.{fname}.is_some();");
             }
             ExtItemModel::Group { fields, .. } => {
-                let cond: Vec<String> = fields
+                let grp_fields: Vec<(crate::codegen::model::OptionalRepr, String)> = fields
                     .iter()
-                    .map(|f| format!("self.{}.is_some()", field_names[f.member_offset]))
+                    .map(|f| (f.opt_repr, format!("self.{}", field_names[f.member_offset])))
                     .collect();
-                let _ = writeln!(
-                    out,
-                    "{indent}__ext_present[{idx}] = {};",
-                    cond.join(" || ")
-                );
+                let cond = format_any_present_expr(&grp_fields);
+                let _ = writeln!(out, "{indent}__ext_present[{idx}] = {cond};");
             }
         }
     }
@@ -1546,10 +1517,8 @@ fn emit_seq_extensions_encode_body(
             ExtItemModel::Standalone(f) => {
                 let fname = &field_names[f.member_offset];
                 let indirect = f.storage != EdgeStorage::Inline;
-                let _ = writeln!(
-                    out,
-                    "{indent}        if let Some(v) = self.{fname}.as_ref() {{"
-                );
+                let if_head = opt_if_let_some_head(f.opt_repr, &format!("self.{fname}"));
+                let _ = writeln!(out, "{indent}        {if_head} {{");
                 let stmt =
                     ctx.emit_encode_value_stmt(f.type_id, indirect, "v", "__sub", "__pred");
                 let _ = writeln!(out, "{indent}            {stmt}");
@@ -1580,14 +1549,15 @@ fn emit_seq_extensions_encode_body(
                     let stmt =
                         ctx.emit_encode_value_stmt(f.type_id, indirect, "v", "__sub", "__pred");
                     if f.has_preamble_bit {
-                        let _ = writeln!(
-                            out,
-                            "{indent}        if let Some(v) = self.{fname}.as_ref() {{ {stmt} }}"
-                        );
+                        let if_head = opt_if_let_some_head(f.opt_repr, &format!("self.{fname}"));
+                        let _ = writeln!(out, "{indent}        {if_head} {{ {stmt} }}");
                     } else {
-                        let _ = writeln!(
+                        let unwrap_ind = format!("{indent}        ");
+                        emit_opt_unwrap_let_stmt(
                             out,
-                            "{indent}        let v = self.{fname}.as_ref().ok_or(CodecError::InvalidConstraint)?;"
+                            f.opt_repr,
+                            &format!("self.{fname}"),
+                            &unwrap_ind,
                         );
                         let _ = writeln!(out, "{indent}        {stmt}");
                     }
