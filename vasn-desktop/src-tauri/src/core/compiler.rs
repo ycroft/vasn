@@ -12,8 +12,8 @@ use vasn_compiler::codegen::{
     OptDelivery, OptDiagnosticKind, RuleIrView, SeqOfDecision, build_data_model, decide_codegen,
 };
 use vasn_compiler::{
-    CodegenConfig, CodegenError, CodegenProfile, CompilerConfig, StoragePolicy, UnrollPolicy,
-    generate_rust as compiler_generate_rust, plan_codegen,
+    CodegenConfig, CodegenError, CodegenProfile, CompilerConfig, DEFAULT_ARENA_REF_OPT_BYTES,
+    StoragePolicy, UnrollPolicy, generate_rust as compiler_generate_rust, plan_codegen,
 };
 use vasn_ir::{
     AperRegime, DebugMeta, IocDispatchKind, IocSetId, IrTables, MemberId, NO_PAYLOAD, StorageRepr,
@@ -90,6 +90,7 @@ fn resolve_profile_and_compiler_config(
             hot_depth: p.optimization.hot_depth.clamp(1, 32),
             api_export: p.codegen.api_export.into(),
             flatten_protocol_ie: p.codegen.flatten_protocol_ie,
+            arena_ref_opt_bytes: DEFAULT_ARENA_REF_OPT_BYTES,
             cost,
         };
 
@@ -190,6 +191,7 @@ pub fn inspect_ir(state: &AppState, req: InspectIrRequest) -> ApiResult<IrInspec
             rule: req.rule.into(),
             roots: valid_roots,
             flatten_protocol_ie: flatten_enabled,
+            arena_ref_opt_bytes: hot_profile.arena_ref_opt_bytes,
         };
         let model = build_data_model(&tables, &model_cfg).map_err(map_codegen_err)?;
         let reachable_names: HashSet<&str> = model

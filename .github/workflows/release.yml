@@ -37,9 +37,64 @@ jobs:
             echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
+  test-gate:
+    name: Mandatory Release Test & Clippy Gate
+    needs: verify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libgtk-3-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vasn-desktop/package-lock.json
+
+      - name: Cache Cargo builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            vasn-desktop/src-tauri -> vasn-desktop/src-tauri/target
+
+      - name: Run workspace tests & clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run VASN Studio frontend tests & build
+        working-directory: vasn-desktop
+        run: |
+          npm ci
+          npx vitest run --no-file-parallelism
+          npm run build
+
+      - name: Run VASN Studio backend tests, clippy & custom-protocol check
+        run: |
+          cargo test --manifest-path vasn-desktop/src-tauri/Cargo.toml
+          cargo clippy --manifest-path vasn-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo check --manifest-path vasn-desktop/src-tauri/Cargo.toml --features custom-protocol --bin vasn-desktop
+
   build-linux:
     name: Build Linux (x86_64-unknown-linux-gnu)
-    needs: verify
+    needs: [verify, test-gate]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -104,7 +159,7 @@ jobs:
 
   build-windows:
     name: Build Windows (x86_64-pc-windows-msvc)
-    needs: verify
+    needs: [verify, test-gate]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

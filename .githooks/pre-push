@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# VASN mandatory pre-push gate (`.githooks/pre-push`).
+# Enabled automatically by `bash scripts/setup-dev-env.sh --with-desktop`
+# (or manually via `git config core.hooksPath .githooks`).
+#
+# Blocks pushing broken workspace or `vasn-desktop` code to any remote.
+set -euo pipefail
+
+# Allow pure ref deletion pushes without running a full compile gate.
+has_non_delete=0
+while read -r local_ref local_oid _remote_ref _remote_oid; do
+  if [[ -n "${local_oid:-}" && "${local_oid}" != "0000000000000000000000000000000000000000" ]]; then
+    has_non_delete=1
+  fi
+done
+if [[ "$has_non_delete" -eq 0 ]]; then
+  exit 0
+fi
+
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+echo "[pre-push] Running VASN fast compile & lint gate (workspace + vasn-desktop)..." >&2
+exec python3 "$ROOT_DIR/scripts/gate.py" fast

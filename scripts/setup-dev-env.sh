@@ -145,6 +145,22 @@ else
   log "WARNING: rustup not found on PATH; install Rust via https://rustup.rs/ first."
 fi
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ "$WITH_DESKTOP" -eq 1 && -f "$ROOT_DIR/vasn-desktop/package-lock.json" ]]; then
+  if command -v npm >/dev/null 2>&1; then
+    log "Installing vasn-desktop frontend dependencies (npm ci)..."
+    npm --prefix "$ROOT_DIR/vasn-desktop" ci
+  else
+    log "WARNING: npm not found on PATH; install Node.js 22+ and run 'npm --prefix vasn-desktop ci'."
+  fi
+fi
+
+if [[ -d "$ROOT_DIR/.githooks" ]] && command -v git >/dev/null 2>&1 && git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  log "Configuring repository git hooksPath -> .githooks (mandatory pre-push gate)..."
+  git -C "$ROOT_DIR" config core.hooksPath .githooks
+fi
+
 log "Toolchain summary:"
 command -v rustc >/dev/null 2>&1 && echo "  rustc:                     $(rustc --version)"
 command -v qemu-aarch64 >/dev/null 2>&1 && echo "  qemu-aarch64:              $(qemu-aarch64 --version | head -n 1)"
@@ -153,4 +169,5 @@ command -v aarch64-linux-gnu-objdump >/dev/null 2>&1 && echo "  aarch64-linux-gn
 command -v tshark >/dev/null 2>&1 && echo "  tshark:                    $(tshark --version | head -n 1)"
 command -v llvm-mca >/dev/null 2>&1 && echo "  llvm-mca:                  $(llvm-mca --version | head -n 1)"
 command -v valgrind >/dev/null 2>&1 && echo "  valgrind:                  $(valgrind --version)"
+command -v npm >/dev/null 2>&1 && echo "  npm:                       $(npm --version)"
 log "Environment setup complete."

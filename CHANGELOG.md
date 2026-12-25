@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **Unified Fail-Closed Build, Desktop & Release Gate (`scripts/gate.py`, `.githooks/pre-push`, `benches/evolve.py`, `scripts/release.py`, `.github/workflows/{ci,release}.yml`)**:
+  - Added single-source-of-truth `scripts/gate.py` (`fast` 5-check compile/lint/desktop/`custom-protocol` gate and `full` 11-check test/desktop/aarch64/`tshark` gate) that fails closed whenever Linux Tauri desktop libraries or `vasn-desktop/node_modules` are missing.
+  - Added versioned `.githooks/pre-push` (auto-enabled by `scripts/setup-dev-env.sh`, with `.agents/environment.json` now installing `--with-desktop` + `npm ci` by default) to block pushing broken workspace or desktop code.
+  - Wired `scripts/gate.py fast` as a mandatory pre-flight check before `evolve.py ab --build-cand` / `run` / `baseline` and upgraded `evolve.py` conformance gating to `scripts/gate.py full`.
+  - Hardened `scripts/release.py publish` to require `scripts/gate.py full` plus green GitHub Actions `ci.yml` on `HEAD`, added `--features custom-protocol` verification to `ci.yml`, and added a mandatory `test-gate` job in `release.yml` before packaging Linux/Windows release artifacts.
+
+### Fixed
+- **VASN Studio (`vasn-desktop`) Rust Backend Compilation**: Forwarded `arena_ref_opt_bytes` in `vasn-desktop/src-tauri/src/core/compiler.rs` (`CodegenProfile` and `ModelConfig`) after the Compact Arena ABI update so `start-desktop` and Tauri backend builds succeed cleanly.
+
 ### Changed
 - **Compact Arena ABI for Generated Codecs (`vasn-simd`, `vasn-codec-{aper,uper}`, `vasn-compiler`)**:
   - Automatically boxes optional and extension sub-structs/`CHOICE`s with bottom-up `#[repr(C)]` size `>= 64 B` into 8-byte `Option<&'a T>` allocated in `BumpArena` only when present, eliminating inline dead-space write amplification.

@@ -43,14 +43,23 @@ Evaluated by `python3 benches/evolve.py ab --base-build <prev_dir> --cand-build 
 - **Pass rule**: No benchmark op (`dec` or `enc`, `avx2` or `swar`) may regress on **both** `median_ns` and `min_ns` beyond **`+2.0%`** (any alert triggers 1 automatic 5-pass confirmation retry on that single key; if it still exceeds `+2.0%`, use `evolve.py inspect` / Callgrind to root-cause and fix before `KEEP`).
 - **Table 2 BIN Footprint**: Always reported alongside Table 1 (6 generated modules + 4 linked binaries) with no hard size cap blocking latency optimizations.
 
-### Gate 3 — Full Cross-Arch & Adversarial Conformance Gate
-1. `cargo test --workspace`
+### Gate 3 — Unified Full Build, Desktop, Cross-Arch & Adversarial Conformance Gate (`python3 scripts/gate.py full`)
+Executed automatically by `evolve.py` conformance verification (and manually via `python3 scripts/gate.py full`; fail-closed on missing desktop dependencies):
+1. `python3 scripts/release.py check` (lockstep version & CHANGELOG hygiene)
 2. `cargo clippy --workspace --all-targets -- -D warnings`
-3. `cargo test -p vasn-simd -p vasn-codec-aper -p vasn-codec-uper --target aarch64-unknown-linux-gnu` (`qemu-aarch64` NEON)
-4. `RUSTFLAGS="-C target-feature=+sve" QEMU_CPU=max cargo test -p vasn-simd --target aarch64-unknown-linux-gnu` (`qemu-aarch64` SVE)
-5. `python3 tests/tshark_harness/verify_tshark.py` (Wireshark `tshark` differential oracle)
+3. `cargo test --workspace`
+4. `npm --prefix vasn-desktop run build` (`tsc --noEmit && vite build`)
+5. `(cd vasn-desktop && npx vitest run --no-file-parallelism)`
+6. `cargo clippy --manifest-path vasn-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings`
+7. `cargo check --manifest-path vasn-desktop/src-tauri/Cargo.toml --features custom-protocol --bin vasn-desktop` (matches `start-desktop` release feature set)
+8. `cargo test --manifest-path vasn-desktop/src-tauri/Cargo.toml`
+9. `cargo test -p vasn-simd -p vasn-codec-aper -p vasn-codec-uper --target aarch64-unknown-linux-gnu` (`qemu-aarch64` NEON)
+10. `RUSTFLAGS="-C target-feature=+sve" QEMU_CPU=max cargo test -p vasn-simd --target aarch64-unknown-linux-gnu` (`qemu-aarch64` SVE)
+11. `python3 tests/tshark_harness/verify_tshark.py` (Wireshark `tshark` differential oracle)
 
-Any conformance failure forces an immediate **`REVERT`**.
+Additionally, `evolve.py ab --build-cand`, `evolve.py run`, and `evolve.py baseline` automatically execute `python3 scripts/gate.py fast` as a mandatory pre-flight check before building benchmarks so broken workspace or `vasn-desktop` code fails in seconds instead of after benchmarking.
+
+Any gate failure forces an immediate **`REVERT`**.
 
 ---
 
@@ -78,7 +87,8 @@ python3 benches/evolve.py inspect --msg lte_reconfig_init_drb --tier table --op 
 
 ### Step 3: Run the Single Authoritative 2-Table A/B Evaluation
 ```bash
-# Build candidate working tree and run full 35/35 same-core alternating A/B (strictly 2 tables)
+# Pre-flight `scripts/gate.py fast` runs automatically before `--build-cand`,
+# followed by full 35/35 same-core alternating A/B (strictly 2 tables)
 python3 benches/evolve.py ab \
   --base-build /tmp/vasn_base \
   --cand-build /tmp/vasn_cand \
@@ -88,10 +98,10 @@ python3 benches/evolve.py ab \
 ```
 
 Exit codes of `evolve.py ab` (alias `ab-gate`):
-- `0` -> **`PASS`** (all 35/35 benchmarks non-regressing on both `AVX2+BMI2` and `SWAR`)
+- `0` -> **`PASS`** (pre-flight compile gate passed and all 35/35 benchmarks non-regressing on both `AVX2+BMI2` and `SWAR`)
 - `2` -> **`FAIL`** (one or more benchmark ops regressed beyond `+2.0%` on both median and min)
 
-### Step 4: Conformance Gate, Ledger & Archival Snapshot
-1. Run all 5 conformance checks in Gate 3.
+### Step 4: Unified Full Gate, Ledger & Archival Snapshot
+1. Run `python3 scripts/gate.py full` (all 11 checks in Gate 3).
 2. Record the 2-table A/B result (Table 1 Performance + Table 2 BIN Footprint) in `docs/perf-ledger.md` and update `docs/perf-roadmap.md`.
 3. Optionally refresh `benches/snapshots/baseline.json` on the current host and commit atomically (`perf(...): ...`).

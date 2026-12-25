@@ -85,8 +85,24 @@ jobs:
         with:
           workspaces: vasn-desktop/src-tauri
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: vasn-desktop/package-lock.json
+
+      - name: Build frontend bundle for custom-protocol verification
+        working-directory: vasn-desktop
+        run: |
+          npm ci
+          npm run build
+
       - name: Run desktop backend tests
         run: cargo test --manifest-path vasn-desktop/src-tauri/Cargo.toml
 
       - name: Run desktop backend clippy
         run: cargo clippy --manifest-path vasn-desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Verify desktop custom-protocol binary (start-desktop default)
+        run: cargo check --manifest-path vasn-desktop/src-tauri/Cargo.toml --features custom-protocol --bin vasn-desktop

@@ -1153,105 +1153,64 @@ def _resolve_target_modules(mod_names: list[str], target: str) -> list[str]:
     return [m for m in mod_names if target in m]
 
 
-def run_conformance_gate(*, allow_missing_aarch64: bool = False) -> dict[str, Any]:
-    """Execute the 5-command conformance & cross-arch verification gate."""
-    has_aarch64_target = _has_rust_target("aarch64-unknown-linux-gnu")
-    has_qemu = bool(shutil.which("qemu-aarch64") or shutil.which("qemu-aarch64-static"))
-    aarch64_available = has_aarch64_target and has_qemu
+GATE_SCRIPT = REPO_ROOT / "scripts" / "gate.py"
 
-    checks: list[tuple[str, list[str], dict[str, str] | None, bool]] = [
-        ("cargo_test_workspace", ["cargo", "test", "--workspace"], None, False),
-        (
-            "cargo_clippy_workspace",
-            ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
-            None,
-            False,
-        ),
-        (
-            "qemu_aarch64_neon",
-            [
-                "cargo",
-                "test",
-                "-p",
-                "vasn-simd",
-                "-p",
-                "vasn-codec-aper",
-                "-p",
-                "vasn-codec-uper",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-            ],
-            None,
-            True,
-        ),
-        (
-            "qemu_aarch64_sve",
-            [
-                "cargo",
-                "test",
-                "-p",
-                "vasn-simd",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-            ],
-            {"RUSTFLAGS": "-C target-feature=+sve", "QEMU_CPU": "max"},
-            True,
-        ),
-        (
-            "tshark_differential",
-            [sys.executable, str(REPO_ROOT / "tests/tshark_harness/verify_tshark.py")],
-            None,
-            False,
-        ),
-    ]
 
-    results: list[dict[str, Any]] = []
-    all_passed = True
-    aarch64_skipped = False
-    for name, cmd, env, is_aarch64 in checks:
-        if is_aarch64 and not aarch64_available and allow_missing_aarch64:
-            _log(f"[WARN][conformance] Skipping {name} (--allow-missing-aarch64: target={has_aarch64_target}, qemu={has_qemu})")
-            aarch64_skipped = True
-            results.append(
-                {
-                    "name": name,
-                    "cmd": " ".join(cmd),
-                    "passed": True,
-                    "skipped_missing_toolchain": True,
-                    "returncode": 0,
-                    "elapsed_s": 0.0,
-                    "error_tail": "",
-                }
-            )
-            continue
-
-        _log(f"[conformance] Running {name}: {' '.join(cmd)}")
-        t0 = time.monotonic()
-        proc = _run(cmd, cwd=REPO_ROOT, env=env, check=False)
-        elapsed = round(time.monotonic() - t0, 2)
-        ok = proc.returncode == 0
-        if not ok:
-            all_passed = False
-        tail = ""
-        if not ok:
-            combined = (proc.stderr or "") + "\n" + (proc.stdout or "")
-            tail = "\n".join(combined.strip().splitlines()[-25:])
-        results.append(
-            {
-                "name": name,
-                "cmd": " ".join(cmd),
-                "passed": ok,
-                "returncode": proc.returncode,
-                "elapsed_s": elapsed,
-                "error_tail": tail,
-            }
+def _run_fast_compile_gate(context: str) -> None:
+    """Fail-closed pre-flight compile & lint gate (workspace + vasn-desktop) before benchmarking."""
+    _log(f"[gate] Running pre-flight fast compile gate before {context}: python3 scripts/gate.py fast")
+    proc = subprocess.run(
+        [sys.executable, str(GATE_SCRIPT), "fast"],
+        cwd=REPO_ROOT,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Pre-flight compile gate FAILED before {context} (rc={proc.returncode}). "
+            "Fix workspace / vasn-desktop compilation errors before running performance benchmarks."
         )
 
+
+def run_conformance_gate(*, allow_missing_aarch64: bool = False) -> dict[str, Any]:
+    """Execute the full unified gate (`scripts/gate.py full`: workspace + desktop + aarch64 + tshark)."""
+    cmd = [sys.executable, str(GATE_SCRIPT), "full", "--json"]
+    if allow_missing_aarch64:
+        cmd.append("--allow-missing-aarch64")
+    _log(f"[conformance] Running unified full gate: {' '.join(cmd)}")
+    proc = subprocess.run(
+        cmd,
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        sys.stderr.flush()
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        tail = "\n".join(((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-30:])
+        return {
+            "skipped": False,
+            "aarch64_skipped_missing_toolchain": False,
+            "passed": False,
+            "checks": [
+                {
+                    "name": "gate_full_invocation",
+                    "cmd": " ".join(cmd),
+                    "passed": False,
+                    "returncode": proc.returncode,
+                    "elapsed_s": 0.0,
+                    "error_tail": tail,
+                }
+            ],
+        }
     return {
         "skipped": False,
-        "aarch64_skipped_missing_toolchain": aarch64_skipped,
-        "passed": all_passed,
-        "checks": results,
+        "aarch64_skipped_missing_toolchain": bool(parsed.get("aarch64_skipped", False)),
+        "passed": bool(parsed.get("passed", False)) and proc.returncode == 0,
+        "checks": list(parsed.get("checks", [])),
     }
 
 
@@ -3237,6 +3196,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ab.add_argument("--base-build", type=Path, required=True, help="Previous accepted build directory.")
     p_ab.add_argument("--cand-build", type=Path, required=True, help="Candidate build directory.")
     p_ab.add_argument("--build-cand", action="store_true", help="Build candidate working tree into --cand-build before running A/B.")
+    p_ab.add_argument("--skip-preflight", action="store_true", help="Skip pre-flight `scripts/gate.py fast` check before `--build-cand` (local debugging only).")
     p_ab.add_argument("--resume-build", action="store_true", help="When --build-cand is set, reuse up-to-date .rs/.rlib artifacts.")
     p_ab.add_argument("--skip-optional-isa", action="store_true", help="When --build-cand is set, skip SVE & AVX-512 audits.")
     p_ab.add_argument("--traffic-cache", type=Path, default=DEFAULT_TRAFFIC_CACHE_DIR, help="Cached live-traffic TSV dir.")
@@ -3250,6 +3210,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "baseline":
+        _run_fast_compile_gate("baseline")
         tiers = tuple(t.strip() for t in args.tiers.split(",") if t.strip())
         snap = collect_snapshot(
             build_dir=args.build_dir,
@@ -3272,6 +3233,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "run":
         if not args.baseline.exists():
             raise SystemExit(f"Baseline snapshot not found: {args.baseline}")
+        if args.conformance:
+            _run_fast_compile_gate("evolve run")
         baseline_doc = json.loads(args.baseline.read_text(encoding="utf-8"))
         tiers = tuple(t.strip() for t in args.tiers.split(",") if t.strip())
         need_keep_for_ab = args.ab_base_build is not None
@@ -3418,6 +3381,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd in ("ab", "ab-gate"):
         if args.build_cand:
+            if not args.skip_preflight:
+                _run_fast_compile_gate("ab --build-cand")
             _build_isolated_workspace(
                 args.cand_build,
                 tiers=TIERS,

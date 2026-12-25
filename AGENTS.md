@@ -219,9 +219,9 @@ Any crate outside these boundaries requires explicit approval from the repositor
   - **Forward differential test**: `vasn` encodes test/fuzz messages -> wrap in synthetic PCAP -> `tshark -V -T json` -> compare decoded field values and structure.
   - **Reverse differential test**: Real & synthetic 3GPP PCAPs decoded by both `tshark` and `vasn-tracer`.
   - **Canonical round-trip test**: `decode(bytes) -> encode() == bytes` (bit-for-bit identity for APER and UPER).
-- **Cross-Architecture Test Gate**: Every codec/SIMD PR must verify:
-  - Native `x86_64` tests (`SWAR`, `SSE4.2`, `AVX2`);
-  - Cross-compiled `aarch64-unknown-linux-gnu` tests executed under `qemu-aarch64` (`SWAR`, `NEON`);
+- **Unified Build, Desktop & Cross-Architecture Gate (`scripts/gate.py`)**:
+  - `python3 scripts/gate.py fast` (enforced by `.githooks/pre-push` and as a pre-flight check before `benches/evolve.py ab --build-cand` / `run` / `baseline`): verifies lockstep manifests, workspace `clippy -D warnings`, `vasn-desktop` frontend build (`tsc --noEmit && vite build`), `vasn-desktop` backend `clippy -D warnings`, and `vasn-desktop` `--features custom-protocol` binary compilation (matching `scripts/start-desktop.sh`). Fail-closed: missing desktop system libs or `node_modules` aborts immediately instead of skipping.
+  - `python3 scripts/gate.py full` (enforced by `benches/evolve.py` conformance gate and `scripts/release.py publish`): runs all `fast` checks plus `cargo test --workspace`, `vasn-desktop` Vitest + Rust backend tests, cross-compiled `aarch64-unknown-linux-gnu` tests under `qemu-aarch64` (`NEON` & `SVE`), and `tests/tshark_harness/verify_tshark.py`.
   - Disassembly inspection (`objdump` / `aarch64-linux-gnu-objdump`) for SIMD hot kernels.
 
 ### 8.3 Performance Self-Evolution Engineering
@@ -234,8 +234,8 @@ Any crate outside these boundaries requires explicit approval from the repositor
   - Never split results across multiple competing baseline tables or diff snapshots collected on different host CPUs. Valgrind `callgrind`/`cachegrind` (`evolve.py inspect`) is strictly an internal diagnostic tool, never a separate baseline table.
 - Every optimization iteration must record:
   1. **Hypothesis** (target bottleneck: bit-unpacking, L1i/L1d misses, Arena write amplification, branch mispredicts, IE-ID dispatch, etc.);
-  2. **2-Table Same-Core A/B Result** (Table 1 full 35-benchmark performance + Table 2 BIN footprint);
-  3. **Conformance Gate**: 100% pass on unit + `clippy -D warnings` + `tshark` adversarial + `qemu-aarch64` (NEON & SVE) tests;
+  2. **2-Table Same-Core A/B Result** (Table 1 full 35-benchmark performance + Table 2 BIN footprint; pre-flight `scripts/gate.py fast` passes before benchmarking);
+  3. **Unified Full Gate (`python3 scripts/gate.py full`)**: 100% pass across workspace + `vasn-desktop` (Rust + Web + `custom-protocol`) + `clippy -D warnings` + `tshark` adversarial + `qemu-aarch64` (NEON & SVE) tests;
   4. **Decision**: Keep or Revert, with rationale logged in `docs/perf-ledger.md`.
 
 ---
@@ -274,7 +274,7 @@ Because `vasn` spans four complex subsystems, multiple ITU-T/3GPP standards, dua
 
 ## 10. Planned Development Roadmap (Gated on Owner Confirmation)
 
-- **Phase 0 (Current)**: Dev environment (`rustc`/stable, `clippy`, `rustfmt`, `aarch64` cross-compile + `qemu-aarch64`, `tshark`), GitHub workspace connection, and initial `AGENTS.md`.
+- **Phase 0 (Current)**: Dev environment (`rustc`/stable, `clippy`, `rustfmt`, `aarch64` cross-compile + `qemu-aarch64`, `tshark`, Linux Tauri v2 desktop libs), GitHub workspace connection, and initial `AGENTS.md`.
 - **Phase 1**: ITU-T X.680~X.683 & X.691~X.693 download script + `docs/spec-wiki/` LLM Knowledge Base + Cargo Workspace skeleton.
 - **Phase 2**: `core/` (`vasn-ir`, `vasn-value`) + custom `vasn-peg` + `compiler` frontend (full X.680~X.683 + 3GPP S1AP / LTE RRC / NR RRC parsing & IOC lowering).
 - **Phase 3**: `codec` (`vasn-simd`, `vasn-codec-aper`, `vasn-codec-uper`) + `compiler` hybrid APER/UPER Rust backend + `tracer` (`VASN-JSON v1`/XML/Value) + `tshark` adversarial conformance suite.
@@ -296,7 +296,7 @@ Because `vasn` spans four complex subsystems, multiple ITU-T/3GPP standards, dua
    - If `[Unreleased]` accumulates substantial changes, you may gently remind the owner, but MUST wait for explicit confirmation.
 3. **Single Tooling Entry Point (`scripts/release.py`)**:
    - Never hand-edit version numbers in individual manifests. Always use `python3 scripts/release.py`:
-     - `python3 scripts/release.py check` — verify all 4 manifests, frontend hygiene, and `CHANGELOG.md` (enforced by CI).
+     - `python3 scripts/release.py check` — verify all 4 manifests, frontend hygiene, and `CHANGELOG.md` (enforced by CI & `scripts/gate.py`).
      - `python3 scripts/release.py prepare <X.Y.Z|patch|minor|major>` — update manifests, lockfiles, and cut `[Unreleased]` locally without committing/tagging/pushing.
-     - `python3 scripts/release.py publish` — dry-run preview; pass `--confirm` ONLY after owner approval to tag `vX.Y.Z` and trigger `.github/workflows/release.yml` (archiving Linux `x86_64-unknown-linux-gnu` CLI `.tar.gz` + Studio `.deb`, Windows `x86_64-pc-windows-msvc` CLI `.zip` + Studio `.msi`, and `SHA256SUMS.txt`).
+     - `python3 scripts/release.py publish` — enforces `python3 scripts/gate.py full` + remote GitHub Actions `ci.yml` green on `HEAD` before dry-run preview; pass `--confirm` ONLY after owner approval to tag `vX.Y.Z` and trigger `.github/workflows/release.yml` (which also runs a mandatory `test-gate` job before archiving Linux `x86_64-unknown-linux-gnu` CLI `.tar.gz` + Studio `.deb`, Windows `x86_64-pc-windows-msvc` CLI `.zip` + Studio `.msi`, and `SHA256SUMS.txt`).
 

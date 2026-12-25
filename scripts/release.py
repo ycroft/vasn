@@ -322,6 +322,69 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     print("  5. Publish (only after explicit owner approval): `python3 scripts/release.py publish --confirm`")
 
 
+def verify_local_full_gate(allow_missing_aarch64: bool = False) -> None:
+    gate_script = ROOT / "scripts" / "gate.py"
+    if not gate_script.exists():
+        fail(f"missing unified gate script: {gate_script}")
+    cmd = [sys.executable, str(gate_script), "full"]
+    if allow_missing_aarch64:
+        cmd.append("--allow-missing-aarch64")
+    print(f"[release.py] Running mandatory full release gate: {' '.join(cmd)}")
+    res = run_cmd(cmd, check=False)
+    if res.returncode != 0:
+        fail(
+            f"full release gate failed (rc={res.returncode}). "
+            "Fix all workspace, vasn-desktop, aarch64, and tshark failures before publishing."
+        )
+
+
+def verify_remote_ci_green(full_sha: str) -> None:
+    print(f"[release.py] Checking GitHub Actions `ci.yml` status for commit {full_sha[:12]}...")
+    res = subprocess.run(
+        [
+            "gh",
+            "run",
+            "list",
+            "--commit",
+            full_sha,
+            "--workflow",
+            "ci.yml",
+            "--json",
+            "databaseId,status,conclusion,url",
+            "--limit",
+            "5",
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        fail(
+            "failed to query GitHub Actions CI status via `gh`:\n"
+            f"{(res.stderr or res.stdout).strip()}\n"
+            "(Push HEAD to GitHub and wait for CI green, or pass `--skip-remote-ci` only for offline testing.)"
+        )
+    try:
+        runs = json.loads(res.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        fail(f"could not parse `gh run list` JSON output: {exc}")
+    if not runs:
+        fail(
+            f"no GitHub Actions `ci.yml` run found for HEAD commit {full_sha[:12]}. "
+            "Push main and wait for CI to pass before publishing a release tag."
+        )
+    if any(r.get("status") == "completed" and r.get("conclusion") == "success" for r in runs):
+        print(f"[release.py] Remote CI verified green for {full_sha[:12]}.")
+        return
+    latest = runs[0]
+    fail(
+        f"GitHub Actions `ci.yml` is NOT green for HEAD {full_sha[:12]} "
+        f"(status={latest.get('status')}, conclusion={latest.get('conclusion')}, url={latest.get('url')}). "
+        "Fix CI before publishing."
+    )
+
+
 def cmd_publish(args: argparse.Namespace) -> None:
     ensure_clean_worktree()
     versions = read_all_manifest_versions()
@@ -331,12 +394,14 @@ def cmd_publish(args: argparse.Namespace) -> None:
     version = next(iter(unique))
     tag = f"v{version}"
 
-    # Run full check including tag & changelog verification
+    # Run full manifest/tag check, mandatory full build+test+desktop+conformance gate,
+    # and remote CI verification so broken commits can never be tagged or published.
     check_ns = argparse.Namespace(expect_tag=tag)
     cmd_check(check_ns)
 
     branch = run_cmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], capture=True).stdout.strip()
     head_sha = run_cmd(["git", "rev-parse", "--short", "HEAD"], capture=True).stdout.strip()
+    full_sha = run_cmd(["git", "rev-parse", "HEAD"], capture=True).stdout.strip()
 
     local_tags = run_cmd(["git", "tag", "-l", tag], capture=True).stdout.strip()
     if local_tags:
@@ -348,6 +413,10 @@ def cmd_publish(args: argparse.Namespace) -> None:
     ).stdout.strip()
     if remote_tags:
         fail(f"git tag '{tag}' already exists on remote '{args.remote}'")
+
+    verify_local_full_gate(allow_missing_aarch64=args.allow_missing_aarch64)
+    if not args.skip_remote_ci:
+        verify_remote_ci_green(full_sha)
 
     notes = extract_changelog_section(CHANGELOG_MD.read_text(encoding="utf-8"), version)
     assert notes is not None
@@ -397,6 +466,16 @@ def main() -> None:
     p_pub = sub.add_parser("publish", help="Create annotated tag vX.Y.Z and push (dry-run without --confirm)")
     p_pub.add_argument("--confirm", action="store_true", help="Actually create tag and push to remote")
     p_pub.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
+    p_pub.add_argument(
+        "--skip-remote-ci",
+        action="store_true",
+        help="Skip querying remote GitHub Actions CI status (offline / non-GitHub remotes only).",
+    )
+    p_pub.add_argument(
+        "--allow-missing-aarch64",
+        action="store_true",
+        help="Forward --allow-missing-aarch64 to scripts/gate.py full on non-Linux hosts.",
+    )
     p_pub.set_defaults(func=cmd_publish)
 
     args = parser.parse_args()
