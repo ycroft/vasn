@@ -358,6 +358,104 @@ pub fn emit_enum_codec(
     let _ = writeln!(out, "}}\n");
 }
 
+/// Emits the range check (when non-power-of-two) and lower-bound offset conversion for a decoded
+/// UPER/APER constrained integer raw value (`raw_var`).
+///
+/// Shared across `FixedBitWindow` (`bind_var = None`), **2D** prefix decode (`eof_left_var = None`),
+/// and **2E** register-window decode (`eof_left_var = Some(left_var)`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_constrained_int_decode_tail(
+    out: &mut String,
+    raw_var: &str,
+    lb: i64,
+    range: u64,
+    scalar: &str,
+    eof_left_var: Option<&str>,
+    bind_var: Option<&str>,
+    indent: &str,
+) {
+    if (range & (range - 1)) != 0 {
+        if let Some(left) = eof_left_var {
+            let _ = writeln!(
+                out,
+                "{indent}if {raw_var} >= {range} {{ return Err(if {left} < 0 {{ CodecError::UnexpectedEof }} else {{ CodecError::InvalidConstraint }}); }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{indent}if {raw_var} >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
+            );
+        }
+    }
+    if let Some(bind) = bind_var {
+        let _ = writeln!(
+            out,
+            "{indent}let {bind} = (({lb}i64 as i128) + ({raw_var} as i128)) as {scalar};"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{indent}(({lb}i64 as i128) + ({raw_var} as i128)) as {scalar}"
+        );
+    }
+}
+
+/// Emits the `i64` lower-bound and range validation producing `let __off: u64` for a constrained
+/// integer encode value expression.
+pub(super) fn emit_constrained_int_encode_offset(
+    out: &mut String,
+    val_expr: &str,
+    lb: i64,
+    range: u64,
+    indent: &str,
+) {
+    let _ = writeln!(out, "{indent}let __v = {val_expr} as i64;");
+    let _ = writeln!(
+        out,
+        "{indent}if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
+    );
+}
+
+/// Emits the range guard (when `root_count < 2^bits`) and `#[repr(u8)]` tag write for a
+/// non-extensible `ENUMERATED` decoded from `raw_var` into `target_ptr_expr`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_non_ext_enum_decode_write(
+    out: &mut String,
+    ename: &str,
+    raw_var: &str,
+    bits: u32,
+    root_count: usize,
+    target_ptr_expr: &str,
+    eof_left_var: Option<&str>,
+    indent: &str,
+) {
+    if root_count < (1usize << bits) {
+        if let Some(left) = eof_left_var {
+            let _ = writeln!(
+                out,
+                "{indent}if {raw_var} >= {root_count} {{ return Err(if {left} < 0 {{ CodecError::UnexpectedEof }} else {{ CodecError::InvalidEnumIndex }}); }}"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{indent}if {raw_var} >= {root_count} {{ return Err(CodecError::InvalidEnumIndex); }}"
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{indent}/* SAFETY: `{ename}` is `#[repr(u8)]` with contiguous unit variants `0..{root_count}` (RFC 2195), and `{raw_var} < {root_count}`. */ unsafe {{ {target_ptr_expr}.cast::<u8>().write({raw_var} as u8); }}"
+    );
+}
+
 /// Emits a fused `FixedBitWindow` field binding (`let <fname> = <extracted>;`).
 pub fn emit_fused_field_decode(
     out: &mut String,
@@ -402,17 +500,11 @@ pub fn emit_fused_decode_value(
                 TypeKind::Integer => {
                     let range = range_raw as u64;
                     let scalar = ctx.ir().int_scalar_for(*concrete_tid).as_str();
+                    let inner_ind = format!("{indent}    ");
                     let _ = writeln!(out, "{{");
-                    let _ = writeln!(out, "{indent}    let __v = {raw_expr};");
-                    if (range & (range - 1)) != 0 {
-                        let _ = writeln!(
-                            out,
-                            "{indent}    if __v >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                        );
-                    }
-                    let _ = writeln!(
-                        out,
-                        "{indent}    (({lb}i64 as i128) + (__v as i128)) as {scalar}"
+                    let _ = writeln!(out, "{inner_ind}let __v = {raw_expr};");
+                    emit_constrained_int_decode_tail(
+                        out, "__v", lb, range, scalar, None, None, &inner_ind,
                     );
                     let _ = write!(out, "{indent}}}");
                 }
@@ -476,19 +568,7 @@ pub fn emit_fused_field_encode(
                 TypeKind::Integer => {
                     let range = range_raw as u64;
                     let _ = writeln!(out, "        {{");
-                    let _ = writeln!(out, "            let __v = {val_expr} as i64;");
-                    let _ = writeln!(
-                        out,
-                        "            if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "            let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "            if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
+                    emit_constrained_int_encode_offset(out, val_expr, lb, range, "            ");
                     let _ = writeln!(
                         out,
                         "            __win = vasn_simd::ops::bit_window::pack_field(__win, __off, {abs_offset}, {width});"

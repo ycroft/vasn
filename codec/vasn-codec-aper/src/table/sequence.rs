@@ -183,9 +183,185 @@ pub unsafe fn encode_struct_trusted<T>(
 }
 
 // ---------------------------------------------------------------------------
-// Internal raw pointer engine (strictly bounds- & alignment-checked)
+// Internal raw pointer engine (monomorphized checked vs trusted)
 // ---------------------------------------------------------------------------
 
+/// Writes `None` into an optional root field slot (unchecked when `TRUSTED`, bounds/align checked otherwise).
+///
+/// # Safety
+/// `dst` must span `struct_size` writable bytes.
+#[inline(always)]
+unsafe fn write_opt_none<const TRUSTED: bool>(
+    dst: *mut u8,
+    struct_size: usize,
+    field: &FieldLayoutEntry,
+) -> Result<(), CodecError> {
+    if TRUSTED {
+        // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
+        unsafe { write_optional_none_unchecked(dst, field) };
+        Ok(())
+    } else {
+        // SAFETY: `dst` spans `struct_size` writable bytes.
+        unsafe { write_optional_none_checked(dst, struct_size, field) }
+    }
+}
+
+/// Reads presence of an optional root field slot (unchecked when `TRUSTED`, bounds/align checked otherwise).
+///
+/// # Safety
+/// `src` must span `struct_size` readable initialized bytes.
+#[inline(always)]
+unsafe fn read_opt_present<const TRUSTED: bool>(
+    src: *const u8,
+    struct_size: usize,
+    field: &FieldLayoutEntry,
+) -> Result<bool, CodecError> {
+    if TRUSTED {
+        // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+        Ok(unsafe { read_optional_present_unchecked(src, field) })
+    } else {
+        // SAFETY: `src` spans `struct_size` readable bytes.
+        unsafe { read_optional_present_checked(src, struct_size, field) }
+    }
+}
+
+/// Decodes a mandatory root field (inline or `MANDATORY_ARENA_REF`) into `dst + field.offset`.
+///
+/// # Safety
+/// `dst` must span `struct_size` writable bytes valid for `'a`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn decode_mandatory_field<'a, const TRUSTED: bool>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    field: &FieldLayoutEntry,
+    dst: *mut u8,
+    struct_size: usize,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let field_off = field.offset as usize;
+    if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+        let ptr_slot = if TRUSTED {
+            // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
+            unsafe { dst.add(field_off) }
+        } else {
+            // SAFETY: `dst` spans `struct_size` writable bytes.
+            unsafe {
+                checked_mut_ptr(
+                    dst,
+                    struct_size,
+                    field_off,
+                    mem::size_of::<*const u8>(),
+                    mem::align_of::<*const u8>(),
+                )?
+            }
+        };
+        // SAFETY: `ptr_slot` is aligned and writable for `&'a V`.
+        unsafe { decode_arena_ref_value::<TRUSTED>(reader, arena, schema, field, ptr_slot, depth) }
+    } else if TRUSTED {
+        // SAFETY: Caller guarantees `field_off` is aligned and in bounds of `dst`.
+        unsafe {
+            decode_field_trusted(
+                reader,
+                arena,
+                schema,
+                field,
+                dst,
+                struct_size,
+                field_off,
+                depth,
+            )
+        }
+    } else {
+        let skind = FieldStorageKind::try_from_u8(field.storage_kind)
+            .ok_or(CodecError::InvalidLayout)?;
+        // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`; `decode_field_value`
+        // validates `[field_off .. field_off + size]` and pointer alignment before every write.
+        unsafe {
+            decode_field_value(
+                reader,
+                arena,
+                schema,
+                field,
+                skind,
+                dst,
+                struct_size,
+                field_off,
+                depth,
+            )
+        }
+    }
+}
+
+/// Encodes a mandatory root field (inline or `MANDATORY_ARENA_REF`) from `src + field.offset`.
+///
+/// # Safety
+/// `src` must point to an initialized struct of `struct_size` bytes.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_mandatory_field<const TRUSTED: bool>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    field: &FieldLayoutEntry,
+    src: *const u8,
+    struct_size: usize,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let field_off = field.offset as usize;
+    if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
+        let ptr_slot = if TRUSTED {
+            // SAFETY: Caller guarantees `src.add(field_off)` holds an initialized `&V`.
+            unsafe { src.add(field_off) }
+        } else {
+            // SAFETY: `src` spans `struct_size` readable bytes.
+            unsafe {
+                checked_const_ptr(
+                    src,
+                    struct_size,
+                    field_off,
+                    mem::size_of::<*const u8>(),
+                    mem::align_of::<*const u8>(),
+                )?
+            }
+        };
+        // SAFETY: `ptr_slot` holds a non-null pointer to an initialized value matching `field`.
+        unsafe { encode_arena_ref_value::<TRUSTED>(writer, predictor, schema, field, ptr_slot, depth) }
+    } else if TRUSTED {
+        // SAFETY: Caller guarantees `field_off` points to an initialized field in `src`.
+        unsafe {
+            encode_field_trusted(
+                writer,
+                predictor,
+                schema,
+                field,
+                src,
+                struct_size,
+                field_off,
+                depth,
+            )
+        }
+    } else {
+        let skind = FieldStorageKind::try_from_u8(field.storage_kind)
+            .ok_or(CodecError::InvalidLayout)?;
+        // SAFETY: `src` spans `struct_size` initialized bytes; `encode_field_value` checks bounds
+        // and alignment before every read.
+        unsafe {
+            encode_field_value(
+                writer,
+                predictor,
+                schema,
+                field,
+                skind,
+                src,
+                struct_size,
+                field_off,
+                depth,
+            )
+        }
+    }
+}
 
 /// Decodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct directly into `dst`.
 ///
@@ -203,323 +379,9 @@ pub unsafe fn decode_struct_into<'a>(
     dst: *mut u8,
     depth: usize,
 ) -> Result<(), CodecError> {
-    if depth >= MAX_NESTING_DEPTH as usize {
-        return Err(CodecError::DepthExceeded);
-    }
-    let layout = schema
-        .structs
-        .get(struct_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let struct_size = layout.struct_size as usize;
-    let struct_align = layout.struct_align as usize;
-    if struct_align == 0
-        || !struct_align.is_power_of_two()
-        || ((dst as usize) & (struct_align - 1)) != 0
-    {
-        return Err(CodecError::InvalidLayout);
-    }
-
-    let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
-    let kind = type_desc.type_kind().ok_or(CodecError::InvalidLayout)?;
-    if !matches!(kind, TypeKind::Sequence | TypeKind::Set) {
-        return Err(CodecError::InvalidLayout);
-    }
-    let fields = schema.field_slice(layout).ok_or(CodecError::InvalidLayout)?;
-    validate_field_offsets(fields, struct_size)?;
-
-    let opt_count = fields
-        .iter()
-        .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
-        .count();
-    if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW
-        && opt_count != type_desc.preamble_bits as usize
-    {
-        return Err(CodecError::InvalidLayout);
-    }
-
-    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble bitmap (`1..=63` bits)
-    // into a single `read_bits(opt_count + 1)` call when extensible.
-    let is_ext = type_desc.is_extensible();
-    let mut preamble_u64 = 0u64;
-    let mut preamble_bytes: &[u8] = &[];
-    let mut preamble_stack = [0u8; 64];
-    let has_extensions = if is_ext && (1..=63).contains(&opt_count) {
-        let hdr = reader.read_bits((opt_count + 1) as u32)?;
-        preamble_u64 = hdr & ((1u64 << opt_count) - 1);
-        (hdr >> opt_count) != 0
-    } else {
-        let has_ext = if is_ext { decode_bool(reader)? } else { false };
-        if opt_count > 0 && opt_count <= 64 {
-            preamble_u64 = reader.read_bits(opt_count as u32)?;
-        } else if opt_count > 64 {
-            let byte_len = opt_count.div_ceil(8);
-            let target: &mut [u8] = if byte_len <= preamble_stack.len() {
-                &mut preamble_stack[..byte_len]
-            } else {
-                arena.alloc_bytes(byte_len, 1)?
-            };
-            let full = opt_count >> 3;
-            let rem = (opt_count & 7) as u32;
-            if full > 0 {
-                reader.read_unaligned_bytes(&mut target[..full])?;
-            }
-            if rem > 0 {
-                target[full] = (reader.read_bits(rem)? as u8) << (8 - rem);
-            }
-            preamble_bytes = &target[..byte_len];
-        }
-        has_ext
-    };
-
-    let mut opt_idx = 0usize;
-    for field in fields {
-        let field_off = field.offset as usize;
-        let has_bit = FieldOptionalKind::has_preamble_bit(field.is_optional);
-        if has_bit {
-            let present = if opt_count <= 64 {
-                ((preamble_u64 >> (opt_count - 1 - opt_idx)) & 1) != 0
-            } else {
-                let b = preamble_bytes[opt_idx >> 3];
-                ((b >> (7 - (opt_idx & 7))) & 1) != 0
-            };
-            opt_idx += 1;
-
-            if !present {
-                // SAFETY: `dst` spans `struct_size` writable bytes.
-                unsafe { write_optional_none_checked(dst, struct_size, field)? };
-                continue;
-            }
-            // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
-            unsafe {
-                decode_opt_present_slot::<false>(
-                    reader,
-                    arena,
-                    schema,
-                    field,
-                    dst,
-                    struct_size,
-                    depth,
-                )?;
-            }
-            continue;
-        }
-
-        if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-            // SAFETY: `dst` spans `struct_size` writable bytes.
-            let ptr_slot = unsafe {
-                checked_mut_ptr(
-                    dst,
-                    struct_size,
-                    field_off,
-                    mem::size_of::<*const u8>(),
-                    mem::align_of::<*const u8>(),
-                )?
-            };
-            // SAFETY: `ptr_slot` is aligned and writable for `&'a V`.
-            unsafe {
-                decode_arena_ref_value::<false>(reader, arena, schema, field, ptr_slot, depth)?;
-            }
-            continue;
-        }
-
-        let skind = FieldStorageKind::try_from_u8(field.storage_kind)
-            .ok_or(CodecError::InvalidLayout)?;
-        // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`; `decode_field_value`
-        // validates `[field_off .. field_off + size]` and pointer alignment before every write.
-        unsafe {
-            decode_field_value(
-                reader,
-                arena,
-                schema,
-                field,
-                skind,
-                dst,
-                struct_size,
-                field_off,
-                depth,
-            )?;
-        }
-    }
-
-    // X.691 §19.7–§19.9: Handle known extension additions or skip unknown extensions.
-    if layout.ext_desc_idx != NO_EXT_DESC {
-        // SAFETY: `dst` spans `struct_size` writable bytes; checked mode validates every ext field.
-        unsafe {
-            decode_struct_extensions_checked(
-                reader,
-                arena,
-                schema,
-                layout,
-                dst,
-                has_extensions,
-                depth,
-            )?;
-        }
-    } else if has_extensions {
-        skip_unknown_extensions(reader)?;
-    }
-    Ok(())
+    // SAFETY: Forwarded with `TRUSTED = false` so all layout slices, offsets, and alignments are checked.
+    unsafe { decode_struct_into_core::<false>(reader, arena, schema, struct_idx, dst, depth) }
 }
-
-
-/// Encodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct located at `src`.
-///
-/// # Safety
-/// - `src` must be non-null, aligned to `schema.structs[struct_idx].struct_align`, and point to
-///   an initialized value of size `schema.structs[struct_idx].struct_size`.
-/// - `schema.structs[struct_idx]` and all transitively referenced entries must accurately match
-///   the source `#[repr(C)]` struct's field offsets, types, and optionality.
-pub unsafe fn encode_struct_from(
-    writer: &mut BitWriter<'_>,
-    predictor: &mut OpenTypeLenPredictor,
-    schema: &AperTableSchema<'_>,
-    struct_idx: u32,
-    src: *const u8,
-    depth: usize,
-) -> Result<(), CodecError> {
-    if depth >= MAX_NESTING_DEPTH as usize {
-        return Err(CodecError::DepthExceeded);
-    }
-    let layout = schema
-        .structs
-        .get(struct_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let struct_size = layout.struct_size as usize;
-    let struct_align = layout.struct_align as usize;
-    if struct_align == 0
-        || !struct_align.is_power_of_two()
-        || ((src as usize) & (struct_align - 1)) != 0
-    {
-        return Err(CodecError::InvalidLayout);
-    }
-
-    let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
-    let kind = type_desc.type_kind().ok_or(CodecError::InvalidLayout)?;
-    if !matches!(kind, TypeKind::Sequence | TypeKind::Set) {
-        return Err(CodecError::InvalidLayout);
-    }
-    let fields = schema.field_slice(layout).ok_or(CodecError::InvalidLayout)?;
-    validate_field_offsets(fields, struct_size)?;
-
-    let opt_count = fields
-        .iter()
-        .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
-        .count();
-    if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW
-        && opt_count != type_desc.preamble_bits as usize
-    {
-        return Err(CodecError::InvalidLayout);
-    }
-
-    // X.691 §19.1: Check known extension additions (if any) before emitting extension marker.
-    let is_ext = type_desc.is_extensible();
-    let any_ext = if is_ext && layout.ext_desc_idx != NO_EXT_DESC {
-        // SAFETY: Checked extension scanner validates every ext field offset before reading.
-        unsafe { scan_struct_extensions_checked(schema, layout, src)? }
-    } else {
-        false
-    };
-
-    // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) branchlessly.
-    if opt_count > 0 && opt_count <= 63 {
-        let mut hdr = u64::from(any_ext);
-        for field in fields {
-            if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                // SAFETY: `src` spans `struct_size` readable bytes.
-                let present = unsafe { read_optional_present_checked(src, struct_size, field)? };
-                hdr = (hdr << 1) | (present as u64);
-            }
-        }
-        writer.write_bits(hdr, (opt_count + usize::from(is_ext)) as u32)?;
-    } else {
-        if is_ext {
-            encode_bool(writer, any_ext)?;
-        }
-        if opt_count >= 64 {
-            for field in fields {
-                if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                    // SAFETY: `src` spans `struct_size` readable bytes.
-                    let present =
-                        unsafe { read_optional_present_checked(src, struct_size, field)? };
-                    writer.write_bit(present)?;
-                }
-            }
-        }
-    }
-
-    // Encode each present root field in canonical wire order.
-    for field in fields {
-        let field_off = field.offset as usize;
-        if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-            // SAFETY: `src` spans `struct_size` readable bytes.
-            if !unsafe { read_optional_present_checked(src, struct_size, field)? } {
-                continue;
-            }
-            // SAFETY: `src` spans `struct_size` initialized bytes and `field` is present.
-            unsafe {
-                encode_opt_present_slot::<false>(
-                    writer,
-                    predictor,
-                    schema,
-                    field,
-                    src,
-                    struct_size,
-                    depth,
-                )?;
-            }
-            continue;
-        }
-        if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-            // SAFETY: `src` spans `struct_size` readable bytes.
-            let ptr_slot = unsafe {
-                checked_const_ptr(
-                    src,
-                    struct_size,
-                    field_off,
-                    mem::size_of::<*const u8>(),
-                    mem::align_of::<*const u8>(),
-                )?
-            };
-            // SAFETY: `ptr_slot` holds a non-null pointer to an initialized value matching `field`.
-            unsafe {
-                encode_arena_ref_value::<false>(
-                    writer, predictor, schema, field, ptr_slot, depth,
-                )?;
-            }
-            continue;
-        }
-
-        let skind = FieldStorageKind::try_from_u8(field.storage_kind)
-            .ok_or(CodecError::InvalidLayout)?;
-
-        // SAFETY: `src` spans `struct_size` initialized bytes; `encode_field_value` checks bounds
-        // and alignment before every read.
-        unsafe {
-            encode_field_value(
-                writer,
-                predictor,
-                schema,
-                field,
-                skind,
-                src,
-                struct_size,
-                field_off,
-                depth,
-            )?;
-        }
-    }
-
-    // X.691 §19.7–§19.9: Encode present known extension additions & groups.
-    if any_ext {
-        // SAFETY: `src` points to an initialized struct; checked mode validates every ext field.
-        unsafe {
-            encode_struct_extensions(writer, predictor, schema, struct_idx, layout, src, depth, false)?;
-        }
-    }
-
-    Ok(())
-}
-
 
 /// Fast trusted recursive APER `SEQUENCE`/`SET` decoder operating on a raw `dst` buffer.
 ///
@@ -539,30 +401,81 @@ pub unsafe fn decode_struct_into_trusted<'a>(
     dst: *mut u8,
     depth: usize,
 ) -> Result<(), CodecError> {
+    // SAFETY: Caller upholds trusted schema and `dst` invariants.
+    unsafe { decode_struct_into_core::<true>(reader, arena, schema, struct_idx, dst, depth) }
+}
+
+/// Monomorphized core recursive APER `SEQUENCE`/`SET` decoder operating on raw `dst`.
+///
+/// # Safety
+/// `dst` must span `schema.structs[struct_idx].struct_size` uniquely owned writable bytes aligned
+/// to `struct_align` for `'a`. When `TRUSTED == true`, caller guarantees all layout indices and
+/// field offsets/alignments are valid.
+#[inline(always)]
+unsafe fn decode_struct_into_core<'a, const TRUSTED: bool>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
     if depth >= MAX_NESTING_DEPTH as usize {
         return Err(CodecError::DepthExceeded);
     }
-    debug_assert!((struct_idx as usize) < schema.structs.len());
-    // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
-    let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
-    let struct_size = layout.struct_size as usize;
-    let start = layout.fields_start as usize;
-    let end = start + layout.field_count as usize;
-    debug_assert!(end <= schema.fields.len());
-    // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
-    let fields = unsafe { schema.fields.get_unchecked(start..end) };
-
-    debug_assert!(layout.type_id.index() < schema.ir.aper_types.len());
-    // SAFETY: Caller guarantees `layout.type_id` is a valid non-alias `AperTypeDesc` index.
-    let type_desc = unsafe { schema.ir.aper_types.get_unchecked(layout.type_id.index()) };
-    debug_assert!(type_desc.type_kind() != Some(TypeKind::Alias));
-    let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
-        type_desc.preamble_bits as usize
+    let (layout, struct_size, fields, type_desc, opt_count) = if TRUSTED {
+        debug_assert!((struct_idx as usize) < schema.structs.len());
+        // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
+        let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
+        let struct_size = layout.struct_size as usize;
+        let start = layout.fields_start as usize;
+        let end = start + layout.field_count as usize;
+        debug_assert!(end <= schema.fields.len());
+        // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
+        let fields = unsafe { schema.fields.get_unchecked(start..end) };
+        debug_assert!(layout.type_id.index() < schema.ir.aper_types.len());
+        // SAFETY: Caller guarantees `layout.type_id` is a valid non-alias `AperTypeDesc` index.
+        let type_desc = unsafe { schema.ir.aper_types.get_unchecked(layout.type_id.index()) };
+        debug_assert!(type_desc.type_kind() != Some(TypeKind::Alias));
+        let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
+            type_desc.preamble_bits as usize
+        } else {
+            fields
+                .iter()
+                .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
+                .count()
+        };
+        (layout, struct_size, fields, type_desc, opt_count)
     } else {
-        fields
+        let layout = schema
+            .structs
+            .get(struct_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        let struct_size = layout.struct_size as usize;
+        let struct_align = layout.struct_align as usize;
+        if struct_align == 0
+            || !struct_align.is_power_of_two()
+            || ((dst as usize) & (struct_align - 1)) != 0
+        {
+            return Err(CodecError::InvalidLayout);
+        }
+        let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
+        let kind = type_desc.type_kind().ok_or(CodecError::InvalidLayout)?;
+        if !matches!(kind, TypeKind::Sequence | TypeKind::Set) {
+            return Err(CodecError::InvalidLayout);
+        }
+        let fields = schema.field_slice(layout).ok_or(CodecError::InvalidLayout)?;
+        validate_field_offsets(fields, struct_size)?;
+        let opt_count = fields
             .iter()
             .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
-            .count()
+            .count();
+        if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW
+            && opt_count != type_desc.preamble_bits as usize
+        {
+            return Err(CodecError::InvalidLayout);
+        }
+        (layout, struct_size, fields, type_desc, opt_count)
     };
 
     // X.691 §19.1 + §19.2: Fuse extension marker bit + root preamble (`1..=63` bits) branchlessly.
@@ -571,33 +484,17 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         let has_ext = if is_ext { decode_bool(reader)? } else { false };
         // Fast path 1: All-mandatory struct — zero preamble checks!
         for field in fields {
-            let field_off = field.offset as usize;
-            if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
-                unsafe {
-                    decode_arena_ref_value::<true>(
-                        reader,
-                        arena,
-                        schema,
-                        field,
-                        dst.add(field_off),
-                        depth,
-                    )?;
-                }
-            } else {
-                // SAFETY: Caller guarantees `field_off` is aligned and in bounds of `dst`.
-                unsafe {
-                    decode_field_trusted(
-                        reader,
-                        arena,
-                        schema,
-                        field,
-                        dst,
-                        struct_size,
-                        field_off,
-                        depth,
-                    )?;
-                }
+            // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
+            unsafe {
+                decode_mandatory_field::<TRUSTED>(
+                    reader,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    struct_size,
+                    depth,
+                )?;
             }
         }
         has_ext
@@ -610,7 +507,7 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         let has_ext = (hdr >> opt_count) != 0;
         let bitmap = hdr & ((1u64 << opt_count) - 1);
         if bitmap == 0 {
-            if opt_count == fields.len() {
+            if TRUSTED && opt_count == fields.len() {
                 // Fast path 2a: All root fields (and any extensions) are optional wrappers whose
                 // `None` bit pattern is all-zero. Zero the entire struct in one vectorized write!
                 // SAFETY: `dst` spans `struct_size` uniquely owned writable bytes.
@@ -619,37 +516,21 @@ pub unsafe fn decode_struct_into_trusted<'a>(
                     return Ok(());
                 }
             } else {
-                // Fast path 2b: Mixed mandatory + optional, all optionals absent.
+                // Fast path 2b: Mixed mandatory + optional (or checked all-optional), all optionals absent.
                 for field in fields {
-                    let field_off = field.offset as usize;
                     if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                        // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
-                        unsafe {
-                            write_optional_none_unchecked(dst, field);
-                        }
-                    } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                        // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
-                        unsafe {
-                            decode_arena_ref_value::<true>(
-                                reader,
-                                arena,
-                                schema,
-                                field,
-                                dst.add(field_off),
-                                depth,
-                            )?;
-                        }
+                        // SAFETY: `dst` spans `struct_size` writable bytes.
+                        unsafe { write_opt_none::<TRUSTED>(dst, struct_size, field)? };
                     } else {
-                        // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
+                        // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
                         unsafe {
-                            decode_field_trusted(
+                            decode_mandatory_field::<TRUSTED>(
                                 reader,
                                 arena,
                                 schema,
                                 field,
                                 dst,
                                 struct_size,
-                                field_off,
                                 depth,
                             )?;
                         }
@@ -659,52 +540,36 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         } else {
             let mut bit_mask = 1u64 << (opt_count - 1);
             for field in fields {
-                let field_off = field.offset as usize;
                 if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                     let present = (bitmap & bit_mask) != 0;
                     bit_mask >>= 1;
                     if !present {
-                        // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
-                        unsafe {
-                            write_optional_none_unchecked(dst, field);
-                        }
+                        // SAFETY: `dst` spans `struct_size` writable bytes.
+                        unsafe { write_opt_none::<TRUSTED>(dst, struct_size, field)? };
                         continue;
                     }
-                    // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
+                    // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
                     unsafe {
-                        decode_opt_present_slot::<true>(
+                        decode_opt_present_slot::<TRUSTED>(
                             reader,
                             arena,
                             schema,
                             field,
                             dst,
                             struct_size,
-                            depth,
-                        )?;
-                    }
-                } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                    // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
-                    unsafe {
-                        decode_arena_ref_value::<true>(
-                            reader,
-                            arena,
-                            schema,
-                            field,
-                            dst.add(field_off),
                             depth,
                         )?;
                     }
                 } else {
-                    // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
+                    // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
                     unsafe {
-                        decode_field_trusted(
+                        decode_mandatory_field::<TRUSTED>(
                             reader,
                             arena,
                             schema,
                             field,
                             dst,
                             struct_size,
-                            field_off,
                             depth,
                         )?;
                     }
@@ -732,54 +597,42 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         }
         let mut opt_idx = 0usize;
         for field in fields {
-            let field_off = field.offset as usize;
             if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                // SAFETY: `opt_idx < opt_count` implies `opt_idx >> 3 < byte_len`.
-                let b = unsafe { *target.get_unchecked(opt_idx >> 3) };
+                let b = if TRUSTED {
+                    // SAFETY: `opt_idx < opt_count` implies `opt_idx >> 3 < byte_len`.
+                    unsafe { *target.get_unchecked(opt_idx >> 3) }
+                } else {
+                    target[opt_idx >> 3]
+                };
                 let present = ((b >> (7 - (opt_idx & 7))) & 1) != 0;
                 opt_idx += 1;
                 if !present {
-                    // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
-                    unsafe {
-                        write_optional_none_unchecked(dst, field);
-                    }
+                    // SAFETY: `dst` spans `struct_size` writable bytes.
+                    unsafe { write_opt_none::<TRUSTED>(dst, struct_size, field)? };
                     continue;
                 }
-                // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
+                // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
                 unsafe {
-                    decode_opt_present_slot::<true>(
+                    decode_opt_present_slot::<TRUSTED>(
                         reader,
                         arena,
                         schema,
                         field,
                         dst,
                         struct_size,
-                        depth,
-                    )?;
-                }
-            } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                // SAFETY: Caller guarantees `dst.add(field_off)` is aligned and writable for `&'a V`.
-                unsafe {
-                    decode_arena_ref_value::<true>(
-                        reader,
-                        arena,
-                        schema,
-                        field,
-                        dst.add(field_off),
                         depth,
                     )?;
                 }
             } else {
-                // SAFETY: `field_off` is aligned and in bounds for this mandatory field.
+                // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
                 unsafe {
-                    decode_field_trusted(
+                    decode_mandatory_field::<TRUSTED>(
                         reader,
                         arena,
                         schema,
                         field,
                         dst,
                         struct_size,
-                        field_off,
                         depth,
                     )?;
                 }
@@ -790,9 +643,9 @@ pub unsafe fn decode_struct_into_trusted<'a>(
 
     // X.691 §19.7–§19.9: Handle known extension additions or skip unknown extensions.
     if layout.ext_desc_idx != NO_EXT_DESC {
-        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
+        // SAFETY: `dst` spans `struct_size` writable bytes (checked mode validates every ext field).
         unsafe {
-            decode_struct_extensions_trusted(
+            decode_struct_extensions::<TRUSTED>(
                 reader,
                 arena,
                 schema,
@@ -806,6 +659,25 @@ pub unsafe fn decode_struct_into_trusted<'a>(
         skip_unknown_extensions(reader)?;
     }
     Ok(())
+}
+
+/// Encodes a table-mode `#[repr(C)]` `SEQUENCE`/`SET` struct located at `src`.
+///
+/// # Safety
+/// - `src` must be non-null, aligned to `schema.structs[struct_idx].struct_align`, and point to
+///   an initialized value of size `schema.structs[struct_idx].struct_size`.
+/// - `schema.structs[struct_idx]` and all transitively referenced entries must accurately match
+///   the source `#[repr(C)]` struct's field offsets, types, and optionality.
+pub unsafe fn encode_struct_from(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    // SAFETY: Forwarded with `TRUSTED = false` so all layout slices, offsets, and alignments are checked.
+    unsafe { encode_struct_from_core::<false>(writer, predictor, schema, struct_idx, src, depth) }
 }
 
 /// Fast trusted recursive APER `SEQUENCE`/`SET` encoder operating on a raw `src` pointer.
@@ -822,37 +694,87 @@ pub unsafe fn encode_struct_from_trusted(
     src: *const u8,
     depth: usize,
 ) -> Result<(), CodecError> {
+    // SAFETY: Caller upholds trusted schema and `src` invariants.
+    unsafe { encode_struct_from_core::<true>(writer, predictor, schema, struct_idx, src, depth) }
+}
+
+/// Monomorphized core recursive APER `SEQUENCE`/`SET` encoder operating on raw `src`.
+///
+/// # Safety
+/// `src` must point to an initialized `#[repr(C)]` struct matching `schema.structs[struct_idx]`.
+/// When `TRUSTED == true`, caller guarantees all layout indices and field offsets/alignments are valid.
+#[inline(always)]
+unsafe fn encode_struct_from_core<const TRUSTED: bool>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    struct_idx: u32,
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
     if depth >= MAX_NESTING_DEPTH as usize {
         return Err(CodecError::DepthExceeded);
     }
-    debug_assert!((struct_idx as usize) < schema.structs.len());
-    // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
-    let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
-    let struct_size = layout.struct_size as usize;
-    let start = layout.fields_start as usize;
-    let end = start + layout.field_count as usize;
-    debug_assert!(end <= schema.fields.len());
-    // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
-    let fields = unsafe { schema.fields.get_unchecked(start..end) };
-
-    debug_assert!(layout.type_id.index() < schema.ir.aper_types.len());
-    // SAFETY: Caller guarantees `layout.type_id` is a valid non-alias `AperTypeDesc` index.
-    let type_desc = unsafe { schema.ir.aper_types.get_unchecked(layout.type_id.index()) };
-    debug_assert!(type_desc.type_kind() != Some(TypeKind::Alias));
-    let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
-        type_desc.preamble_bits as usize
+    let (layout, struct_size, fields, type_desc, opt_count) = if TRUSTED {
+        debug_assert!((struct_idx as usize) < schema.structs.len());
+        // SAFETY: Caller guarantees `struct_idx < schema.structs.len()`.
+        let layout = unsafe { schema.structs.get_unchecked(struct_idx as usize) };
+        let struct_size = layout.struct_size as usize;
+        let start = layout.fields_start as usize;
+        let end = start + layout.field_count as usize;
+        debug_assert!(end <= schema.fields.len());
+        // SAFETY: Caller guarantees `fields_start..fields_start + field_count` is in bounds.
+        let fields = unsafe { schema.fields.get_unchecked(start..end) };
+        debug_assert!(layout.type_id.index() < schema.ir.aper_types.len());
+        // SAFETY: Caller guarantees `layout.type_id` is a valid non-alias `AperTypeDesc` index.
+        let type_desc = unsafe { schema.ir.aper_types.get_unchecked(layout.type_id.index()) };
+        debug_assert!(type_desc.type_kind() != Some(TypeKind::Alias));
+        let opt_count = if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW {
+            type_desc.preamble_bits as usize
+        } else {
+            fields
+                .iter()
+                .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
+                .count()
+        };
+        (layout, struct_size, fields, type_desc, opt_count)
     } else {
-        fields
+        let layout = schema
+            .structs
+            .get(struct_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        let struct_size = layout.struct_size as usize;
+        let struct_align = layout.struct_align as usize;
+        if struct_align == 0
+            || !struct_align.is_power_of_two()
+            || ((src as usize) & (struct_align - 1)) != 0
+        {
+            return Err(CodecError::InvalidLayout);
+        }
+        let type_desc = resolve_aper_type(&schema.ir, layout.type_id)?;
+        let kind = type_desc.type_kind().ok_or(CodecError::InvalidLayout)?;
+        if !matches!(kind, TypeKind::Sequence | TypeKind::Set) {
+            return Err(CodecError::InvalidLayout);
+        }
+        let fields = schema.field_slice(layout).ok_or(CodecError::InvalidLayout)?;
+        validate_field_offsets(fields, struct_size)?;
+        let opt_count = fields
             .iter()
             .filter(|f| FieldOptionalKind::has_preamble_bit(f.is_optional))
-            .count()
+            .count();
+        if type_desc.preamble_bits != PREAMBLE_BITS_OVERFLOW
+            && opt_count != type_desc.preamble_bits as usize
+        {
+            return Err(CodecError::InvalidLayout);
+        }
+        (layout, struct_size, fields, type_desc, opt_count)
     };
 
     // X.691 §19.1: Check known extension additions (if any) before emitting extension marker.
     let is_ext = type_desc.is_extensible();
     let any_ext = if is_ext && layout.ext_desc_idx != NO_EXT_DESC {
-        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension fields match `src`.
-        unsafe { scan_struct_extensions_trusted(schema, layout, src) }
+        // SAFETY: `src` matches `layout` (and checked mode validates every ext field offset before reading).
+        unsafe { scan_struct_extensions::<TRUSTED>(schema, layout, src)? }
     } else {
         false
     };
@@ -863,33 +785,17 @@ pub unsafe fn encode_struct_from_trusted(
         }
         // Fast path 1: All-mandatory struct — zero preamble pass!
         for field in fields {
-            let field_off = field.offset as usize;
-            if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                // SAFETY: Caller guarantees `src.add(field_off)` holds an initialized `&V`.
-                unsafe {
-                    encode_arena_ref_value::<true>(
-                        writer,
-                        predictor,
-                        schema,
-                        field,
-                        src.add(field_off),
-                        depth,
-                    )?;
-                }
-            } else {
-                // SAFETY: Caller guarantees `field_off` points to an initialized field in `src`.
-                unsafe {
-                    encode_field_trusted(
-                        writer,
-                        predictor,
-                        schema,
-                        field,
-                        src,
-                        struct_size,
-                        field_off,
-                        depth,
-                    )?;
-                }
+            // SAFETY: `src` spans `struct_size` initialized bytes.
+            unsafe {
+                encode_mandatory_field::<TRUSTED>(
+                    writer,
+                    predictor,
+                    schema,
+                    field,
+                    src,
+                    struct_size,
+                    depth,
+                )?;
             }
         }
     } else if opt_count <= 63 {
@@ -900,8 +806,8 @@ pub unsafe fn encode_struct_from_trusted(
         let mut hdr = u64::from(any_ext);
         if opt_count == fields.len() {
             for field in fields {
-                // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
-                let present = unsafe { read_optional_present_unchecked(src, field) };
+                // SAFETY: `src` spans `struct_size` readable bytes.
+                let present = unsafe { read_opt_present::<TRUSTED>(src, struct_size, field)? };
                 hdr = (hdr << 1) | (present as u64);
             }
             writer.write_bits(hdr, hdr_bits)?;
@@ -912,11 +818,15 @@ pub unsafe fn encode_struct_from_trusted(
                 while rem != 0 {
                     let idx = rem.leading_zeros() as usize;
                     rem &= !(1u64 << (63 - idx));
-                    // SAFETY: `idx < opt_count == fields.len()`.
-                    let field = unsafe { fields.get_unchecked(idx) };
+                    let field = if TRUSTED {
+                        // SAFETY: `idx < opt_count == fields.len()`.
+                        unsafe { fields.get_unchecked(idx) }
+                    } else {
+                        &fields[idx]
+                    };
                     // SAFETY: Bit was set, so `field` in `src` is present and initialized.
                     unsafe {
-                        encode_opt_present_slot::<true>(
+                        encode_opt_present_slot::<TRUSTED>(
                             writer,
                             predictor,
                             schema,
@@ -931,8 +841,8 @@ pub unsafe fn encode_struct_from_trusted(
         } else {
             for field in fields {
                 if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                    // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
-                    let present = unsafe { read_optional_present_unchecked(src, field) };
+                    // SAFETY: `src` spans `struct_size` readable bytes.
+                    let present = unsafe { read_opt_present::<TRUSTED>(src, struct_size, field)? };
                     hdr = (hdr << 1) | (present as u64);
                 }
             }
@@ -941,40 +851,23 @@ pub unsafe fn encode_struct_from_trusted(
             if bitmap == 0 {
                 for field in fields {
                     if !FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                        let field_off = field.offset as usize;
-                        if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                            // SAFETY: Mandatory arena-ref field at `field_off` is initialized.
-                            unsafe {
-                                encode_arena_ref_value::<true>(
-                                    writer,
-                                    predictor,
-                                    schema,
-                                    field,
-                                    src.add(field_off),
-                                    depth,
-                                )?;
-                            }
-                        } else {
-                            // SAFETY: Mandatory field at `field_off` is initialized.
-                            unsafe {
-                                encode_field_trusted(
-                                    writer,
-                                    predictor,
-                                    schema,
-                                    field,
-                                    src,
-                                    struct_size,
-                                    field_off,
-                                    depth,
-                                )?;
-                            }
+                        // SAFETY: `src` spans `struct_size` initialized bytes.
+                        unsafe {
+                            encode_mandatory_field::<TRUSTED>(
+                                writer,
+                                predictor,
+                                schema,
+                                field,
+                                src,
+                                struct_size,
+                                depth,
+                            )?;
                         }
                     }
                 }
             } else {
                 let mut bit_mask = 1u64 << (opt_count - 1);
                 for field in fields {
-                    let field_off = field.offset as usize;
                     if FieldOptionalKind::has_preamble_bit(field.is_optional) {
                         let present = (bitmap & bit_mask) != 0;
                         bit_mask >>= 1;
@@ -983,39 +876,26 @@ pub unsafe fn encode_struct_from_trusted(
                         }
                         // SAFETY: `present` guarantees `field` in `src` is initialized.
                         unsafe {
-                            encode_opt_present_slot::<true>(
+                            encode_opt_present_slot::<TRUSTED>(
                                 writer,
                                 predictor,
                                 schema,
                                 field,
                                 src,
                                 struct_size,
-                                depth,
-                            )?;
-                        }
-                    } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                        // SAFETY: Mandatory arena-ref field at `field_off` is initialized.
-                        unsafe {
-                            encode_arena_ref_value::<true>(
-                                writer,
-                                predictor,
-                                schema,
-                                field,
-                                src.add(field_off),
                                 depth,
                             )?;
                         }
                     } else {
-                        // SAFETY: Mandatory field at `field_off` is initialized.
+                        // SAFETY: `src` spans `struct_size` initialized bytes.
                         unsafe {
-                            encode_field_trusted(
+                            encode_mandatory_field::<TRUSTED>(
                                 writer,
                                 predictor,
                                 schema,
                                 field,
                                 src,
                                 struct_size,
-                                field_off,
                                 depth,
                             )?;
                         }
@@ -1030,54 +910,39 @@ pub unsafe fn encode_struct_from_trusted(
         }
         for field in fields {
             if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
-                let present = unsafe { read_optional_present_unchecked(src, field) };
+                // SAFETY: `src` spans `struct_size` readable bytes.
+                let present = unsafe { read_opt_present::<TRUSTED>(src, struct_size, field)? };
                 writer.write_bit(present)?;
             }
         }
         for field in fields {
-            let field_off = field.offset as usize;
             if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
-                let present = unsafe { read_optional_present_unchecked(src, field) };
-                if !present {
+                // SAFETY: `src` spans `struct_size` readable bytes.
+                if !unsafe { read_opt_present::<TRUSTED>(src, struct_size, field)? } {
                     continue;
                 }
                 // SAFETY: `present` guarantees `field` in `src` is initialized.
                 unsafe {
-                    encode_opt_present_slot::<true>(
+                    encode_opt_present_slot::<TRUSTED>(
                         writer,
                         predictor,
                         schema,
                         field,
                         src,
                         struct_size,
-                        depth,
-                    )?;
-                }
-            } else if field.is_optional == FieldOptionalKind::MANDATORY_ARENA_REF {
-                // SAFETY: Mandatory arena-ref field at `field_off` is initialized.
-                unsafe {
-                    encode_arena_ref_value::<true>(
-                        writer,
-                        predictor,
-                        schema,
-                        field,
-                        src.add(field_off),
                         depth,
                     )?;
                 }
             } else {
-                // SAFETY: Field at `field_off` is initialized.
+                // SAFETY: `src` spans `struct_size` initialized bytes.
                 unsafe {
-                    encode_field_trusted(
+                    encode_mandatory_field::<TRUSTED>(
                         writer,
                         predictor,
                         schema,
                         field,
                         src,
                         struct_size,
-                        field_off,
                         depth,
                     )?;
                 }
@@ -1087,9 +952,17 @@ pub unsafe fn encode_struct_from_trusted(
 
     // X.691 §19.7–§19.9: Encode present known extension additions & groups.
     if any_ext {
-        // SAFETY: Caller guarantees `layout.ext_desc_idx` and all extension fields match `src`.
+        // SAFETY: `src` points to an initialized struct (ext fields validated when `!TRUSTED`).
         unsafe {
-            encode_struct_extensions(writer, predictor, schema, struct_idx, layout, src, depth, true)?;
+            encode_struct_extensions::<TRUSTED>(
+                writer,
+                predictor,
+                schema,
+                struct_idx,
+                layout,
+                src,
+                depth,
+            )?;
         }
     }
 

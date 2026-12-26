@@ -34,79 +34,42 @@ use super::fields_ir::*;
 use super::flat_ie::*;
 use super::schema::*;
 
-/// Writes `None` to an extension field slot (any compact optional wrapper) with bounds/align checks.
+/// Writes `None` to an extension field slot (unchecked when `TRUSTED`, bounds/align checked otherwise).
 ///
 /// # Safety
 /// `dst` must span `struct_size` writable bytes.
 #[inline(always)]
-unsafe fn write_ext_none_checked(
+unsafe fn write_ext_none<const TRUSTED: bool>(
     dst: *mut u8,
     struct_size: usize,
     field: &FieldLayoutEntry,
 ) -> Result<(), CodecError> {
-    // SAFETY: Caller guarantees `dst` spans `struct_size` writable bytes.
-    unsafe { write_optional_none_checked(dst, struct_size, field) }
+    if TRUSTED {
+        // SAFETY: Caller guarantees `field` matches an optional slot in `dst`.
+        unsafe { write_optional_none_unchecked(dst, field) };
+        Ok(())
+    } else {
+        // SAFETY: Caller guarantees `dst` spans `struct_size` writable bytes.
+        unsafe { write_optional_none_checked(dst, struct_size, field) }
+    }
 }
 
-/// Reads presence of an extension field slot (any compact optional wrapper) with bounds/align checks.
+/// Reads presence of an extension field slot (unchecked when `TRUSTED`, bounds/align checked otherwise).
 ///
 /// # Safety
 /// `src` must span `struct_size` readable initialized bytes.
 #[inline(always)]
-unsafe fn read_ext_present_checked(
+unsafe fn read_ext_present<const TRUSTED: bool>(
     src: *const u8,
     struct_size: usize,
     field: &FieldLayoutEntry,
 ) -> Result<bool, CodecError> {
-    // SAFETY: Caller guarantees `src` spans `struct_size` readable initialized bytes.
-    unsafe { read_optional_present_checked(src, struct_size, field) }
-}
-
-/// Decodes a present extension field slot (any compact optional wrapper) into `dst`.
-///
-/// # Safety
-/// `dst` must span `struct_size` writable bytes valid for `'a`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn decode_ext_field_slot<'a, const TRUSTED: bool>(
-    reader: &mut BitReader<'a>,
-    arena: &mut BumpArena<'a>,
-    schema: &AperTableSchema<'_>,
-    field: &FieldLayoutEntry,
-    dst: *mut u8,
-    struct_size: usize,
-    depth: usize,
-) -> Result<(), CodecError> {
-    // SAFETY: Caller guarantees `dst` spans `struct_size` writable bytes valid for `'a`.
-    unsafe { decode_opt_present_slot::<TRUSTED>(reader, arena, schema, field, dst, struct_size, depth) }
-}
-
-/// Encodes a present extension field slot (any compact optional wrapper) from `src`.
-///
-/// # Safety
-/// `src` must point to an initialized struct of size `struct_size` with `field` present.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn encode_ext_field_slot(
-    writer: &mut BitWriter<'_>,
-    predictor: &mut OpenTypeLenPredictor,
-    schema: &AperTableSchema<'_>,
-    field: &FieldLayoutEntry,
-    src: *const u8,
-    struct_size: usize,
-    depth: usize,
-    trusted: bool,
-) -> Result<(), CodecError> {
-    if trusted {
-        // SAFETY: Caller guarantees `src` matches `schema` and `field` is present.
-        unsafe {
-            encode_opt_present_slot::<true>(writer, predictor, schema, field, src, struct_size, depth)
-        }
+    if TRUSTED {
+        // SAFETY: Caller guarantees `field` matches an optional slot in `src`.
+        Ok(unsafe { read_optional_present_unchecked(src, field) })
     } else {
-        // SAFETY: `src` spans `struct_size` readable bytes and `field` is present.
-        unsafe {
-            encode_opt_present_slot::<false>(writer, predictor, schema, field, src, struct_size, depth)
-        }
+        // SAFETY: Caller guarantees `src` spans `struct_size` readable initialized bytes.
+        unsafe { read_optional_present_checked(src, struct_size, field) }
     }
 }
 
@@ -165,11 +128,12 @@ pub(super) fn bitmap_bit_is_set(
     }
 }
 
-/// Checked APER `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
+/// Monomorphized APER `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
 ///
 /// # Safety
-/// `dst` must point to `layout.struct_size` writable bytes valid for `'a`.
-pub(super) unsafe fn decode_struct_extensions_checked<'a>(
+/// `dst` must point to `layout.struct_size` writable bytes valid for `'a`. When `TRUSTED == true`,
+/// caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
+pub(super) unsafe fn decode_struct_extensions<'a, const TRUSTED: bool>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     schema: &AperTableSchema<'_>,
@@ -179,160 +143,36 @@ pub(super) unsafe fn decode_struct_extensions_checked<'a>(
     depth: usize,
 ) -> Result<(), CodecError> {
     let struct_size = layout.struct_size as usize;
-    let ext_desc = schema
-        .struct_exts
-        .get(layout.ext_desc_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let items_start = ext_desc.items_start as usize;
-    let items_end = items_start
-        .checked_add(ext_desc.item_count as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let items = schema
-        .ext_items
-        .get(items_start..items_end)
-        .ok_or(CodecError::InvalidLayout)?;
-
-    if !has_extensions {
-        for item in items {
-            let fstart = item.fields_start as usize;
-            let fend = fstart
-                .checked_add(item.field_count as usize)
-                .ok_or(CodecError::InvalidLayout)?;
-            let item_fields = schema
-                .fields
-                .get(fstart..fend)
-                .ok_or(CodecError::InvalidLayout)?;
-            validate_field_offsets(item_fields, struct_size)?;
-            for field in item_fields {
-                if field.is_optional == FieldOptionalKind::MANDATORY {
-                    return Err(CodecError::InvalidLayout);
-                }
-                // SAFETY: `dst` spans `struct_size` writable bytes.
-                unsafe { write_ext_none_checked(dst, struct_size, field)? };
-            }
-        }
-        return Ok(());
-    }
-
-    let ext_n = match decode_normally_small_length(reader)? {
-        UnconstrainedLen::Complete(n) => n,
-        UnconstrainedLen::Fragment(_) => return Err(CodecError::InvalidFragmentation),
+    let ext_desc = if TRUSTED {
+        debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
+        // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
+        unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) }
+    } else {
+        schema
+            .struct_exts
+            .get(layout.ext_desc_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
     };
-    let mut ext_stack = [0u8; 64];
-    let (ext_small, ext_arena, _) = read_aper_bitmap(reader, arena, ext_n, &mut ext_stack)?;
-
-    let item_count = items.len();
-    for (idx, item) in items.iter().enumerate() {
-        let fstart = item.fields_start as usize;
-        let fend = fstart
-            .checked_add(item.field_count as usize)
-            .ok_or(CodecError::InvalidLayout)?;
-        let item_fields = schema
-            .fields
-            .get(fstart..fend)
-            .ok_or(CodecError::InvalidLayout)?;
-        validate_field_offsets(item_fields, struct_size)?;
-
-        let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
-        if !is_present {
-            for field in item_fields {
-                if field.is_optional == FieldOptionalKind::MANDATORY {
-                    return Err(CodecError::InvalidLayout);
-                }
-                // SAFETY: `dst` spans `struct_size` writable bytes.
-                unsafe { write_ext_none_checked(dst, struct_size, field)? };
-            }
-            continue;
-        }
-
-        let raw = decode_open_type_slice(reader, arena)?;
-        let mut sub = BitReader::new_with_depth(raw, reader.depth());
-        let is_group = (item.flags & ExtItemFlags::IS_GROUP) != 0;
-        if !is_group {
-            if item_fields.len() != 1 {
-                return Err(CodecError::InvalidLayout);
-            }
-            let field = &item_fields[0];
-            if field.is_optional == FieldOptionalKind::MANDATORY {
-                return Err(CodecError::InvalidLayout);
-            }
-            // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
-            unsafe {
-                decode_ext_field_slot::<false>(&mut sub, arena, schema, field, dst, struct_size, depth)?;
-            }
-        } else {
-            let pb = item.preamble_bits as usize;
-            let mut grp_stack = [0u8; 64];
-            let (grp_small, grp_arena, _) = read_aper_bitmap(&mut sub, arena, pb, &mut grp_stack)?;
-            let mut g_opt = 0usize;
-            for field in item_fields {
-                if field.is_optional == FieldOptionalKind::MANDATORY {
-                    return Err(CodecError::InvalidLayout);
-                }
-                if FieldOptionalKind::has_preamble_bit(field.is_optional) {
-                    if g_opt >= pb {
-                        return Err(CodecError::InvalidLayout);
-                    }
-                    let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
-                    g_opt += 1;
-                    if !present {
-                        // SAFETY: `dst` spans `struct_size` writable bytes.
-                        unsafe { write_ext_none_checked(dst, struct_size, field)? };
-                        continue;
-                    }
-                }
-                // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
-                unsafe {
-                    decode_ext_field_slot::<false>(
-                        &mut sub,
-                        arena,
-                        schema,
-                        field,
-                        dst,
-                        struct_size,
-                        depth,
-                    )?;
-                }
-            }
-            if g_opt != pb {
-                return Err(CodecError::InvalidLayout);
-            }
-        }
-    }
-
-    for k in item_count..ext_n {
-        if bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, k) {
-            skip_open_type(reader)?;
-        }
-    }
-    Ok(())
-}
-
-/// Trusted APER `SEQUENCE` known extension addition decoder (X.691 §19.6–§19.9).
-///
-/// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `dst`.
-pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
-    reader: &mut BitReader<'a>,
-    arena: &mut BumpArena<'a>,
-    schema: &AperTableSchema<'_>,
-    layout: &StructLayout,
-    dst: *mut u8,
-    has_extensions: bool,
-    depth: usize,
-) -> Result<(), CodecError> {
-    let struct_size = layout.struct_size as usize;
-    debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
-    // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
-    let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
     let items_start = ext_desc.items_start as usize;
-    let items_end = items_start + ext_desc.item_count as usize;
-    debug_assert!(items_end <= schema.ext_items.len());
-    // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
-    let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
+    let items = if TRUSTED {
+        let items_end = items_start + ext_desc.item_count as usize;
+        debug_assert!(items_end <= schema.ext_items.len());
+        // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
+        unsafe { schema.ext_items.get_unchecked(items_start..items_end) }
+    } else {
+        let items_end = items_start
+            .checked_add(ext_desc.item_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        schema
+            .ext_items
+            .get(items_start..items_end)
+            .ok_or(CodecError::InvalidLayout)?
+    };
 
     let tail_off = ext_desc.ext_tail_offset as usize;
-    let zeroed_tail = ext_desc.ext_tail_offset != u16::MAX && tail_off <= struct_size;
+    // In checked mode (`!TRUSTED`), keep `zeroed_tail = false` so every extension item and field
+    // descriptor is strictly bounds/offset validated even when `!has_extensions`.
+    let zeroed_tail = TRUSTED && ext_desc.ext_tail_offset != u16::MAX && tail_off <= struct_size;
     if zeroed_tail {
         // SAFETY: Compiler-generated `#[repr(C)]` structs lay out all extension fields contiguously
         // in `tail_off..struct_size`, and every optional wrapper's `None` is valid all-zero.
@@ -343,13 +183,28 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     } else if !has_extensions {
         for item in items {
             let fstart = item.fields_start as usize;
-            let fend = fstart + item.field_count as usize;
-            debug_assert!(fend <= schema.fields.len());
-            // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
-            let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
+            let item_fields = if TRUSTED {
+                let fend = fstart + item.field_count as usize;
+                debug_assert!(fend <= schema.fields.len());
+                // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+                unsafe { schema.fields.get_unchecked(fstart..fend) }
+            } else {
+                let fend = fstart
+                    .checked_add(item.field_count as usize)
+                    .ok_or(CodecError::InvalidLayout)?;
+                let fs = schema
+                    .fields
+                    .get(fstart..fend)
+                    .ok_or(CodecError::InvalidLayout)?;
+                validate_field_offsets(fs, struct_size)?;
+                fs
+            };
             for field in item_fields {
-                // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
-                unsafe { write_optional_none_unchecked(dst, field) };
+                if !TRUSTED && field.is_optional == FieldOptionalKind::MANDATORY {
+                    return Err(CodecError::InvalidLayout);
+                }
+                // SAFETY: `dst` spans `struct_size` writable bytes.
+                unsafe { write_ext_none::<TRUSTED>(dst, struct_size, field)? };
             }
         }
         return Ok(());
@@ -365,16 +220,32 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     let item_count = items.len();
     for (idx, item) in items.iter().enumerate() {
         let fstart = item.fields_start as usize;
-        let fend = fstart + item.field_count as usize;
-        debug_assert!(fend <= schema.fields.len());
-        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
-        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
+        let item_fields = if TRUSTED {
+            let fend = fstart + item.field_count as usize;
+            debug_assert!(fend <= schema.fields.len());
+            // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+            unsafe { schema.fields.get_unchecked(fstart..fend) }
+        } else {
+            let fend = fstart
+                .checked_add(item.field_count as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let fs = schema
+                .fields
+                .get(fstart..fend)
+                .ok_or(CodecError::InvalidLayout)?;
+            validate_field_offsets(fs, struct_size)?;
+            fs
+        };
+
         let is_present = idx < ext_n && bitmap_bit_is_set(ext_n, ext_small, &ext_stack, ext_arena, idx);
         if !is_present {
             if !zeroed_tail {
                 for field in item_fields {
-                    // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
-                    unsafe { write_optional_none_unchecked(dst, field) };
+                    if !TRUSTED && field.is_optional == FieldOptionalKind::MANDATORY {
+                        return Err(CodecError::InvalidLayout);
+                    }
+                    // SAFETY: `dst` spans `struct_size` writable bytes.
+                    unsafe { write_ext_none::<TRUSTED>(dst, struct_size, field)? };
                 }
             }
             continue;
@@ -384,12 +255,31 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
         let mut sub = BitReader::new_with_depth(raw, reader.depth());
         let is_group = (item.flags & ExtItemFlags::IS_GROUP) != 0;
         if !is_group {
-            debug_assert_eq!(item_fields.len(), 1);
-            // SAFETY: Standalone item has `field_count == 1`.
-            let field = unsafe { item_fields.get_unchecked(0) };
-            // SAFETY: Caller guarantees `field` matches `AsnOpt<V>` or `Option<&'a V>` in `dst`.
+            let field = if TRUSTED {
+                debug_assert_eq!(item_fields.len(), 1);
+                // SAFETY: Standalone item has `field_count == 1`.
+                unsafe { item_fields.get_unchecked(0) }
+            } else {
+                if item_fields.len() != 1 {
+                    return Err(CodecError::InvalidLayout);
+                }
+                let f = &item_fields[0];
+                if f.is_optional == FieldOptionalKind::MANDATORY {
+                    return Err(CodecError::InvalidLayout);
+                }
+                f
+            };
+            // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
             unsafe {
-                decode_ext_field_slot::<true>(&mut sub, arena, schema, field, dst, struct_size, depth)?;
+                decode_opt_present_slot::<TRUSTED>(
+                    &mut sub,
+                    arena,
+                    schema,
+                    field,
+                    dst,
+                    struct_size,
+                    depth,
+                )?;
             }
         } else {
             let pb = item.preamble_bits as usize;
@@ -397,20 +287,26 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
             let (grp_small, grp_arena, _) = read_aper_bitmap(&mut sub, arena, pb, &mut grp_stack)?;
             let mut g_opt = 0usize;
             for field in item_fields {
+                if !TRUSTED && field.is_optional == FieldOptionalKind::MANDATORY {
+                    return Err(CodecError::InvalidLayout);
+                }
                 if FieldOptionalKind::has_preamble_bit(field.is_optional) {
+                    if !TRUSTED && g_opt >= pb {
+                        return Err(CodecError::InvalidLayout);
+                    }
                     let present = bitmap_bit_is_set(pb, grp_small, &grp_stack, grp_arena, g_opt);
                     g_opt += 1;
                     if !present {
                         if !zeroed_tail {
-                            // SAFETY: Caller guarantees `field.offset` is valid for `AsnOpt` or `Option<&V>`.
-                            unsafe { write_optional_none_unchecked(dst, field) };
+                            // SAFETY: `dst` spans `struct_size` writable bytes.
+                            unsafe { write_ext_none::<TRUSTED>(dst, struct_size, field)? };
                         }
                         continue;
                     }
                 }
-                // SAFETY: Caller guarantees `field` matches `AsnOpt<V>` or `Option<&'a V>` in `dst`.
+                // SAFETY: `dst` spans `struct_size` writable bytes valid for `'a`.
                 unsafe {
-                    decode_ext_field_slot::<true>(
+                    decode_opt_present_slot::<TRUSTED>(
                         &mut sub,
                         arena,
                         schema,
@@ -420,6 +316,9 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
                         depth,
                     )?;
                 }
+            }
+            if !TRUSTED && g_opt != pb {
+                return Err(CodecError::InvalidLayout);
             }
         }
     }
@@ -447,46 +346,72 @@ pub(super) unsafe fn decode_struct_extensions_trusted<'a>(
     Ok(())
 }
 
-/// Checked scan for whether any known extension item of `layout` is present in `src`.
+/// Scans whether any known extension item of `layout` is present in `src`.
 ///
 /// # Safety
-/// `src` must point to an initialized struct matching `layout`.
-pub(super) unsafe fn scan_struct_extensions_checked(
+/// `src` must point to an initialized struct matching `layout`. When `TRUSTED == true`, caller
+/// guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
+#[inline]
+pub(super) unsafe fn scan_struct_extensions<const TRUSTED: bool>(
     schema: &AperTableSchema<'_>,
     layout: &StructLayout,
     src: *const u8,
 ) -> Result<bool, CodecError> {
     let struct_size = layout.struct_size as usize;
-    let ext_desc = schema
-        .struct_exts
-        .get(layout.ext_desc_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
+    let ext_desc = if TRUSTED {
+        debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
+        // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
+        unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) }
+    } else {
+        schema
+            .struct_exts
+            .get(layout.ext_desc_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     let items_start = ext_desc.items_start as usize;
-    let items_end = items_start
-        .checked_add(ext_desc.item_count as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let items = schema
-        .ext_items
-        .get(items_start..items_end)
-        .ok_or(CodecError::InvalidLayout)?;
+    let items = if TRUSTED {
+        let items_end = items_start + ext_desc.item_count as usize;
+        debug_assert!(items_end <= schema.ext_items.len());
+        // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
+        unsafe { schema.ext_items.get_unchecked(items_start..items_end) }
+    } else {
+        let items_end = items_start
+            .checked_add(ext_desc.item_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        schema
+            .ext_items
+            .get(items_start..items_end)
+            .ok_or(CodecError::InvalidLayout)?
+    };
 
     let mut any = false;
     for item in items {
         let fstart = item.fields_start as usize;
-        let fend = fstart
-            .checked_add(item.field_count as usize)
-            .ok_or(CodecError::InvalidLayout)?;
-        let item_fields = schema
-            .fields
-            .get(fstart..fend)
-            .ok_or(CodecError::InvalidLayout)?;
-        validate_field_offsets(item_fields, struct_size)?;
+        let item_fields = if TRUSTED {
+            let fend = fstart + item.field_count as usize;
+            debug_assert!(fend <= schema.fields.len());
+            // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+            unsafe { schema.fields.get_unchecked(fstart..fend) }
+        } else {
+            let fend = fstart
+                .checked_add(item.field_count as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            let fs = schema
+                .fields
+                .get(fstart..fend)
+                .ok_or(CodecError::InvalidLayout)?;
+            validate_field_offsets(fs, struct_size)?;
+            fs
+        };
         for field in item_fields {
-            if field.is_optional == FieldOptionalKind::MANDATORY {
+            if !TRUSTED && field.is_optional == FieldOptionalKind::MANDATORY {
                 return Err(CodecError::InvalidLayout);
             }
-            // SAFETY: `src` spans `struct_size` readable bytes.
-            if unsafe { read_ext_present_checked(src, struct_size, field)? } {
+            // SAFETY: `src` spans `struct_size` readable initialized bytes.
+            if unsafe { read_ext_present::<TRUSTED>(src, struct_size, field)? } {
+                if TRUSTED {
+                    return Ok(true);
+                }
                 any = true;
             }
         }
@@ -494,47 +419,13 @@ pub(super) unsafe fn scan_struct_extensions_checked(
     Ok(any)
 }
 
-/// Trusted scan for whether any known extension item of `layout` is present in `src`.
-///
-/// # Safety
-/// Caller guarantees `layout.ext_desc_idx` and all extension field layouts match `src`.
-#[inline]
-pub(super) unsafe fn scan_struct_extensions_trusted(
-    schema: &AperTableSchema<'_>,
-    layout: &StructLayout,
-    src: *const u8,
-) -> bool {
-    debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
-    // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
-    let ext_desc = unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) };
-    let items_start = ext_desc.items_start as usize;
-    let items_end = items_start + ext_desc.item_count as usize;
-    debug_assert!(items_end <= schema.ext_items.len());
-    // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
-    let items = unsafe { schema.ext_items.get_unchecked(items_start..items_end) };
-
-    for item in items {
-        let fstart = item.fields_start as usize;
-        let fend = fstart + item.field_count as usize;
-        debug_assert!(fend <= schema.fields.len());
-        // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
-        let item_fields = unsafe { schema.fields.get_unchecked(fstart..fend) };
-        for field in item_fields {
-            // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
-            if unsafe { read_optional_present_unchecked(src, field) } {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Encodes APER known extension additions & `[[ ... ]]` extension addition groups (X.691 §19.6–§19.9).
 ///
 /// # Safety
-/// `src` must point to an initialized struct matching `layout`.
+/// `src` must point to an initialized struct matching `layout`. In checked mode (`!TRUSTED`),
+/// caller must have validated all extension fields via [`scan_struct_extensions::<false>`].
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe fn encode_struct_extensions(
+pub(super) unsafe fn encode_struct_extensions<const TRUSTED: bool>(
     writer: &mut BitWriter<'_>,
     predictor: &mut OpenTypeLenPredictor,
     schema: &AperTableSchema<'_>,
@@ -542,21 +433,33 @@ pub(super) unsafe fn encode_struct_extensions(
     layout: &StructLayout,
     src: *const u8,
     depth: usize,
-    trusted: bool,
 ) -> Result<(), CodecError> {
     let struct_size = layout.struct_size as usize;
-    let ext_desc = schema
-        .struct_exts
-        .get(layout.ext_desc_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
+    let ext_desc = if TRUSTED {
+        debug_assert!((layout.ext_desc_idx as usize) < schema.struct_exts.len());
+        // SAFETY: Caller guarantees `layout.ext_desc_idx < schema.struct_exts.len()`.
+        unsafe { schema.struct_exts.get_unchecked(layout.ext_desc_idx as usize) }
+    } else {
+        schema
+            .struct_exts
+            .get(layout.ext_desc_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     let items_start = ext_desc.items_start as usize;
-    let items_end = items_start
-        .checked_add(ext_desc.item_count as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let items = schema
-        .ext_items
-        .get(items_start..items_end)
-        .ok_or(CodecError::InvalidLayout)?;
+    let items = if TRUSTED {
+        let items_end = items_start + ext_desc.item_count as usize;
+        debug_assert!(items_end <= schema.ext_items.len());
+        // SAFETY: Caller guarantees `items_start..items_end` is in bounds of `ext_items`.
+        unsafe { schema.ext_items.get_unchecked(items_start..items_end) }
+    } else {
+        let items_end = items_start
+            .checked_add(ext_desc.item_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        schema
+            .ext_items
+            .get(items_start..items_end)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     let item_count = items.len();
     if item_count == 0 {
         return Ok(());
@@ -564,17 +467,27 @@ pub(super) unsafe fn encode_struct_extensions(
 
     let _ = encode_normally_small_length(writer, item_count)?;
 
-    let item_is_present = |item: &ExtItemDesc| -> Result<bool, CodecError> {
+    let item_fields_for = |item: &ExtItemDesc| -> Result<&[FieldLayoutEntry], CodecError> {
         let fstart = item.fields_start as usize;
-        let fend = fstart
-            .checked_add(item.field_count as usize)
-            .ok_or(CodecError::InvalidLayout)?;
-        let item_fields = schema
-            .fields
-            .get(fstart..fend)
-            .ok_or(CodecError::InvalidLayout)?;
-        for field in item_fields {
-            // SAFETY: Caller guarantees `field` matches `AsnOpt` or `Option<&V>` in `src`.
+        if TRUSTED {
+            let fend = fstart + item.field_count as usize;
+            debug_assert!(fend <= schema.fields.len());
+            // SAFETY: Caller guarantees `fstart..fend` is in bounds of `fields`.
+            Ok(unsafe { schema.fields.get_unchecked(fstart..fend) })
+        } else {
+            let fend = fstart
+                .checked_add(item.field_count as usize)
+                .ok_or(CodecError::InvalidLayout)?;
+            schema
+                .fields
+                .get(fstart..fend)
+                .ok_or(CodecError::InvalidLayout)
+        }
+    };
+
+    let item_is_present = |item: &ExtItemDesc| -> Result<bool, CodecError> {
+        for field in item_fields_for(item)? {
+            // SAFETY: Caller guarantees `field` matches an optional slot in `src` (validated when `!TRUSTED`).
             if unsafe { read_optional_present_unchecked(src, field) } {
                 return Ok(true);
             }
@@ -604,26 +517,33 @@ pub(super) unsafe fn encode_struct_extensions(
         if !present {
             continue;
         }
-        let fstart = item.fields_start as usize;
-        let fend = fstart
-            .checked_add(item.field_count as usize)
-            .ok_or(CodecError::InvalidLayout)?;
-        let item_fields = schema
-            .fields
-            .get(fstart..fend)
-            .ok_or(CodecError::InvalidLayout)?;
+        let item_fields = item_fields_for(item)?;
         let is_group = (item.flags & ExtItemFlags::IS_GROUP) != 0;
         let pred_id = (struct_idx.wrapping_mul(31) ^ (idx as u32)) & 1023;
 
         encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
             if !is_group {
-                if item_fields.len() != 1 {
-                    return Err(CodecError::InvalidLayout);
-                }
-                let field = &item_fields[0];
+                let field = if TRUSTED {
+                    debug_assert_eq!(item_fields.len(), 1);
+                    // SAFETY: Standalone item has `field_count == 1`.
+                    unsafe { item_fields.get_unchecked(0) }
+                } else {
+                    if item_fields.len() != 1 {
+                        return Err(CodecError::InvalidLayout);
+                    }
+                    &item_fields[0]
+                };
                 // SAFETY: Item is present and `src` points to an initialized struct matching `layout`.
                 unsafe {
-                    encode_ext_field_slot(sub, pred, schema, field, src, struct_size, depth, trusted)
+                    encode_opt_present_slot::<TRUSTED>(
+                        sub,
+                        pred,
+                        schema,
+                        field,
+                        src,
+                        struct_size,
+                        depth,
+                    )
                 }
             } else {
                 let pb = item.preamble_bits as usize;
@@ -658,7 +578,7 @@ pub(super) unsafe fn encode_struct_extensions(
                     }
                     // SAFETY: `is_set == true` guarantees payload is initialized.
                     unsafe {
-                        encode_ext_field_slot(
+                        encode_opt_present_slot::<TRUSTED>(
                             sub,
                             pred,
                             schema,
@@ -666,7 +586,6 @@ pub(super) unsafe fn encode_struct_extensions(
                             src,
                             struct_size,
                             depth,
-                            trusted,
                         )?;
                     }
                 }

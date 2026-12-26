@@ -139,7 +139,7 @@ pub(super) unsafe fn decode_field_value<'a>(
             let p = unsafe { checked_mut_ptr(dst, struct_size, val_off, 0, 1)? };
             // SAFETY: `p` spans `struct_size - val_off` writable bytes; every slot is validated.
             return unsafe {
-                decode_bit_window_run_checked(reader, schema, run_idx, p, struct_size - val_off)
+                decode_bit_window_run::<false>(reader, schema, run_idx, p, struct_size - val_off)
             };
         }
         FieldStorageKind::SeqOfTableStruct => {
@@ -156,7 +156,7 @@ pub(super) unsafe fn decode_field_value<'a>(
             };
             // SAFETY: `p` is aligned and writable for `&'a [Elem]` wide slice pointer.
             return unsafe {
-                decode_seq_of_table_struct(reader, arena, schema, desc_idx, p, depth, false)
+                decode_seq_of_table_struct::<false>(reader, arena, schema, desc_idx, p, depth)
             };
         }
         FieldStorageKind::Choice => {
@@ -499,7 +499,7 @@ pub(super) unsafe fn encode_field_value(
             let p = unsafe { checked_const_ptr(src, struct_size, val_off, 0, 1)? };
             // SAFETY: `p` spans `struct_size - val_off` readable bytes; every slot is validated.
             return unsafe {
-                encode_bit_window_run_checked(writer, schema, run_idx, p, struct_size - val_off)
+                encode_bit_window_run::<false>(writer, schema, run_idx, p, struct_size - val_off)
             };
         }
         FieldStorageKind::SeqOfTableStruct => {
@@ -516,7 +516,7 @@ pub(super) unsafe fn encode_field_value(
             };
             // SAFETY: `p` points to an initialized `&[Elem]` wide slice pointer.
             return unsafe {
-                encode_seq_of_table_struct(writer, predictor, schema, desc_idx, p, depth, false)
+                encode_seq_of_table_struct::<false>(writer, predictor, schema, desc_idx, p, depth)
             };
         }
         FieldStorageKind::Choice => {

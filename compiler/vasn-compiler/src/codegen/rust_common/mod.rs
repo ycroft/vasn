@@ -8,6 +8,7 @@ mod emit_seq_window;
 pub mod emit_shared;
 pub mod naming;
 pub mod runtime_ir;
+pub mod table_emit;
 pub mod types_emit;
 
 use std::fmt::Write as _;

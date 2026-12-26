@@ -116,20 +116,19 @@ pub(super) unsafe fn decode_field_trusted<'a>(
         FieldStorageKind::BitWindowRun => {
             debug_assert!(field.aux <= u16::MAX as u32);
             // SAFETY: Caller guarantees `p` and all slots in `bit_window_runs[aux]` are valid.
-            unsafe { decode_bit_window_run_trusted(reader, schema, field.aux as u16, p) }
+            unsafe { decode_bit_window_run::<true>(reader, schema, field.aux as u16, p, 0) }
         }
         FieldStorageKind::SeqOfTableStruct => {
             debug_assert!(field.aux <= u16::MAX as u32);
             // SAFETY: Caller guarantees `p` is aligned and writable for `&'a [Elem]`.
             unsafe {
-                decode_seq_of_table_struct(
+                decode_seq_of_table_struct::<true>(
                     reader,
                     arena,
                     schema,
                     field.aux as u16,
                     p,
                     depth,
-                    true,
                 )
             }
         }
@@ -264,20 +263,19 @@ pub(super) unsafe fn encode_field_trusted(
         FieldStorageKind::BitWindowRun => {
             debug_assert!(field.aux <= u16::MAX as u32);
             // SAFETY: Caller guarantees `p` and all slots in `bit_window_runs[aux]` are valid.
-            unsafe { encode_bit_window_run_trusted(writer, schema, field.aux as u16, p) }
+            unsafe { encode_bit_window_run::<true>(writer, schema, field.aux as u16, p, 0) }
         }
         FieldStorageKind::SeqOfTableStruct => {
             debug_assert!(field.aux <= u16::MAX as u32);
             // SAFETY: Caller guarantees `p` points to an initialized `&[Elem]`.
             unsafe {
-                encode_seq_of_table_struct(
+                encode_seq_of_table_struct::<true>(
                     writer,
                     predictor,
                     schema,
                     field.aux as u16,
                     p,
                     depth,
-                    true,
                 )
             }
         }

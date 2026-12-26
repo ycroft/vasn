@@ -9,16 +9,19 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::codegen::decide::{
-    DecodePrefixItem, DecodePrefixTail, EncodePackItem, SeqOfDecision, SeqRootSegment,
-    UperDecodePrefixPlan, UperEncodePackPlan, UperSeqHdrKind, ZeroBitOptKind,
+    DecodePrefixItem, DecodePrefixTail, SeqOfDecision, SeqRootSegment, UperDecodePrefixPlan,
+    UperEncodePackPlan, UperSeqHdrKind, ZeroBitOptKind,
 };
 use crate::codegen::ir_view::{bit_string_scalar, small_bit_string_type_name};
 use crate::codegen::model::{EdgeStorage, FieldModel, LogicalType, OptionalRepr, StructModel};
 use crate::codegen::profile::CodegenRule;
-use crate::codegen::rust_common::emit_seq_window::emit_nested_leaf_encode;
-use crate::codegen::rust_common::{
-    SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode, rust_type_expr,
+use crate::codegen::rust_common::emit_seq_window::{
+    RegWindowEncodeCtx, emit_reg_window_encode_item,
 };
+use crate::codegen::rust_common::emit_shared::{
+    emit_constrained_int_decode_tail, emit_non_ext_enum_decode_write,
+};
+use crate::codegen::rust_common::{SharedEmitHooks, emit_fused_decode_value, rust_type_expr};
 
 /// Renders the Rust constant expression (`"()"` or `"EnumName::Variant0"`) for a Phase 2
 /// [`ZeroBitOptKind`].
@@ -513,199 +516,18 @@ pub(super) fn emit_uper_encode_packed_prefix(
     };
 
     // 2. Pack each leading item into `(__w, __n)`.
+    let enc = RegWindowEncodeCtx {
+        base_expr: "self",
+        wrap_base_parens: false,
+        opt_var: "v",
+        w_var: "__w",
+        n_var: "__n",
+        dynamic_n: plan.dynamic_n,
+        flush_fn: "write_bits",
+        nested_depth: 0,
+    };
     for item in &plan.items {
-        match item {
-            EncodePackItem::FusedWindow { seg_idx, width } => {
-                let SeqRootSegment::FusedBitWindow(run) = &segments[*seg_idx] else {
-                    unreachable!();
-                };
-                let shift = 64 - width;
-                let _ = writeln!(out, "{item_indent}{{");
-                let _ = writeln!(out, "{item_indent}    let mut __win: u64 = 0;");
-                for f in &run.fields {
-                    let fname = &field_names[f.member_offset];
-                    emit_fused_field_encode(out, ctx, &format!("self.{fname}"), f, 0);
-                }
-                let _ = writeln!(
-                    out,
-                    "{item_indent}    __w = (__w << {width}) | (__win >> {shift});"
-                );
-                if plan.dynamic_n {
-                    let _ = writeln!(out, "{item_indent}    __n += {width};");
-                }
-                let _ = writeln!(out, "{item_indent}}}");
-            }
-            EncodePackItem::Bool { m_idx, is_opt } => {
-                let fname = &field_names[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}if let Some(v) = self.{fname}.as_ref() {{ __w = (__w << 1) | (*v as u64); __n += 1; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}__w = (__w << 1) | (self.{fname} as u64);"
-                    );
-                    if plan.dynamic_n {
-                        let _ = writeln!(out, "{item_indent}__n += 1;");
-                    }
-                }
-            }
-            EncodePackItem::NonExtEnum {
-                m_idx,
-                is_opt,
-                bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}if let Some(v) = self.{fname}.as_ref() {{ __w = (__w << {bits}) | ((*v as u32) as u64); __n += {bits}; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}__w = (__w << {bits}) | ((self.{fname} as u32) as u64);"
-                    );
-                    if plan.dynamic_n {
-                        let _ = writeln!(out, "{item_indent}__n += {bits};");
-                    }
-                }
-            }
-            EncodePackItem::ExtEnum {
-                m_idx,
-                is_opt,
-                total_bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                let pack_expr = |val: &str, ind: &str, out: &mut String| {
-                    let _ = writeln!(out, "{ind}if let Some(__ei) = {val}.__root_index() {{");
-                    let _ = writeln!(
-                        out,
-                        "{ind}    __w = (__w << {total_bits}) | (__ei as u64);"
-                    );
-                    let _ = writeln!(out, "{ind}    __n += {total_bits};");
-                    let _ = writeln!(out, "{ind}}} else {{");
-                    let _ = writeln!(out, "{ind}    if __n != 0 {{");
-                    let _ = writeln!(out, "{ind}        writer.write_bits(__w, __n)?;");
-                    let _ = writeln!(out, "{ind}        __w = 0;");
-                    let _ = writeln!(out, "{ind}        __n = 0;");
-                    let _ = writeln!(out, "{ind}    }}");
-                    let _ = writeln!(out, "{ind}    {val}.encode(writer, predictor)?;");
-                    let _ = writeln!(out, "{ind}}}");
-                };
-                if *is_opt {
-                    let _ = writeln!(out, "{item_indent}if let Some(v) = self.{fname}.as_ref() {{");
-                    let inner_ind = format!("{item_indent}    ");
-                    pack_expr("v", &inner_ind, out);
-                    let _ = writeln!(out, "{item_indent}}}");
-                } else {
-                    pack_expr(&format!("self.{fname}"), item_indent, out);
-                }
-            }
-            EncodePackItem::ConstrainedInt {
-                m_idx,
-                is_opt,
-                lb,
-                range,
-                bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                let emit_int = |val_expr: &str, ind: &str, out: &mut String| {
-                    let _ = writeln!(out, "{ind}let __v = {val_expr} as i64;");
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{ind}let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                    let _ = writeln!(out, "{ind}__w = (__w << {bits}) | __off;");
-                    if plan.dynamic_n {
-                        let _ = writeln!(out, "{ind}__n += {bits};");
-                    }
-                };
-                if *is_opt {
-                    let _ = writeln!(out, "{item_indent}if let Some(v) = self.{fname}.as_ref() {{");
-                    let inner_ind = format!("{item_indent}    ");
-                    emit_int("*v", &inner_ind, out);
-                    let _ = writeln!(out, "{item_indent}}}");
-                } else {
-                    let _ = writeln!(out, "{item_indent}{{");
-                    let inner_ind = format!("{item_indent}    ");
-                    emit_int(&format!("self.{fname}"), &inner_ind, out);
-                    let _ = writeln!(out, "{item_indent}}}");
-                }
-            }
-            EncodePackItem::FixedBitString {
-                m_idx,
-                is_opt,
-                bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                let mask = (1u64 << bits) - 1;
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}if let Some(v) = self.{fname}.as_ref() {{ __w = (__w << {bits}) | ((*v as u64) & 0x{mask:x}u64); __n += {bits}; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}__w = (__w << {bits}) | ((self.{fname} as u64) & 0x{mask:x}u64);"
-                    );
-                    if plan.dynamic_n {
-                        let _ = writeln!(out, "{item_indent}__n += {bits};");
-                    }
-                }
-            }
-            EncodePackItem::NestedLeaf {
-                m_idx,
-                is_opt,
-                leaf,
-            } => {
-                let fname = &field_names[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(out, "{item_indent}if let Some(v) = self.{fname}.as_ref() {{");
-                    let inner_ind = format!("{item_indent}    ");
-                    emit_nested_leaf_encode(
-                        out,
-                        ctx,
-                        "v",
-                        leaf,
-                        "__w",
-                        "__n",
-                        plan.dynamic_n,
-                        "write_bits",
-                        &inner_ind,
-                        0,
-                    );
-                    let _ = writeln!(out, "{item_indent}}}");
-                } else {
-                    let _ = writeln!(out, "{item_indent}{{");
-                    let inner_ind = format!("{item_indent}    ");
-                    emit_nested_leaf_encode(
-                        out,
-                        ctx,
-                        &format!("&self.{fname}"),
-                        leaf,
-                        "__w",
-                        "__n",
-                        plan.dynamic_n,
-                        "write_bits",
-                        &inner_ind,
-                        0,
-                    );
-                    let _ = writeln!(out, "{item_indent}}}");
-                }
-            }
-        }
+        emit_reg_window_encode_item(out, ctx, &enc, field_names, segments, item, item_indent);
     }
 
     if guard_prefix {
@@ -979,15 +801,15 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 let scalar_str = scalar.as_str();
                 let _ = writeln!(out, "        {{");
                 let _ = writeln!(out, "            let __v = {raw};");
-                if (range & (range - 1)) != 0 {
-                    let _ = writeln!(
-                        out,
-                        "            if __v >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                }
-                let _ = writeln!(
+                emit_constrained_int_decode_tail(
                     out,
-                    "            let __val = (({lb}i64 as i128) + (__v as i128)) as {scalar_str};"
+                    "__v",
+                    lb,
+                    range,
+                    scalar_str,
+                    None,
+                    Some("__val"),
+                    "            ",
                 );
                 let _ = writeln!(
                     out,
@@ -1007,15 +829,15 @@ pub(super) fn emit_uper_decode_fused_prefix(
                 let ename = ctx.names().type_name(concrete_tid);
                 let _ = writeln!(out, "        {{");
                 let _ = writeln!(out, "            let __raw = {raw};");
-                if root_count < (1usize << bits) {
-                    let _ = writeln!(
-                        out,
-                        "            if __raw >= {root_count} {{ return Err(CodecError::InvalidEnumIndex); }}"
-                    );
-                }
-                let _ = writeln!(
+                emit_non_ext_enum_decode_write(
                     out,
-                    "            /* SAFETY: `{ename}` is `#[repr(u8)]` with contiguous unit variants `0..{root_count}` (RFC 2195), and `__raw < {root_count}`. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).cast::<u8>().write(__raw as u8); }}"
+                    ename,
+                    "__raw",
+                    bits,
+                    root_count,
+                    &format!("core::ptr::addr_of_mut!((*dst).{fname})"),
+                    None,
+                    "            ",
                 );
                 let _ = writeln!(out, "        }}");
             }

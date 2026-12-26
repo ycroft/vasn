@@ -90,12 +90,12 @@ pub(super) unsafe fn decode_field_raw<'a>(
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: `dst` spans `rem_bytes` writable bytes; every slot offset/align is verified.
-            return unsafe { decode_bit_window_run_checked(reader, schema, field.aux_idx, dst, rem_bytes) };
+            return unsafe { decode_bit_window_run::<false>(reader, schema, field.aux_idx, dst, rem_bytes) };
         }
         FieldStorageKind::SeqOfTableStruct => {
             // SAFETY: `dst` is validated for `&'a [Elem]` wide slice pointer.
             return unsafe {
-                decode_seq_of_table_struct(reader, arena, schema, field.aux_idx, dst, depth, false)
+                decode_seq_of_table_struct::<false>(reader, arena, schema, field.aux_idx, dst, depth)
             };
         }
         FieldStorageKind::BatchConstrainedInt => {
@@ -379,19 +379,18 @@ pub(super) unsafe fn encode_field_raw(
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: `src` spans `rem_bytes` readable bytes; every slot offset/align is verified.
-            return unsafe { encode_bit_window_run_checked(writer, schema, field.aux_idx, src, rem_bytes) };
+            return unsafe { encode_bit_window_run::<false>(writer, schema, field.aux_idx, src, rem_bytes) };
         }
         FieldStorageKind::SeqOfTableStruct => {
             // SAFETY: `src` is validated for `&[Elem]` wide slice pointer.
             return unsafe {
-                encode_seq_of_table_struct(
+                encode_seq_of_table_struct::<false>(
                     writer,
                     predictor,
                     schema,
                     field.aux_idx,
                     src,
                     depth,
-                    false,
                 )
             };
         }

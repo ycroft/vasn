@@ -260,8 +260,6 @@ pub struct UperDecodeWindowPlan {
     pub min_bits: u32,
     /// Number of logical `BitReader` reads collapsed by this window.
     pub read_ops: usize,
-    /// `true` if at least one item is an optional payload, `ExtEnum`, or `NestedLeaf`.
-    pub has_conditional_or_nested: bool,
     /// Number of leading `SeqRootSegment`s consumed by this window.
     pub consumed_segs: usize,
     /// When all root fields are optional (`2B + 2E`), bitmask of optional payload fields inside
@@ -269,17 +267,88 @@ pub struct UperDecodeWindowPlan {
     pub prefix_payload_mask: u64,
 }
 
+/// Configuration controlling which field shapes [`classify_reg_window_field`] accepts so **2C**
+/// encode packing, **2D** prefix decode, **2E** decode windows, and nested-leaf analysis share
+/// one canonical bit-width classifier without altering per-pass eligibility rules.
+#[derive(Copy, Clone, Debug)]
+pub(super) struct RegWindowFieldCfg {
+    /// Reject `IntScalar::U64 | IntScalar::I128` (required for `i64`/`u64` offset encode packing).
+    pub reject_wide_int: bool,
+    /// Allow optional/default fields (`f.has_preamble_bit == true`).
+    pub allow_opt: bool,
+    /// Allow `ENUMERATED` with `root_count > 32` (**2C** encode allows any `root_count >= 2`).
+    pub allow_wide_enum: bool,
+    /// Allow extensible `ENUMERATED` with `root_count == 1` (`total_bits = 1`, **2C** encode).
+    pub allow_ext_unit_enum: bool,
+    /// Starting nesting depth for `analyze_nested_leaf_inner` when classifying a child
+    /// `SEQUENCE`/`SET` (`None` disables nested-leaf absorption).
+    pub nested_leaf_start_depth: Option<usize>,
+}
+
+impl RegWindowFieldCfg {
+    /// **2C** UPER encode bit-packing classifier configuration.
+    pub const ENCODE_PACK_2C: Self = Self {
+        reject_wide_int: true,
+        allow_opt: true,
+        allow_wide_enum: true,
+        allow_ext_unit_enum: true,
+        nested_leaf_start_depth: Some(0),
+    };
+
+    /// **2D** UPER mandatory prefix decode classifier configuration.
+    pub const DECODE_PREFIX_2D: Self = Self {
+        reject_wide_int: false,
+        allow_opt: false,
+        allow_wide_enum: false,
+        allow_ext_unit_enum: false,
+        nested_leaf_start_depth: None,
+    };
+
+    /// **2E** UPER single-refill decode window classifier configuration.
+    pub const DECODE_WINDOW_2E: Self = Self {
+        reject_wide_int: false,
+        allow_opt: true,
+        allow_wide_enum: false,
+        allow_ext_unit_enum: false,
+        nested_leaf_start_depth: Some(1),
+    };
+
+    /// Shared decode+encode-compatible configuration (`ColdOptOutline`, `RegWindowContainer`).
+    pub const ENCODE_COMPAT_WINDOW: Self = Self {
+        reject_wide_int: true,
+        allow_opt: true,
+        allow_wide_enum: false,
+        allow_ext_unit_enum: false,
+        nested_leaf_start_depth: Some(1),
+    };
+
+    /// Nested-leaf classifier configuration at `depth`.
+    #[inline]
+    pub const fn for_nested_leaf(depth: usize) -> Self {
+        Self {
+            reject_wide_int: true,
+            allow_opt: true,
+            allow_wide_enum: false,
+            allow_ext_unit_enum: false,
+            nested_leaf_start_depth: if depth < MAX_NESTED_LEAF_DEPTH {
+                Some(depth + 1)
+            } else {
+                None
+            },
+        }
+    }
+}
+
 /// Classifies one inline root field into a [`RegWindowItem`] if it fits within `budget` bits.
 ///
 /// Returns `(item, max_item_bits, min_item_bits, item_read_ops, is_dynamic, has_ext_enum)`.
 #[allow(clippy::type_complexity)]
-fn classify_reg_window_field(
+pub(super) fn classify_reg_window_field(
     model: &DataModel,
     ir: &RuleIrView<'_>,
     f: &FieldModel,
     budget: u32,
-    leaf_depth: usize,
-    for_encode_compat: bool,
+    cfg: RegWindowFieldCfg,
 ) -> Option<(RegWindowItem, u32, u32, usize, bool, bool)> {
     let m_idx = f.member_offset;
     if let Some(kind) = classify_zero_bit_opt(model, f) {
@@ -292,7 +361,10 @@ fn classify_reg_window_field(
             false,
         ));
     }
-    if f.storage != EdgeStorage::Inline || f.keyed_open_type.is_some() {
+    if (!cfg.allow_opt && f.has_preamble_bit)
+        || f.storage != EdgeStorage::Inline
+        || f.keyed_open_type.is_some()
+    {
         return None;
     }
     let is_opt = f.has_preamble_bit;
@@ -348,7 +420,7 @@ fn classify_reg_window_field(
             {
                 return None;
             }
-            if for_encode_compat && matches!(scalar, IntScalar::U64 | IntScalar::I128) {
+            if cfg.reject_wide_int && matches!(scalar, IntScalar::U64 | IntScalar::I128) {
                 return None;
             }
             let range = u64::from(desc.range_or_ub);
@@ -377,20 +449,23 @@ fn classify_reg_window_field(
         }
         LogicalType::Enum(e) => {
             if !e.extensible {
-                if e.root_count == 1 {
-                    return Some((
-                        RegWindowItem::UnitVal {
-                            m_idx,
-                            kind: ZeroBitOptKind::UnitEnum(f.concrete_tid),
-                        },
-                        0,
-                        0,
-                        0,
-                        false,
-                        false,
-                    ));
+                if e.root_count <= 1 {
+                    if e.root_count == 1 || cfg.allow_wide_enum {
+                        return Some((
+                            RegWindowItem::UnitVal {
+                                m_idx,
+                                kind: ZeroBitOptKind::UnitEnum(f.concrete_tid),
+                            },
+                            0,
+                            0,
+                            0,
+                            false,
+                            false,
+                        ));
+                    }
+                    return None;
                 }
-                if !(2..=32).contains(&e.root_count) {
+                if !cfg.allow_wide_enum && e.root_count > 32 {
                     return None;
                 }
                 let bits = uper_bit_width(u64::from(e.root_count));
@@ -412,7 +487,8 @@ fn classify_reg_window_field(
                     false,
                 ))
             } else {
-                if !(2..=32).contains(&e.root_count) {
+                let min_rc = if cfg.allow_ext_unit_enum { 1 } else { 2 };
+                if e.root_count < min_rc || (!cfg.allow_wide_enum && e.root_count > 32) {
                     return None;
                 }
                 let root_bits = uper_bit_width(u64::from(e.root_count));
@@ -438,9 +514,10 @@ fn classify_reg_window_field(
                 ))
             }
         }
-        LogicalType::Struct(_) if leaf_depth < MAX_NESTED_LEAF_DEPTH => {
+        LogicalType::Struct(_) => {
+            let start_depth = cfg.nested_leaf_start_depth?;
             let child_budget = budget.min(MAX_NESTED_LEAF_BITS);
-            let leaf = analyze_nested_leaf_inner(model, ir, f.concrete_tid, leaf_depth + 1)?;
+            let leaf = analyze_nested_leaf_inner(model, ir, f.concrete_tid, start_depth)?;
             if leaf.max_bits > child_budget {
                 return None;
             }
@@ -522,8 +599,13 @@ fn analyze_nested_leaf_inner(
 
     for f in &s.root_fields {
         let budget = MAX_NESTED_LEAF_BITS.checked_sub(max_bits)?;
-        let (item, item_max, item_min, _reads, item_dyn, item_ext) =
-            classify_reg_window_field(model, ir, f, budget, depth, true)?;
+        let (item, item_max, item_min, _reads, item_dyn, item_ext) = classify_reg_window_field(
+            model,
+            ir,
+            f,
+            budget,
+            RegWindowFieldCfg::for_nested_leaf(depth),
+        )?;
         max_bits += item_max;
         min_bits += item_min;
         dynamic_bits |= item_dyn;
@@ -639,8 +721,13 @@ pub(crate) fn plan_cold_opt_outline(
             return None;
         }
         let budget = MAX_REG_WINDOW_ELEM_BITS.checked_sub(fast_bits)?;
-        let (_item, item_max, _min, _reads, _dyn, _ext) =
-            classify_reg_window_field(model, ir, f, budget, 0, true)?;
+        let (_item, item_max, _min, _reads, _dyn, _ext) = classify_reg_window_field(
+            model,
+            ir,
+            f,
+            budget,
+            RegWindowFieldCfg::ENCODE_COMPAT_WINDOW,
+        )?;
         fast_bits += item_max;
     }
 
@@ -675,7 +762,6 @@ pub(crate) fn plan_uper_decode_window(
     let mut max_bits = hdr.bits();
     let mut min_bits = hdr.bits();
     let mut read_ops = usize::from(max_bits > 0);
-    let mut has_conditional_or_nested = false;
     let mut items = Vec::new();
     let mut tail_seq_of = None;
     let mut consumed_segs = 0usize;
@@ -743,14 +829,17 @@ pub(crate) fn plan_uper_decode_window(
                     break;
                 }
                 let budget = 56u32.saturating_sub(max_bits);
-                let Some((item, item_max, item_min, item_reads, item_dyn, item_ext)) =
-                    classify_reg_window_field(model, ir, f, budget, 0, false)
+                let Some((item, item_max, item_min, item_reads, _item_dyn, _item_ext)) =
+                    classify_reg_window_field(
+                        model,
+                        ir,
+                        f,
+                        budget,
+                        RegWindowFieldCfg::DECODE_WINDOW_2E,
+                    )
                 else {
                     break;
                 };
-                if item_dyn || item_ext || matches!(item, RegWindowItem::NestedLeaf { .. }) {
-                    has_conditional_or_nested = true;
-                }
                 items.push(item);
                 max_bits += item_max;
                 min_bits += item_min;
@@ -792,7 +881,6 @@ pub(crate) fn plan_uper_decode_window(
         max_bits,
         min_bits,
         read_ops,
-        has_conditional_or_nested,
         consumed_segs,
         prefix_payload_mask,
     })
@@ -1078,7 +1166,13 @@ pub(crate) fn plan_reg_window_container(
                         let budget =
                             MAX_REG_WINDOW_CONTAINER_PREFIX_BITS.checked_sub(prefix_max_bits)?;
                         let (item, item_max, item_min, _reads, _dyn, _ext) =
-                            classify_reg_window_field(model, ir, f, budget, 0, true)?;
+                            classify_reg_window_field(
+                                model,
+                                ir,
+                                f,
+                                budget,
+                                RegWindowFieldCfg::ENCODE_COMPAT_WINDOW,
+                            )?;
                         prefix_items.push(item);
                         prefix_max_bits += item_max;
                         prefix_min_bits += item_min;
@@ -1088,7 +1182,13 @@ pub(crate) fn plan_reg_window_container(
                     if let Some(budget) =
                         MAX_REG_WINDOW_CONTAINER_LIGHT_BITS.checked_sub(total_light_bits)
                         && let Some((item, item_max, item_min, _reads, _dyn, _ext)) =
-                            classify_reg_window_field(model, ir, f, budget, 0, true)
+                            classify_reg_window_field(
+                                model,
+                                ir,
+                                f,
+                                budget,
+                                RegWindowFieldCfg::ENCODE_COMPAT_WINDOW,
+                            )
                     {
                         cur_light_items.push(item);
                         cur_light_max += item_max;

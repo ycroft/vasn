@@ -7,8 +7,7 @@
 //! - **2A (APER + UPER)**: Zero-wire-bit optional `NULL` and single-variant non-extensible
 //!   `ENUMERATED` (`{ supported }`) -> [`ZeroBitOptSet`].
 //! - **2B (APER + UPER)**: All-optional `SEQUENCE`/`SET` (`2..=64` root fields, non-sparse,
-//!   `>= 2` non-2A payload fields) -> [`AllOptFastSkipPlan`] (reserving `outline_nonempty_body`
-//!   for future P1-1 cold-body outlining).
+//!   `>= 2` non-2A payload fields) -> [`AllOptFastSkipPlan`].
 //! - **2C (UPER only)**: Local register bit-accumulator (`(__w: u64, __n: u32)`) fusing header +
 //!   consecutive leading small-bit fields (plus optional trailing mandatory `SEQUENCE OF` length
 //!   determinant) into ONE `BitWriter::write_bits` flush -> [`UperEncodePackPlan`].
@@ -18,12 +17,13 @@
 
 use std::collections::BTreeMap;
 
-use vasn_ir::{NO_PAYLOAD, TypeId, TypeKind, UperRegime};
+use vasn_ir::{TypeId, TypeKind};
 
 use crate::codegen::decide::SeqRootSegment;
 use crate::codegen::decide::seq_window::{
-    ColdOptOutlinePlan, MAX_REG_WINDOW_ELEM_BITS, NestedLeafPlan, UperDecodeWindowPlan,
-    analyze_nested_leaf, plan_cold_opt_outline, plan_uper_decode_window,
+    ColdOptOutlinePlan, MAX_REG_WINDOW_ELEM_BITS, RegWindowFieldCfg, RegWindowItem,
+    UperDecodeWindowPlan, classify_reg_window_field, plan_cold_opt_outline,
+    plan_uper_decode_window,
 };
 use crate::codegen::ir_view::{IntScalar, RuleIrView};
 use crate::codegen::model::{DataModel, EdgeStorage, FieldModel, LogicalType, StructModel};
@@ -74,8 +74,6 @@ impl ZeroBitOptSet {
 pub struct AllOptFastSkipPlan {
     /// MSB-first `u64` preamble bitmask covering bits `0..opt_root_count` of non-2A payload fields.
     pub payload_mask: u64,
-    /// Reserved Phase 2 knob for P1-1: outline non-empty payload handling into `#[inline(never)]`.
-    pub outline_nonempty_body: bool,
 }
 
 /// Leading header shape eligible for UPER `2C` encode packing / `2D` decode prefix fusion.
@@ -130,90 +128,6 @@ impl UperSeqHdrKind {
     }
 }
 
-/// One packed leading field inside a **2C** [`UperEncodePackPlan`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EncodePackItem {
-    /// Absorbed `SeqRootSegment::FusedBitWindow` at `seg_idx`.
-    FusedWindow {
-        /// Index of the absorbed `FusedBitWindow` segment in `segments`.
-        seg_idx: usize,
-        /// Total bit width of the fused window (`2..=56`).
-        width: u32,
-    },
-    /// Mandatory or optional `BOOLEAN`.
-    Bool {
-        /// Root member offset inside the enclosing struct.
-        m_idx: usize,
-        /// `true` if the field is optional/default (contributes bits only when `Some`).
-        is_opt: bool,
-    },
-    /// Mandatory or optional non-extensible `ENUMERATED` (`root_count >= 2`).
-    NonExtEnum {
-        /// Root member offset inside the enclosing struct.
-        m_idx: usize,
-        /// `true` if the field is optional/default.
-        is_opt: bool,
-        /// Exact UPER bit width `ceil(log2(root_count))`.
-        bits: u32,
-    },
-    /// Mandatory or optional extensible `ENUMERATED` (fast root path packs `0 || root_idx`).
-    ExtEnum {
-        /// Root member offset inside the enclosing struct.
-        m_idx: usize,
-        /// `true` if the field is optional/default.
-        is_opt: bool,
-        /// Total root-path bit width (`1 + ceil(log2(root_count))`).
-        total_bits: u32,
-    },
-    /// Mandatory or optional UPER `ConstrainedBitField` integer (`bits <= 56`).
-    ConstrainedInt {
-        /// Root member offset inside the enclosing struct.
-        m_idx: usize,
-        /// `true` if the field is optional/default.
-        is_opt: bool,
-        /// Inclusive lower bound.
-        lb: i64,
-        /// Value count `ub - lb + 1`.
-        range: u64,
-        /// Exact UPER bit width `ceil(log2(range))`.
-        bits: u32,
-    },
-    /// Mandatory or optional inline fixed-size `BIT STRING` (`1..=56` bits).
-    FixedBitString {
-        /// Root member offset inside the enclosing struct.
-        m_idx: usize,
-        /// `true` if the field is optional/default.
-        is_opt: bool,
-        /// Fixed bit length (`1..=56`).
-        bits: u32,
-    },
-    /// Mandatory or optional inline non-extensible small leaf `SEQUENCE`/`SET` (`depth <= 2`).
-    NestedLeaf {
-        /// Root member offset inside the enclosing struct.
-        m_idx: usize,
-        /// `true` if the field is optional/default.
-        is_opt: bool,
-        /// Self-contained leaf encode plan (`1..=32` bits).
-        leaf: Box<NestedLeafPlan>,
-    },
-}
-
-impl EncodePackItem {
-    /// Returns the root `member_offset` for single-member items (`None` for `FusedWindow`).
-    #[inline]
-    pub const fn member_offset(&self) -> Option<usize> {
-        match self {
-            Self::FusedWindow { .. } => None,
-            Self::Bool { m_idx, .. }
-            | Self::NonExtEnum { m_idx, .. }
-            | Self::ExtEnum { m_idx, .. }
-            | Self::ConstrainedInt { m_idx, .. }
-            | Self::FixedBitString { m_idx, .. }
-            | Self::NestedLeaf { m_idx, .. } => Some(*m_idx),
-        }
-    }
-}
-
 /// Trailing mandatory `SEQUENCE OF` constrained length determinant absorbed into **2C**.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct EncodePackSeqOfTail {
@@ -237,7 +151,7 @@ pub struct UperEncodePackPlan {
     /// Leading header kind encoded into `__w`.
     pub hdr: UperSeqHdrKind,
     /// Ordered prefix items packed into `(__w, __n)`.
-    pub items: Vec<EncodePackItem>,
+    pub items: Vec<RegWindowItem>,
     /// Optional trailing mandatory `SEQUENCE OF` constrained length absorbed before flushing.
     pub tail_seq_of: Option<EncodePackSeqOfTail>,
     /// Exact bit count when `dynamic_n == false`; upper bound (`<= 63`) when `dynamic_n == true`.
@@ -537,10 +451,7 @@ fn plan_all_opt_fast_skip(
         }
     }
     if mask.count_ones() >= 2 {
-        Some(AllOptFastSkipPlan {
-            payload_mask: mask,
-            outline_nonempty_body: false,
-        })
+        Some(AllOptFastSkipPlan { payload_mask: mask })
     } else {
         None
     }
@@ -576,7 +487,7 @@ fn plan_uper_encode_pack(
         match seg {
             SeqRootSegment::FusedBitWindow(run) => {
                 if run.total_bits <= 56 && acc_max_bits + run.total_bits <= 63 {
-                    items.push(EncodePackItem::FusedWindow {
+                    items.push(RegWindowItem::FusedWindow {
                         seg_idx,
                         width: run.total_bits,
                     });
@@ -604,163 +515,53 @@ fn plan_uper_encode_pack(
                 if f.storage != EdgeStorage::Inline || f.keyed_open_type.is_some() {
                     break;
                 }
-                match model.logical_type(f.concrete_tid) {
-                    Some(LogicalType::Leaf(TypeKind::Null)) => {
-                        consumed_segs += 1;
-                    }
-                    Some(LogicalType::Leaf(TypeKind::Boolean)) => {
-                        if acc_max_bits < 63 {
-                            items.push(EncodePackItem::Bool {
+                if !f.has_preamble_bit
+                    && let Some(LogicalType::SeqOf(so)) = model.logical_type(f.concrete_tid)
+                {
+                    if !so.size_extensible
+                        && let Some(ub) = so.size_ub
+                        && so.size_lb < ub
+                        && ub < 65536
+                    {
+                        let len_range = u64::from(ub - so.size_lb) + 1;
+                        let len_bits = uper_bit_width(len_range);
+                        if acc_max_bits + len_bits <= 63 {
+                            tail_seq_of = Some(EncodePackSeqOfTail {
                                 m_idx,
-                                is_opt: f.has_preamble_bit,
+                                concrete_tid: f.concrete_tid,
+                                lb: so.size_lb,
+                                ub,
+                                len_bits,
+                                is_static_cap: so.static_cap > 0,
                             });
-                            acc_max_bits += 1;
+                            acc_max_bits += len_bits;
                             merged_writes += 1;
-                            dynamic_n |= f.has_preamble_bit;
                             consumed_segs += 1;
-                        } else {
-                            break;
                         }
                     }
-                    Some(LogicalType::Enum(e)) => {
-                        if !e.extensible {
-                            if e.root_count <= 1 {
-                                consumed_segs += 1;
-                                continue;
-                            }
-                            let bits = uper_bit_width(u64::from(e.root_count));
-                            if acc_max_bits + bits <= 63 {
-                                items.push(EncodePackItem::NonExtEnum {
-                                    m_idx,
-                                    is_opt: f.has_preamble_bit,
-                                    bits,
-                                });
-                                acc_max_bits += bits;
-                                merged_writes += 1;
-                                dynamic_n |= f.has_preamble_bit;
-                                consumed_segs += 1;
-                            } else {
-                                break;
-                            }
-                        } else {
-                            let total_bits = if e.root_count <= 1 {
-                                1
-                            } else {
-                                1 + uper_bit_width(u64::from(e.root_count))
-                            };
-                            if e.root_count >= 1
-                                && total_bits <= 16
-                                && acc_max_bits + total_bits <= 63
-                            {
-                                items.push(EncodePackItem::ExtEnum {
-                                    m_idx,
-                                    is_opt: f.has_preamble_bit,
-                                    total_bits,
-                                });
-                                acc_max_bits += total_bits;
-                                merged_writes += 1;
-                                dynamic_n = true;
-                                consumed_segs += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::Integer)) => {
-                        let Some(desc) = ir.raw_uper_desc(f.concrete_tid) else {
-                            break;
-                        };
-                        let scalar = ir.int_scalar_for(f.concrete_tid);
-                        if desc.is_extensible()
-                            || desc.regime() != Some(UperRegime::ConstrainedBitField)
-                            || desc.payload_start != NO_PAYLOAD
-                            || matches!(scalar, IntScalar::U64 | IntScalar::I128)
-                        {
-                            break;
-                        }
-                        let range = u64::from(desc.range_or_ub);
-                        if range < 2 {
-                            break;
-                        }
-                        let bits = uper_bit_width(range);
-                        if bits <= 56 && acc_max_bits + bits <= 63 {
-                            items.push(EncodePackItem::ConstrainedInt {
-                                m_idx,
-                                is_opt: f.has_preamble_bit,
-                                lb: desc.lb_or_aux,
-                                range,
-                                bits,
-                            });
-                            acc_max_bits += bits;
-                            merged_writes += 1;
-                            dynamic_n |= f.has_preamble_bit;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::BitString)) => {
-                        let Some(bits) = ir.inline_bit_string(f.concrete_tid) else {
-                            break;
-                        };
-                        if (1..=56).contains(&bits) && acc_max_bits + bits <= 63 {
-                            items.push(EncodePackItem::FixedBitString {
-                                m_idx,
-                                is_opt: f.has_preamble_bit,
-                                bits,
-                            });
-                            acc_max_bits += bits;
-                            merged_writes += 1;
-                            dynamic_n |= f.has_preamble_bit;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Struct(_)) => {
-                        let Some(leaf) = analyze_nested_leaf(model, ir, f.concrete_tid) else {
-                            break;
-                        };
-                        if acc_max_bits + leaf.max_bits <= 63 {
-                            acc_max_bits += leaf.max_bits;
-                            merged_writes += 1;
-                            dynamic_n |= f.has_preamble_bit || leaf.dynamic_bits;
-                            items.push(EncodePackItem::NestedLeaf {
-                                m_idx,
-                                is_opt: f.has_preamble_bit,
-                                leaf: Box::new(leaf),
-                            });
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::SeqOf(so)) if !f.has_preamble_bit => {
-                        if !so.size_extensible
-                            && let Some(ub) = so.size_ub
-                            && so.size_lb < ub
-                            && ub < 65536
-                        {
-                            let len_range = u64::from(ub - so.size_lb) + 1;
-                            let len_bits = uper_bit_width(len_range);
-                            if acc_max_bits + len_bits <= 63 {
-                                tail_seq_of = Some(EncodePackSeqOfTail {
-                                    m_idx,
-                                    concrete_tid: f.concrete_tid,
-                                    lb: so.size_lb,
-                                    ub,
-                                    len_bits,
-                                    is_static_cap: so.static_cap > 0,
-                                });
-                                acc_max_bits += len_bits;
-                                merged_writes += 1;
-                                consumed_segs += 1;
-                            }
-                        }
-                        break;
-                    }
-                    _ => break,
+                    break;
                 }
+                let budget = 63u32.saturating_sub(acc_max_bits);
+                let Some((item, item_max, _item_min, _item_reads, item_dyn, _item_ext)) =
+                    classify_reg_window_field(
+                        model,
+                        ir,
+                        f,
+                        budget,
+                        RegWindowFieldCfg::ENCODE_PACK_2C,
+                    )
+                else {
+                    break;
+                };
+                if item.is_zero_bit() {
+                    consumed_segs += 1;
+                    continue;
+                }
+                items.push(item);
+                acc_max_bits += item_max;
+                merged_writes += 1;
+                dynamic_n |= item_dyn;
+                consumed_segs += 1;
             }
         }
     }
@@ -849,145 +650,126 @@ fn plan_uper_decode_prefix(
                 {
                     break;
                 }
-                match model.logical_type(f.concrete_tid) {
-                    Some(LogicalType::Leaf(TypeKind::Null)) => {
-                        items.push(DecodePrefixItem::UnitVal {
-                            m_idx,
-                            kind: ZeroBitOptKind::Null,
-                        });
+                if let Some(LogicalType::SeqOf(so)) = model.logical_type(f.concrete_tid) {
+                    if !so.size_extensible
+                        && let Some(ub) = so.size_ub
+                        && so.size_lb < ub
+                        && ub < 65536
+                    {
+                        let len_range = u64::from(ub - so.size_lb) + 1;
+                        let len_bits = uper_bit_width(len_range);
+                        if prefix_bits + len_bits <= 56 {
+                            tail = Some(DecodePrefixTail::SeqOfLen {
+                                m_idx,
+                                concrete_tid: f.concrete_tid,
+                                bit_off: prefix_bits,
+                                lb: so.size_lb,
+                                len_range,
+                                len_bits,
+                            });
+                            prefix_bits += len_bits;
+                            read_ops += 1;
+                            consumed_segs += 1;
+                        }
+                    }
+                    break;
+                }
+                let budget = 56u32.saturating_sub(prefix_bits);
+                let Some((item, item_max, ..)) = classify_reg_window_field(
+                    model,
+                    ir,
+                    f,
+                    budget,
+                    RegWindowFieldCfg::DECODE_PREFIX_2D,
+                ) else {
+                    break;
+                };
+                match item {
+                    RegWindowItem::UnitVal { m_idx, kind } => {
+                        items.push(DecodePrefixItem::UnitVal { m_idx, kind });
                         consumed_segs += 1;
                     }
-                    Some(LogicalType::Leaf(TypeKind::Boolean)) => {
-                        if prefix_bits < 56 {
-                            items.push(DecodePrefixItem::Bool {
+                    RegWindowItem::Bool { m_idx, .. } => {
+                        items.push(DecodePrefixItem::Bool {
+                            m_idx,
+                            bit_off: prefix_bits,
+                        });
+                        prefix_bits += item_max;
+                        read_ops += 1;
+                        consumed_segs += 1;
+                    }
+                    RegWindowItem::FixedBitString { m_idx, bits, .. } => {
+                        items.push(DecodePrefixItem::FixedBitString {
+                            m_idx,
+                            bit_off: prefix_bits,
+                            bits,
+                        });
+                        prefix_bits += item_max;
+                        read_ops += 1;
+                        consumed_segs += 1;
+                    }
+                    RegWindowItem::ConstrainedInt {
+                        m_idx,
+                        lb,
+                        range,
+                        bits,
+                        scalar,
+                        ..
+                    } => {
+                        items.push(DecodePrefixItem::ConstrainedInt {
+                            m_idx,
+                            bit_off: prefix_bits,
+                            lb,
+                            range,
+                            bits,
+                            scalar,
+                        });
+                        prefix_bits += item_max;
+                        read_ops += 1;
+                        consumed_segs += 1;
+                    }
+                    RegWindowItem::NonExtEnum {
+                        m_idx,
+                        concrete_tid,
+                        bits,
+                        root_count,
+                        ..
+                    } => {
+                        items.push(DecodePrefixItem::NonExtEnum {
+                            m_idx,
+                            concrete_tid,
+                            bit_off: prefix_bits,
+                            bits,
+                            root_count,
+                        });
+                        prefix_bits += item_max;
+                        read_ops += 1;
+                        consumed_segs += 1;
+                    }
+                    RegWindowItem::ExtEnum {
+                        m_idx,
+                        concrete_tid,
+                        root_bits,
+                        root_count,
+                        fast_ext_enum,
+                        ..
+                    } => {
+                        if prefix_bits >= 1 {
+                            tail = Some(DecodePrefixTail::ExtEnum {
                                 m_idx,
-                                bit_off: prefix_bits,
+                                concrete_tid,
+                                root_bits,
+                                root_count,
+                                fast_ext_enum,
                             });
-                            prefix_bits += 1;
                             read_ops += 1;
                             consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::BitString)) => {
-                        let Some(bits) = ir.inline_bit_string(f.concrete_tid) else {
-                            break;
-                        };
-                        if (1..=56).contains(&bits) && prefix_bits + bits <= 56 {
-                            items.push(DecodePrefixItem::FixedBitString {
-                                m_idx,
-                                bit_off: prefix_bits,
-                                bits,
-                            });
-                            prefix_bits += bits;
-                            read_ops += 1;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Leaf(TypeKind::Integer)) => {
-                        let Some(desc) = ir.raw_uper_desc(f.concrete_tid) else {
-                            break;
-                        };
-                        if desc.is_extensible()
-                            || desc.regime() != Some(UperRegime::ConstrainedBitField)
-                            || desc.payload_start != NO_PAYLOAD
-                        {
-                            break;
-                        }
-                        let range = u64::from(desc.range_or_ub);
-                        if range < 2 {
-                            break;
-                        }
-                        let bits = uper_bit_width(range);
-                        if bits <= 56 && prefix_bits + bits <= 56 {
-                            items.push(DecodePrefixItem::ConstrainedInt {
-                                m_idx,
-                                bit_off: prefix_bits,
-                                lb: desc.lb_or_aux,
-                                range,
-                                bits,
-                                scalar: ir.int_scalar_for(f.concrete_tid),
-                            });
-                            prefix_bits += bits;
-                            read_ops += 1;
-                            consumed_segs += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    Some(LogicalType::Enum(e)) => {
-                        if !e.extensible {
-                            if e.root_count == 1 {
-                                items.push(DecodePrefixItem::UnitVal {
-                                    m_idx,
-                                    kind: ZeroBitOptKind::UnitEnum(f.concrete_tid),
-                                });
-                                consumed_segs += 1;
-                                continue;
-                            }
-                            if (2..=32).contains(&e.root_count) {
-                                let bits = uper_bit_width(u64::from(e.root_count));
-                                if prefix_bits + bits <= 56 {
-                                    items.push(DecodePrefixItem::NonExtEnum {
-                                        m_idx,
-                                        concrete_tid: f.concrete_tid,
-                                        bit_off: prefix_bits,
-                                        bits,
-                                        root_count: usize::from(e.root_count),
-                                    });
-                                    prefix_bits += bits;
-                                    read_ops += 1;
-                                    consumed_segs += 1;
-                                    continue;
-                                }
-                            }
-                            break;
-                        } else {
-                            if (2..=32).contains(&e.root_count) && prefix_bits >= 1 {
-                                let root_bits = uper_bit_width(u64::from(e.root_count));
-                                if prefix_bits + 1 + root_bits <= 56 {
-                                    tail = Some(DecodePrefixTail::ExtEnum {
-                                        m_idx,
-                                        concrete_tid: f.concrete_tid,
-                                        root_bits,
-                                        root_count: usize::from(e.root_count),
-                                        fast_ext_enum: e.fast_ext_enum,
-                                    });
-                                    read_ops += 1;
-                                    consumed_segs += 1;
-                                }
-                            }
-                            break;
-                        }
-                    }
-                    Some(LogicalType::SeqOf(so)) => {
-                        if !so.size_extensible
-                            && let Some(ub) = so.size_ub
-                            && so.size_lb < ub
-                            && ub < 65536
-                        {
-                            let len_range = u64::from(ub - so.size_lb) + 1;
-                            let len_bits = uper_bit_width(len_range);
-                            if prefix_bits + len_bits <= 56 {
-                                tail = Some(DecodePrefixTail::SeqOfLen {
-                                    m_idx,
-                                    concrete_tid: f.concrete_tid,
-                                    bit_off: prefix_bits,
-                                    lb: so.size_lb,
-                                    len_range,
-                                    len_bits,
-                                });
-                                prefix_bits += len_bits;
-                                read_ops += 1;
-                                consumed_segs += 1;
-                            }
                         }
                         break;
                     }
-                    _ => break,
+                    RegWindowItem::ZeroBitOpt { .. }
+                    | RegWindowItem::FusedWindow { .. }
+                    | RegWindowItem::NestedLeaf { .. } => break,
                 }
             }
         }

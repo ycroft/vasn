@@ -219,79 +219,68 @@ pub(super) unsafe fn read_bit_window_slot(
     })
 }
 
-/// Checked `BitWindowRun` decoder (validates every slot offset, alignment, and bit range).
+/// Monomorphized `BitWindowRun` decoder (`ONE read_bits` call; validates every slot when `!TRUSTED`).
 ///
 /// # Safety
-/// `dst` must point to at least `rem_bytes` writable bytes.
-pub(super) unsafe fn decode_bit_window_run_checked(
+/// `dst` must point to at least `rem_bytes` writable bytes (`rem_bytes` unused when `TRUSTED`).
+/// When `TRUSTED == true`, caller guarantees `run_idx`, its slots slice, and every slot
+/// offset/alignment inside `dst` are valid.
+#[inline]
+pub(super) unsafe fn decode_bit_window_run<const TRUSTED: bool>(
     reader: &mut BitReader<'_>,
     schema: &AperTableSchema<'_>,
     run_idx: u16,
     dst: *mut u8,
     rem_bytes: usize,
 ) -> Result<(), CodecError> {
-    let run = schema
-        .bit_window_runs
-        .get(run_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    if run.total_bits == 0 || run.total_bits > 64 {
-        return Err(CodecError::InvalidLayout);
-    }
-    let start = run.slots_start as usize;
-    let end = start
-        .checked_add(run.slot_count as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let slots = schema
-        .bit_window_slots
-        .get(start..end)
-        .ok_or(CodecError::InvalidLayout)?;
-
-    for slot in slots {
-        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
-        if (slot.bit_shift as u16) + (slot.bit_width as u16) > run.total_bits as u16 {
+    let run = if TRUSTED {
+        debug_assert!((run_idx as usize) < schema.bit_window_runs.len());
+        // SAFETY: Caller guarantees `run_idx < schema.bit_window_runs.len()`.
+        unsafe { schema.bit_window_runs.get_unchecked(run_idx as usize) }
+    } else {
+        let r = schema
+            .bit_window_runs
+            .get(run_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        if r.total_bits == 0 || r.total_bits > 64 {
             return Err(CodecError::InvalidLayout);
         }
-        let (sz, align) = sk.size_align();
-        // SAFETY: `dst` spans `rem_bytes` writable bytes.
-        let _ = unsafe { checked_mut_ptr(dst, rem_bytes, slot.byte_offset as usize, sz, align)? };
-    }
-
-    let win = reader.read_bits(run.total_bits as u32)?;
-    for slot in slots {
-        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
-        // SAFETY: Validated bounds & alignment for every slot above.
-        unsafe {
-            write_bit_window_slot(win, slot, sk, dst.add(slot.byte_offset as usize))?;
-        }
-    }
-    Ok(())
-}
-
-/// Trusted `BitWindowRun` decoder (ONE `read_bits` call, zero per-slot bounds validation).
-///
-/// # Safety
-/// Caller guarantees `run_idx`, its slots slice, and every slot offset/alignment inside `dst` are valid.
-#[inline]
-pub(super) unsafe fn decode_bit_window_run_trusted(
-    reader: &mut BitReader<'_>,
-    schema: &AperTableSchema<'_>,
-    run_idx: u16,
-    dst: *mut u8,
-) -> Result<(), CodecError> {
-    debug_assert!((run_idx as usize) < schema.bit_window_runs.len());
-    // SAFETY: Caller guarantees `run_idx < schema.bit_window_runs.len()`.
-    let run = unsafe { schema.bit_window_runs.get_unchecked(run_idx as usize) };
+        r
+    };
     debug_assert!(run.total_bits >= 1 && run.total_bits <= 64);
     let start = run.slots_start as usize;
-    let end = start + run.slot_count as usize;
-    debug_assert!(end <= schema.bit_window_slots.len());
-    // SAFETY: Caller guarantees `start..end` is in bounds of `bit_window_slots`.
-    let slots = unsafe { schema.bit_window_slots.get_unchecked(start..end) };
+    let slots = if TRUSTED {
+        let end = start + run.slot_count as usize;
+        debug_assert!(end <= schema.bit_window_slots.len());
+        // SAFETY: Caller guarantees `start..end` is in bounds of `bit_window_slots`.
+        unsafe { schema.bit_window_slots.get_unchecked(start..end) }
+    } else {
+        let end = start
+            .checked_add(run.slot_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        schema
+            .bit_window_slots
+            .get(start..end)
+            .ok_or(CodecError::InvalidLayout)?
+    };
+
+    if !TRUSTED {
+        for slot in slots {
+            let sk =
+                BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
+            if (slot.bit_shift as u16) + (slot.bit_width as u16) > run.total_bits as u16 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let (sz, align) = sk.size_align();
+            // SAFETY: `dst` spans `rem_bytes` writable bytes.
+            let _ = unsafe { checked_mut_ptr(dst, rem_bytes, slot.byte_offset as usize, sz, align)? };
+        }
+    }
 
     let win = reader.read_bits(run.total_bits as u32)?;
     for slot in slots {
         let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
-        // SAFETY: Caller guarantees `dst.add(slot.byte_offset)` is aligned and writable for `sk`.
+        // SAFETY: Slot bounds & alignment are valid (verified upfront when `!TRUSTED`).
         unsafe {
             write_bit_window_slot(win, slot, sk, dst.add(slot.byte_offset as usize))?;
         }
@@ -299,74 +288,67 @@ pub(super) unsafe fn decode_bit_window_run_trusted(
     Ok(())
 }
 
-/// Checked `BitWindowRun` encoder (validates every slot offset, alignment, and bit range).
+/// Monomorphized `BitWindowRun` encoder (`ONE write_bits` call; validates every slot when `!TRUSTED`).
 ///
 /// # Safety
-/// `src` must point to at least `rem_bytes` initialized readable bytes.
-pub(super) unsafe fn encode_bit_window_run_checked(
+/// `src` must point to at least `rem_bytes` initialized readable bytes (`rem_bytes` unused when
+/// `TRUSTED`). When `TRUSTED == true`, caller guarantees `run_idx`, its slots slice, and every
+/// slot offset/alignment inside `src` are valid.
+#[inline]
+pub(super) unsafe fn encode_bit_window_run<const TRUSTED: bool>(
     writer: &mut BitWriter<'_>,
     schema: &AperTableSchema<'_>,
     run_idx: u16,
     src: *const u8,
     rem_bytes: usize,
 ) -> Result<(), CodecError> {
-    let run = schema
-        .bit_window_runs
-        .get(run_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    if run.total_bits == 0 || run.total_bits > 64 {
-        return Err(CodecError::InvalidLayout);
-    }
+    let run = if TRUSTED {
+        debug_assert!((run_idx as usize) < schema.bit_window_runs.len());
+        // SAFETY: Caller guarantees `run_idx < schema.bit_window_runs.len()`.
+        unsafe { schema.bit_window_runs.get_unchecked(run_idx as usize) }
+    } else {
+        let r = schema
+            .bit_window_runs
+            .get(run_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        if r.total_bits == 0 || r.total_bits > 64 {
+            return Err(CodecError::InvalidLayout);
+        }
+        r
+    };
+    debug_assert!(run.total_bits >= 1 && run.total_bits <= 64);
     let start = run.slots_start as usize;
-    let end = start
-        .checked_add(run.slot_count as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let slots = schema
-        .bit_window_slots
-        .get(start..end)
-        .ok_or(CodecError::InvalidLayout)?;
+    let slots = if TRUSTED {
+        let end = start + run.slot_count as usize;
+        debug_assert!(end <= schema.bit_window_slots.len());
+        // SAFETY: Caller guarantees `start..end` is in bounds of `bit_window_slots`.
+        unsafe { schema.bit_window_slots.get_unchecked(start..end) }
+    } else {
+        let end = start
+            .checked_add(run.slot_count as usize)
+            .ok_or(CodecError::InvalidLayout)?;
+        schema
+            .bit_window_slots
+            .get(start..end)
+            .ok_or(CodecError::InvalidLayout)?
+    };
 
     let mut acc = 0u64;
     for slot in slots {
         let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
-        if (slot.bit_shift as u16) + (slot.bit_width as u16) > run.total_bits as u16 {
-            return Err(CodecError::InvalidLayout);
-        }
-        let (sz, align) = sk.size_align();
-        // SAFETY: `src` spans `rem_bytes` initialized readable bytes.
-        let p = unsafe { checked_const_ptr(src, rem_bytes, slot.byte_offset as usize, sz, align)? };
-        // SAFETY: `p` is validated for alignment and bounds of initialized `sk`.
+        let p = if TRUSTED {
+            // SAFETY: Caller guarantees `src.add(slot.byte_offset)` points to an initialized `sk`.
+            unsafe { src.add(slot.byte_offset as usize) }
+        } else {
+            if (slot.bit_shift as u16) + (slot.bit_width as u16) > run.total_bits as u16 {
+                return Err(CodecError::InvalidLayout);
+            }
+            let (sz, align) = sk.size_align();
+            // SAFETY: `src` spans `rem_bytes` initialized readable bytes.
+            unsafe { checked_const_ptr(src, rem_bytes, slot.byte_offset as usize, sz, align)? }
+        };
+        // SAFETY: `p` is aligned and points to an initialized `sk`.
         acc |= unsafe { read_bit_window_slot(slot, sk, p)? };
-    }
-    writer.write_bits(acc, run.total_bits as u32)
-}
-
-/// Trusted `BitWindowRun` encoder (ONE `write_bits` call, zero per-slot bounds validation).
-///
-/// # Safety
-/// Caller guarantees `run_idx`, its slots slice, and every slot offset/alignment inside `src` are valid.
-#[inline]
-pub(super) unsafe fn encode_bit_window_run_trusted(
-    writer: &mut BitWriter<'_>,
-    schema: &AperTableSchema<'_>,
-    run_idx: u16,
-    src: *const u8,
-) -> Result<(), CodecError> {
-    debug_assert!((run_idx as usize) < schema.bit_window_runs.len());
-    // SAFETY: Caller guarantees `run_idx < schema.bit_window_runs.len()`.
-    let run = unsafe { schema.bit_window_runs.get_unchecked(run_idx as usize) };
-    debug_assert!(run.total_bits >= 1 && run.total_bits <= 64);
-    let start = run.slots_start as usize;
-    let end = start + run.slot_count as usize;
-    debug_assert!(end <= schema.bit_window_slots.len());
-    // SAFETY: Caller guarantees `start..end` is in bounds of `bit_window_slots`.
-    let slots = unsafe { schema.bit_window_slots.get_unchecked(start..end) };
-
-    let mut acc = 0u64;
-    for slot in slots {
-        let sk = BitWindowSlotKind::try_from_u8(slot.storage_kind).ok_or(CodecError::InvalidLayout)?;
-        // SAFETY: Caller guarantees `src.add(slot.byte_offset)` points to an initialized `sk`.
-        acc |= unsafe { read_bit_window_slot(slot, sk, src.add(slot.byte_offset as usize))? };
     }
     writer.write_bits(acc, run.total_bits as u32)
 }
@@ -398,42 +380,59 @@ pub(super) fn decode_aper_container_len(
 ///
 /// # Safety
 /// `dst` must be aligned and writable for `&'a [Elem]` matching `schema.seq_of_tables[desc_idx]`.
-pub(super) unsafe fn decode_seq_of_table_struct<'a>(
+pub(super) unsafe fn decode_seq_of_table_struct<'a, const TRUSTED: bool>(
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     schema: &AperTableSchema<'_>,
     desc_idx: u16,
     dst: *mut u8,
     depth: usize,
-    trusted: bool,
 ) -> Result<(), CodecError> {
-    let desc = schema
-        .seq_of_tables
-        .get(desc_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
+    let desc = if TRUSTED {
+        debug_assert!((desc_idx as usize) < schema.seq_of_tables.len());
+        // SAFETY: Caller guarantees `desc_idx < schema.seq_of_tables.len()`.
+        unsafe { schema.seq_of_tables.get_unchecked(desc_idx as usize) }
+    } else {
+        schema
+            .seq_of_tables
+            .get(desc_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     if (desc.flags & SeqOfTableFlags::SINGLE_IE) != 0 {
         let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
         // SAFETY: Caller guarantees `dst` is aligned and writable for `&'a [Item]`.
         return unsafe {
-            (ops.decode_seq_of_single_ie)(reader, arena, schema, desc, dst, depth, trusted)
+            (ops.decode_seq_of_single_ie)(reader, arena, schema, desc, dst, depth, TRUSTED)
         };
     }
     let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;
     let elem_idx = desc.elem_struct_idx as u32;
     let (elem_size, elem_align) = if is_choice {
-        let cl = schema
-            .choices
-            .get(elem_idx as usize)
-            .ok_or(CodecError::InvalidLayout)?;
+        let cl = if TRUSTED {
+            debug_assert!((elem_idx as usize) < schema.choices.len());
+            // SAFETY: Caller guarantees `elem_idx < schema.choices.len()`.
+            unsafe { schema.choices.get_unchecked(elem_idx as usize) }
+        } else {
+            schema
+                .choices
+                .get(elem_idx as usize)
+                .ok_or(CodecError::InvalidLayout)?
+        };
         (cl.choice_size as usize, cl.choice_align as usize)
     } else {
-        let sl = schema
-            .structs
-            .get(elem_idx as usize)
-            .ok_or(CodecError::InvalidLayout)?;
+        let sl = if TRUSTED {
+            debug_assert!((elem_idx as usize) < schema.structs.len());
+            // SAFETY: Caller guarantees `elem_idx < schema.structs.len()`.
+            unsafe { schema.structs.get_unchecked(elem_idx as usize) }
+        } else {
+            schema
+                .structs
+                .get(elem_idx as usize)
+                .ok_or(CodecError::InvalidLayout)?
+        };
         (sl.struct_size as usize, sl.struct_align as usize)
     };
-    if elem_align == 0 || !elem_align.is_power_of_two() {
+    if !TRUSTED && (elem_align == 0 || !elem_align.is_power_of_two()) {
         return Err(CodecError::InvalidLayout);
     }
 
@@ -467,7 +466,7 @@ pub(super) unsafe fn decode_seq_of_table_struct<'a>(
         // `raw_ptr` is aligned to `elem_align` and valid for `total_bytes` bytes in `'a`.
         let elem_dst = unsafe { raw_ptr.add(i * elem_size) };
         let step = if is_choice {
-            if trusted {
+            if TRUSTED {
                 // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
                 unsafe {
                     decode_choice_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1)
@@ -476,7 +475,7 @@ pub(super) unsafe fn decode_seq_of_table_struct<'a>(
                 // SAFETY: `elem_dst` spans `elem_size` bytes aligned to `elem_align`.
                 unsafe { decode_choice_into(reader, arena, schema, elem_idx, elem_dst, depth + 1) }
             }
-        } else if trusted {
+        } else if TRUSTED {
             // SAFETY: Caller of `*_trusted` guarantees schema agreement for `elem_idx`.
             unsafe {
                 decode_struct_into_trusted(reader, arena, schema, elem_idx, elem_dst, depth + 1)
@@ -507,34 +506,49 @@ pub(super) unsafe fn decode_seq_of_table_struct<'a>(
 ///
 /// # Safety
 /// `src` must point to an initialized `&[Elem]` matching `schema.seq_of_tables[desc_idx]`.
-pub(super) unsafe fn encode_seq_of_table_struct(
+pub(super) unsafe fn encode_seq_of_table_struct<const TRUSTED: bool>(
     writer: &mut BitWriter<'_>,
     predictor: &mut OpenTypeLenPredictor,
     schema: &AperTableSchema<'_>,
     desc_idx: u16,
     src: *const u8,
     depth: usize,
-    trusted: bool,
 ) -> Result<(), CodecError> {
-    let desc = schema
-        .seq_of_tables
-        .get(desc_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
+    let desc = if TRUSTED {
+        debug_assert!((desc_idx as usize) < schema.seq_of_tables.len());
+        // SAFETY: Caller guarantees `desc_idx < schema.seq_of_tables.len()`.
+        unsafe { schema.seq_of_tables.get_unchecked(desc_idx as usize) }
+    } else {
+        schema
+            .seq_of_tables
+            .get(desc_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     if (desc.flags & SeqOfTableFlags::SINGLE_IE) != 0 {
         let ops = schema.flat_ie.ops.ok_or(CodecError::InvalidLayout)?;
         // SAFETY: Caller guarantees `src` holds an initialized `&[Item]`.
         return unsafe {
-            (ops.encode_seq_of_single_ie)(writer, predictor, schema, desc, src, depth, trusted)
+            (ops.encode_seq_of_single_ie)(writer, predictor, schema, desc, src, depth, TRUSTED)
         };
     }
     let is_choice = (desc.flags & SeqOfTableFlags::IS_CHOICE) != 0;
     let elem_idx = desc.elem_struct_idx as u32;
     let elem_size = if is_choice {
-        schema
-            .choices
-            .get(elem_idx as usize)
-            .ok_or(CodecError::InvalidLayout)?
-            .choice_size as usize
+        if TRUSTED {
+            debug_assert!((elem_idx as usize) < schema.choices.len());
+            // SAFETY: Caller guarantees `elem_idx < schema.choices.len()`.
+            unsafe { schema.choices.get_unchecked(elem_idx as usize).choice_size as usize }
+        } else {
+            schema
+                .choices
+                .get(elem_idx as usize)
+                .ok_or(CodecError::InvalidLayout)?
+                .choice_size as usize
+        }
+    } else if TRUSTED {
+        debug_assert!((elem_idx as usize) < schema.structs.len());
+        // SAFETY: Caller guarantees `elem_idx < schema.structs.len()`.
+        unsafe { schema.structs.get_unchecked(elem_idx as usize).struct_size as usize }
     } else {
         schema
             .structs
@@ -568,14 +582,14 @@ pub(super) unsafe fn encode_seq_of_table_struct(
                        elem_src: *const u8|
      -> Result<(), CodecError> {
         if is_choice {
-            if trusted {
+            if TRUSTED {
                 // SAFETY: Caller guarantees schema agreement for `elem_idx` (`Choice`).
                 unsafe { encode_choice_from_trusted(w, p, schema, elem_idx, elem_src, depth + 1) }
             } else {
                 // SAFETY: `elem_src` points to an initialized `Choice` matching `elem_idx`.
                 unsafe { encode_choice_from(w, p, schema, elem_idx, elem_src, depth + 1) }
             }
-        } else if trusted {
+        } else if TRUSTED {
             // SAFETY: Caller guarantees schema agreement for `elem_idx` (`Struct`).
             unsafe { encode_struct_from_trusted(w, p, schema, elem_idx, elem_src, depth + 1) }
         } else {

@@ -10,7 +10,7 @@ use vasn_ir::TypeId;
 
 use crate::codegen::decide::{
     ChoicePlan, CodecDecisions, ColdOptOutlinePlan, ContainerStep, DecodePrefixItem,
-    DecodePrefixTail, EncodePackItem, ExecTier, MAX_REG_WINDOW_CONTAINER_HOT_LISTS,
+    DecodePrefixTail, ExecTier, MAX_REG_WINDOW_CONTAINER_HOT_LISTS,
     MAX_REG_WINDOW_CONTAINER_LIGHT_BITS, MAX_REG_WINDOW_CONTAINER_PREFIX_BITS,
     MAX_REG_WINDOW_ELEM_BITS, RegWindowContainerPlan, RegWindowItem, SeqCodegenOptPlan,
     SeqOfDecision, SeqRootSegment, StructBodyPlan, TypeDecision, TypePlanKind, UnrollReason,
@@ -141,28 +141,7 @@ fn verify_seq_codegen_opts(
                 tid.as_u32()
             )));
         }
-        for item in &pack.items {
-            match item {
-                EncodePackItem::FusedWindow { seg_idx, .. } => {
-                    if *seg_idx >= pack.consumed_segs
-                        || !matches!(segments[*seg_idx], SeqRootSegment::FusedBitWindow(_))
-                    {
-                        return Err(CodegenError::InvalidIr(format!(
-                            "Phase 2 invariant violated: EncodePackItem::FusedWindow seg_idx={seg_idx} invalid on TypeId({})",
-                            tid.as_u32()
-                        )));
-                    }
-                }
-                other => {
-                    if other.member_offset().is_none_or(|m| m >= root_cnt) {
-                        return Err(CodegenError::InvalidIr(format!(
-                            "Phase 2 invariant violated: EncodePackItem member offset out of bounds on TypeId({})",
-                            tid.as_u32()
-                        )));
-                    }
-                }
-            }
-        }
+        verify_reg_window_items(tid, root_cnt, segments, pack.consumed_segs, &pack.items)?;
         if let Some(tail) = &pack.tail_seq_of
             && tail.m_idx >= root_cnt
         {
@@ -266,28 +245,7 @@ fn verify_seq_codegen_opts(
                 tid.as_u32()
             )));
         }
-        for item in &win.items {
-            match item {
-                RegWindowItem::FusedWindow { seg_idx, .. } => {
-                    if *seg_idx >= win.consumed_segs
-                        || !matches!(segments[*seg_idx], SeqRootSegment::FusedBitWindow(_))
-                    {
-                        return Err(CodegenError::InvalidIr(format!(
-                            "Phase 2 invariant violated: RegWindowItem::FusedWindow seg_idx={seg_idx} invalid on TypeId({})",
-                            tid.as_u32()
-                        )));
-                    }
-                }
-                other => {
-                    if other.member_offset().is_none_or(|m| m >= root_cnt) {
-                        return Err(CodegenError::InvalidIr(format!(
-                            "Phase 2 invariant violated: RegWindowItem member offset out of bounds on TypeId({})",
-                            tid.as_u32()
-                        )));
-                    }
-                }
-            }
-        }
+        verify_reg_window_items(tid, root_cnt, segments, win.consumed_segs, &win.items)?;
         if let Some(tail) = &win.tail_seq_of
             && (tail.m_idx >= root_cnt || tail.len_bits == 0 || tail.len_bits > win.max_bits)
         {
@@ -298,6 +256,38 @@ fn verify_seq_codegen_opts(
         }
     }
 
+    Ok(())
+}
+
+fn verify_reg_window_items(
+    tid: TypeId,
+    root_cnt: usize,
+    segments: &[SeqRootSegment],
+    consumed_segs: usize,
+    items: &[RegWindowItem],
+) -> Result<(), CodegenError> {
+    for item in items {
+        match item {
+            RegWindowItem::FusedWindow { seg_idx, .. } => {
+                if *seg_idx >= consumed_segs
+                    || !matches!(segments[*seg_idx], SeqRootSegment::FusedBitWindow(_))
+                {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 2 invariant violated: RegWindowItem::FusedWindow seg_idx={seg_idx} invalid on TypeId({})",
+                        tid.as_u32()
+                    )));
+                }
+            }
+            other => {
+                if other.member_offset().is_none_or(|m| m >= root_cnt) {
+                    return Err(CodegenError::InvalidIr(format!(
+                        "Phase 2 invariant violated: RegWindowItem member offset out of bounds on TypeId({})",
+                        tid.as_u32()
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 

@@ -151,27 +151,75 @@ pub unsafe fn decode_choice_into<'a>(
     dst: *mut u8,
     depth: usize,
 ) -> Result<(), CodecError> {
+    // SAFETY: Forwarded with `TRUSTED = false` so all layout slices, offsets, and alignments are checked.
+    unsafe { decode_choice_into_core::<false>(reader, arena, schema, choice_idx, dst, depth) }
+}
+
+/// Fast trusted low-level `#[repr(C, u16)]` APER `CHOICE` decoder into raw `dst` (X.691 §23).
+///
+/// # Safety
+/// Caller guarantees `dst` matches `schema.choices[choice_idx]` (size, align, variant layouts,
+/// and `'a` lifetimes).
+pub unsafe fn decode_choice_into_trusted<'a>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
+    // SAFETY: Caller upholds trusted schema and `dst` invariants.
+    unsafe { decode_choice_into_core::<true>(reader, arena, schema, choice_idx, dst, depth) }
+}
+
+/// Monomorphized core `#[repr(C, u16)]` APER `CHOICE` decoder into raw `dst` (X.691 §23).
+///
+/// # Safety
+/// `dst` must point to `schema.choices[choice_idx].choice_size` writable bytes aligned to
+/// `choice_align` valid for lifetime `'a`. When `TRUSTED == true`, caller guarantees all layout
+/// indices and variant offsets/alignments are valid.
+#[inline(always)]
+unsafe fn decode_choice_into_core<'a, const TRUSTED: bool>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    dst: *mut u8,
+    depth: usize,
+) -> Result<(), CodecError> {
     if depth >= MAX_NESTING_DEPTH as usize {
         return Err(CodecError::DepthExceeded);
     }
-    let layout = schema
-        .choices
-        .get(choice_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
+    let layout = if TRUSTED {
+        debug_assert!((choice_idx as usize) < schema.choices.len());
+        // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
+        unsafe { schema.choices.get_unchecked(choice_idx as usize) }
+    } else {
+        schema
+            .choices
+            .get(choice_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     let choice_size = layout.choice_size as usize;
     let choice_align = layout.choice_align as usize;
-    if choice_size < 2 || choice_align == 0 || !choice_align.is_power_of_two() {
+    if !TRUSTED && (choice_size < 2 || choice_align == 0 || !choice_align.is_power_of_two()) {
         return Err(CodecError::InvalidLayout);
     }
     let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
     let vstart = layout.variants_start as usize;
-    let vend = vstart
-        .checked_add(total_variants)
-        .ok_or(CodecError::InvalidLayout)?;
-    let variants = schema
-        .fields
-        .get(vstart..vend)
-        .ok_or(CodecError::InvalidLayout)?;
+    let variants = if TRUSTED {
+        debug_assert!(vstart + total_variants <= schema.fields.len());
+        // SAFETY: Caller guarantees `vstart..vstart + total_variants` is in bounds of `fields`.
+        unsafe { schema.fields.get_unchecked(vstart..vstart + total_variants) }
+    } else {
+        let vend = vstart
+            .checked_add(total_variants)
+            .ok_or(CodecError::InvalidLayout)?;
+        schema
+            .fields
+            .get(vstart..vend)
+            .ok_or(CodecError::InvalidLayout)?
+    };
 
     let track_depth = (layout.flags & ChoiceLayoutFlags::IS_RECURSIVE) != 0;
     if track_depth {
@@ -187,7 +235,7 @@ pub unsafe fn decode_choice_into<'a>(
 
         if !is_ext {
             let root_count = layout.root_count as u64;
-            if root_count == 0 {
+            if !TRUSTED && root_count == 0 {
                 return Err(CodecError::InvalidConstraint);
             }
             let idx = if root_count == 1 {
@@ -195,10 +243,15 @@ pub unsafe fn decode_choice_into<'a>(
             } else {
                 decode_constrained_int(reader, 0, root_count)? as usize
             };
-            let variant = &variants[idx];
+            let variant = if TRUSTED {
+                // SAFETY: `idx < root_count <= variants.len()`.
+                unsafe { variants.get_unchecked(idx) }
+            } else {
+                &variants[idx]
+            };
             // SAFETY: `dst` spans `choice_size` writable bytes valid for `'a`.
             unsafe {
-                decode_enum_variant_slot::<false>(
+                decode_enum_variant_slot::<TRUSTED>(
                     reader,
                     arena,
                     schema,
@@ -214,12 +267,17 @@ pub unsafe fn decode_choice_into<'a>(
             let raw = decode_open_type_slice(reader, arena)?;
             if ext_idx < layout.ext_count as u64 {
                 let var_idx = (layout.root_count as usize) + (ext_idx as usize);
-                let variant = &variants[var_idx];
+                let variant = if TRUSTED {
+                    // SAFETY: `var_idx < root_count + ext_count == variants.len()`.
+                    unsafe { variants.get_unchecked(var_idx) }
+                } else {
+                    &variants[var_idx]
+                };
                 if variant.storage_kind != FieldStorageKind::Null.as_u8() {
                     let mut sub = BitReader::new_with_depth(raw, reader.depth());
                     // SAFETY: `dst` spans `choice_size` writable bytes valid for `'a`.
                     unsafe {
-                        decode_enum_variant_slot::<false>(
+                        decode_enum_variant_slot::<TRUSTED>(
                             &mut sub,
                             arena,
                             schema,
@@ -236,129 +294,45 @@ pub unsafe fn decode_choice_into<'a>(
                 let payload_base = choice_align;
                 let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
                 let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
-                // SAFETY: `checked_mut_ptr` verifies alignment & bounds within `choice_size`.
-                let p_idx = unsafe {
-                    checked_mut_ptr(dst, choice_size, index_off, mem::size_of::<u64>(), mem::align_of::<u64>())?
-                };
-                // SAFETY: `checked_mut_ptr` verifies alignment & bounds within `choice_size`.
-                let p_raw = unsafe {
-                    checked_mut_ptr(dst, choice_size, raw_off, mem::size_of::<&[u8]>(), mem::align_of::<&[u8]>())?
-                };
-                let unknown_tag = layout
-                    .root_count
-                    .checked_add(layout.ext_count)
-                    .ok_or(CodecError::InvalidLayout)?;
-                // SAFETY: `p_idx`, `p_raw`, and `dst` tag were bounds/align verified above.
-                unsafe {
-                    p_idx.cast::<u64>().write(ext_idx);
-                    p_raw.cast::<&'a [u8]>().write(raw);
-                    dst.cast::<u16>().write(unknown_tag);
-                }
-            }
-        }
-        Ok(())
-    })();
-
-    if track_depth {
-        reader.exit_depth();
-    }
-    res
-}
-
-/// Fast trusted low-level `#[repr(C, u16)]` APER `CHOICE` decoder into raw `dst` (X.691 §23).
-///
-/// # Safety
-/// Caller guarantees `dst` matches `schema.choices[choice_idx]` (size, align, variant layouts,
-/// and `'a` lifetimes).
-pub unsafe fn decode_choice_into_trusted<'a>(
-    reader: &mut BitReader<'a>,
-    arena: &mut BumpArena<'a>,
-    schema: &AperTableSchema<'_>,
-    choice_idx: u32,
-    dst: *mut u8,
-    depth: usize,
-) -> Result<(), CodecError> {
-    if depth >= MAX_NESTING_DEPTH as usize {
-        return Err(CodecError::DepthExceeded);
-    }
-    debug_assert!((choice_idx as usize) < schema.choices.len());
-    // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
-    let layout = unsafe { schema.choices.get_unchecked(choice_idx as usize) };
-    let choice_size = layout.choice_size as usize;
-    let vstart = layout.variants_start as usize;
-    let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
-    debug_assert!(vstart + total_variants <= schema.fields.len());
-    // SAFETY: Caller guarantees `vstart..vstart + total_variants` is in bounds of `fields`.
-    let variants = unsafe { schema.fields.get_unchecked(vstart..vstart + total_variants) };
-
-    let track_depth = (layout.flags & ChoiceLayoutFlags::IS_RECURSIVE) != 0;
-    if track_depth {
-        reader.enter_depth()?;
-    }
-
-    let res = (|| -> Result<(), CodecError> {
-        let is_ext = if layout.is_extensible() {
-            decode_bool(reader)?
-        } else {
-            false
-        };
-
-        if !is_ext {
-            let root_count = layout.root_count as u64;
-            let idx = if root_count == 1 {
-                0usize
-            } else {
-                decode_constrained_int(reader, 0, root_count)? as usize
-            };
-            // SAFETY: `idx < root_count <= variants.len()`.
-            let variant = unsafe { variants.get_unchecked(idx) };
-            // SAFETY: Caller guarantees `variant.offset` is aligned and writable inside `dst`.
-            unsafe {
-                decode_enum_variant_slot::<true>(
-                    reader,
-                    arena,
-                    schema,
-                    variant,
-                    dst,
-                    choice_size,
-                    depth,
-                )?;
-                dst.cast::<u16>().write(idx as u16);
-            }
-        } else {
-            let ext_idx = decode_normally_small_nonneg_int(reader)?;
-            let raw = decode_open_type_slice(reader, arena)?;
-            if ext_idx < layout.ext_count as u64 {
-                let var_idx = (layout.root_count as usize) + (ext_idx as usize);
-                // SAFETY: `var_idx < root_count + ext_count == variants.len()`.
-                let variant = unsafe { variants.get_unchecked(var_idx) };
-                if variant.storage_kind != FieldStorageKind::Null.as_u8() {
-                    let mut sub = BitReader::new_with_depth(raw, reader.depth());
-                    // SAFETY: Caller guarantees `variant.offset` is aligned and writable.
+                if TRUSTED {
+                    let unknown_tag = layout.root_count + layout.ext_count;
+                    // SAFETY: RFC 2195 `#[repr(C, u16)]` places `UnknownExt` payload at `choice_align`.
                     unsafe {
-                        decode_enum_variant_slot::<true>(
-                            &mut sub,
-                            arena,
-                            schema,
-                            variant,
+                        dst.add(index_off).cast::<u64>().write(ext_idx);
+                        dst.add(raw_off).cast::<&'a [u8]>().write(raw);
+                        dst.cast::<u16>().write(unknown_tag);
+                    }
+                } else {
+                    // SAFETY: `checked_mut_ptr` verifies alignment & bounds within `choice_size`.
+                    let p_idx = unsafe {
+                        checked_mut_ptr(
                             dst,
                             choice_size,
-                            depth,
-                        )?;
+                            index_off,
+                            mem::size_of::<u64>(),
+                            mem::align_of::<u64>(),
+                        )?
+                    };
+                    // SAFETY: `checked_mut_ptr` verifies alignment & bounds within `choice_size`.
+                    let p_raw = unsafe {
+                        checked_mut_ptr(
+                            dst,
+                            choice_size,
+                            raw_off,
+                            mem::size_of::<&[u8]>(),
+                            mem::align_of::<&[u8]>(),
+                        )?
+                    };
+                    let unknown_tag = layout
+                        .root_count
+                        .checked_add(layout.ext_count)
+                        .ok_or(CodecError::InvalidLayout)?;
+                    // SAFETY: `p_idx`, `p_raw`, and `dst` tag were bounds/align verified above.
+                    unsafe {
+                        p_idx.cast::<u64>().write(ext_idx);
+                        p_raw.cast::<&'a [u8]>().write(raw);
+                        dst.cast::<u16>().write(unknown_tag);
                     }
-                }
-                // SAFETY: `dst` is aligned to `choice_align >= 2`.
-                unsafe { dst.cast::<u16>().write(var_idx as u16) };
-            } else {
-                let payload_base = layout.choice_align as usize;
-                let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
-                let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
-                let unknown_tag = layout.root_count + layout.ext_count;
-                // SAFETY: RFC 2195 `#[repr(C, u16)]` places `UnknownExt` payload at `choice_align`.
-                unsafe {
-                    dst.add(index_off).cast::<u64>().write(ext_idx);
-                    dst.add(raw_off).cast::<&'a [u8]>().write(raw);
-                    dst.cast::<u16>().write(unknown_tag);
                 }
             }
         }
@@ -383,99 +357,8 @@ pub unsafe fn encode_choice_from(
     src: *const u8,
     depth: usize,
 ) -> Result<(), CodecError> {
-    if depth >= MAX_NESTING_DEPTH as usize {
-        return Err(CodecError::DepthExceeded);
-    }
-    let layout = schema
-        .choices
-        .get(choice_idx as usize)
-        .ok_or(CodecError::InvalidLayout)?;
-    let choice_size = layout.choice_size as usize;
-    let choice_align = layout.choice_align as usize;
-    if choice_size < 2 || choice_align == 0 || !choice_align.is_power_of_two() {
-        return Err(CodecError::InvalidLayout);
-    }
-    let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
-    let vstart = layout.variants_start as usize;
-    let vend = vstart
-        .checked_add(total_variants)
-        .ok_or(CodecError::InvalidLayout)?;
-    let variants = schema
-        .fields
-        .get(vstart..vend)
-        .ok_or(CodecError::InvalidLayout)?;
-
-    // SAFETY: `src` points to an initialized `#[repr(C, u16)]` enum with tag at offset 0.
-    let tag = unsafe { src.cast::<u16>().read() };
-    let root_count = layout.root_count;
-
-    if tag < root_count {
-        if layout.is_extensible() {
-            encode_bool(writer, false)?;
-        }
-        if root_count > 1 {
-            encode_constrained_int(writer, tag as i64, 0, root_count as u64)?;
-        }
-        let variant = &variants[tag as usize];
-        // SAFETY: `tag` identifies the active initialized variant inside `src`.
-        unsafe {
-            encode_enum_variant_slot::<false>(
-                writer,
-                predictor,
-                schema,
-                variant,
-                src,
-                choice_size,
-                depth,
-            )
-        }
-    } else if layout.is_extensible() {
-        let ext_rel = tag - root_count;
-        if ext_rel < layout.ext_count {
-            encode_bool(writer, true)?;
-            encode_normally_small_nonneg_int(writer, ext_rel as u64)?;
-            let variant = &variants[tag as usize];
-            if variant.storage_kind == FieldStorageKind::Null.as_u8() {
-                return encode_open_type_empty(writer);
-            }
-            let pred_id = (choice_idx.wrapping_mul(37) ^ (ext_rel as u32)) & 1023;
-            encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
-                // SAFETY: `tag` identifies the active initialized extension variant.
-                unsafe {
-                    encode_enum_variant_slot::<false>(
-                        sub,
-                        pred,
-                        schema,
-                        variant,
-                        src,
-                        choice_size,
-                        depth,
-                    )
-                }
-            })
-        } else if ext_rel == layout.ext_count {
-            let payload_base = choice_align;
-            let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
-            let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
-            // SAFETY: `checked_const_ptr` verifies alignment & bounds within `choice_size`.
-            let p_idx = unsafe {
-                checked_const_ptr(src, choice_size, index_off, mem::size_of::<u64>(), mem::align_of::<u64>())?
-            };
-            // SAFETY: `checked_const_ptr` verifies alignment & bounds within `choice_size`.
-            let p_raw = unsafe {
-                checked_const_ptr(src, choice_size, raw_off, mem::size_of::<&[u8]>(), mem::align_of::<&[u8]>())?
-            };
-            // SAFETY: `tag == root_count + ext_count` is `UnknownExt { index, raw }`.
-            let (index, raw) = unsafe { (p_idx.cast::<u64>().read(), p_raw.cast::<&[u8]>().read()) };
-            encode_bool(writer, true)?;
-            encode_normally_small_nonneg_int(writer, index)?;
-            encode_open_type_raw(writer, raw)
-        } else {
-            Err(CodecError::InvalidEnumIndex)
-        }
-    } else {
-        Err(CodecError::InvalidEnumIndex)
-    }
+    // SAFETY: Forwarded with `TRUSTED = false` so all layout slices, offsets, and alignments are checked.
+    unsafe { encode_choice_from_core::<false>(writer, predictor, schema, choice_idx, src, depth) }
 }
 
 /// Fast trusted low-level `#[repr(C, u16)]` APER `CHOICE` encoder from raw `src` (X.691 §23).
@@ -491,18 +374,57 @@ pub unsafe fn encode_choice_from_trusted(
     src: *const u8,
     depth: usize,
 ) -> Result<(), CodecError> {
+    // SAFETY: Caller upholds trusted schema and `src` invariants.
+    unsafe { encode_choice_from_core::<true>(writer, predictor, schema, choice_idx, src, depth) }
+}
+
+/// Monomorphized core `#[repr(C, u16)]` APER `CHOICE` encoder from raw `src` (X.691 §23).
+///
+/// # Safety
+/// `src` must point to an initialized `#[repr(C, u16)]` `CHOICE` matching `schema.choices[choice_idx]`.
+/// When `TRUSTED == true`, caller guarantees all layout indices and variant offsets/alignments are valid.
+#[inline(always)]
+unsafe fn encode_choice_from_core<const TRUSTED: bool>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    schema: &AperTableSchema<'_>,
+    choice_idx: u32,
+    src: *const u8,
+    depth: usize,
+) -> Result<(), CodecError> {
     if depth >= MAX_NESTING_DEPTH as usize {
         return Err(CodecError::DepthExceeded);
     }
-    debug_assert!((choice_idx as usize) < schema.choices.len());
-    // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
-    let layout = unsafe { schema.choices.get_unchecked(choice_idx as usize) };
+    let layout = if TRUSTED {
+        debug_assert!((choice_idx as usize) < schema.choices.len());
+        // SAFETY: Caller guarantees `choice_idx < schema.choices.len()`.
+        unsafe { schema.choices.get_unchecked(choice_idx as usize) }
+    } else {
+        schema
+            .choices
+            .get(choice_idx as usize)
+            .ok_or(CodecError::InvalidLayout)?
+    };
     let choice_size = layout.choice_size as usize;
-    let vstart = layout.variants_start as usize;
+    let choice_align = layout.choice_align as usize;
+    if !TRUSTED && (choice_size < 2 || choice_align == 0 || !choice_align.is_power_of_two()) {
+        return Err(CodecError::InvalidLayout);
+    }
     let total_variants = (layout.root_count as usize) + (layout.ext_count as usize);
-    debug_assert!(vstart + total_variants <= schema.fields.len());
-    // SAFETY: Caller guarantees `vstart..vstart + total_variants` is in bounds of `fields`.
-    let variants = unsafe { schema.fields.get_unchecked(vstart..vstart + total_variants) };
+    let vstart = layout.variants_start as usize;
+    let variants = if TRUSTED {
+        debug_assert!(vstart + total_variants <= schema.fields.len());
+        // SAFETY: Caller guarantees `vstart..vstart + total_variants` is in bounds of `fields`.
+        unsafe { schema.fields.get_unchecked(vstart..vstart + total_variants) }
+    } else {
+        let vend = vstart
+            .checked_add(total_variants)
+            .ok_or(CodecError::InvalidLayout)?;
+        schema
+            .fields
+            .get(vstart..vend)
+            .ok_or(CodecError::InvalidLayout)?
+    };
 
     // SAFETY: `src` points to an initialized `#[repr(C, u16)]` enum with tag at offset 0.
     let tag = unsafe { src.cast::<u16>().read() };
@@ -515,11 +437,15 @@ pub unsafe fn encode_choice_from_trusted(
         if root_count > 1 {
             encode_constrained_int(writer, tag as i64, 0, root_count as u64)?;
         }
-        // SAFETY: `tag < root_count <= variants.len()`.
-        let variant = unsafe { variants.get_unchecked(tag as usize) };
+        let variant = if TRUSTED {
+            // SAFETY: `tag < root_count <= variants.len()`.
+            unsafe { variants.get_unchecked(tag as usize) }
+        } else {
+            &variants[tag as usize]
+        };
         // SAFETY: `tag` identifies the active initialized variant inside `src`.
         unsafe {
-            encode_enum_variant_slot::<true>(
+            encode_enum_variant_slot::<TRUSTED>(
                 writer,
                 predictor,
                 schema,
@@ -534,36 +460,82 @@ pub unsafe fn encode_choice_from_trusted(
         if ext_rel < layout.ext_count {
             encode_bool(writer, true)?;
             encode_normally_small_nonneg_int(writer, ext_rel as u64)?;
-            // SAFETY: `tag < root_count + ext_count == variants.len()`.
-            let variant = unsafe { variants.get_unchecked(tag as usize) };
+            let variant = if TRUSTED {
+                // SAFETY: `tag < root_count + ext_count == variants.len()`.
+                unsafe { variants.get_unchecked(tag as usize) }
+            } else {
+                &variants[tag as usize]
+            };
             if variant.storage_kind == FieldStorageKind::Null.as_u8() {
                 return encode_open_type_empty(writer);
             }
             let pred_id = (choice_idx.wrapping_mul(37) ^ (ext_rel as u32)) & 1023;
-            encode_open_type_predicted_in_place(writer, pred_id, predictor, |sub, pred| {
-                // SAFETY: `tag` identifies the active initialized extension variant.
-                unsafe {
-                    encode_enum_variant_slot::<true>(
-                        sub,
-                        pred,
-                        schema,
-                        variant,
-                        src,
-                        choice_size,
-                        depth,
-                    )
-                }
-            })
+            if TRUSTED {
+                encode_open_type_predicted_in_place(writer, pred_id, predictor, |sub, pred| {
+                    // SAFETY: `tag` identifies the active initialized extension variant.
+                    unsafe {
+                        encode_enum_variant_slot::<true>(
+                            sub,
+                            pred,
+                            schema,
+                            variant,
+                            src,
+                            0,
+                            depth,
+                        )
+                    }
+                })
+            } else {
+                encode_open_type_predicted_dyn(writer, pred_id, predictor, &mut |sub, pred| {
+                    // SAFETY: `tag` identifies the active initialized extension variant.
+                    unsafe {
+                        encode_enum_variant_slot::<false>(
+                            sub,
+                            pred,
+                            schema,
+                            variant,
+                            src,
+                            choice_size,
+                            depth,
+                        )
+                    }
+                })
+            }
         } else if ext_rel == layout.ext_count {
-            let payload_base = layout.choice_align as usize;
+            let payload_base = choice_align;
             let index_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, index);
             let raw_off = payload_base + mem::offset_of!(ChoiceUnknownExtPayload<'static>, raw);
-            // SAFETY: `tag == root_count + ext_count` is `UnknownExt { index, raw }`.
-            let (index, raw) = unsafe {
-                (
-                    src.add(index_off).cast::<u64>().read(),
-                    src.add(raw_off).cast::<&[u8]>().read(),
-                )
+            let (index, raw) = if TRUSTED {
+                // SAFETY: `tag == root_count + ext_count` is `UnknownExt { index, raw }`.
+                unsafe {
+                    (
+                        src.add(index_off).cast::<u64>().read(),
+                        src.add(raw_off).cast::<&[u8]>().read(),
+                    )
+                }
+            } else {
+                // SAFETY: `checked_const_ptr` verifies alignment & bounds within `choice_size`.
+                let p_idx = unsafe {
+                    checked_const_ptr(
+                        src,
+                        choice_size,
+                        index_off,
+                        mem::size_of::<u64>(),
+                        mem::align_of::<u64>(),
+                    )?
+                };
+                // SAFETY: `checked_const_ptr` verifies alignment & bounds within `choice_size`.
+                let p_raw = unsafe {
+                    checked_const_ptr(
+                        src,
+                        choice_size,
+                        raw_off,
+                        mem::size_of::<&[u8]>(),
+                        mem::align_of::<&[u8]>(),
+                    )?
+                };
+                // SAFETY: `tag == root_count + ext_count` is `UnknownExt { index, raw }`.
+                unsafe { (p_idx.cast::<u64>().read(), p_raw.cast::<&[u8]>().read()) }
             };
             encode_bool(writer, true)?;
             encode_normally_small_nonneg_int(writer, index)?;

@@ -1074,7 +1074,6 @@ fn seq_opt_phase2_plans_2a_2b_2c_2d_and_verify_decisions_guards_bounds() {
         all_opt_plan.all_opt_fast_skip,
         Some(AllOptFastSkipPlan {
             payload_mask: 0b011,
-            outline_nonempty_body: false,
         })
     );
     let enc_pack = all_opt_plan
@@ -1151,7 +1150,6 @@ fn seq_opt_phase2_plans_2a_2b_2c_2d_and_verify_decisions_guards_bounds() {
         aper_plan.all_opt_fast_skip,
         Some(AllOptFastSkipPlan {
             payload_mask: 0b011,
-            outline_nonempty_body: false,
         })
     );
     assert!(aper_plan.uper_encode_pack.is_none());
@@ -1287,7 +1285,7 @@ fn seq_window_2e_nested_leaf_cold_opt_and_reg_window_planning_and_verify() {
     assert_eq!(pack14.max_total_bits, 10);
     assert!(matches!(
         pack14.items.first(),
-        Some(EncodePackItem::NestedLeaf { m_idx: 0, is_opt: true, .. })
+        Some(RegWindowItem::NestedLeaf { m_idx: 0, is_opt: true, .. })
     ));
 
     // 2. BandParam1530Like: 6 zero-bit flags + 1 cold heavy tail -> 7-bit RegWindowElemInfo.

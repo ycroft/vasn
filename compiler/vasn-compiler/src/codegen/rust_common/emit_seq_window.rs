@@ -9,9 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::codegen::decide::{
-    ColdOptOutlinePlan, ContainerStep, EncodePackItem, NestedLeafPlan, RegWindowContainerPlan,
-    RegWindowItem, SeqOfDecision, SeqRootSegment, UperDecodeWindowPlan, UperEncodePackPlan,
-    UperSeqHdrKind,
+    ColdOptOutlinePlan, ContainerStep, NestedLeafPlan, RegWindowContainerPlan, RegWindowItem,
+    SeqOfDecision, SeqRootSegment, UperDecodeWindowPlan, UperEncodePackPlan, UperSeqHdrKind,
 };
 use crate::codegen::ir_view::bit_string_scalar;
 use crate::codegen::model::{EdgeStorage, LogicalType, OptionalRepr, StructModel};
@@ -21,18 +20,43 @@ use crate::codegen::rust_common::emit_seq_opt::{
     emit_u64_preamble_binding, emit_zero_bit_opt_batch_writes, emit_zero_bit_opt_write,
     opt_pres_cond, render_zero_bit_val,
 };
+use crate::codegen::rust_common::emit_shared::{
+    emit_constrained_int_decode_tail, emit_constrained_int_encode_offset,
+    emit_non_ext_enum_decode_write,
+};
 use crate::codegen::rust_common::{
     SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode, rust_type_expr,
 };
 
 // ===========================================================================
-// 1. Bounded Nested-Leaf Encode Packing (shared by 2C and __encode_reg_window)
+// 1. Unified Register-Window Encode Packing (2C, NestedLeaf, __encode_reg_window, Container)
 // ===========================================================================
+
+/// Target accumulator and identifier configuration for [`emit_reg_window_encode_item`].
+#[derive(Copy, Clone)]
+pub(super) struct RegWindowEncodeCtx<'a> {
+    /// Receiver expression (e.g. `"self"`, `"v"`, `"__lv0"`).
+    pub base_expr: &'a str,
+    /// Wrap `base_expr` in parentheses before `.{field}` (`true` for nested-leaf / container paths).
+    pub wrap_base_parens: bool,
+    /// Local binding name for `if let Some(<opt_var>) = ...as_ref()`.
+    pub opt_var: &'a str,
+    /// Bit accumulator register variable name (typically `"__w"`).
+    pub w_var: &'a str,
+    /// Bit count register variable name (typically `"__n"`).
+    pub n_var: &'a str,
+    /// Emit `{n_var} += ...` updates for mandatory items (`false` when total width is constant).
+    pub dynamic_n: bool,
+    /// `BitWriter` flush method called on cold extensible-enum fallback.
+    pub flush_fn: &'a str,
+    /// Recursion depth passed into [`emit_nested_leaf_encode`] for `NestedLeaf` items.
+    pub nested_depth: usize,
+}
 
 /// Recursively packs a verified [`NestedLeafPlan`] at `val_expr` (a reference `&Child`) into
 /// caller-owned bit accumulator `(w_var, n_var)`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_nested_leaf_encode(
+fn emit_nested_leaf_encode(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
     val_expr: &str,
@@ -80,21 +104,19 @@ pub(super) fn emit_nested_leaf_encode(
         indent.to_owned()
     };
 
+    let opt_var = format!("__lv{depth}");
+    let enc = RegWindowEncodeCtx {
+        base_expr: val_expr,
+        wrap_base_parens: true,
+        opt_var: &opt_var,
+        w_var,
+        n_var,
+        dynamic_n,
+        flush_fn,
+        nested_depth: depth + 1,
+    };
     for item in &leaf.items {
-        emit_reg_window_encode_item(
-            out,
-            ctx,
-            val_expr,
-            cfields,
-            &[],
-            w_var,
-            n_var,
-            dynamic_n,
-            flush_fn,
-            item,
-            &body_indent,
-            depth,
-        );
+        emit_reg_window_encode_item(out, ctx, &enc, cfields, &[], item, &body_indent);
     }
 
     if guard_mask != 0 {
@@ -102,24 +124,29 @@ pub(super) fn emit_nested_leaf_encode(
     }
 }
 
-/// Packs one [`RegWindowItem`] from `val_expr` into caller-owned bit accumulator `(w_var, n_var)`.
-/// Shared by [`emit_nested_leaf_encode`] and [`emit_uper_encode_container_window`].
-#[allow(clippy::too_many_arguments)]
-fn emit_reg_window_encode_item(
+/// Packs one [`RegWindowItem`] into caller-owned bit accumulator `(enc.w_var, enc.n_var)`.
+/// Shared by **2C** (`emit_uper_encode_packed_prefix`), [`emit_uper_encode_reg_window_body`],
+/// [`emit_nested_leaf_encode`], and [`emit_uper_encode_container_window`].
+pub(super) fn emit_reg_window_encode_item(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
-    val_expr: &str,
+    enc: &RegWindowEncodeCtx<'_>,
     field_names: &[String],
     segments: &[SeqRootSegment],
-    w_var: &str,
-    n_var: &str,
-    dynamic_n: bool,
-    flush_fn: &str,
     item: &RegWindowItem,
     indent: &str,
-    depth: usize,
 ) {
-    let v_var = format!("__lv{depth}");
+    let w_var = enc.w_var;
+    let n_var = enc.n_var;
+    let v_var = enc.opt_var;
+    let field_expr = |fname: &str| {
+        if enc.wrap_base_parens {
+            format!("({}).{fname}", enc.base_expr)
+        } else {
+            format!("{}.{fname}", enc.base_expr)
+        }
+    };
+
     match item {
         RegWindowItem::ZeroBitOpt { .. } | RegWindowItem::UnitVal { .. } => {}
         RegWindowItem::FusedWindow { seg_idx, width } => {
@@ -131,30 +158,27 @@ fn emit_reg_window_encode_item(
             let _ = writeln!(out, "{indent}    let mut __win: u64 = 0;");
             for f in &run.fields {
                 let fname = &field_names[f.member_offset];
-                emit_fused_field_encode(out, ctx, &format!("({val_expr}).{fname}"), f, 0);
+                emit_fused_field_encode(out, ctx, &field_expr(fname), f, 0);
             }
             let _ = writeln!(
                 out,
                 "{indent}    {w_var} = ({w_var} << {width}) | (__win >> {shift});"
             );
-            if dynamic_n {
+            if enc.dynamic_n {
                 let _ = writeln!(out, "{indent}    {n_var} += {width};");
             }
             let _ = writeln!(out, "{indent}}}");
         }
         RegWindowItem::Bool { m_idx, is_opt } => {
-            let fname = &field_names[*m_idx];
+            let fexpr = field_expr(&field_names[*m_idx]);
             if *is_opt {
                 let _ = writeln!(
                     out,
-                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << 1) | (*{v_var} as u64); {n_var} += 1; }}"
+                    "{indent}if let Some({v_var}) = {fexpr}.as_ref() {{ {w_var} = ({w_var} << 1) | (*{v_var} as u64); {n_var} += 1; }}"
                 );
             } else {
-                let _ = writeln!(
-                    out,
-                    "{indent}{w_var} = ({w_var} << 1) | (({val_expr}).{fname} as u64);"
-                );
-                if dynamic_n {
+                let _ = writeln!(out, "{indent}{w_var} = ({w_var} << 1) | ({fexpr} as u64);");
+                if enc.dynamic_n {
                     let _ = writeln!(out, "{indent}{n_var} += 1;");
                 }
             }
@@ -164,19 +188,19 @@ fn emit_reg_window_encode_item(
             is_opt,
             bits,
         } => {
-            let fname = &field_names[*m_idx];
+            let fexpr = field_expr(&field_names[*m_idx]);
             let mask = (1u64 << bits) - 1;
             if *is_opt {
                 let _ = writeln!(
                     out,
-                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u64) & 0x{mask:x}u64); {n_var} += {bits}; }}"
+                    "{indent}if let Some({v_var}) = {fexpr}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u64) & 0x{mask:x}u64); {n_var} += {bits}; }}"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{indent}{w_var} = ({w_var} << {bits}) | ((({val_expr}).{fname} as u64) & 0x{mask:x}u64);"
+                    "{indent}{w_var} = ({w_var} << {bits}) | (({fexpr} as u64) & 0x{mask:x}u64);"
                 );
-                if dynamic_n {
+                if enc.dynamic_n {
                     let _ = writeln!(out, "{indent}{n_var} += {bits};");
                 }
             }
@@ -189,38 +213,23 @@ fn emit_reg_window_encode_item(
             bits,
             ..
         } => {
-            let fname = &field_names[*m_idx];
+            let fexpr = field_expr(&field_names[*m_idx]);
             let emit_int = |expr: &str, ind: &str, out: &mut String| {
-                let _ = writeln!(out, "{ind}let __v = {expr} as i64;");
-                let _ = writeln!(
-                    out,
-                    "{ind}if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
-                );
-                let _ = writeln!(
-                    out,
-                    "{ind}let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
-                );
-                let _ = writeln!(
-                    out,
-                    "{ind}if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                );
+                emit_constrained_int_encode_offset(out, expr, *lb, *range, ind);
                 let _ = writeln!(out, "{ind}{w_var} = ({w_var} << {bits}) | __off;");
-                if dynamic_n {
+                if enc.dynamic_n {
                     let _ = writeln!(out, "{ind}{n_var} += {bits};");
                 }
             };
             if *is_opt {
-                let _ = writeln!(
-                    out,
-                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
-                );
+                let _ = writeln!(out, "{indent}if let Some({v_var}) = {fexpr}.as_ref() {{");
                 let ind = format!("{indent}    ");
                 emit_int(&format!("*{v_var}"), &ind, out);
                 let _ = writeln!(out, "{indent}}}");
             } else {
                 let _ = writeln!(out, "{indent}{{");
                 let ind = format!("{indent}    ");
-                emit_int(&format!("({val_expr}).{fname}"), &ind, out);
+                emit_int(&fexpr, &ind, out);
                 let _ = writeln!(out, "{indent}}}");
             }
         }
@@ -230,18 +239,18 @@ fn emit_reg_window_encode_item(
             bits,
             ..
         } => {
-            let fname = &field_names[*m_idx];
+            let fexpr = field_expr(&field_names[*m_idx]);
             if *is_opt {
                 let _ = writeln!(
                     out,
-                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u32) as u64); {n_var} += {bits}; }}"
+                    "{indent}if let Some({v_var}) = {fexpr}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u32) as u64); {n_var} += {bits}; }}"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{indent}{w_var} = ({w_var} << {bits}) | ((({val_expr}).{fname} as u32) as u64);"
+                    "{indent}{w_var} = ({w_var} << {bits}) | (({fexpr} as u32) as u64);"
                 );
-                if dynamic_n {
+                if enc.dynamic_n {
                     let _ = writeln!(out, "{indent}{n_var} += {bits};");
                 }
             }
@@ -252,8 +261,9 @@ fn emit_reg_window_encode_item(
             root_bits,
             ..
         } => {
-            let fname = &field_names[*m_idx];
+            let fexpr = field_expr(&field_names[*m_idx]);
             let total_bits = 1 + root_bits;
+            let flush_fn = enc.flush_fn;
             let emit_ext = |expr: &str, ind: &str, out: &mut String| {
                 let _ = writeln!(out, "{ind}if let Some(__ei) = {expr}.__root_index() {{");
                 let _ = writeln!(
@@ -271,15 +281,12 @@ fn emit_reg_window_encode_item(
                 let _ = writeln!(out, "{ind}}}");
             };
             if *is_opt {
-                let _ = writeln!(
-                    out,
-                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
-                );
+                let _ = writeln!(out, "{indent}if let Some({v_var}) = {fexpr}.as_ref() {{");
                 let ind = format!("{indent}    ");
-                emit_ext(&v_var, &ind, out);
+                emit_ext(v_var, &ind, out);
                 let _ = writeln!(out, "{indent}}}");
             } else {
-                emit_ext(&format!("({val_expr}).{fname}"), indent, out);
+                emit_ext(&fexpr, indent, out);
             }
         }
         RegWindowItem::NestedLeaf {
@@ -287,24 +294,21 @@ fn emit_reg_window_encode_item(
             is_opt,
             leaf: sub,
         } => {
-            let fname = &field_names[*m_idx];
+            let fexpr = field_expr(&field_names[*m_idx]);
             if *is_opt {
-                let _ = writeln!(
-                    out,
-                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
-                );
+                let _ = writeln!(out, "{indent}if let Some({v_var}) = {fexpr}.as_ref() {{");
                 let ind = format!("{indent}    ");
                 emit_nested_leaf_encode(
                     out,
                     ctx,
-                    &v_var,
+                    v_var,
                     sub,
                     w_var,
                     n_var,
-                    dynamic_n,
-                    flush_fn,
+                    enc.dynamic_n,
+                    enc.flush_fn,
                     &ind,
-                    depth + 1,
+                    enc.nested_depth,
                 );
                 let _ = writeln!(out, "{indent}}}");
             } else {
@@ -313,14 +317,14 @@ fn emit_reg_window_encode_item(
                 emit_nested_leaf_encode(
                     out,
                     ctx,
-                    &format!("&({val_expr}).{fname}"),
+                    &format!("&{fexpr}"),
                     sub,
                     w_var,
                     n_var,
-                    dynamic_n,
-                    flush_fn,
+                    enc.dynamic_n,
+                    enc.flush_fn,
                     &ind,
-                    depth + 1,
+                    enc.nested_depth,
                 );
                 let _ = writeln!(out, "{indent}}}");
             }
@@ -466,20 +470,19 @@ fn emit_reg_window_decode_item(
             let fname = &field_names[*m_idx];
             let scalar_str = scalar.as_str();
             let rshift = 64 - bits;
-            let non_pow2 = (range & (range - 1)) != 0;
             let emit_body = |target: &str, ind: &str, out: &mut String| {
                 let _ = writeln!(out, "{ind}let __raw = {buf_var} >> {rshift};");
                 let _ = writeln!(out, "{ind}{buf_var} <<= {bits};");
                 let _ = writeln!(out, "{ind}{left_var} -= {bits};");
-                if non_pow2 {
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __raw >= {range} {{ return Err(if {left_var} < 0 {{ CodecError::UnexpectedEof }} else {{ CodecError::InvalidConstraint }}); }}"
-                    );
-                }
-                let _ = writeln!(
+                emit_constrained_int_decode_tail(
                     out,
-                    "{ind}let __val = (({lb}i64 as i128) + (__raw as i128)) as {scalar_str};"
+                    "__raw",
+                    *lb,
+                    *range,
+                    scalar_str,
+                    Some(left_var),
+                    Some("__val"),
+                    ind,
                 );
                 let _ = writeln!(
                     out,
@@ -514,15 +517,15 @@ fn emit_reg_window_decode_item(
                 let _ = writeln!(out, "{ind}let __raw = {buf_var} >> {rshift};");
                 let _ = writeln!(out, "{ind}{buf_var} <<= {bits};");
                 let _ = writeln!(out, "{ind}{left_var} -= {bits};");
-                if *root_count < (1usize << bits) {
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __raw >= {root_count} {{ return Err(if {left_var} < 0 {{ CodecError::UnexpectedEof }} else {{ CodecError::InvalidEnumIndex }}); }}"
-                    );
-                }
-                let _ = writeln!(
+                emit_non_ext_enum_decode_write(
                     out,
-                    "{ind}/* SAFETY: `{ename}` is `#[repr(u8)]` with contiguous unit variants `0..{root_count}` (RFC 2195), and `__raw < {root_count}`. */ unsafe {{ ({target}).cast::<u8>().write(__raw as u8); }}"
+                    ename,
+                    "__raw",
+                    *bits,
+                    *root_count,
+                    &format!("({target})"),
+                    Some(left_var),
+                    ind,
                 );
             };
             emit_opt_or_mand_slot(
@@ -730,82 +733,23 @@ fn emit_nested_leaf_decode(
 
     // Emit 2A zero-bit fields first when all-opt fast-skip is active.
     if leaf.all_opt_payload_mask != 0 {
-        let mut zb_items = Vec::new();
-        for item in &leaf.items {
-            if let RegWindowItem::ZeroBitOpt { m_idx, kind } = *item {
-                zb_items.push((m_idx, kind));
-            } else if item.is_zero_bit() {
-                emit_reg_window_decode_item(
-                    out,
-                    ctx,
-                    dst_expr,
-                    cfields,
-                    &[],
-                    &p_var,
-                    leaf.opt_count as usize,
-                    &c_opt_map,
-                    buf_var,
-                    left_var,
-                    item,
-                    indent,
-                    depth,
-                );
-            }
-        }
-        emit_zero_bit_opt_batch_writes(
+        emit_reg_window_decode_items_with_fast_skip(
             out,
+            ctx,
+            cs,
             dst_expr,
             cfields,
+            &[],
             &p_var,
             leaf.opt_count as usize,
             &c_opt_map,
-            &zb_items,
+            leaf.all_opt_payload_mask,
+            buf_var,
+            left_var,
+            &leaf.items,
             indent,
+            depth,
         );
-        let _ = writeln!(
-            out,
-            "{indent}if ({p_var} & 0x{:x}u64) == 0 {{",
-            leaf.all_opt_payload_mask
-        );
-        let _ = writeln!(out, "{indent}    unsafe {{");
-        let none_ind = format!("{indent}        ");
-        for item in &leaf.items {
-            if !item.is_zero_bit()
-                && let Some(m_idx) = item.member_offset()
-            {
-                let fname = &cfields[m_idx];
-                emit_opt_write_none_stmt(
-                    out,
-                    cs.root_fields[m_idx].opt_repr,
-                    dst_expr,
-                    fname,
-                    &none_ind,
-                );
-            }
-        }
-        let _ = writeln!(out, "{indent}    }}");
-        let _ = writeln!(out, "{indent}}} else {{");
-        let inner = format!("{indent}    ");
-        for item in &leaf.items {
-            if !item.is_zero_bit() {
-                emit_reg_window_decode_item(
-                    out,
-                    ctx,
-                    dst_expr,
-                    cfields,
-                    &[],
-                    &p_var,
-                    leaf.opt_count as usize,
-                    &c_opt_map,
-                    buf_var,
-                    left_var,
-                    item,
-                    &inner,
-                    depth,
-                );
-            }
-        }
-        let _ = writeln!(out, "{indent}}}");
     } else {
         emit_reg_window_decode_items(
             out,
@@ -823,6 +767,104 @@ fn emit_nested_leaf_decode(
             depth,
         );
     }
+}
+
+/// Emits 2B all-optional fast-skip decoding for a sequence of [`RegWindowItem`]s: writes all
+/// zero-bit optional fields first (via SWAR batch writes), guards non-zero-bit payload items on
+/// `(preamble_var & payload_mask) == 0`, and writes `None` on the empty fast path.
+#[allow(clippy::too_many_arguments)]
+fn emit_reg_window_decode_items_with_fast_skip(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    s: &StructModel,
+    dst_expr: &str,
+    field_names: &[String],
+    segments: &[SeqRootSegment],
+    preamble_var: &str,
+    opt_count: usize,
+    opt_pos_map: &BTreeMap<usize, usize>,
+    payload_mask: u64,
+    buf_var: &str,
+    left_var: &str,
+    items: &[RegWindowItem],
+    indent: &str,
+    depth: usize,
+) {
+    let mut zb_items = Vec::new();
+    for item in items {
+        if let RegWindowItem::ZeroBitOpt { m_idx, kind } = *item {
+            zb_items.push((m_idx, kind));
+        } else if item.is_zero_bit() {
+            emit_reg_window_decode_item(
+                out,
+                ctx,
+                dst_expr,
+                field_names,
+                segments,
+                preamble_var,
+                opt_count,
+                opt_pos_map,
+                buf_var,
+                left_var,
+                item,
+                indent,
+                depth,
+            );
+        }
+    }
+    emit_zero_bit_opt_batch_writes(
+        out,
+        dst_expr,
+        field_names,
+        preamble_var,
+        opt_count,
+        opt_pos_map,
+        &zb_items,
+        indent,
+    );
+    let _ = writeln!(
+        out,
+        "{indent}if ({preamble_var} & 0x{payload_mask:x}u64) == 0 {{"
+    );
+    let _ = writeln!(out, "{indent}    unsafe {{");
+    let none_ind = format!("{indent}        ");
+    for item in items {
+        if !item.is_zero_bit()
+            && let Some(m_idx) = item.member_offset()
+        {
+            let fname = &field_names[m_idx];
+            emit_opt_write_none_stmt(
+                out,
+                s.root_fields[m_idx].opt_repr,
+                dst_expr,
+                fname,
+                &none_ind,
+            );
+        }
+    }
+    let _ = writeln!(out, "{indent}    }}");
+    let _ = writeln!(out, "{indent}}} else {{");
+    let inner = format!("{indent}    ");
+    for item in items {
+        if !item.is_zero_bit() {
+            emit_reg_window_decode_item(
+                out,
+                ctx,
+                dst_expr,
+                field_names,
+                segments,
+                preamble_var,
+                opt_count,
+                opt_pos_map,
+                buf_var,
+                left_var,
+                item,
+                &inner,
+                depth,
+            );
+        }
+    }
+    let _ = writeln!(out, "{indent}}}");
 }
 
 /// Emits a sequence of [`RegWindowItem`] decodes, batching any contiguous run of
@@ -952,82 +994,24 @@ pub(super) fn emit_uper_decode_window(
     }
 
     // 2. Extract window items (with 2B fast-skip guard when >= 2 optional payload items).
-    let use_fast_skip = plan.prefix_payload_mask.count_ones() >= 2;
-    if use_fast_skip {
-        let mut zb_items = Vec::new();
-        for item in &plan.items {
-            if let RegWindowItem::ZeroBitOpt { m_idx, kind } = *item {
-                zb_items.push((m_idx, kind));
-            } else if item.is_zero_bit() {
-                emit_reg_window_decode_item(
-                    out,
-                    ctx,
-                    "dst",
-                    field_names,
-                    segments,
-                    "preamble",
-                    opt_count,
-                    opt_pos_map,
-                    buf_var,
-                    left_var,
-                    item,
-                    "        ",
-                    0,
-                );
-            }
-        }
-        emit_zero_bit_opt_batch_writes(
+    if plan.prefix_payload_mask.count_ones() >= 2 {
+        emit_reg_window_decode_items_with_fast_skip(
             out,
+            ctx,
+            s,
             "dst",
             field_names,
+            segments,
             "preamble",
             opt_count,
             opt_pos_map,
-            &zb_items,
+            plan.prefix_payload_mask,
+            buf_var,
+            left_var,
+            &plan.items,
             "        ",
+            0,
         );
-        let _ = writeln!(
-            out,
-            "        if (preamble & 0x{:x}u64) == 0 {{",
-            plan.prefix_payload_mask
-        );
-        let _ = writeln!(out, "            unsafe {{");
-        for item in &plan.items {
-            if !item.is_zero_bit()
-                && let Some(m_idx) = item.member_offset()
-            {
-                let fname = &field_names[m_idx];
-                emit_opt_write_none_stmt(
-                    out,
-                    s.root_fields[m_idx].opt_repr,
-                    "dst",
-                    fname,
-                    "                ",
-                );
-            }
-        }
-        let _ = writeln!(out, "            }}");
-        let _ = writeln!(out, "        }} else {{");
-        for item in &plan.items {
-            if !item.is_zero_bit() {
-                emit_reg_window_decode_item(
-                    out,
-                    ctx,
-                    "dst",
-                    field_names,
-                    segments,
-                    "preamble",
-                    opt_count,
-                    opt_pos_map,
-                    buf_var,
-                    left_var,
-                    item,
-                    "            ",
-                    0,
-                );
-            }
-        }
-        let _ = writeln!(out, "        }}");
     } else {
         emit_reg_window_decode_items(
             out,
@@ -1275,189 +1259,18 @@ pub(super) fn emit_uper_encode_reg_window_body(
     };
 
     // 2. Pack each item into `(__w, __n)`.
+    let enc = RegWindowEncodeCtx {
+        base_expr: "self",
+        wrap_base_parens: false,
+        opt_var: "v",
+        w_var: "__w",
+        n_var: "__n",
+        dynamic_n: true,
+        flush_fn: "write_bits_flush_cold",
+        nested_depth: 0,
+    };
     for item in &plan.items {
-        match item {
-            EncodePackItem::FusedWindow { seg_idx, width } => {
-                let SeqRootSegment::FusedBitWindow(run) = &segments[*seg_idx] else {
-                    unreachable!();
-                };
-                let shift = 64 - width;
-                let _ = writeln!(out, "{item_indent}{{");
-                let _ = writeln!(out, "{item_indent}    let mut __win: u64 = 0;");
-                for f in &run.fields {
-                    let fname = &field_names[f.member_offset];
-                    emit_fused_field_encode(out, ctx, &format!("self.{fname}"), f, 0);
-                }
-                let _ = writeln!(
-                    out,
-                    "{item_indent}    __w = (__w << {width}) | (__win >> {shift});"
-                );
-                let _ = writeln!(out, "{item_indent}    __n += {width};");
-                let _ = writeln!(out, "{item_indent}}}");
-            }
-            EncodePackItem::Bool { m_idx, is_opt } => {
-                let fname = &field_names[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}if let Some(v) = self.{fname}.as_ref() {{ __w = (__w << 1) | (*v as u64); __n += 1; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}__w = (__w << 1) | (self.{fname} as u64);"
-                    );
-                    let _ = writeln!(out, "{item_indent}__n += 1;");
-                }
-            }
-            EncodePackItem::NonExtEnum {
-                m_idx,
-                is_opt,
-                bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}if let Some(v) = self.{fname}.as_ref() {{ __w = (__w << {bits}) | ((*v as u32) as u64); __n += {bits}; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}__w = (__w << {bits}) | ((self.{fname} as u32) as u64);"
-                    );
-                    let _ = writeln!(out, "{item_indent}__n += {bits};");
-                }
-            }
-            EncodePackItem::ExtEnum {
-                m_idx,
-                is_opt,
-                total_bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                let emit_ext = |val: &str, ind: &str, out: &mut String| {
-                    let _ = writeln!(out, "{ind}if let Some(__ei) = {val}.__root_index() {{");
-                    let _ = writeln!(
-                        out,
-                        "{ind}    __w = (__w << {total_bits}) | (__ei as u64);"
-                    );
-                    let _ = writeln!(out, "{ind}    __n += {total_bits};");
-                    let _ = writeln!(out, "{ind}}} else {{");
-                    let _ = writeln!(out, "{ind}    if __n != 0 {{");
-                    let _ = writeln!(out, "{ind}        writer.write_bits_flush_cold(__w, __n)?;");
-                    let _ = writeln!(out, "{ind}        __w = 0;");
-                    let _ = writeln!(out, "{ind}        __n = 0;");
-                    let _ = writeln!(out, "{ind}    }}");
-                    let _ = writeln!(out, "{ind}    {val}.encode(writer, predictor)?;");
-                    let _ = writeln!(out, "{ind}}}");
-                };
-                if *is_opt {
-                    let _ = writeln!(out, "{item_indent}if let Some(v) = self.{fname}.as_ref() {{");
-                    let ind = format!("{item_indent}    ");
-                    emit_ext("v", &ind, out);
-                    let _ = writeln!(out, "{item_indent}}}");
-                } else {
-                    emit_ext(&format!("self.{fname}"), item_indent, out);
-                }
-            }
-            EncodePackItem::ConstrainedInt {
-                m_idx,
-                is_opt,
-                lb,
-                range,
-                bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                let emit_int = |val_expr: &str, ind: &str, out: &mut String| {
-                    let _ = writeln!(out, "{ind}let __v = {val_expr} as i64;");
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{ind}let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                    let _ = writeln!(out, "{ind}__w = (__w << {bits}) | __off;");
-                    let _ = writeln!(out, "{ind}__n += {bits};");
-                };
-                if *is_opt {
-                    let _ = writeln!(out, "{item_indent}if let Some(v) = self.{fname}.as_ref() {{");
-                    let ind = format!("{item_indent}    ");
-                    emit_int("*v", &ind, out);
-                    let _ = writeln!(out, "{item_indent}}}");
-                } else {
-                    let _ = writeln!(out, "{item_indent}{{");
-                    let ind = format!("{item_indent}    ");
-                    emit_int(&format!("self.{fname}"), &ind, out);
-                    let _ = writeln!(out, "{item_indent}}}");
-                }
-            }
-            EncodePackItem::FixedBitString {
-                m_idx,
-                is_opt,
-                bits,
-            } => {
-                let fname = &field_names[*m_idx];
-                let mask = (1u64 << bits) - 1;
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}if let Some(v) = self.{fname}.as_ref() {{ __w = (__w << {bits}) | ((*v as u64) & 0x{mask:x}u64); __n += {bits}; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{item_indent}__w = (__w << {bits}) | ((self.{fname} as u64) & 0x{mask:x}u64);"
-                    );
-                    let _ = writeln!(out, "{item_indent}__n += {bits};");
-                }
-            }
-            EncodePackItem::NestedLeaf {
-                m_idx,
-                is_opt,
-                leaf,
-            } => {
-                let fname = &field_names[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(out, "{item_indent}if let Some(v) = self.{fname}.as_ref() {{");
-                    let ind = format!("{item_indent}    ");
-                    emit_nested_leaf_encode(
-                        out,
-                        ctx,
-                        "v",
-                        leaf,
-                        "__w",
-                        "__n",
-                        true,
-                        "write_bits_flush_cold",
-                        &ind,
-                        0,
-                    );
-                    let _ = writeln!(out, "{item_indent}}}");
-                } else {
-                    let _ = writeln!(out, "{item_indent}{{");
-                    let ind = format!("{item_indent}    ");
-                    emit_nested_leaf_encode(
-                        out,
-                        ctx,
-                        &format!("&self.{fname}"),
-                        leaf,
-                        "__w",
-                        "__n",
-                        true,
-                        "write_bits_flush_cold",
-                        &ind,
-                        0,
-                    );
-                    let _ = writeln!(out, "{item_indent}}}");
-                }
-            }
-        }
+        emit_reg_window_encode_item(out, ctx, &enc, field_names, segments, item, item_indent);
     }
 
     if guard_prefix {
@@ -1835,22 +1648,20 @@ pub(super) fn emit_uper_encode_container_window(
         "        "
     };
 
+    let enc = RegWindowEncodeCtx {
+        base_expr: "self",
+        wrap_base_parens: true,
+        opt_var: "__lv0",
+        w_var: "__w",
+        n_var: "__n",
+        dynamic_n: true,
+        flush_fn: "write_bits_flush_cold",
+        nested_depth: 1,
+    };
+
     // 3. Prefix items.
     for item in &plan.prefix_items {
-        emit_reg_window_encode_item(
-            out,
-            ctx,
-            "self",
-            field_names,
-            segments,
-            "__w",
-            "__n",
-            true,
-            "write_bits_flush_cold",
-            item,
-            body_ind,
-            0,
-        );
+        emit_reg_window_encode_item(out, ctx, &enc, field_names, segments, item, body_ind);
     }
 
     // 4. Ordered hot lists & interleaved/trailing light groups.
@@ -1926,16 +1737,11 @@ pub(super) fn emit_uper_encode_container_window(
                         emit_reg_window_encode_item(
                             out,
                             ctx,
-                            "self",
+                            &enc,
                             field_names,
                             segments,
-                            "__w",
-                            "__n",
-                            true,
-                            "write_bits_flush_cold",
                             item,
                             body_ind,
-                            0,
                         );
                     }
                 }

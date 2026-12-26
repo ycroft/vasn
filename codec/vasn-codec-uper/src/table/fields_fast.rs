@@ -101,12 +101,12 @@ pub(super) unsafe fn decode_field_trusted<'a>(
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `dst` and all slots in `bit_window_runs[aux_idx]` are valid.
-            unsafe { decode_bit_window_run_trusted(reader, schema, field.aux_idx, dst) }
+            unsafe { decode_bit_window_run::<true>(reader, schema, field.aux_idx, dst, 0) }
         }
         FieldStorageKind::SeqOfTableStruct => {
             // SAFETY: Caller guarantees `dst` is aligned and writable for `&'a [Elem]`.
             unsafe {
-                decode_seq_of_table_struct(reader, arena, schema, field.aux_idx, dst, depth, true)
+                decode_seq_of_table_struct::<true>(reader, arena, schema, field.aux_idx, dst, depth)
             }
         }
         FieldStorageKind::BatchConstrainedInt => {
@@ -226,19 +226,18 @@ pub(super) unsafe fn encode_field_trusted(
         }
         FieldStorageKind::BitWindowRun => {
             // SAFETY: Caller guarantees `src` and all slots in `bit_window_runs[aux_idx]` are valid.
-            unsafe { encode_bit_window_run_trusted(writer, schema, field.aux_idx, src) }
+            unsafe { encode_bit_window_run::<true>(writer, schema, field.aux_idx, src, 0) }
         }
         FieldStorageKind::SeqOfTableStruct => {
             // SAFETY: Caller guarantees `src` points to an initialized `&[Elem]`.
             unsafe {
-                encode_seq_of_table_struct(
+                encode_seq_of_table_struct::<true>(
                     writer,
                     predictor,
                     schema,
                     field.aux_idx,
                     src,
                     depth,
-                    true,
                 )
             }
         }
