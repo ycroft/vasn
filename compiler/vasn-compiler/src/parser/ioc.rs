@@ -298,32 +298,6 @@ pub fn parse_object_set_soft(c: &mut Cursor<'_>) -> PegResult<ObjectSet> {
     }
 }
 
-/// Parses a braced `ObjectSet ::= "{" ObjectSetSpec "}"`, committing inside `{ ... }`.
-#[allow(dead_code)]
-pub fn parse_object_set_committed(c: &mut Cursor<'_>) -> PegResult<ObjectSet> {
-    let raw = capture_balanced_braces(c)?;
-    let sub_eof = ByteSpan::empty(raw.span.end);
-    let mut sub = TokenCursor::new(&raw.tokens, sub_eof);
-    let spec = match parse_object_set_spec(&mut sub) {
-        Ok(spec) => {
-            if !sub.is_eof() {
-                let err = sub.fatal("unexpected trailing token inside object set `{ ... }`");
-                return Err(super::offset_sub_error(err, &raw));
-            }
-            spec
-        }
-        Err(err) => {
-            let best = sub.into_best_error(err).into_fatal();
-            return Err(super::offset_sub_error(best, &raw));
-        }
-    };
-    Ok(ObjectSet {
-        span: raw.span,
-        spec,
-        raw,
-    })
-}
-
 /// Parses `ObjectSetSpec` (X.681 §12.3):
 /// - `...` (empty extensible set)
 /// - `..., AdditionalElementSetSpec`

@@ -4,9 +4,8 @@ use alloc::vec::Vec;
 use core::mem::{align_of, offset_of, size_of};
 
 use vasn_ir::{
-    AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, IocDispatchKind,
-    IocLookupResult, IocSetEntry, IocSetId, IocTables, IrTables, NO_CRITICALITIES, TypeFlags,
-    TypeId, TypeKind, WideRangeEntry,
+    AlphabetCompactFlags, AlphabetEntry, AperRegime, AperTypeDesc, IrTables, TypeFlags, TypeId,
+    TypeKind, WideRangeEntry,
 };
 
 use crate::*;
@@ -543,88 +542,6 @@ fn open_type_predictor_miss_then_hit_and_empty_pdu() {
     let mut r_skip = BitReader::new(enc2);
     skip_open_type(&mut r_skip).unwrap();
     assert_eq!(r_skip.remaining_bits(), 0);
-}
-
-#[test]
-fn ioc_dispatch_simd_u16_dense_lut_and_sorted_i64() {
-    let sets = [
-        IocSetEntry {
-            kind: IocDispatchKind::DenseLut.as_u8(),
-            extensible: 1,
-            key_member_offset: -2,
-            _pad: 0,
-            base_or_keys_start: 17,
-            types_start: 0,
-            count: 2,
-            criticalities_start: 0,
-        },
-        IocSetEntry {
-            kind: IocDispatchKind::SimdSoaU16.as_u8(),
-            extensible: 1,
-            key_member_offset: -2,
-            _pad: 0,
-            base_or_keys_start: 0,
-            types_start: 2,
-            count: 3,
-            criticalities_start: 2,
-        },
-        IocSetEntry {
-            kind: IocDispatchKind::SortedI64.as_u8(),
-            extensible: 0,
-            key_member_offset: -1,
-            _pad: 0,
-            base_or_keys_start: 0,
-            types_start: 5,
-            count: 2,
-            criticalities_start: NO_CRITICALITIES,
-        },
-    ];
-    let keys_u16 = [59u16, 64, 137];
-    let keys_i64 = [-5i64, 10_000_000_000];
-    let types = [
-        TypeId::new(10),
-        TypeId::new(11),
-        TypeId::new(20),
-        TypeId::new(21),
-        TypeId::new(22),
-        TypeId::new(30),
-        TypeId::new(31),
-    ];
-    let crits = [0u8, 1, 0, 0, 1];
-    let ioc = IocTables {
-        sets: &sets,
-        keys_u16: &keys_u16,
-        keys_i64: &keys_i64,
-        types: &types,
-        criticalities: &crits,
-        presences: &[],
-        decl_ranks: &[],
-    };
-
-    assert_eq!(
-        lookup_ioc_aper(&ioc, IocSetId::new(0), 17),
-        IocLookupResult::Matched(TypeId::new(10))
-    );
-    assert_eq!(
-        lookup_ioc_aper_with_criticality(&ioc, IocSetId::new(1), 59),
-        (IocLookupResult::Matched(TypeId::new(20)), Some(0))
-    );
-    assert_eq!(
-        lookup_ioc_aper_with_criticality(&ioc, IocSetId::new(1), 137),
-        (IocLookupResult::Matched(TypeId::new(22)), Some(1))
-    );
-    assert_eq!(
-        lookup_ioc_aper(&ioc, IocSetId::new(1), 999),
-        IocLookupResult::UnknownExtensible
-    );
-    assert_eq!(
-        lookup_ioc_aper(&ioc, IocSetId::new(2), 10_000_000_000),
-        IocLookupResult::Matched(TypeId::new(31))
-    );
-    assert_eq!(
-        lookup_ioc_aper(&ioc, IocSetId::new(2), 42),
-        IocLookupResult::UnknownReject
-    );
 }
 
 #[test]

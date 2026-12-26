@@ -27,9 +27,9 @@ use crate::codegen::rust_common::emit_seq_window::{
     emit_uper_encode_reg_window_body,
 };
 use crate::codegen::rust_common::{
-    SharedEmitHooks, emit_decode_pdu_methods, emit_fused_decode_value, emit_fused_field_decode,
-    emit_fused_field_encode, emit_pdu_convenience_methods, emit_wide_preamble_encode_and_scan,
-    open_type_key_expr, rust_type_expr, sparse_preamble_u64_rem_expr,
+    SharedEmitHooks, emit_fused_decode_value, emit_fused_field_decode, emit_fused_field_encode,
+    emit_pdu_convenience_methods, emit_wide_preamble_encode_and_scan, open_type_key_expr,
+    rust_type_expr, sparse_preamble_u64_rem_expr,
 };
 
 /// Emits a `SEQUENCE` or `SET` `impl` block (either 1-line Table VM wrapper when
@@ -91,7 +91,6 @@ pub fn emit_seq_codec(
     let StructBodyPlan::Codegen {
         segments,
         outline_extensions,
-        sroa_delegate_field,
         seq_opt,
     } = &sp.body
     else {
@@ -139,7 +138,7 @@ pub fn emit_seq_codec(
     let _ = writeln!(out, "{impl_hdr} {{");
     emit_seq_unrolled_decode(out, ctx, &meta);
     emit_seq_unrolled_encode(out, ctx, &meta);
-    emit_seq_pdu_and_window_tail(out, ctx, &meta, sp, export_pub, *sroa_delegate_field, rule);
+    emit_seq_pdu_and_window_tail(out, ctx, &meta, sp, export_pub, rule);
     let _ = writeln!(out, "}}\n");
 }
 
@@ -824,23 +823,10 @@ fn emit_seq_pdu_and_window_tail(
     meta: &SeqEmitMeta<'_>,
     sp: &crate::codegen::decide::StructPlan,
     export_pub: bool,
-    sroa_delegate_field: Option<usize>,
     rule: CodegenRule,
 ) {
     if export_pub {
-        if let Some(child_offset) = sroa_delegate_field {
-            let child_fname = &meta.field_names[child_offset];
-            emit_decode_pdu_methods(out, meta.has_lt, true);
-            let _ = writeln!(out, "\n    #[inline]");
-            let _ = writeln!(
-                out,
-                "    pub fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
-            );
-            let _ = writeln!(out, "        self.{child_fname}.encode_pdu(buf, predictor)");
-            let _ = writeln!(out, "    }}");
-        } else {
-            emit_pdu_convenience_methods(out, meta.has_lt, true, rule);
-        }
+        emit_pdu_convenience_methods(out, meta.has_lt, true, rule);
     }
     if let Some((stride_bits, fields)) = &sp.emit_bit_window_methods {
         emit_batch_struct_window_methods(out, ctx, meta.tid, *stride_bits, fields);

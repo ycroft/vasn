@@ -18,7 +18,7 @@ use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::emit_seq_opt::{
     emit_ext_presence_binding, emit_opt_write_none_stmt, emit_u64_preamble_accumulate,
     emit_u64_preamble_binding, emit_zero_bit_opt_batch_writes, emit_zero_bit_opt_write,
-    opt_pres_cond, render_zero_bit_val,
+    render_zero_bit_val,
 };
 use crate::codegen::rust_common::emit_shared::{
     emit_constrained_int_decode_tail, emit_constrained_int_encode_offset,
@@ -1771,7 +1771,3 @@ pub(super) fn emit_uper_encode_container_window(
         let _ = writeln!(out, "        }}");
     }
 }
-
-/// Suppresses dead-code warning when `opt_pres_cond` is unused in this module.
-#[allow(dead_code)]
-const _: fn(usize, &BTreeMap<usize, usize>, usize) -> String = opt_pres_cond;

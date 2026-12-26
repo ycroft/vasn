@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 use core::mem::{align_of, offset_of, size_of};
 
 use vasn_ir::{
-    AlphabetCompactFlags, AlphabetEntry, IocDispatchKind, IocSetEntry, NO_CRITICALITIES,
-    TypeFlags, TypeKind, UperRegime, UperTypeDesc, WideRangeEntry,
+    AlphabetCompactFlags, AlphabetEntry, TypeFlags, TypeKind, UperRegime, UperTypeDesc,
+    WideRangeEntry,
 };
 
 use crate::*;
@@ -240,89 +240,16 @@ fn unaligned_fragmentation_16k_32k_64k_and_exact_terminator() {
 }
 
 // -----------------------------------------------------------------------
-// 3. BIT STRING (CONTAINING T) vs OCTET STRING (CONTAINING T) (§11.1.3.2 vs §11.1.3.1)
-//    + Empty Outermost PDU (0x00)
+// 3. Empty Outermost PDU (0x00) (§11.1.3.1)
 // -----------------------------------------------------------------------
 
 #[test]
-fn containing_bit_string_vs_containing_octet_string_and_empty_pdu() {
+fn empty_outermost_pdu_emits_single_zero_octet() {
     // Empty outermost PDU -> 1 zero octet `0x00` per X.691 §11.1.3.1.
     let mut empty_buf = [0xFFu8; 8];
     let mut w_empty = BitWriter::new(&mut empty_buf);
     let empty_pdu = finish_uper_pdu(&mut w_empty).unwrap();
     assert_eq!(empty_pdu, &[0x00]);
-
-    // Spec wiki Example 2 (`x691-uper.md`):
-    // Inner ::= SEQUENCE { a BOOLEAN, b INTEGER (0..3) } -> { a TRUE, b 2 } = 3 bits `110`.
-    let mut scratch = [0u8; 32];
-
-    // WrapBits ::= BIT STRING (CONTAINING Inner) -> length=3 (`0x03`) + `110` + 5 pad bits = `03 C0`.
-    let mut wire_bits = [0u8; 16];
-    let mut wb = BitWriter::new(&mut wire_bits);
-    encode_containing_bit_string(&mut wb, &mut scratch, 0, None, false, |sub| {
-        encode_bool(sub, true)?;
-        encode_constrained_int(sub, 0, 4, 2)
-    })
-    .unwrap();
-    let enc_bits = finish_uper_pdu(&mut wb).unwrap();
-    assert_eq!(enc_bits, &[0x03, 0xC0]);
-
-    // WrapOctets ::= OCTET STRING (CONTAINING Inner) -> length=1 (`0x01`) + `0xC0` = `01 C0`.
-    let mut wire_octets = [0u8; 16];
-    let mut wo = BitWriter::new(&mut wire_octets);
-    encode_containing_octet_string(&mut wo, &mut scratch, 0, None, false, |sub| {
-        encode_bool(sub, true)?;
-        encode_constrained_int(sub, 0, 4, 2)
-    })
-    .unwrap();
-    let enc_octets = finish_uper_pdu(&mut wo).unwrap();
-    assert_eq!(enc_octets, &[0x01, 0xC0]);
-
-    // Decode both back and confirm identical logical fields, while raw bit lengths differ (3b vs 8b)!
-    let mut arena_buf = [0u8; 128];
-    let mut arena = BumpArena::new(&mut arena_buf);
-    let mut rb = BitReader::new(enc_bits);
-    let (a1, b1) = decode_containing_bit_string(&mut rb, &mut arena, 0, None, false, |ir, _| {
-        assert_eq!(ir.remaining_bits(), 3);
-        Ok((decode_bool(ir)?, decode_constrained_int(ir, 0, 4)?))
-    })
-    .unwrap();
-    assert_eq!((a1, b1), (true, 2));
-
-    let mut ro = BitReader::new(enc_octets);
-    let (a2, b2) =
-        decode_containing_octet_string(&mut ro, &mut arena, 0, None, false, |ir, _| {
-            assert_eq!(ir.remaining_bits(), 8);
-            Ok((decode_bool(ir)?, decode_constrained_int(ir, 0, 4)?))
-        })
-        .unwrap();
-    assert_eq!((a2, b2), (true, 2));
-
-    // Empty inner type `InnerEmpty ::= SEQUENCE {}` (0 bits!):
-    // BIT STRING (CONTAINING InnerEmpty) -> X.691 §11.1.3.2: 1 zero bit -> length=1 (`0x01`) + `0` + 7 pad = `01 00` (1 bit!).
-    let mut wire_eb = [0u8; 16];
-    let mut web = BitWriter::new(&mut wire_eb);
-    encode_containing_bit_string(&mut web, &mut scratch, 0, None, false, |_sub| Ok(()))
-        .unwrap();
-    let enc_eb = finish_uper_pdu(&mut web).unwrap();
-    assert_eq!(enc_eb, &[0x01, 0x00]);
-
-    // Verify raw BIT STRING bit_len is 1 (NOT 8!).
-    let mut reb = BitReader::new(enc_eb);
-    let raw_bs = decode_bit_string_slice(&mut reb, &mut arena, 0, None, false).unwrap();
-    assert_eq!(raw_bs.bit_len(), 1);
-    assert!(!raw_bs.get_bit(0));
-
-    // OCTET STRING (CONTAINING InnerEmpty) -> X.691 §11.1.3.1: 1 zero octet -> `01 00` (8 bits!).
-    let mut wire_eo = [0u8; 16];
-    let mut weo = BitWriter::new(&mut wire_eo);
-    encode_containing_octet_string(&mut weo, &mut scratch, 0, None, false, |_sub| Ok(()))
-        .unwrap();
-    let enc_eo = finish_uper_pdu(&mut weo).unwrap();
-    assert_eq!(enc_eo, &[0x01, 0x00]);
-    let mut reo = BitReader::new(enc_eo);
-    let raw_os = decode_octet_string_slice(&mut reo, &mut arena, 0, None, false).unwrap();
-    assert_eq!(raw_os, &[0x00]);
 }
 
 // -----------------------------------------------------------------------
@@ -689,86 +616,6 @@ fn enumerated_open_type_and_ioc_lookup() {
     assert_eq!(ot1, &[0b1010_0000]);
     let ot2 = decode_open_type_slice(&mut r, &mut arena).unwrap();
     assert_eq!(ot2, &[0x00]);
-
-    // IOC lookup across DenseLut, SimdSoaU16 (using vasn-simd!), and SortedI64.
-    let sets = [
-        IocSetEntry {
-            kind: IocDispatchKind::DenseLut.as_u8(),
-            extensible: 1,
-            key_member_offset: -2,
-            _pad: 0,
-            base_or_keys_start: 10,
-            types_start: 0,
-            count: 3,
-            criticalities_start: NO_CRITICALITIES,
-        },
-        IocSetEntry {
-            kind: IocDispatchKind::SimdSoaU16.as_u8(),
-            extensible: 0,
-            key_member_offset: -2,
-            _pad: 0,
-            base_or_keys_start: 0,
-            types_start: 3,
-            count: 4,
-            criticalities_start: NO_CRITICALITIES,
-        },
-        IocSetEntry {
-            kind: IocDispatchKind::SortedI64.as_u8(),
-            extensible: 1,
-            key_member_offset: -1,
-            _pad: 0,
-            base_or_keys_start: 0,
-            types_start: 7,
-            count: 2,
-            criticalities_start: NO_CRITICALITIES,
-        },
-    ];
-    let keys_u16 = [2u16, 17, 59, 105];
-    let keys_i64 = [-50i64, 1_000_000];
-    let types = [
-        TypeId::new(10),
-        TypeId::INVALID,
-        TypeId::new(12),
-        TypeId::new(20),
-        TypeId::new(21),
-        TypeId::new(22),
-        TypeId::new(23),
-        TypeId::new(30),
-        TypeId::new(31),
-    ];
-    let ioc = IocTables {
-        sets: &sets,
-        keys_u16: &keys_u16,
-        keys_i64: &keys_i64,
-        types: &types,
-        criticalities: &[],
-        presences: &[],
-        decl_ranks: &[],
-    };
-    assert_eq!(
-        lookup_ioc_uper(&ioc, IocSetId::new(0), 10),
-        IocLookupResult::Matched(TypeId::new(10))
-    );
-    assert_eq!(
-        lookup_ioc_uper(&ioc, IocSetId::new(0), 11),
-        IocLookupResult::UnknownExtensible
-    );
-    assert_eq!(
-        lookup_ioc_uper(&ioc, IocSetId::new(1), 59),
-        IocLookupResult::Matched(TypeId::new(22))
-    );
-    assert_eq!(
-        lookup_ioc_uper(&ioc, IocSetId::new(1), 60),
-        IocLookupResult::UnknownReject
-    );
-    assert_eq!(
-        lookup_ioc_uper(&ioc, IocSetId::new(2), -50),
-        IocLookupResult::Matched(TypeId::new(30))
-    );
-    assert_eq!(
-        lookup_ioc_uper(&ioc, IocSetId::new(2), 999),
-        IocLookupResult::UnknownExtensible
-    );
 }
 
 #[test]

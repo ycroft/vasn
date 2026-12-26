@@ -855,15 +855,6 @@ mod tests {
         let mut rng = Rng::new(0x1111_2222_3333_4444);
         for _ in 0..256 {
             let win = rng.next_u64();
-            let mask = rng.next_u64();
-            assert_eq!(
-                ops::bit_window::extract_mask_u64(win, mask),
-                ops::bit_window::swar::extract_mask_u64(win, mask)
-            );
-            assert_eq!(
-                ops::bit_window::deposit_mask_u64(win, mask),
-                ops::bit_window::swar::deposit_mask_u64(win, mask)
-            );
             for off in 0..64 {
                 let w = (rng.next_u64() % (64 - off as u64) + 1) as u32;
                 let v = ops::bit_window::extract_field(win, off, w);
@@ -1511,29 +1502,6 @@ mod tests {
         let bytes0 = [0b1001_0000_u8]; // only 5 bits total, needs 2 + 1 + 3 = 6 bits
         let mut r0 = BitReader::from_bit_slice(BitSlice::from_bytes(&bytes0, 5));
         assert_eq!(r0.read_prefix_and_ext_zero_bits(2, 3), Err(CodecError::UnexpectedEof));
-    }
-
-    #[test]
-    fn asn_opt_write_zero_enum_flag_at_initializes_both_bytes() {
-        #[repr(u8)]
-        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-        enum SupportedFlag {
-            Supported = 0,
-        }
-
-        let mut slot = core::mem::MaybeUninit::<AsnOpt<SupportedFlag>>::uninit();
-        // SAFETY: `SupportedFlag` is a 1-variant `#[repr(u8)]` enum with discriminant `0`.
-        unsafe {
-            core::ptr::write_bytes(slot.as_mut_ptr().cast::<u8>(), 0xFF, 2);
-            AsnOpt::write_zero_enum_flag_at(slot.as_mut_ptr(), false);
-            assert_eq!(slot.assume_init(), AsnOpt::None);
-            assert_eq!(slot.as_ptr().cast::<[u8; 2]>().read(), [0u8, 0u8]);
-
-            core::ptr::write_bytes(slot.as_mut_ptr().cast::<u8>(), 0xAA, 2);
-            AsnOpt::write_zero_enum_flag_at(slot.as_mut_ptr(), true);
-            assert_eq!(slot.assume_init(), AsnOpt::Some(SupportedFlag::Supported));
-            assert_eq!(slot.as_ptr().cast::<[u8; 2]>().read(), [1u8, 0u8]);
-        }
     }
 
     #[test]

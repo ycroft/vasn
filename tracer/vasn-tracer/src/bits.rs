@@ -130,13 +130,6 @@ impl<'a> TracingBitReader<'a> {
         })
     }
 
-    /// Returns a clone of this reader with span recording disabled (for trial `CONTAINING` decode).
-    #[inline]
-    pub const fn without_recording(mut self) -> Self {
-        self.record_spans = false;
-        self
-    }
-
     /// Returns the current global bit cursor position.
     #[inline]
     pub const fn pos(&self) -> u32 {
@@ -396,77 +389,6 @@ impl<'a> TracingBitReader<'a> {
     pub fn peek_packed_bits(&self, start_bit: u32, n_bits: u32) -> Result<Vec<u8>, TracerError> {
         let mut sub = self.sub_reader(start_bit, n_bits)?;
         sub.read_packed_bits_raw(n_bits)
-    }
-
-    /// Consumes and records any trailing padding at the end of an outermost PDU or Open Type.
-    ///
-    /// - `bit_string_uper = false`: X.691 §11.1.3.1 / §11.1.4 (empty -> 8 zero bits; non-empty -> 0..7 bits).
-    /// - `bit_string_uper = true`: X.691 §11.1.3.2 (empty -> 1 zero bit; non-empty -> 0 bits).
-    pub fn consume_outermost_padding(
-        &mut self,
-        tape: &mut SpanTape,
-        owner_node: NodeId,
-        bit_string_uper: bool,
-    ) -> Result<(), TracerError> {
-        let consumed = self.consumed_bits();
-        let rem = self.remaining_bits();
-        if bit_string_uper {
-            if consumed == 0 {
-                if rem == 1 {
-                    let start = self.pos;
-                    let _ = self.read_bit_raw()?;
-                    self.record(tape, owner_node, start, 1, SpanRole::TrailingPduPadding);
-                    return Ok(());
-                }
-                if rem == 0 {
-                    return Ok(());
-                }
-                return Err(TracerError::decode(
-                    self.pos,
-                    format!("UPER BIT STRING (CONTAINING) empty PDU expected 1 pad bit, found {rem}"),
-                ));
-            }
-            if rem != 0 {
-                return Err(TracerError::decode(
-                    self.pos,
-                    format!("UPER BIT STRING (CONTAINING) had {rem} unexpected trailing bits"),
-                ));
-            }
-            return Ok(());
-        }
-
-        if consumed == 0 {
-            if rem == 8 {
-                let start = self.pos;
-                let _ = self.read_bits_u64_raw(8)?;
-                self.record(tape, owner_node, start, 8, SpanRole::TrailingPduPadding);
-                return Ok(());
-            }
-            if rem == 0 {
-                return Ok(());
-            }
-            return Err(TracerError::decode(
-                self.pos,
-                format!("empty outermost PDU expected 8 zero pad bits (0x00), found {rem} bits"),
-            ));
-        }
-
-        let expected_pad = (8 - (consumed % 8)) % 8;
-        if rem == expected_pad {
-            if rem > 0 {
-                let start = self.pos;
-                let _ = self.read_bits_u64_raw(rem)?;
-                self.record(tape, owner_node, start, rem, SpanRole::TrailingPduPadding);
-            }
-            Ok(())
-        } else {
-            Err(TracerError::decode(
-                self.pos,
-                format!(
-                    "trailing unconsumed data: {rem} bits remaining after PDU end (expected {expected_pad} pad bits)"
-                ),
-            ))
-        }
     }
 
     /// Returns the underlying raw byte buffer backing this bit reader.

@@ -9,7 +9,7 @@
 //!    owner consuming `(&DataModel, &RuleIrView, &DecisionConfig)` and emitting a verified
 //!    [`CodecDecisions`] containing per-type [`TypeDecision`] records (3-state [`ExecTier`],
 //!    [`InlineHint`], monotonic [`UnrollReason`], canonical [`SeqRootSegment`] streams, all active
-//!    SIMD / Table / SROA plans, and complete diagnostic ledger).
+//!    SIMD / Table plans, and complete diagnostic ledger).
 //! 3. **Phase 3 — Backend-Independent Lowering ([`lower`])**: lowers verified Phases 1–2 outputs
 //!    into concrete target-independent [`LoweredCodec`] data structures (`RuntimeIrTables`,
 //!    `TableImage`, `CustomOpTable`, dependency-closed `EmittedImpl` index tags) with mandatory

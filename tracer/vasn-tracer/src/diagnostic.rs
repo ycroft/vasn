@@ -130,11 +130,6 @@ pub enum DecodeErrorKind {
         #[serde(rename = "remainingBits")]
         remaining_bits: u32,
     },
-    /// Inner decode error isolated inside a bounded `OpenType`, extension addition, or `CONTAINING` container.
-    OpenTypeInnerError {
-        /// Inner failure detail.
-        detail: String,
-    },
     /// Non-zero APER alignment padding or trailing PDU padding bits.
     NonZeroPadding {
         /// Width of the padding field in bits (`1..=8`).

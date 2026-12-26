@@ -7,7 +7,7 @@ import { TRANSLATIONS } from "../i18n";
 import { COST_MODEL_GROUPS, COST_MODEL_TOTAL_PARAMS } from "./CostModelPanel";
 
 describe("CostModelPanel metadata", () => {
-  it("covers every CostModelIntFieldKey exactly once across 22 logical rows", () => {
+  it("covers every CostModelIntFieldKey exactly once across 20 logical rows", () => {
     const seen: CostModelIntFieldKey[] = [];
     for (const group of COST_MODEL_GROUPS) {
       expect(group.rows.length).toBeGreaterThan(0);
@@ -23,7 +23,7 @@ describe("CostModelPanel metadata", () => {
     const expected = Object.keys(COST_MODEL_BOUNDS).sort();
     expect([...seen].sort()).toEqual(expected);
     expect(new Set(seen).size).toBe(expected.length);
-    expect(COST_MODEL_TOTAL_PARAMS).toBe(22);
+    expect(COST_MODEL_TOTAL_PARAMS).toBe(20);
   });
 
   it("uses valid EN and ZH translation keys for all groups and rows", () => {

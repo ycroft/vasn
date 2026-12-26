@@ -1070,33 +1070,6 @@ impl<'a> RuleIrView<'a> {
         }
     }
 
-    /// Returns `true` if `concrete` is a UPER pure inline scalar primitive (zero `&mut BitWriter`
-    /// escapes; used by `decide/sroa.rs`).
-    pub fn is_uper_pure_leaf_prim(&self, concrete: TypeId) -> bool {
-        if self.rule != CodegenRule::Uper {
-            return false;
-        }
-        let Some(desc) = self.tables.uper_type(concrete) else {
-            return false;
-        };
-        match desc.type_kind() {
-            Some(TypeKind::Boolean | TypeKind::Null) => true,
-            Some(TypeKind::Enumerated) => !desc.is_extensible(),
-            Some(TypeKind::Integer) => {
-                !desc.is_extensible()
-                    && desc.payload_start == NO_PAYLOAD
-                    && matches!(
-                        desc.regime(),
-                        Some(UperRegime::ZeroBits | UperRegime::ConstrainedBitField)
-                    )
-            }
-            Some(TypeKind::BitString) => self
-                .inline_bit_string(concrete)
-                .is_some_and(|bits| bits <= 64),
-            _ => false,
-        }
-    }
-
     /// Returns `true` if `DebugMeta` is present on the underlying `IrTables`.
     #[inline]
     pub fn has_debug(&self) -> bool {

@@ -24,7 +24,7 @@ pub const UPER_IR_SCHEMA_VERSION: u32 = vasn_ir::IR_SCHEMA_VERSION;
 
 pub use primitives::*;
 pub use table::*;
-pub use vasn_ir::{IocLookupResult, IocSetId, IocTables, IrTables, TypeId};
+pub use vasn_ir::{IrTables, TypeId};
 pub use vasn_simd::{
     AsnOpt, BitReader, BitSlice, BitWriter, BumpArena, CodecError, FixedVec, MAX_NESTING_DEPTH,
     OpenTypeLenPredictor, OptBitSlice, OptSlice, OptSmallBitString, OptSmallBitString8,

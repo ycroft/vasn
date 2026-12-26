@@ -209,8 +209,7 @@ fn e2e_s1ap_35b_and_55b_across_table_hybrid_unrolled() {
                 && !generated.source.contains("IR_MEMBERS")
                 && !generated.source.contains("IR_ENUM_VALUES")
                 && !generated.source.contains("IR_EXT_GROUPS")
-                && !generated.source.contains("IR_ROOT_TYPES")
-                && !generated.source.contains("lookup_ioc_aper"),
+                && !generated.source.contains("IR_ROOT_TYPES"),
             "S1AP codegen must dispatch directly via decode_with_key and omit dead IR_* tables"
         );
         assert!(
@@ -1034,7 +1033,7 @@ fn e2e_api_export_roots_and_all_s1ap_and_nr_rrc() {
     );
 
     // 2. NR-RRC UL-CCCH under BOTH Pure Table and Auto-Unroll with default `--api=roots`
-    //    (verifying UPER SROA split_encode_pdu delegation still works when child CHOICE is private).
+    //    (verifying encode_pdu/decode_pdu work cleanly when child CHOICE is private).
     let nr_schema = compile_files(&nr_files, &CompilerConfig::default()).expect("compile nr");
     let nr_view = nr_schema.tables.as_view();
 

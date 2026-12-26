@@ -396,14 +396,6 @@ fn default_max_cross_layer_fuse_depth() -> u32 {
     4
 }
 
-fn default_max_sroa_analysis_depth() -> u32 {
-    8
-}
-
-fn default_max_sroa_wrapper_depth() -> u32 {
-    4
-}
-
 fn default_max_auto_seq_of_elem_fields() -> u32 {
     12
 }
@@ -474,10 +466,6 @@ pub struct BuildProfileCostModelDto {
     pub max_inline_always_choice_arms: u32,
     #[serde(default = "default_max_cross_layer_fuse_depth")]
     pub max_cross_layer_fuse_depth: u32,
-    #[serde(default = "default_max_sroa_analysis_depth")]
-    pub max_sroa_analysis_depth: u32,
-    #[serde(default = "default_max_sroa_wrapper_depth")]
-    pub max_sroa_wrapper_depth: u32,
     #[serde(default = "default_max_auto_seq_of_elem_fields")]
     pub max_auto_seq_of_elem_fields: u32,
     #[serde(default = "default_max_auto_seq_of_child_depth")]
@@ -516,8 +504,6 @@ impl Default for BuildProfileCostModelDto {
             max_inline_always_seq_fields: default_max_inline_always_seq_fields(),
             max_inline_always_choice_arms: default_max_inline_always_choice_arms(),
             max_cross_layer_fuse_depth: default_max_cross_layer_fuse_depth(),
-            max_sroa_analysis_depth: default_max_sroa_analysis_depth(),
-            max_sroa_wrapper_depth: default_max_sroa_wrapper_depth(),
             max_auto_seq_of_elem_fields: default_max_auto_seq_of_elem_fields(),
             max_auto_seq_of_child_depth: default_max_auto_seq_of_child_depth(),
             max_auto_choice_arms: default_max_auto_choice_arms(),
@@ -549,8 +535,6 @@ impl BuildProfileCostModelDto {
             max_inline_always_seq_fields: self.max_inline_always_seq_fields as usize,
             max_inline_always_choice_arms: self.max_inline_always_choice_arms as usize,
             max_cross_layer_fuse_depth: self.max_cross_layer_fuse_depth as usize,
-            max_sroa_analysis_depth: self.max_sroa_analysis_depth as usize,
-            max_sroa_wrapper_depth: self.max_sroa_wrapper_depth as usize,
             max_auto_seq_of_elem_fields: self.max_auto_seq_of_elem_fields as usize,
             max_auto_seq_of_child_depth: self.max_auto_seq_of_child_depth as usize,
             max_auto_choice_arms: self.max_auto_choice_arms as usize,

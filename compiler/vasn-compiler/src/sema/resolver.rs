@@ -2,7 +2,7 @@
 //! `ENUMERATED` canonical numbering, and `COMPONENTS OF` expansion.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     Assignment, ComponentType, DefinedRef, EnumeratedType, Exports, IntLiteral, ModuleDef,
@@ -946,15 +946,4 @@ pub fn eval_criticality_u8(
         }
     }
     None
-}
-
-/// Helper to build a canonical map from symbol name to `BTreeMap` if needed for debugging.
-#[allow(dead_code)]
-pub fn module_names(symtab: &SymbolTable<'_>) -> BTreeMap<ModIdx, String> {
-    symtab
-        .modules
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (i, m.name.clone()))
-        .collect()
 }

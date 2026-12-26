@@ -4,7 +4,7 @@
 //! - Internal codec dependency closure (`collect_internal_codec_deps`) so Phase 4 iterates
 //!   `lowered.emitted_impls` in order with zero scheduling or visibility logic;
 //! - Lightweight [`EmittedImplKind`] table-index tags pointing into [`TableImage`] for Table VM
-//!   and APER Flat-IE wrappers. All optimization plans (`SeqRootSegment`, header fusion, SROA,
+//!   and APER Flat-IE wrappers. All optimization plans (`SeqRootSegment`, header fusion,
 //!   inline hints, etc.) remain exclusively in Phase 2 [`CodecDecisions`] without mirroring.
 
 use std::collections::BTreeSet;

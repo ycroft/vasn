@@ -1,4 +1,4 @@
-//! Unit tests for Phase 2 (`decide/`): policies, cost gates, fixpoint convergence, SROA,
+//! Unit tests for Phase 2 (`decide/`): policies, cost gates, fixpoint convergence,
 //! canonical `SeqRootSegment` rewriting, and invariant verification.
 
 use super::*;
@@ -170,7 +170,7 @@ fn fixed_bit_window_and_sparse_preamble_compose_disjointly_in_auto() {
 }
 
 #[test]
-fn hot_promotion_enables_sroa_and_inline_always() {
+fn hot_promotion_enables_inline_always() {
     let asn = r#"
         TestMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
             FastMsg ::= SEQUENCE { a INTEGER (0..15), b BOOLEAN }
@@ -196,22 +196,15 @@ fn hot_promotion_enables_sroa_and_inline_always() {
 
     let ch_dec = decs.decision(ch_tid).unwrap();
     assert_eq!(ch_dec.tier, ExecTier::Unrolled);
-    assert!(matches!(
-        ch_dec.choice_plan(),
-        Some(ChoicePlan::Codegen { sroa_split_arms, .. }) if *sroa_split_arms == Some(vec![0])
-    ));
     assert_eq!(ch_dec.decode_inline, InlineHint::Always);
     assert_eq!(ch_dec.encode_inline, InlineHint::Normal);
 
     let wrap_dec = decs.decision(wrap_tid).unwrap();
-    assert!(matches!(
-        wrap_dec.struct_plan().map(|sp| &sp.body),
-        Some(StructBodyPlan::Codegen { sroa_delegate_field, .. }) if *sroa_delegate_field == Some(0)
-    ));
+    assert_eq!(wrap_dec.tier, ExecTier::Unrolled);
 
     let fast_dec = decs.decision(fast_tid).unwrap();
     assert_eq!(fast_dec.decode_inline, InlineHint::Always);
-    assert_eq!(fast_dec.encode_inline, InlineHint::Always);
+    assert_eq!(fast_dec.encode_inline, InlineHint::Normal);
 }
 
 #[test]

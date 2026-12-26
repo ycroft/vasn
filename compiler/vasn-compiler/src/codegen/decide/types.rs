@@ -299,8 +299,6 @@ pub enum StructBodyPlan {
         segments: Vec<SeqRootSegment>,
         /// `true` if extension decoding/encoding is outlined into `#[cold] #[inline(never)]`.
         outline_extensions: bool,
-        /// UPER SROA single-field wrapper `SEQUENCE` delegating `encode_pdu` directly to field `0`.
-        sroa_delegate_field: Option<usize>,
         /// Phase 2 `2A / 2B / 2C / 2D` structural optimization plan consumed read-only by Phase 4.
         seq_opt: Box<SeqCodegenOptPlan>,
     },
@@ -336,8 +334,6 @@ pub enum ChoicePlan {
         header_fusion_bits: Option<u32>,
         /// `true` if extension decoding/encoding is outlined into `#[cold] #[inline(never)]`.
         outline_extensions: bool,
-        /// UPER SROA pure-register root arm offsets triggering split `encode_pdu` / `__encode_pdu_slow`.
-        sroa_split_arms: Option<Vec<usize>>,
     },
 }
 
@@ -366,7 +362,7 @@ pub struct OpenTypePlan {
 pub enum TypePlanKind {
     /// `LogicalType::Struct` plan (`TableVm` or `Codegen` body + orthogonal bit-window helpers).
     Struct(StructPlan),
-    /// `LogicalType::Choice` plan (`TableVm` or `Codegen` with optional SROA/header fusion).
+    /// `LogicalType::Choice` plan (`TableVm` or `Codegen` with optional header fusion).
     Choice(ChoicePlan),
     /// `LogicalType::Enum` plan (unit-enum shortcut).
     Enum(EnumPlan),

@@ -624,7 +624,7 @@ pub fn open_type_key_expr(
 }
 
 /// Emits `pub fn decode_pdu` for an exported top-level PDU type.
-pub fn emit_decode_pdu_methods(out: &mut String, has_lt: bool, has_decode_into: bool) {
+fn emit_decode_pdu_methods(out: &mut String, has_lt: bool, has_decode_into: bool) {
     let dec_pdu_sig = if has_lt {
         "pub fn decode_pdu(bytes: &'a [u8], arena: &mut BumpArena<'a>) -> Result<&'a mut Self, CodecError>"
     } else {
@@ -1025,7 +1025,7 @@ fn emit_choice_ext_encode_arms(
 }
 
 /// Emits a `CHOICE` codec (either 1-line Table-mode delegation to `{APER,UPER}_TABLE_SCHEMA`
-/// or specialized unrolled decode/encode with optional cold extension outlining and UPER SROA tail).
+/// or specialized unrolled decode/encode with optional cold extension outlining).
 pub fn emit_choice_codec(
     out: &mut String,
     ctx: &impl SharedEmitHooks,
@@ -1074,7 +1074,6 @@ pub fn emit_choice_codec(
     let Some(ChoicePlan::Codegen {
         header_fusion_bits,
         outline_extensions,
-        sroa_split_arms,
     }) = dec.choice_plan()
     else {
         unreachable!("ChoiceCodegen must carry ChoicePlan::Codegen")
@@ -1108,19 +1107,7 @@ pub fn emit_choice_codec(
         emit_choice_encode_ext_cold(out, ctx, &meta);
     }
 
-    if let Some(ref pure_arms) = *sroa_split_arms {
-        emit_uper_choice_sroa_pdu_tail(
-            out,
-            ctx,
-            tid,
-            c,
-            meta.choice_hdr_fusion,
-            pure_arms,
-            export_pub,
-            has_lt,
-            vis,
-        );
-    } else if export_pub {
+    if export_pub {
         emit_pdu_convenience_methods(out, has_lt, true, rule);
     }
     let _ = writeln!(out, "}}\n");
@@ -1450,86 +1437,4 @@ fn emit_choice_encode_ext_cold(
         let _ = writeln!(out, "        }}");
         let _ = writeln!(out, "    }}");
     }
-}
-
-/// Renders the UPER SROA split `encode_pdu` / `__encode_pdu_slow` tail directly from Phase 2's
-/// `ChoicePlan::Codegen { sroa_split_arms, .. }` (zero SROA analysis in Phase 4).
-#[allow(clippy::too_many_arguments)]
-fn emit_uper_choice_sroa_pdu_tail(
-    out: &mut String,
-    ctx: &impl SharedEmitHooks,
-    tid: TypeId,
-    c: &ChoiceModel,
-    header_fusion_bits: Option<u32>,
-    pure_arms: &[usize],
-    export_pub: bool,
-    has_lt: bool,
-    vis: &str,
-) {
-    let ir = ctx.ir();
-    let model = ctx.model();
-    let names = ctx.names();
-    let root_cnt = c.root_arms.len();
-    let extensible = c.extensible;
-    let variants = &names.choice_variants[&tid];
-    if export_pub {
-        emit_decode_pdu_methods(out, has_lt, true);
-    }
-    let _ = writeln!(out, "\n    #[inline]");
-    let _ = writeln!(
-        out,
-        "    {vis}fn encode_pdu<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
-    );
-    let _ = writeln!(out, "        let _ = predictor;");
-    let _ = writeln!(out, "        match self {{");
-    for &offset in pure_arms {
-        let arm = &c.root_arms[offset];
-        let vname = &variants[offset];
-        let payload_ty = rust_type_expr(ir, model, names, arm.type_id, false, "'_");
-        let pat = if payload_ty == "()" {
-            format!("Self::{vname}")
-        } else {
-            format!("Self::{vname}(v)")
-        };
-        let _ = writeln!(out, "            {pat} => {{");
-        let _ = writeln!(out, "                let mut writer = BitWriter::new(buf);");
-        if let Some(total_hdr_bits) = header_fusion_bits {
-            let _ = writeln!(
-                out,
-                "                writer.write_bits({offset}, {total_hdr_bits})?;"
-            );
-        } else {
-            if extensible {
-                let _ = writeln!(out, "                encode_bool(&mut writer, false)?;");
-            }
-            if root_cnt > 1 {
-                let _ = writeln!(
-                    out,
-                    "                encode_constrained_int(&mut writer, 0, {root_cnt}, {offset})?;"
-                );
-            }
-        }
-        if payload_ty != "()" {
-            let stmt =
-                ctx.emit_encode_value_stmt(arm.type_id, false, "v", "&mut writer", "predictor");
-            let _ = writeln!(out, "                {stmt}");
-        }
-        let _ = writeln!(out, "                finish_uper_pdu(&mut writer)");
-        let _ = writeln!(out, "            }}");
-    }
-    let _ = writeln!(
-        out,
-        "            _ => self.__encode_pdu_slow(buf, predictor),"
-    );
-    let _ = writeln!(out, "        }}");
-    let _ = writeln!(out, "    }}");
-    let _ = writeln!(out, "\n    #[inline(never)]");
-    let _ = writeln!(
-        out,
-        "    fn __encode_pdu_slow<'b>(&self, buf: &'b mut [u8], predictor: &mut OpenTypeLenPredictor) -> Result<&'b [u8], CodecError> {{"
-    );
-    let _ = writeln!(out, "        let mut writer = BitWriter::new(buf);");
-    let _ = writeln!(out, "        self.encode(&mut writer, predictor)?;");
-    let _ = writeln!(out, "        finish_uper_pdu(&mut writer)");
-    let _ = writeln!(out, "    }}");
 }

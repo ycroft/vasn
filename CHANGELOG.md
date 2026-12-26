@@ -8,6 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 <!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
 
+### Performance
+- **UPER Two-Level `RegWindowContainer` & Layer 0 Window Continuation (`vasn-compiler`, `vasn-codec-uper`, `vasn-simd`)**:
+  - Extended UPER register-window decode/encode (`2E`/`2C`) across two-level container boundaries and Layer 0 window continuation (`v2-#10`), accelerating S1AP/X2AP/All `Auto-Unroll` throughput by **-1.80%..-6.46%** on decode and **-6.49%..-11.28%** on encode (`x86_64 AVX2+BMI2`, 35/35 A/B PASS, `bench_auto_avx2` BIN `+80 B`).
+
+### Changed
+- **Compiler & Runtime Deduplication (`R1–R4`)**:
+  - Unified Phase 2/4 register-window field classification and encode/decode emitters, consolidated shared table layout codegen into `rust_common/table_emit.rs`, and unified checked/trusted APER and UPER Table VM implementations via `<const TRUSTED: bool>` (`-1,886` lines net, 0-byte generated-code diff, shrinking linked benchmark binaries by **`-11.5 ~ -12.4 KB`**).
+
+### Removed
+- **Zero-Hit UPER `SROA` Pass & Workspace Dead Code**:
+  - Removed the untriggered UPER `SROA` pass (`decide/sroa.rs`, `max_sroa_analysis_depth`, `max_sroa_wrapper_depth`), trimming validated `CostModel` thresholds from 22 to **20** across `vasn-compiler`, `.vasn-profile`, and VASN Studio's Cost Model tab.
+  - Removed confirmed dead types, enum variants, functions, constants, and 98 unused EN/ZH i18n keys across `vasn-compiler`, `vasn-simd`, `vasn-codec-{aper,uper}`, `vasn-tracer`, and `vasn-desktop` (`-1,654` lines net, 0-byte generated-code & linked BIN diff).
+
 ## [0.8.0] - 2026-12-26
 
 ### Added

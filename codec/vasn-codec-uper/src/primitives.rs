@@ -6,10 +6,8 @@
 //! Delegates bulk unaligned copies, batch $k$-bit `SEQUENCE OF` integer pack/unpack, restricted
 //! character string validation/packing, and sorted `u16` IOC lookup directly to `vasn-simd`.
 
-use vasn_ir::{
-    AlphabetEntry, IocDispatchKind, IocLookupResult, IocSetId, IocTables,
-};
-use vasn_simd::ops::{batch_int, bit_bool, bit_window, char_str, ioc_u16};
+use vasn_ir::AlphabetEntry;
+use vasn_simd::ops::{batch_int, bit_bool, bit_window, char_str};
 use vasn_simd::{
     BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor, SmallBitStorage,
     SmallBitString,
@@ -1063,97 +1061,6 @@ pub fn encode_small_bit_string<T: SmallBitStorage>(
         writer.write_bits(off, len_bits)?;
         writer.write_bits(bits, bl)
     }
-}
-
-/// Decodes a UPER `BIT STRING (CONTAINING T)` (X.691 §11.1.3.2).
-///
-/// Unlike `OCTET STRING (CONTAINING T)` (§11.1.3.1), the contained bit string has **NO trailing
-/// octet padding** (and an empty inner encoding occupies exactly 1 zero bit).
-pub fn decode_containing_bit_string<'a, T, F>(
-    reader: &mut BitReader<'a>,
-    arena: &mut BumpArena<'a>,
-    lb: usize,
-    ub: Option<usize>,
-    extensible: bool,
-    decode_inner: F,
-) -> Result<T, CodecError>
-where
-    F: FnOnce(&mut BitReader<'a>, &mut BumpArena<'a>) -> Result<T, CodecError>,
-{
-    let bit_slice = decode_bit_string_slice(reader, arena, lb, ub, extensible)?;
-    let mut inner_reader = BitReader::from_bit_slice(bit_slice);
-    decode_inner(&mut inner_reader, arena)
-}
-
-/// Encodes a UPER `BIT STRING (CONTAINING T)` (X.691 §11.1.3.2) using caller-provided `scratch`.
-///
-/// Enforces X.691 §11.1.3.2 strictly:
-/// - If `encode_inner` produces **0 bits**, the inner encoding is replaced by **1 single zero bit `0`**.
-/// - If `encode_inner` produces `k > 0` bits, **ZERO trailing octet padding bits** are appended;
-///   the outer `BIT STRING` length determinant encodes the exact bit count `k`.
-pub fn encode_containing_bit_string<F>(
-    writer: &mut BitWriter<'_>,
-    scratch: &mut [u8],
-    lb: usize,
-    ub: Option<usize>,
-    extensible: bool,
-    encode_inner: F,
-) -> Result<(), CodecError>
-where
-    F: FnOnce(&mut BitWriter<'_>) -> Result<(), CodecError>,
-{
-    let mut sub = BitWriter::new(scratch);
-    encode_inner(&mut sub)?;
-    let (raw_bytes, bit_len) = sub.finish_bit_len()?;
-    if bit_len == 0 {
-        // X.691 §11.1.3.2: empty contained bit-field becomes 1 single zero bit (NOT 1 octet!).
-        let single_zero = BitSlice::from_bytes(&[0u8], 1);
-        encode_bit_string_slice(writer, single_zero, lb, ub, extensible)
-    } else {
-        let bit_len_u32 = u32::try_from(bit_len).map_err(|_| CodecError::BufferTooSmall)?;
-        let exact_slice = BitSlice::from_bytes(raw_bytes, bit_len_u32);
-        encode_bit_string_slice(writer, exact_slice, lb, ub, extensible)
-    }
-}
-
-/// Decodes a UPER `OCTET STRING (CONTAINING T)` (X.691 §11.1.3.1).
-///
-/// The inner value was encoded as a complete octet-padded UPER PDU (`>= 1` octet; empty -> `0x00`).
-pub fn decode_containing_octet_string<'a, T, F>(
-    reader: &mut BitReader<'a>,
-    arena: &mut BumpArena<'a>,
-    lb: usize,
-    ub: Option<usize>,
-    extensible: bool,
-    decode_inner: F,
-) -> Result<T, CodecError>
-where
-    F: FnOnce(&mut BitReader<'a>, &mut BumpArena<'a>) -> Result<T, CodecError>,
-{
-    let octets = decode_octet_string_slice(reader, arena, lb, ub, extensible)?;
-    let mut inner_reader = BitReader::new(octets);
-    decode_inner(&mut inner_reader, arena)
-}
-
-/// Encodes a UPER `OCTET STRING (CONTAINING T)` (X.691 §11.1.3.1) using caller-provided `scratch`.
-///
-/// Enforces X.691 §11.1.3.1: pads the inner encoding to a whole number of octets (`0` bits -> `0x00`),
-/// then emits it as an unaligned UPER `OCTET STRING`.
-pub fn encode_containing_octet_string<F>(
-    writer: &mut BitWriter<'_>,
-    scratch: &mut [u8],
-    lb: usize,
-    ub: Option<usize>,
-    extensible: bool,
-    encode_inner: F,
-) -> Result<(), CodecError>
-where
-    F: FnOnce(&mut BitWriter<'_>) -> Result<(), CodecError>,
-{
-    let mut sub = BitWriter::new(scratch);
-    encode_inner(&mut sub)?;
-    let octets = finish_uper_pdu(&mut sub)?;
-    encode_octet_string_slice(writer, octets, lb, ub, extensible)
 }
 
 // ===========================================================================
@@ -3625,86 +3532,6 @@ pub fn encode_open_type_raw(writer: &mut BitWriter<'_>, raw: &[u8]) -> Result<()
         return encode_open_type_empty(writer);
     }
     encode_octet_string_slice(writer, raw, 0, None, false)
-}
-
-// ===========================================================================
-// 10. Information Object Class (IOC) Lookup (SIMD-Accelerated)
-// ===========================================================================
-
-/// Looks up `key` in `tables` for `set_id`, using `vasn_simd::ops::ioc_u16::find_u16_sorted`
-/// for [`IocDispatchKind::SimdSoaU16`] sets, O(1) direct indexing for [`IocDispatchKind::DenseLut`],
-/// and binary search for [`IocDispatchKind::SortedI64`].
-#[inline]
-pub fn lookup_ioc_uper(tables: &IocTables<'_>, set_id: IocSetId, key: i64) -> IocLookupResult {
-    let Some(set) = tables.set(set_id) else {
-        return IocLookupResult::UnknownReject;
-    };
-    let unknown = if set.is_extensible() {
-        IocLookupResult::UnknownExtensible
-    } else {
-        IocLookupResult::UnknownReject
-    };
-    let Some(kind) = set.dispatch_kind() else {
-        return IocLookupResult::UnknownReject;
-    };
-
-    match kind {
-        IocDispatchKind::Empty => unknown,
-        IocDispatchKind::DenseLut => {
-            if key < 0 {
-                return unknown;
-            }
-            let k = key as u64;
-            let base = set.base_or_keys_start as u64;
-            if k < base {
-                return unknown;
-            }
-            let offset = k - base;
-            if offset >= set.count as u64 {
-                return unknown;
-            }
-            let Some(types) = tables.types_slice(set_id) else {
-                return IocLookupResult::UnknownReject;
-            };
-            match types.get(offset as usize).copied() {
-                Some(tid) if tid.is_valid() => IocLookupResult::Matched(tid),
-                _ => unknown,
-            }
-        }
-        IocDispatchKind::SimdSoaU16 => {
-            if key < 0 || key > u16::MAX as i64 {
-                return unknown;
-            }
-            let Some(keys) = tables.keys_u16_slice(set_id) else {
-                return IocLookupResult::UnknownReject;
-            };
-            let Some(types) = tables.types_slice(set_id) else {
-                return IocLookupResult::UnknownReject;
-            };
-            match ioc_u16::find_u16_sorted(keys, key as u16) {
-                Some(pos) => match types.get(pos).copied() {
-                    Some(tid) if tid.is_valid() => IocLookupResult::Matched(tid),
-                    _ => unknown,
-                },
-                None => unknown,
-            }
-        }
-        IocDispatchKind::SortedI64 => {
-            let Some(keys) = tables.keys_i64_slice(set_id) else {
-                return IocLookupResult::UnknownReject;
-            };
-            let Some(types) = tables.types_slice(set_id) else {
-                return IocLookupResult::UnknownReject;
-            };
-            match keys.binary_search(&key) {
-                Ok(pos) => match types.get(pos).copied() {
-                    Some(tid) if tid.is_valid() => IocLookupResult::Matched(tid),
-                    _ => unknown,
-                },
-                Err(_) => unknown,
-            }
-        }
-    }
 }
 
 // ===========================================================================

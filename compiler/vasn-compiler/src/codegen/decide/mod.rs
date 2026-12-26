@@ -16,7 +16,6 @@ pub mod preamble;
 pub mod seq_of;
 pub mod seq_opt;
 pub mod seq_window;
-pub mod sroa;
 pub mod types;
 pub mod verify;
 
@@ -735,7 +734,6 @@ struct FinalizeCtx<'a> {
     ir: &'a RuleIrView<'a>,
     config: &'a DecisionConfig,
     schedule: &'a TierSchedule,
-    sroa_choices: BTreeMap<TypeId, Vec<usize>>,
     root_set: BTreeSet<TypeId>,
     reg_window_seq_of_elems: BTreeSet<TypeId>,
 }
@@ -791,33 +789,6 @@ fn activate_promoted_diagnostics(
         }
     }
     (active_elem_bw, active_seq_ofs)
-}
-
-fn collect_uper_sroa_choices(
-    model: &DataModel,
-    ir: &RuleIrView<'_>,
-    config: &DecisionConfig,
-    schedule: &TierSchedule,
-) -> BTreeMap<TypeId, Vec<usize>> {
-    let mut sroa_choices = BTreeMap::new();
-    if ir.rule() != CodegenRule::Uper {
-        return sroa_choices;
-    }
-    for (tid, ltype) in model.active_types() {
-        if matches!(ltype, LogicalType::Choice(_))
-            && let Some(arms) = sroa::choice_sroa_split_arms(
-                model,
-                ir,
-                &schedule.tiers,
-                &schedule.promoted_unrolled,
-                &config.cost,
-                tid,
-            )
-        {
-            sroa_choices.insert(tid, arms);
-        }
-    }
-    sroa_choices
 }
 
 fn build_struct_codegen_segments(
@@ -939,18 +910,6 @@ fn compute_struct_inline_hints(
     };
     let enc_h = match ctx.ir.rule() {
         CodegenRule::Aper => dec_h,
-        CodegenRule::Uper
-            if is_hot
-                && sroa::is_pure_leaf_uper_seq(
-                    ctx.model,
-                    ctx.ir,
-                    &ctx.schedule.tiers,
-                    &ctx.config.cost,
-                    tid,
-                ) =>
-        {
-            InlineHint::Always
-        }
         CodegenRule::Uper => InlineHint::Normal,
     };
     (dec_h, enc_h)
@@ -1045,14 +1004,6 @@ fn build_struct_decision(
         ctx.schedule.is_full_unroll,
         &ctx.schedule.reasons,
     );
-    let sroa_delegate_field = sroa::seq_sroa_delegate_field(
-        ctx.model,
-        ctx.ir,
-        &ctx.schedule.tiers,
-        &ctx.sroa_choices,
-        &ctx.config.cost,
-        tid,
-    );
     let (dec_hint, enc_hint) =
         compute_struct_inline_hints(ctx, s1, tid, s, tier, r, &segments, &seq_opt);
     (
@@ -1063,7 +1014,6 @@ fn build_struct_decision(
             body: StructBodyPlan::Codegen {
                 segments,
                 outline_extensions,
-                sroa_delegate_field,
                 seq_opt: Box::new(seq_opt),
             },
             emit_bit_window_methods,
@@ -1131,7 +1081,6 @@ fn build_choice_decision(
         ctx.schedule.is_full_unroll,
         &ctx.schedule.reasons,
     );
-    let sroa_split_arms = ctx.sroa_choices.get(&tid).cloned();
     let (dec_hint, enc_hint) = compute_choice_inline_hints(ctx, tid, c, tier, is_hot);
     (
         dec_hint,
@@ -1139,7 +1088,6 @@ fn build_choice_decision(
         TypePlanKind::Choice(ChoicePlan::Codegen {
             header_fusion_bits,
             outline_extensions,
-            sroa_split_arms,
         }),
     )
 }
@@ -1205,7 +1153,6 @@ fn finalize_decisions(
 ) -> CodecDecisions {
     let (mut active_elem_bw, mut active_seq_ofs) =
         activate_promoted_diagnostics(config, s1, schedule);
-    let sroa_choices = collect_uper_sroa_choices(model, ir, config, schedule);
 
     let mut root_set: BTreeSet<TypeId> = BTreeSet::new();
     for &r in &model.roots {
@@ -1230,7 +1177,6 @@ fn finalize_decisions(
         ir,
         config,
         schedule,
-        sroa_choices,
         root_set,
         reg_window_seq_of_elems,
     };

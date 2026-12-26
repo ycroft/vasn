@@ -8,7 +8,7 @@
 //! can override individual thresholds without editing compiler source code.
 
 /// Centralized heuristic thresholds driving Phase 2 optimization gating, hot-path propagation,
-/// UPER SROA analysis, and function inlining attributes.
+/// and function inlining attributes.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CostModel {
     /// Maximum root member count for cold automatic unrolling (`FixedBitWindow` / `SparsePreamble`)
@@ -27,8 +27,7 @@ pub struct CostModel {
     /// Default: `16`.
     pub max_hot_ioc_propagation_entries: usize,
     /// Maximum root field count for `HOT` non-recursive, zero-extension `SEQUENCE`/`SET`
-    /// `#[inline(always)]` promotion (also caps `is_pure_leaf_uper_seq` and SROA structs).
-    /// Default: `8`.
+    /// `#[inline(always)]` promotion. Default: `8`.
     pub max_inline_always_seq_fields: usize,
     /// Maximum root alternative count for `HOT` non-recursive, zero-extension `CHOICE`
     /// `#[inline(always)]` promotion. Default: `4`.
@@ -36,12 +35,6 @@ pub struct CostModel {
     /// Maximum nesting depth for cross-layer `FixedBitWindow` / `TableBitWindow` flattening.
     /// Default: `4`.
     pub max_cross_layer_fuse_depth: usize,
-    /// Maximum recursion depth when checking UPER pure-register SROA bitwriter eligibility.
-    /// Default: `8`.
-    pub max_sroa_analysis_depth: usize,
-    /// Maximum single-field wrapper `SEQUENCE` nesting depth for UPER SROA `encode_pdu` delegation.
-    /// Default: `4`.
-    pub max_sroa_wrapper_depth: usize,
     /// Maximum root field count for automatic P4 `SEQUENCE OF` / `FlatSingleIeList` loop-body
     /// struct unrolling (`0` disables P4 loop-body auto-unrolling; total fields including
     /// extensions are capped at `2 * max_auto_seq_of_elem_fields`). Default: `12`.
@@ -94,8 +87,6 @@ impl Default for CostModel {
             max_inline_always_seq_fields: 8,
             max_inline_always_choice_arms: 4,
             max_cross_layer_fuse_depth: 4,
-            max_sroa_analysis_depth: 8,
-            max_sroa_wrapper_depth: 4,
             max_auto_seq_of_elem_fields: 12,
             max_auto_seq_of_child_depth: 2,
             max_auto_choice_arms: 16,
@@ -113,7 +104,7 @@ impl Default for CostModel {
 }
 
 impl CostModel {
-    /// Validates all 22 heuristic thresholds against their allowed compiler bounds.
+    /// Validates all 20 heuristic thresholds against their allowed compiler bounds.
     ///
     /// Called both by `.vasn-profile` / CLI `--cost` parsing and unconditionally at the start of
     /// Phase 2 (`decide_codegen`) so invalid API-constructed cost models cannot trigger division
@@ -162,13 +153,6 @@ impl CostModel {
             1,
             8,
         )?;
-        check_usize_range(
-            "max_sroa_analysis_depth",
-            self.max_sroa_analysis_depth,
-            0,
-            16,
-        )?;
-        check_usize_range("max_sroa_wrapper_depth", self.max_sroa_wrapper_depth, 0, 16)?;
         check_usize_range(
             "max_auto_seq_of_elem_fields",
             self.max_auto_seq_of_elem_fields,
@@ -286,12 +270,6 @@ impl CostModel {
             "max_cross_layer_fuse_depth" => {
                 next.max_cross_layer_fuse_depth = parse_cost_usize(field, val)?;
             }
-            "max_sroa_analysis_depth" => {
-                next.max_sroa_analysis_depth = parse_cost_usize(field, val)?;
-            }
-            "max_sroa_wrapper_depth" => {
-                next.max_sroa_wrapper_depth = parse_cost_usize(field, val)?;
-            }
             "max_auto_seq_of_elem_fields" => {
                 next.max_auto_seq_of_elem_fields = parse_cost_usize(field, val)?;
             }
@@ -330,7 +308,7 @@ impl CostModel {
             }
             other => {
                 return Err(format!(
-                    "unknown `cost.*` field `{other}` (expected max_cold_unroll_root_fields, min_bit_window_saved_reads, min_bit_window_coverage_ratio, min_sparse_preamble_run, max_hot_ioc_propagation_entries, max_inline_always_seq_fields, max_inline_always_choice_arms, max_cross_layer_fuse_depth, max_sroa_analysis_depth, max_sroa_wrapper_depth, max_auto_seq_of_elem_fields, max_auto_seq_of_child_depth, max_auto_choice_arms, max_auto_root_envelope_depth, max_auto_root_struct_fields, max_auto_root_body_hops, max_auto_root_body_total_fields, max_auto_choice_arm_zero_ext_fields, max_auto_flat_container_choice_arms, max_auto_inline_seq_fields, max_auto_inline_non_unit_fields, or max_auto_inline_choice_arms)"
+                    "unknown `cost.*` field `{other}` (expected max_cold_unroll_root_fields, min_bit_window_saved_reads, min_bit_window_coverage_ratio, min_sparse_preamble_run, max_hot_ioc_propagation_entries, max_inline_always_seq_fields, max_inline_always_choice_arms, max_cross_layer_fuse_depth, max_auto_seq_of_elem_fields, max_auto_seq_of_child_depth, max_auto_choice_arms, max_auto_root_envelope_depth, max_auto_root_struct_fields, max_auto_root_body_hops, max_auto_root_body_total_fields, max_auto_choice_arm_zero_ext_fields, max_auto_flat_container_choice_arms, max_auto_inline_seq_fields, max_auto_inline_non_unit_fields, or max_auto_inline_choice_arms)"
                 ));
             }
         }
@@ -393,8 +371,6 @@ mod tests {
             ("max_inline_always_seq_fields", "12"),
             ("max_inline_always_choice_arms", "6"),
             ("max_cross_layer_fuse_depth", "3"),
-            ("max_sroa_analysis_depth", "10"),
-            ("max_sroa_wrapper_depth", "5"),
             ("max_auto_seq_of_elem_fields", "10"),
             ("max_auto_seq_of_child_depth", "3"),
             ("max_auto_choice_arms", "8"),
@@ -418,8 +394,6 @@ mod tests {
         assert_eq!(c.max_inline_always_seq_fields, 12);
         assert_eq!(c.max_inline_always_choice_arms, 6);
         assert_eq!(c.max_cross_layer_fuse_depth, 3);
-        assert_eq!(c.max_sroa_analysis_depth, 10);
-        assert_eq!(c.max_sroa_wrapper_depth, 5);
         assert_eq!(c.max_auto_seq_of_elem_fields, 10);
         assert_eq!(c.max_auto_seq_of_child_depth, 3);
         assert_eq!(c.max_auto_choice_arms, 8);
@@ -445,7 +419,6 @@ mod tests {
         assert!(c.set_field("min_sparse_preamble_run", "1").is_err());
         assert!(c.set_field("max_cross_layer_fuse_depth", "0").is_err());
         assert!(c.set_field("max_cross_layer_fuse_depth", "9").is_err());
-        assert!(c.set_field("max_sroa_analysis_depth", "17").is_err());
         assert!(c.set_field("max_auto_seq_of_elem_fields", "65").is_err());
         assert!(c.set_field("max_auto_seq_of_child_depth", "5").is_err());
         assert!(c.set_field("max_auto_choice_arms", "65").is_err());

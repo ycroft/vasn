@@ -117,22 +117,10 @@ pub enum OptionalRepr {
 }
 
 impl OptionalRepr {
-    /// Returns `true` if the field is wrapped in an optional container in Rust.
-    #[inline]
-    pub const fn is_optional_wrapper(self) -> bool {
-        !matches!(self, Self::Mandatory | Self::MandatoryArenaRef)
-    }
-
     /// Returns `true` if the field is stored behind an 8-byte arena reference (`&'a T` or `Option<&'a T>`).
     #[inline]
     pub const fn is_arena_ref(self) -> bool {
         matches!(self, Self::ArenaRef | Self::MandatoryArenaRef)
-    }
-
-    /// Returns `true` if the field uses a 16-byte pointer-niche slice/string wrapper (`OptSlice`/`OptStr`).
-    #[inline]
-    pub const fn is_niche_slice(self) -> bool {
-        matches!(self, Self::OptSlice | Self::OptStr)
     }
 
     /// Returns `true` if the field uses a 1-byte `OptUnitFlag<T>` wrapper.

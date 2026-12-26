@@ -19,8 +19,8 @@ use crate::codegen::profile::CodegenStats;
 
 pub use emit_seq::emit_seq_codec;
 pub use emit_shared::{
-    SharedEmitHooks, emit_alias_root_helpers, emit_choice_codec, emit_decode_pdu_methods,
-    emit_enum_codec, emit_fused_decode_value, emit_fused_field_decode, emit_fused_field_encode,
+    SharedEmitHooks, emit_alias_root_helpers, emit_choice_codec, emit_enum_codec,
+    emit_fused_decode_value, emit_fused_field_decode, emit_fused_field_encode,
     emit_open_type_codec, emit_pdu_convenience_methods, fmt_opt_u32, fmt_seq_of_table_flags,
     open_type_key_expr,
 };

@@ -3,8 +3,8 @@
 //! Pure APER implementation with zero runtime APER/UPER (`is_aligned`) branching,
 //! zero external dependencies, and strict `#![no_std]` zero-heap semantics (`AGENTS.md §1, §4, §7`).
 
-use vasn_ir::{AlphabetEntry, IocDispatchKind, IocLookupResult, IocSetId, IocTables, TypeKind};
-use vasn_simd::ops::{char_str, ioc_u16, preamble};
+use vasn_ir::{AlphabetEntry, TypeKind};
+use vasn_simd::ops::{char_str, preamble};
 use vasn_simd::{
     BitReader, BitSlice, BitWriter, BumpArena, CodecError, OpenTypeLenPredictor, SmallBitStorage,
     SmallBitString,
@@ -2237,108 +2237,6 @@ pub fn encode_open_type_raw(writer: &mut BitWriter<'_>, raw: &[u8]) -> Result<()
         return encode_open_type_empty(writer);
     }
     encode_octet_string_slice(writer, raw, 0, None, false)
-}
-
-// ---------------------------------------------------------------------------
-// SIMD-Accelerated Information Object Class Dispatch (X.681 / X.682)
-// ---------------------------------------------------------------------------
-
-/// Dispatches an IOC key against `tables` for APER open-type resolution, accelerating
-/// [`IocDispatchKind::SimdSoaU16`] with [`vasn_simd::ops::ioc_u16::find_u16_sorted`].
-#[inline]
-pub fn lookup_ioc_aper(tables: &IocTables<'_>, set_id: IocSetId, key: i64) -> IocLookupResult {
-    lookup_ioc_aper_with_index(tables, set_id, key).0
-}
-
-/// Dispatches an IOC key against `tables` for APER open-type resolution, returning both the
-/// [`IocLookupResult`] and optional parallel criticality byte (e.g. S1AP `reject`/`ignore`/`notify`).
-#[inline]
-pub fn lookup_ioc_aper_with_criticality(
-    tables: &IocTables<'_>,
-    set_id: IocSetId,
-    key: i64,
-) -> (IocLookupResult, Option<u8>) {
-    let (res, pos) = lookup_ioc_aper_with_index(tables, set_id, key);
-    let crit = pos.and_then(|idx| tables.criticalities_slice(set_id)?.get(idx).copied());
-    (res, crit)
-}
-
-#[inline]
-fn lookup_ioc_aper_with_index(
-    tables: &IocTables<'_>,
-    set_id: IocSetId,
-    key: i64,
-) -> (IocLookupResult, Option<usize>) {
-    let Some(set) = tables.set(set_id) else {
-        return (IocLookupResult::UnknownReject, None);
-    };
-    let unknown = if set.is_extensible() {
-        IocLookupResult::UnknownExtensible
-    } else {
-        IocLookupResult::UnknownReject
-    };
-    let Some(kind) = set.dispatch_kind() else {
-        return (IocLookupResult::UnknownReject, None);
-    };
-
-    match kind {
-        IocDispatchKind::Empty => (unknown, None),
-        IocDispatchKind::DenseLut => {
-            if key < 0 {
-                return (unknown, None);
-            }
-            let k = key as u64;
-            let base = set.base_or_keys_start as u64;
-            if k < base {
-                return (unknown, None);
-            }
-            let offset = k - base;
-            if offset >= set.count as u64 {
-                return (unknown, None);
-            }
-            let pos = offset as usize;
-            let Some(types) = tables.types_slice(set_id) else {
-                return (IocLookupResult::UnknownReject, None);
-            };
-            match types.get(pos).copied() {
-                Some(tid) if tid.is_valid() => (IocLookupResult::Matched(tid), Some(pos)),
-                _ => (unknown, None),
-            }
-        }
-        IocDispatchKind::SimdSoaU16 => {
-            if key < 0 || key > u16::MAX as i64 {
-                return (unknown, None);
-            }
-            let Some(keys) = tables.keys_u16_slice(set_id) else {
-                return (IocLookupResult::UnknownReject, None);
-            };
-            let Some(types) = tables.types_slice(set_id) else {
-                return (IocLookupResult::UnknownReject, None);
-            };
-            match ioc_u16::find_u16_sorted(keys, key as u16) {
-                Some(pos) => match types.get(pos).copied() {
-                    Some(tid) if tid.is_valid() => (IocLookupResult::Matched(tid), Some(pos)),
-                    _ => (unknown, None),
-                },
-                None => (unknown, None),
-            }
-        }
-        IocDispatchKind::SortedI64 => {
-            let Some(keys) = tables.keys_i64_slice(set_id) else {
-                return (IocLookupResult::UnknownReject, None);
-            };
-            let Some(types) = tables.types_slice(set_id) else {
-                return (IocLookupResult::UnknownReject, None);
-            };
-            match keys.binary_search(&key) {
-                Ok(pos) => match types.get(pos).copied() {
-                    Some(tid) if tid.is_valid() => (IocLookupResult::Matched(tid), Some(pos)),
-                    _ => (unknown, None),
-                },
-                Err(_) => (unknown, None),
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

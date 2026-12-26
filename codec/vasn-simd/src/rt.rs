@@ -775,42 +775,6 @@ impl<T> AsnOpt<T> {
                 .write(present as u8);
         }
     }
-
-    /// Initializes an uninitialized `AsnOpt<T>` slot branchlessly via a single 16-bit unaligned
-    /// store when `T` is a 1-byte, 1-aligned `Copy` type whose single valid discriminant is `0u8`
-    /// (e.g., an ASN.1 single-variant `#[repr(u8)]` `ENUMERATED { supported = 0 }`).
-    ///
-    /// Writing `[present as u8, 0u8]` as a single `u16` avoids separate byte stores and enables
-    /// LLVM SLP auto-vectorization (`vmovq` / `movq` / NEON `stur d`) across consecutive flag
-    /// fields.
-    ///
-    /// # Safety
-    /// - `slot` must be valid for writes and properly aligned for `AsnOpt<T>`, and must not
-    ///   currently hold an initialized `AsnOpt::Some(_)` whose payload needs dropping.
-    /// - `T` must be a 1-byte, 1-aligned `Copy` type for which the byte `0u8` is a valid
-    ///   initialized value (no drop glue).
-    #[inline(always)]
-    pub unsafe fn write_zero_enum_flag_at(slot: *mut Self, present: bool)
-    where
-        T: Copy,
-    {
-        const {
-            assert!(mem::size_of::<T>() == 1 && mem::align_of::<T>() == 1);
-            assert!(
-                mem::size_of::<Self>() == 2
-                    && Self::PRESENT_OFFSET == 0
-                    && Self::VALUE_OFFSET == 1
-            );
-        }
-        // SAFETY: `AsnOpt<T>` is `#[repr(C, u8)]` with `size == 2`, `align == 1`,
-        // `PRESENT_OFFSET == 0`, and `VALUE_OFFSET == 1`. Caller guarantees `0u8` is a valid
-        // initialized `T` with no drop glue, so `[present as u8, 0u8]` initializes `Self::None`
-        // (`present == false`) or `Self::Some(T::default_zero)` (`present == true`).
-        unsafe {
-            slot.cast::<u16>()
-                .write_unaligned(u16::from_ne_bytes([present as u8, 0u8]));
-        }
-    }
 }
 
 impl<T: Copy> Copy for AsnOpt<T> {}
@@ -1232,12 +1196,6 @@ impl<'a, T> OptSlice<'a, T> {
         self.as_slice()
     }
 
-    /// Returns the raw data pointer (`null` when absent).
-    #[inline(always)]
-    pub const fn as_raw_ptr(&self) -> *const T {
-        self.raw.cast::<T>()
-    }
-
     /// Returns the stored element count (`0` when absent).
     #[inline(always)]
     pub const fn raw_len(&self) -> usize {
@@ -1266,35 +1224,6 @@ impl<'a, T> OptSlice<'a, T> {
         unsafe {
             slot.write(Self::some(slice));
         }
-    }
-
-    /// Initializes an uninitialized `OptSlice` slot from raw `(ptr, len)` parts for Table VM codecs.
-    ///
-    /// # Safety
-    /// - `slot` must be valid for writes and properly aligned for `OptSlice<'a, T>`.
-    /// - `ptr` must be non-null, aligned for `T`, and valid for reads of `len` initialized `T`
-    ///   values over `'a` (or `NonNull::dangling().as_ptr()` when `len == 0`).
-    #[inline(always)]
-    pub unsafe fn write_raw_some_at(slot: *mut Self, ptr: *const T, len: usize) {
-        debug_assert!(!ptr.is_null());
-        // SAFETY: Caller upholds alignment, writability of `slot`, and slice validity of `(ptr, len)`.
-        unsafe {
-            slot.write(Self {
-                raw: ptr::slice_from_raw_parts(ptr, len),
-                _marker: PhantomData,
-            });
-        }
-    }
-
-    /// Reads raw `(ptr, len)` parts from an initialized `OptSlice` slot for Table VM encoders.
-    ///
-    /// # Safety
-    /// `slot` must be properly aligned and point to an initialized `OptSlice<'a, T>`.
-    #[inline(always)]
-    pub unsafe fn read_raw_parts_at(slot: *const Self) -> (*const T, usize) {
-        // SAFETY: Caller guarantees `slot` is aligned and points to an initialized `Self`.
-        let v = unsafe { slot.read() };
-        (v.raw.cast::<T>(), v.raw.len())
     }
 }
 

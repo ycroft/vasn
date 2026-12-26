@@ -144,7 +144,6 @@ export type DecodeErrorKindDto =
   | { type: "lengthOutOfBounds"; detail: string }
   | { type: "invalidFragmentation"; multiplier: number }
   | { type: "openTypeLengthMismatch"; declaredBits: number; consumedBits: number; remainingBits: number }
-  | { type: "openTypeInnerError"; detail: string }
   | { type: "nonZeroPadding"; paddingBits: number; rawValue: number; isAlignment: boolean }
   | { type: "trailingBytes"; extraBits: number; expectedPadBits: number }
   | { type: "invalidCharacterEncoding"; detail: string }
@@ -252,8 +251,6 @@ export interface BuildProfileCostModelDto {
   maxInlineAlwaysSeqFields: number;
   maxInlineAlwaysChoiceArms: number;
   maxCrossLayerFuseDepth: number;
-  maxSroaAnalysisDepth: number;
-  maxSroaWrapperDepth: number;
   maxAutoSeqOfElemFields: number;
   maxAutoSeqOfChildDepth: number;
   maxAutoChoiceArms: number;

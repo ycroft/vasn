@@ -127,7 +127,6 @@ export interface BitSliceInfo {
 
 export type NodeHighlightKind = "active" | "ancestor" | "descendant" | "none";
 
-export const DIAG_SEV_NONE = 0;
 export const DIAG_SEV_WARN = 1;
 export const DIAG_SEV_ERROR = 2;
 

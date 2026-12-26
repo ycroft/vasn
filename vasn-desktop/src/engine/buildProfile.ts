@@ -33,8 +33,6 @@ export const COST_MODEL_BOUNDS: Record<
   maxInlineAlwaysSeqFields: { min: 0, max: 256, default: 8 },
   maxInlineAlwaysChoiceArms: { min: 0, max: 256, default: 4 },
   maxCrossLayerFuseDepth: { min: 1, max: 8, default: 4 },
-  maxSroaAnalysisDepth: { min: 0, max: 16, default: 8 },
-  maxSroaWrapperDepth: { min: 0, max: 16, default: 4 },
   maxAutoSeqOfElemFields: { min: 0, max: 64, default: 12 },
   maxAutoSeqOfChildDepth: { min: 0, max: 4, default: 2 },
   maxAutoChoiceArms: { min: 0, max: 64, default: 16 },
@@ -62,8 +60,6 @@ export function createDefaultCostModel(): BuildProfileCostModelDto {
     maxInlineAlwaysChoiceArms:
       COST_MODEL_BOUNDS.maxInlineAlwaysChoiceArms.default,
     maxCrossLayerFuseDepth: COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.default,
-    maxSroaAnalysisDepth: COST_MODEL_BOUNDS.maxSroaAnalysisDepth.default,
-    maxSroaWrapperDepth: COST_MODEL_BOUNDS.maxSroaWrapperDepth.default,
     maxAutoSeqOfElemFields: COST_MODEL_BOUNDS.maxAutoSeqOfElemFields.default,
     maxAutoSeqOfChildDepth: COST_MODEL_BOUNDS.maxAutoSeqOfChildDepth.default,
     maxAutoChoiceArms: COST_MODEL_BOUNDS.maxAutoChoiceArms.default,
@@ -147,18 +143,6 @@ export function normalizeCostModel(
       COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.min,
       COST_MODEL_BOUNDS.maxCrossLayerFuseDepth.max,
       def.maxCrossLayerFuseDepth,
-    ),
-    maxSroaAnalysisDepth: clampInt(
-      input.maxSroaAnalysisDepth,
-      COST_MODEL_BOUNDS.maxSroaAnalysisDepth.min,
-      COST_MODEL_BOUNDS.maxSroaAnalysisDepth.max,
-      def.maxSroaAnalysisDepth,
-    ),
-    maxSroaWrapperDepth: clampInt(
-      input.maxSroaWrapperDepth,
-      COST_MODEL_BOUNDS.maxSroaWrapperDepth.min,
-      COST_MODEL_BOUNDS.maxSroaWrapperDepth.max,
-      def.maxSroaWrapperDepth,
     ),
     maxAutoSeqOfElemFields: clampInt(
       input.maxAutoSeqOfElemFields,
@@ -249,8 +233,6 @@ export function costModelsEqual(
     a.maxInlineAlwaysSeqFields === b.maxInlineAlwaysSeqFields &&
     a.maxInlineAlwaysChoiceArms === b.maxInlineAlwaysChoiceArms &&
     a.maxCrossLayerFuseDepth === b.maxCrossLayerFuseDepth &&
-    a.maxSroaAnalysisDepth === b.maxSroaAnalysisDepth &&
-    a.maxSroaWrapperDepth === b.maxSroaWrapperDepth &&
     a.maxAutoSeqOfElemFields === b.maxAutoSeqOfElemFields &&
     a.maxAutoSeqOfChildDepth === b.maxAutoSeqOfChildDepth &&
     a.maxAutoChoiceArms === b.maxAutoChoiceArms &&
@@ -266,7 +248,7 @@ export function costModelsEqual(
   );
 }
 
-/** Counts how many of the 22 logical CostModel parameters differ from defaults. */
+/** Counts how many of the 20 logical CostModel parameters differ from defaults. */
 export function countCustomizedCostModelFields(
   cost: BuildProfileCostModelDto,
 ): number {
@@ -287,8 +269,6 @@ export function countCustomizedCostModelFields(
   if (cost.maxInlineAlwaysSeqFields !== def.maxInlineAlwaysSeqFields) count++;
   if (cost.maxInlineAlwaysChoiceArms !== def.maxInlineAlwaysChoiceArms) count++;
   if (cost.maxCrossLayerFuseDepth !== def.maxCrossLayerFuseDepth) count++;
-  if (cost.maxSroaAnalysisDepth !== def.maxSroaAnalysisDepth) count++;
-  if (cost.maxSroaWrapperDepth !== def.maxSroaWrapperDepth) count++;
   if (cost.maxAutoSeqOfElemFields !== def.maxAutoSeqOfElemFields) count++;
   if (cost.maxAutoSeqOfChildDepth !== def.maxAutoSeqOfChildDepth) count++;
   if (cost.maxAutoChoiceArms !== def.maxAutoChoiceArms) count++;
@@ -868,12 +848,6 @@ export function buildLegacyProfileText(profile: BuildProfileDataDto): string {
     lines.push(
       `cost.max_cross_layer_fuse_depth = ${cost.maxCrossLayerFuseDepth}`,
     );
-  }
-  if (cost.maxSroaAnalysisDepth !== def.maxSroaAnalysisDepth) {
-    lines.push(`cost.max_sroa_analysis_depth = ${cost.maxSroaAnalysisDepth}`);
-  }
-  if (cost.maxSroaWrapperDepth !== def.maxSroaWrapperDepth) {
-    lines.push(`cost.max_sroa_wrapper_depth = ${cost.maxSroaWrapperDepth}`);
   }
   if (cost.maxAutoSeqOfElemFields !== def.maxAutoSeqOfElemFields) {
     lines.push(

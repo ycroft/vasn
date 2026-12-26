@@ -79,8 +79,8 @@ export const COST_MODEL_GROUPS: readonly CostModelGroupSpec[] = [
     ],
   },
   {
-    id: "hot-inline-sroa",
-    titleKey: "compiler.optCostGroupHotInlineSroa",
+    id: "hot-inline",
+    titleKey: "compiler.optCostGroupHotInline",
     rows: [
       {
         kind: "int",
@@ -93,18 +93,6 @@ export const COST_MODEL_GROUPS: readonly CostModelGroupSpec[] = [
         field: "maxInlineAlwaysChoiceArms",
         labelKey: "compiler.optCostMaxInlineChoice",
         tipKey: "compiler.optCostMaxInlineChoiceTip",
-      },
-      {
-        kind: "int",
-        field: "maxSroaAnalysisDepth",
-        labelKey: "compiler.optCostMaxSroaDepth",
-        tipKey: "compiler.optCostMaxSroaDepthTip",
-      },
-      {
-        kind: "int",
-        field: "maxSroaWrapperDepth",
-        labelKey: "compiler.optCostMaxSroaWrapperDepth",
-        tipKey: "compiler.optCostMaxSroaWrapperDepthTip",
       },
     ],
   },

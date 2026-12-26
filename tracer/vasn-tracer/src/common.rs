@@ -2,7 +2,7 @@
 
 use vasn_ir::{
     AlphabetId, AperTypeDesc, DebugMeta, EnumValueEntry, ExtGroupEntry, ExtGroupId, IocSetId,
-    IrTables, MemberEntry, MemberFlags, MemberId, NO_EXT_GROUP, NO_PAYLOAD, TypeId, TypeKind,
+    IrTables, MemberEntry, MemberId, NO_EXT_GROUP, NO_PAYLOAD, TypeId, TypeKind,
 };
 use vasn_value::{NodeView, ValueTree};
 
@@ -206,42 +206,6 @@ pub fn extract_node_key(node: NodeView<'_>) -> Option<i64> {
         return Some(e.value);
     }
     None
-}
-
-/// Builds a [`KeyFrame`] from an already-constructed `SEQUENCE` [`NodeView`] (used during encoding
-/// and JSON/XER/ASN.1 deserialization).
-pub fn build_key_frame_from_node(
-    tables: &IrTables<'_>,
-    seq_desc: &AperTypeDesc,
-    seq_node: NodeView<'_>,
-) -> KeyFrame {
-    let total = usize::from(seq_desc.payload_count) + usize::from(seq_desc.ext_count);
-    let mut frame = KeyFrame {
-        member_keys: vec![None; total],
-        unique_key: None,
-    };
-    let base = seq_desc.payload_start as usize;
-    for child in seq_node.children() {
-        let mid = child.member_id();
-        if !mid.is_valid() {
-            continue;
-        }
-        let m_idx = mid.index();
-        if m_idx >= base && m_idx < base + total {
-            let local_idx = m_idx - base;
-            if let Some(k) = extract_node_key(child) {
-                frame.member_keys[local_idx] = Some(k);
-                if let Some(m_entry) = tables.member(mid) {
-                    if MemberFlags::has(m_entry.flags, MemberFlags::UNIQUE)
-                        && frame.unique_key.is_none()
-                    {
-                        frame.unique_key = Some(k);
-                    }
-                }
-            }
-        }
-    }
-    frame
 }
 
 /// Returns the built-in canonical alphabet for `NumericString` (`X.680 §41 Table 9`).
