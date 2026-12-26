@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+
+## [0.8.0] - 2026-12-26
+
 ### Added
 - **Unified Fail-Closed Build, Desktop & Release Gate (`scripts/gate.py`, `.githooks/pre-push`, `benches/evolve.py`, `scripts/release.py`, `.github/workflows/{ci,release}.yml`)**:
   - Added single-source-of-truth `scripts/gate.py` (`fast` 5-check compile/lint/desktop/`custom-protocol` gate and `full` 11-check test/desktop/aarch64/`tshark` gate) that fails closed whenever Linux Tauri desktop libraries or `vasn-desktop/node_modules` are missing.
