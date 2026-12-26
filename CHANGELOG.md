@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 <!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
 
+## [0.8.1] - 2026-12-26
+
+<!-- Add upcoming user-visible changes below under Added / Changed / Fixed / Performance -->
+
 ### Performance
 - **UPER Two-Level `RegWindowContainer` & Layer 0 Window Continuation (`vasn-compiler`, `vasn-codec-uper`, `vasn-simd`)**:
   - Extended UPER register-window decode/encode (`2E`/`2C`) across two-level container boundaries and Layer 0 window continuation (`v2-#10`), accelerating S1AP/X2AP/All `Auto-Unroll` throughput by **-1.80%..-6.46%** on decode and **-6.49%..-11.28%** on encode (`x86_64 AVX2+BMI2`, 35/35 A/B PASS, `bench_auto_avx2` BIN `+80 B`).

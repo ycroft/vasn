@@ -1,6 +1,6 @@
 [package]
 name = "vasn-desktop"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2024"
 default-run = "vasn-desktop"
 description = "VASN Studio — Tauri v2 ASN.1 Bit-Level Inspector & Hybrid Compiler Workbench"
