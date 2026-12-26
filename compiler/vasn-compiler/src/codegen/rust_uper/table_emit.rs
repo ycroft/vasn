@@ -6,11 +6,13 @@
 
 use std::fmt::Write as _;
 
+use crate::codegen::decide::SeqOfDecision;
 use crate::codegen::ir_view::IntScalar;
 use crate::codegen::lower::{
     CustomDecodeOp, CustomOpEntry, FieldOptionalMode, FieldStorageOp, FieldTarget,
     LoweredFieldEntry,
 };
+use crate::codegen::model::{EdgeStorage, LogicalType};
 use crate::codegen::rust_common::{fmt_seq_of_table_flags, rust_type_expr};
 
 use super::UperEmitter;
@@ -1200,6 +1202,36 @@ fn render_uper_custom_decode_arm(ctx: &UperEmitter<'_>, entry: &CustomOpEntry) -
             let len_decode = uper_seq_of_len_decode_expr(ctx, *seq_of_tid, "reader");
             let elem_ty_a = rust_type_expr(ctx.ir, ctx.model, ctx.names, *elem_tid, false, "'a");
             let elem_name = ctx.names.type_name(*elem_concrete);
+            let eligible_pool_inline = !ctx.model.is_recursive(*elem_concrete)
+                && matches!(
+                    ctx.decisions.seq_of_decision(ctx.ir, *seq_of_tid),
+                    SeqOfDecision::Standard
+                )
+                && matches!(
+                    ctx.model.logical_type(*seq_of_tid),
+                    Some(LogicalType::SeqOf(so))
+                        if so.static_cap == 0 && so.elem_storage == EdgeStorage::Inline
+                );
+            if eligible_pool_inline
+                && let Some(sp) = ctx
+                    .decisions
+                    .decision(*elem_concrete)
+                    .and_then(|d| d.struct_plan())
+            {
+                if let Some(info) = sp.emit_reg_window_methods {
+                    let max_b = info.max_bits;
+                    let min_b = info.min_bits;
+                    return format!(
+                        "let __cnt = {len_decode};\n            let val: {field_ty_a} = /* SAFETY: `{elem_name}::__decode_reg_window` initializes every slot on `Ok(())`. */ unsafe {{ decode_reg_window_struct_slice::<{elem_ty_a}, {max_b}, {min_b}, _>(reader, arena, __cnt, |r, a, s, b, l| {elem_name}::__decode_reg_window(r, a, s, b, l))? }};\n            // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+                    );
+                }
+                if let Some(container) = sp.reg_window_container.as_deref() {
+                    let min_b = container.min_bits;
+                    return format!(
+                        "let __cnt = {len_decode};\n            let val: {field_ty_a} = /* SAFETY: `{elem_name}::__decode_in_window` initializes every slot on `Ok(())`. */ unsafe {{ decode_reg_window_container_slice::<{elem_ty_a}, {min_b}, _>(reader, arena, __cnt, {elem_name}::__decode_in_window)? }};\n            // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
+                    );
+                }
+            }
             format!(
                 "let __cnt = {len_decode};\n            let val: {field_ty_a} = __vasn_decode_slice_into(arena, __cnt, |__arena, __slot: *mut {elem_ty_a}| {{\n                // SAFETY: `__slot` is aligned and writable for `{elem_ty_a}` in `arena` for `'a`.\n                unsafe {{ {elem_name}::__decode_into(reader, __arena, __slot)?; }}\n                Ok(())\n            }})?;\n            // SAFETY: Table-engine `UperTableSchema` validated alignment and bounds for `{field_ty_a}` at `dst`.\n            unsafe {{ dst.cast::<{field_ty_a}>().write(val); }}\n            Ok(())"
             )

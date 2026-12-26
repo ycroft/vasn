@@ -10,7 +10,7 @@ use crate::codegen::decide::cost_model::CostModel;
 use crate::codegen::decide::preamble::SparsePreambleRun;
 use crate::codegen::decide::seq_of::{BatchBoolPlan, BatchIntPlan, SeqOfDecision};
 use crate::codegen::decide::seq_opt::SeqCodegenOptPlan;
-use crate::codegen::decide::seq_window::RegWindowElemInfo;
+use crate::codegen::decide::seq_window::{RegWindowContainerPlan, RegWindowElemInfo};
 use crate::codegen::ir_view::RuleIrView;
 use crate::codegen::profile::{ApiExportPolicy, CodegenConfig, UnrollPolicy};
 
@@ -319,6 +319,10 @@ pub struct StructPlan {
     /// Orthogonal UPER loop-level register-window element capability (`__decode_reg_window` /
     /// `__encode_reg_window` for parent `SEQUENCE OF` register hoisting).
     pub emit_reg_window_methods: Option<RegWindowElemInfo>,
+    /// Orthogonal UPER two-level register-window container plan (`__decode_in_window` /
+    /// `__encode_in_window` + outer `decode_reg_window_container_slice` /
+    /// `encode_reg_window_container_slice`).
+    pub reg_window_container: Option<Box<RegWindowContainerPlan>>,
 }
 
 /// Execution-tier-specific optimization plan for a `LogicalType::Choice`.

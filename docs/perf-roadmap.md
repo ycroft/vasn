@@ -49,19 +49,21 @@
 
 ---
 
-## 2. 活跃待实施优化路线（严格按 `v2-#9` 后实测 ROI 排序）
+## 2. 活跃待实施优化路线（严格按 `v2-#10` 后实测 ROI 与架构清理排序）
 
 | 序号 / 里程碑 | 优化主题 | 优先级 | 覆盖范围 | 核心实测问题与方案 |
 | :--- | :--- | :---: | :--- | :--- |
-| **候选 4A** | `batch_bool` 16B AVX2/NEON 向量路径 + `>=64` 外提 | **`P0-1`** | 旗舰重包（`~4.3% Dec / ~4.7% Enc`）、`Table` + `Auto` 双收益、**缩小 BIN** | 替换 `vasn-simd::ops::bit_bool` 内标量 16B 循环并外提大数组分支，消除 1.4 KB / 6 push / 88B 栈帧膨胀 |
-| **`M9`** | APER（S1AP/X2AP）`FlatIe` 热路径融合与 `constrained_int` 冷分支拆分 | **`P1-1`** | 外层 S1AP / X2AP 全量 APER 短/中包 | 融合扁平 IE 头解码（`id` + `criticality` + `open_type_len`）、外提 `decode_constrained_int` 冷路径 |
+| **重构-1** | 存量优化识别与代码发射器去重收敛 | **`P0-Clean`** | 编译器 Phase 1/2/4 + Table VM 运行时（零生成代码差异、零性能回退） | 合并 Phase 2 重复字段位宽分类器、Phase 4 三份 UPER 打包编码器、Phase 1 重复 SCC 装箱估算与 Table VM `checked`/`trusted` 复制，清理 0 命中死代码 |
+| **修复-1** | `SparsePreamble` 剥离 2A `OptUnitFlag` + `finish_uper_pdu` 切 `finish_bytes_fast` | **`P0`** | UPER 能力结构体（17+ 个 `PhyLayerParametersV*` 等）与全量 UPER 编码尾 | 恢复解码侧 SWAR `unpack_flag_run_{4,6,8}`（当前解码 7 次 vs 编码 36 次）并消除 UPER 尾部逐字节 flush |
+| **候选 4A+** *(暂缓)* | `batch_bool` `<=8` 叶子 8B SWAR 快路径 + `>8` 外提（含 16B/32B AVX2）+ 去 `#[inline]` 跨 CGU 复制 | **`P1`** | 旗舰重包（`urban_macro_all_auto` 约 `-1.5%..-2.0%`，**缩 BIN `-2.5..-3.0 KB`**） | 94.2% 真实调用 `count <= 8`；原版 4A 仅 `-0.2%`，重构版 4A+ 消除 6 push / 72B 栈帧 / 无条件 `vzeroupper` 与双份 2.45 KB 复制 |
+| **`M9`** | APER（S1AP/X2AP）`FlatIe` 热路径融合与 `constrained_int` 冷分支拆分 | **`P1`** | 外层 S1AP / X2AP 全量 APER 短/中包 | 融合扁平 IE 头解码（`id` + `criticality` + `open_type_len`）、外提 `decode_constrained_int` 冷路径 |
 | **`M10`** | `vasn-simd` 底层矢量算子补齐 | **`P2`** | `bit_copy`、`preamble` 6-ISA | 为 `bit_copy` 增加 overlapping vector tail；补齐 `preamble::extract_set_indices` 6-ISA SIMD |
 
 > **ARM64 实测计划备忘**：后续需要 ARM64 原生实证时，直接接入 GitHub Actions 原生 `ubuntu-24.04-arm` runner 执行（不重复建设本地 QEMU 计时链路）。
 
 ---
 
-## 3. 已完成里程碑索引（`M1–M8-opt + M7-D-fix + P5/P6 + #2A/#2B + v2-#9`，原始数据归档见 [`docs/perf-ledger.md`](perf-ledger.md)）
+## 3. 已完成里程碑索引（`M1–M8-opt + M7-D-fix + P5/P6 + #2A/#2B + v2-#9 + v2-#10`，原始数据归档见 [`docs/perf-ledger.md`](perf-ledger.md)）
 
 | 里程碑 | 名称 | 版本 / Commit | 已落地架构能力（原始数据见 `perf-ledger.md`） |
 | :--- | :--- | :--- | :--- |
@@ -79,4 +81,5 @@
 | **`M7-D-fix` + `ab-gate`** | `BitWriter::bits_free` 零溢出修复 + `BitReader` APER 对齐精简 + 严格单调不劣化门禁 | `v0.6.0` · `01ec9e1` (`v2-#6`) | `BitWriter` 改为 `bits_free` (`1..=64`) 消除 `v2-#4` AVX2+BMI2 跨分支寄存器压栈并将 `write_bits`/`align_to_octet_zero` 压缩至 7–8 / 3 指令；`BitReader::align_to_octet` 与 `read_aligned_u8/u16_be` 去冗余 `remaining_bits()` 及内联 `refill`；引入强制同核交错门禁 |
 | **`P5/P6` (`AutoChoice` + `RootEnvelope`)** | 通用 `CHOICE` 级联与有界 PDU 根信封自动展开（UPER & APER） | `v0.7.0` · `19ba13a` (`v2-#7`) | 新增 `choice_root.rs`（P5 `Unrolled Struct -> CHOICE -> <=6 字段零扩展臂` + APER `FlatIeContainer` 小 `CHOICE`；P6 根 `CHOICE`/1–2 字段根包装 `SEQUENCE` 有界 BFS + 阻断全可选多版本扩展链），`CostModel` 新增 3 个可配开关；`urban_macro_lte_rrc` 突破 **`3.44 / 3.46 Gbps`**、`endc_anchor_lte_rrc` **`3.56 / 3.65 Gbps`**，`lte_reconfig_init_drb` `Ir -44.1%/-39.8%`、`s1ap_ue_ctx_rel` `-31.2%/-38.4%`，`Pure Table` BIN `+0.0 KB`、`Auto` 生成代码 `+391.0 KiB` |
 | **`#2A + #2B` (`2E` + `NestedLeaf` + `ColdOptOutline` + `RegWindowStruct`)** | UPER `2E` 单次 refill 窗口解码、2 层嵌套叶、冷可选外提与 `SeqOf` 寄存器循环 | `v0.7.0` · `11e5c88` (`v2-#8`) | 新增 `seq_window.rs` / `emit_seq_window.rs`、`BitReader::{refill_for_window,refill_window_slow,snapshot_window,commit_window}`、`BitWriter::write_bits_flush_cold`、`AsnOpt::write_zero_enum_flag_at`（16-bit 写恢复连续标志 SLP 向量化）、`decode/encode_reg_window_struct_slice` 与 `2D/2E` `NonExtEnum` 直接写 `u8` 去跳表；`urban_macro_all` 同核 A/B **`-21.2%/-7.9%`**（`1.90/1.92 Gbps`）、`apple_flagship` `Ir -14.7%/-11.1%`（Mem `-21.5%/-15.1%`），`lte_rrc_auto` BIN **净缩 `-18.7 KB`（`-1.5%` `.text`）** |
-| **`Compact Arena ABI` + 统一两表 `evolve.py ab`** | 重型可选子结构按需 Arena 装箱、16B Niche 包装、内联短 `BIT STRING`、`OptUnitFlag` SWAR、双指针 `BumpArena` 与 UPER 表扩展连续扫描 | `Unreleased` · `8f169bc` (`v2-#9`) | 自底向上 `#[repr(C)]` `>=64B` 可选/扩展复合字段自动装箱 `Option<&'a T>`、`BitSlice`/`OptBitSlice`/`OptSlice`/`OptStr` 16 B 零指针 Niche、`SmallBitString{8..64}`/`OptSmallBitString{8..64}` 寄存器快路径、1 B `OptUnitFlag` + `unpack/pack_flag_run_{4,6,8}`、双指针 `BumpArena`、`root_sorted ++ ext_sorted` + `ext_tail_offset` 单次 `ptr::write_bytes` 零填充、APER 18-bit IE 头融合写、UPER `StructLayoutFlags::{ALL_EXT_BYTE_TAG, CONTIGUOUS_EXT_FIELDS}` 扁平扫描与 `evolve.py ab` 全量 35 项严格两表口径；全量 24 路现网混合回放 `Auto` Dec **`-12.5%..-16.6%`** / Enc **`-21.0%..-24.2%`**、`Table` Dec **`-4.8%..-12.1%`** / Enc **`-10.1%..-15.4%`**，`PeakArena` 压缩 **2.69×–3.78×**，`bench_auto_avx2` BIN 净缩 **`-9,752 B`（`-0.38%`）** |
+| **`Compact Arena ABI` + 统一两表 `evolve.py ab`** | 重型可选子结构按需 Arena 装箱、16B Niche 包装、内联短 `BIT STRING`、`OptUnitFlag` SWAR、双指针 `BumpArena` 与 UPER 表扩展连续扫描 | `v0.8.0` · `8f169bc` (`v2-#9`) | 自底向上 `#[repr(C)]` `>=64B` 可选/扩展复合字段自动装箱 `Option<&'a T>`、`BitSlice`/`OptBitSlice`/`OptSlice`/`OptStr` 16 B 零指针 Niche、`SmallBitString{8..64}`/`OptSmallBitString{8..64}` 寄存器快路径、1 B `OptUnitFlag` + `unpack/pack_flag_run_{4,6,8}`、双指针 `BumpArena`、`root_sorted ++ ext_sorted` + `ext_tail_offset` 单次 `ptr::write_bytes` 零填充、APER 18-bit IE 头融合写、UPER `StructLayoutFlags::{ALL_EXT_BYTE_TAG, CONTIGUOUS_EXT_FIELDS}` 扁平扫描与 `evolve.py ab` 全量 35 项严格两表口径；全量 24 路现网混合回放 `Auto` Dec **`-12.5%..-16.6%`** / Enc **`-21.0%..-24.2%`**、`Table` Dec **`-4.8%..-12.1%`** / Enc **`-10.1%..-15.4%`**，`PeakArena` 压缩 **2.69×–3.78×**，`bench_auto_avx2` BIN 净缩 **`-9,752 B`（`-0.38%`）** |
+| **`RegWindowContainer` (`v2-#10`)** | UPER 两级容器窗口传递 + Layer 0 `TableVm`/`2E` 窗口续用 | `Unreleased` · `v2-#10` | 补齐 `TableVm` `SeqOfUnrolledNominalSlice` 叶窗口解码漏接、消除 2E/2C 尾列表断流、新增 `decode/encode_reg_window_struct_slice_in_window` 与 16 B 双寄存器 `RegWinDecodeState` + `RegWindowContainerPlan`（14 个紧凑嵌套容器 + 泛化尾部冷外提）；S1AP/X2AP/All `Auto` AVX2 **Dec `-1.80%..-6.46%` / Enc `-6.49%..-11.28%`**（`endc_anchor_all_auto` 达 **`2.25 / 3.04 Gbps`**）、SWAR **Dec `-2.61%..-4.93%` / Enc `-6.82%..-9.04%`**，`bench_auto_avx2` BIN 仅 **`+80 B`（`+0.00%`）**，35/35 A/B & `scripts/gate.py full` 11/11 PASS |

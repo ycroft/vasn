@@ -1624,6 +1624,29 @@ mod tests {
         wt.write_bits_flush_cold(0xFFFF_FFFF, 32).unwrap();
         assert_eq!(wt.write_bits_flush_cold(1, 33), Err(CodecError::BufferTooSmall));
     }
+
+    #[test]
+    fn bitreader_remaining_bits_in_window_tracks_positive_zero_and_negative_left() {
+        let data = [0xA5u8; 12];
+        let mut r = BitReader::new(&data);
+        r.refill_for_window(32);
+        let (_buf, left_u) = r.snapshot_window();
+        assert_eq!(left_u, 64);
+        assert_eq!(r.remaining_bits_in_window(left_u as i32), 96);
+        assert_eq!(r.remaining_bits_in_window((left_u as i32) - 10), 86);
+        assert_eq!(r.remaining_bits_in_window(0), 32);
+        assert_eq!(r.remaining_bits_in_window(-7), 32);
+
+        // Non-byte-multiple BitSlice near EOF: unloaded tail is 0, negative left clamps to 0.
+        let mut r_sub = BitReader::from_bit_slice(BitSlice::from_bytes(&data[..3], 19));
+        r_sub.refill_for_window(19);
+        let (_b2, l2) = r_sub.snapshot_window();
+        assert_eq!(l2, 19);
+        assert_eq!(r_sub.remaining_bits_in_window(19), 19);
+        assert_eq!(r_sub.remaining_bits_in_window(5), 5);
+        assert_eq!(r_sub.remaining_bits_in_window(0), 0);
+        assert_eq!(r_sub.remaining_bits_in_window(-12), 0);
+    }
 }
 
 

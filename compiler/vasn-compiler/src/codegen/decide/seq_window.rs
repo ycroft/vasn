@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 
 use vasn_ir::{NO_PAYLOAD, TypeId, TypeKind, UperRegime};
 
-use crate::codegen::decide::SeqRootSegment;
 use crate::codegen::decide::seq_opt::{
     UperSeqHdrKind, ZeroBitOptKind, ZeroBitOptSet, classify_zero_bit_opt, uper_bit_width,
 };
+use crate::codegen::decide::{SeqOfDecision, SeqRootSegment};
 use crate::codegen::ir_view::{IntScalar, RuleIrView};
 use crate::codegen::model::{DataModel, EdgeStorage, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
@@ -795,5 +795,380 @@ pub(crate) fn plan_uper_decode_window(
         has_conditional_or_nested,
         consumed_segs,
         prefix_payload_mask,
+    })
+}
+
+/// Maximum worst-case bit width for header + leading prefix fields before the first hot list in a
+/// [`RegWindowContainerPlan`]. Combined with `first_len_bits <= 16`, this guarantees
+/// `initial_refill_bits <= 28 + 16 = 44 <= 56` (decode) and `<= 44 <= 63` (encode).
+pub const MAX_REG_WINDOW_CONTAINER_PREFIX_BITS: u32 = MAX_REG_WINDOW_ELEM_BITS;
+
+/// Maximum total worst-case wire bits for light fields between or after hot lists in a
+/// [`RegWindowContainerPlan`].
+pub const MAX_REG_WINDOW_CONTAINER_LIGHT_BITS: u32 = 16;
+
+/// Maximum number of hot `SEQUENCE OF <RegWindowStruct>` fields inside a [`RegWindowContainerPlan`].
+pub const MAX_REG_WINDOW_CONTAINER_HOT_LISTS: usize = 2;
+
+/// One hot inline `Pool` `SEQUENCE OF <RegWindowStruct>` field inside a [`RegWindowContainerPlan`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ContainerHotList {
+    /// Root member offset of the `SEQUENCE OF` field.
+    pub m_idx: usize,
+    /// `true` if optional/default (`OptSlice<'a, Elem>` / `AsnOpt`).
+    pub is_opt: bool,
+    /// Concrete `TypeId` of the `SEQUENCE OF` type.
+    pub seq_of_tid: TypeId,
+    /// Concrete `TypeId` of the `RegWindowStruct` element type.
+    pub elem_concrete: TypeId,
+    /// Inclusive lower bound (`lb < ub`).
+    pub lb: u32,
+    /// Inclusive upper bound (`ub < 65536`).
+    pub ub: u32,
+    /// Length value count `ub - lb + 1`.
+    pub len_range: u64,
+    /// Exact UPER constrained length bit width (`1..=16`).
+    pub len_bits: u32,
+    /// Element register-window capability (`max_bits <= 28, min_bits >= 1`).
+    pub elem_info: RegWindowElemInfo,
+}
+
+/// One ordered execution step at or after the first hot list in a [`RegWindowContainerPlan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainerStep {
+    /// Hot inline `Pool` `SEQUENCE OF <RegWindowStruct>` executed via `*_in_window`.
+    HotList(ContainerHotList),
+    /// Contiguous group of light scalar/enum/zero-bit/nested-leaf items between or after hot lists
+    /// (`max_bits <= 16`).
+    LightGroup {
+        /// Ordered light items (reusing [`RegWindowItem`] for both decode and encode).
+        items: Vec<RegWindowItem>,
+        /// Worst-case wire bits for this light group (`0..=16`).
+        max_bits: u32,
+        /// Guaranteed minimum wire bits for this light group (`0..=max_bits`).
+        min_bits: u32,
+    },
+}
+
+/// Verified Phase 2 plan for a UPER `RegWindowContainer` `SEQUENCE`/`SET` containing 1–2 inline
+/// `Pool` `SEQUENCE OF <RegWindowStruct>` fields (mandatory or optional), optional compact prefix/
+/// interleaved/trailing light fields, and optional trailing outlined heavy optional fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegWindowContainerPlan {
+    /// Root optional preamble bit count (`0..=8`).
+    pub opt_count: u32,
+    /// Ordered prefix items before the first [`ContainerStep::HotList`].
+    pub prefix_items: Vec<RegWindowItem>,
+    /// Worst-case wire bits for `opt_count + prefix_items` (`0..=28`).
+    pub prefix_max_bits: u32,
+    /// Guaranteed minimum wire bits for `opt_count + prefix_items` (`0..=prefix_max_bits`).
+    pub prefix_min_bits: u32,
+    /// Initial decode refill / encode pre-flush budget covering `prefix_max_bits + first_len_bits`
+    /// (`1..=44 <= 56`).
+    pub initial_refill_bits: u32,
+    /// Ordered hot-list and light-group steps starting with the first [`ContainerStep::HotList`].
+    pub steps: Vec<ContainerStep>,
+    /// Zero-bit optional fields appearing after `cold_opt.first_cold_member` (0 wire bits; written
+    /// unconditionally from `preamble` before the cold-opt guard).
+    pub post_cold_zero_bit_opts: Vec<(usize, ZeroBitOptKind)>,
+    /// Optional trailing outlined heavy optional fields strictly after the last hot list and any
+    /// non-2A light fields.
+    pub cold_opt: Option<ColdOptOutlinePlan>,
+    /// Guaranteed minimum wire bits per valid container element (`>= 1`), used by
+    /// `decode_reg_window_container_slice` to pre-validate `count * min_bits <= reader.remaining_bits()`.
+    pub min_bits: usize,
+    /// Non-zero bitmask when every root field is optional (`>= 2` non-2A payload fields) enabling
+    /// a single `(preamble & all_opt_payload_mask) == 0` fast-skip path.
+    pub all_opt_payload_mask: u64,
+}
+
+fn classify_container_hot_list(
+    model: &DataModel,
+    f: &FieldModel,
+    seq_of_decision_fn: impl Fn(TypeId) -> bool,
+    reg_window_elems: &BTreeMap<TypeId, RegWindowElemInfo>,
+) -> Option<ContainerHotList> {
+    if f.storage != EdgeStorage::Inline || f.keyed_open_type.is_some() {
+        return None;
+    }
+    let LogicalType::SeqOf(so) = model.logical_type(f.concrete_tid)? else {
+        return None;
+    };
+    if so.static_cap != 0
+        || so.elem_storage != EdgeStorage::Inline
+        || so.size_extensible
+        || !seq_of_decision_fn(f.concrete_tid)
+    {
+        return None;
+    }
+    let ub = so.size_ub?;
+    if so.size_lb >= ub || ub >= 65536 {
+        return None;
+    }
+    let elem_info = reg_window_elems.get(&so.elem_concrete).copied()?;
+    if elem_info.max_bits == 0
+        || elem_info.max_bits > MAX_REG_WINDOW_ELEM_BITS
+        || elem_info.min_bits == 0
+    {
+        return None;
+    }
+    let len_range = u64::from(ub - so.size_lb) + 1;
+    let len_bits = uper_bit_width(len_range);
+    if !(1..=16).contains(&len_bits) {
+        return None;
+    }
+    Some(ContainerHotList {
+        m_idx: f.member_offset,
+        is_opt: f.has_preamble_bit,
+        seq_of_tid: f.concrete_tid,
+        elem_concrete: so.elem_concrete,
+        lb: so.size_lb,
+        ub,
+        len_range,
+        len_bits,
+        elem_info,
+    })
+}
+
+/// Plans [`RegWindowContainerPlan`] for an unrolled non-extensible UPER `SEQUENCE`/`SET`
+/// (`1..=8` root fields, non-recursive, no `SparsePreamble`) containing 1–2 inline `Pool`
+/// `SEQUENCE OF <RegWindowStruct>` fields plus optional compact prefix/light fields and optional
+/// trailing outlined heavy optional fields.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_reg_window_container(
+    model: &DataModel,
+    ir: &RuleIrView<'_>,
+    tid: TypeId,
+    s: &StructModel,
+    segments: &[SeqRootSegment],
+    zero_bit_opts: &ZeroBitOptSet,
+    seq_of_decisions: &BTreeMap<TypeId, &SeqOfDecision>,
+    reg_window_elems: &BTreeMap<TypeId, RegWindowElemInfo>,
+) -> Option<RegWindowContainerPlan> {
+    if ir.rule() != CodegenRule::Uper
+        || model.is_recursive(tid)
+        || s.extensible
+        || !s.ext_items.is_empty()
+        || s.root_fields.is_empty()
+        || s.root_fields.len() > 8
+    {
+        return None;
+    }
+    if segments
+        .iter()
+        .any(|seg| matches!(seg, SeqRootSegment::SparsePreamble(_)))
+    {
+        return None;
+    }
+
+    let opt_count = s.opt_root_count as u32;
+    let mut opt_pos_map = BTreeMap::new();
+    let mut opt_pos = 0usize;
+    for f in &s.root_fields {
+        if f.has_preamble_bit {
+            opt_pos_map.insert(f.member_offset, opt_pos);
+            opt_pos += 1;
+        }
+    }
+
+    let is_standard_seq_of = |so_tid: TypeId| {
+        seq_of_decisions
+            .get(&so_tid)
+            .is_none_or(|d| matches!(d, SeqOfDecision::Standard))
+    };
+
+    let mut seen_hot_lists = 0usize;
+    let mut in_cold_tail = false;
+    let mut prefix_items: Vec<RegWindowItem> = Vec::new();
+    let mut prefix_max_bits: u32 = opt_count;
+    let mut prefix_min_bits: u32 = opt_count;
+    let mut steps: Vec<ContainerStep> = Vec::new();
+    let mut cur_light_items: Vec<RegWindowItem> = Vec::new();
+    let mut cur_light_max: u32 = 0;
+    let mut cur_light_min: u32 = 0;
+    let mut total_light_bits: u32 = 0;
+    let mut cold_members: Vec<usize> = Vec::new();
+    let mut cold_opt_mask: u64 = 0;
+    let mut post_cold_zero_bit_opts: Vec<(usize, ZeroBitOptKind)> = Vec::new();
+    let mut total_min_bits: usize = opt_count as usize;
+
+    let flush_light_group = |steps: &mut Vec<ContainerStep>,
+                             items: &mut Vec<RegWindowItem>,
+                             max_b: &mut u32,
+                             min_b: &mut u32| {
+        if !items.is_empty() {
+            steps.push(ContainerStep::LightGroup {
+                items: core::mem::take(items),
+                max_bits: *max_b,
+                min_bits: *min_b,
+            });
+            *max_b = 0;
+            *min_b = 0;
+        }
+    };
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        match seg {
+            SeqRootSegment::SparsePreamble(_) => return None,
+            SeqRootSegment::FusedBitWindow(run) => {
+                if in_cold_tail {
+                    return None;
+                }
+                if seen_hot_lists == 0 {
+                    if prefix_max_bits + run.total_bits > MAX_REG_WINDOW_CONTAINER_PREFIX_BITS {
+                        return None;
+                    }
+                    prefix_items.push(RegWindowItem::FusedWindow {
+                        seg_idx,
+                        width: run.total_bits,
+                    });
+                    prefix_max_bits += run.total_bits;
+                    prefix_min_bits += run.total_bits;
+                    total_min_bits += run.total_bits as usize;
+                } else {
+                    if total_light_bits + run.total_bits > MAX_REG_WINDOW_CONTAINER_LIGHT_BITS {
+                        return None;
+                    }
+                    cur_light_items.push(RegWindowItem::FusedWindow {
+                        seg_idx,
+                        width: run.total_bits,
+                    });
+                    cur_light_max += run.total_bits;
+                    cur_light_min += run.total_bits;
+                    total_light_bits += run.total_bits;
+                    total_min_bits += run.total_bits as usize;
+                }
+            }
+            SeqRootSegment::SingleMember(m_idx) => {
+                let m_idx = *m_idx;
+                let f = &s.root_fields[m_idx];
+                if let Some(kind) = zero_bit_opts.get(m_idx) {
+                    if in_cold_tail {
+                        post_cold_zero_bit_opts.push((m_idx, kind));
+                    } else if seen_hot_lists == 0 {
+                        prefix_items.push(RegWindowItem::ZeroBitOpt { m_idx, kind });
+                    } else {
+                        cur_light_items.push(RegWindowItem::ZeroBitOpt { m_idx, kind });
+                    }
+                    continue;
+                }
+
+                if !in_cold_tail
+                    && seen_hot_lists < MAX_REG_WINDOW_CONTAINER_HOT_LISTS
+                    && let Some(hot_list) =
+                        classify_container_hot_list(model, f, is_standard_seq_of, reg_window_elems)
+                {
+                    flush_light_group(
+                        &mut steps,
+                        &mut cur_light_items,
+                        &mut cur_light_max,
+                        &mut cur_light_min,
+                    );
+                    if !hot_list.is_opt {
+                        total_min_bits += (hot_list.len_bits as usize)
+                            + (hot_list.lb as usize) * hot_list.elem_info.min_bits;
+                    }
+                    steps.push(ContainerStep::HotList(hot_list));
+                    seen_hot_lists += 1;
+                    continue;
+                }
+
+                if !in_cold_tail {
+                    if seen_hot_lists == 0 {
+                        let budget =
+                            MAX_REG_WINDOW_CONTAINER_PREFIX_BITS.checked_sub(prefix_max_bits)?;
+                        let (item, item_max, item_min, _reads, _dyn, _ext) =
+                            classify_reg_window_field(model, ir, f, budget, 0, true)?;
+                        prefix_items.push(item);
+                        prefix_max_bits += item_max;
+                        prefix_min_bits += item_min;
+                        total_min_bits += item_min as usize;
+                        continue;
+                    }
+                    if let Some(budget) =
+                        MAX_REG_WINDOW_CONTAINER_LIGHT_BITS.checked_sub(total_light_bits)
+                        && let Some((item, item_max, item_min, _reads, _dyn, _ext)) =
+                            classify_reg_window_field(model, ir, f, budget, 0, true)
+                    {
+                        cur_light_items.push(item);
+                        cur_light_max += item_max;
+                        cur_light_min += item_min;
+                        total_light_bits += item_max;
+                        total_min_bits += item_min as usize;
+                        continue;
+                    }
+                }
+
+                // Trailing optional heavy (or overflow) field strictly after the first hot list.
+                if seen_hot_lists >= 1 && f.has_preamble_bit {
+                    in_cold_tail = true;
+                    cold_members.push(m_idx);
+                    let opt_pos = opt_pos_map[&m_idx];
+                    cold_opt_mask |= 1u64 << (s.opt_root_count - 1 - opt_pos);
+                    continue;
+                }
+                return None;
+            }
+        }
+    }
+
+    flush_light_group(
+        &mut steps,
+        &mut cur_light_items,
+        &mut cur_light_max,
+        &mut cur_light_min,
+    );
+
+    if seen_hot_lists == 0 || seen_hot_lists > MAX_REG_WINDOW_CONTAINER_HOT_LISTS {
+        return None;
+    }
+    if total_min_bits == 0 {
+        return None;
+    }
+
+    let Some(ContainerStep::HotList(first_hl)) = steps.first() else {
+        return None;
+    };
+    let initial_refill_bits = prefix_max_bits + first_hl.len_bits;
+    if initial_refill_bits == 0 || initial_refill_bits > 56 {
+        return None;
+    }
+
+    let cold_opt = if cold_members.is_empty() {
+        None
+    } else {
+        Some(ColdOptOutlinePlan {
+            cold_opt_mask,
+            first_cold_member: cold_members[0],
+            cold_members,
+        })
+    };
+
+    let all_opt_payload_mask = if s.opt_root_count == s.root_fields.len()
+        && (2..=8).contains(&s.opt_root_count)
+    {
+        let mut mask = 0u64;
+        for f in &s.root_fields {
+            if !zero_bit_opts.contains(f.member_offset) {
+                let opt_pos = opt_pos_map[&f.member_offset];
+                mask |= 1u64 << (s.opt_root_count - 1 - opt_pos);
+            }
+        }
+        if mask.count_ones() >= 2 { mask } else { 0 }
+    } else {
+        0
+    };
+
+    Some(RegWindowContainerPlan {
+        opt_count,
+        prefix_items,
+        prefix_max_bits,
+        prefix_min_bits,
+        initial_refill_bits,
+        steps,
+        post_cold_zero_bit_opts,
+        cold_opt,
+        min_bits: total_min_bits,
+        all_opt_payload_mask,
     })
 }

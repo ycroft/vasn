@@ -48,8 +48,10 @@ pub use seq_opt::{
     ZeroBitOptSet,
 };
 pub use seq_window::{
-    ColdOptOutlinePlan, DecodeWindowSeqOfTail, MAX_REG_WINDOW_ELEM_BITS, NestedLeafPlan,
-    RegWindowElemInfo, RegWindowItem, UperDecodeWindowPlan,
+    ColdOptOutlinePlan, ContainerHotList, ContainerStep, DecodeWindowSeqOfTail,
+    MAX_REG_WINDOW_CONTAINER_HOT_LISTS, MAX_REG_WINDOW_CONTAINER_LIGHT_BITS,
+    MAX_REG_WINDOW_CONTAINER_PREFIX_BITS, MAX_REG_WINDOW_ELEM_BITS, NestedLeafPlan,
+    RegWindowContainerPlan, RegWindowElemInfo, RegWindowItem, UperDecodeWindowPlan,
 };
 pub use types::{
     ChoicePlan, CodecDecisions, DecisionConfig, EnumPlan, ExecTier, InlineHint, OpenTypeDispatch,
@@ -1018,6 +1020,7 @@ fn build_struct_decision(
                 body: StructBodyPlan::TableVm { table_bit_windows },
                 emit_bit_window_methods,
                 emit_reg_window_methods: None,
+                reg_window_container: None,
             }),
         );
     }
@@ -1066,6 +1069,7 @@ fn build_struct_decision(
             },
             emit_bit_window_methods,
             emit_reg_window_methods,
+            reg_window_container: None,
         }),
     )
 }
@@ -1284,6 +1288,72 @@ fn finalize_decisions(
                 plan,
             },
         );
+    }
+
+    // Pass 2 (UPER): plan two-level `RegWindowContainer` structs once every leaf
+    // `RegWindowStruct`'s `emit_reg_window_methods` is finalized (independent of `TypeId` order).
+    if ir.rule() == CodegenRule::Uper && !config.is_pure_table() {
+        let reg_window_elems: BTreeMap<TypeId, RegWindowElemInfo> = types
+            .iter()
+            .filter_map(|(&tid, dec)| {
+                dec.struct_plan()
+                    .and_then(|sp| sp.emit_reg_window_methods)
+                    .map(|info| (tid, info))
+            })
+            .collect();
+        if !reg_window_elems.is_empty() {
+            let seq_of_decs: BTreeMap<TypeId, SeqOfDecision> = types
+                .iter()
+                .filter_map(|(&tid, dec)| dec.seq_of_decision().cloned().map(|sd| (tid, sd)))
+                .collect();
+            let seq_of_refs: BTreeMap<TypeId, &SeqOfDecision> =
+                seq_of_decs.iter().map(|(&k, v)| (k, v)).collect();
+            let mut planned_containers: Vec<(TypeId, RegWindowContainerPlan)> = Vec::new();
+            for (tid, ltype) in model.active_types() {
+                let LogicalType::Struct(s) = ltype else {
+                    continue;
+                };
+                let Some(dec) = types.get(&tid) else {
+                    continue;
+                };
+                if dec.tier != ExecTier::Unrolled || !ctx.reg_window_seq_of_elems.contains(&tid) {
+                    continue;
+                }
+                let Some(sp) = dec.struct_plan() else {
+                    continue;
+                };
+                if sp.emit_reg_window_methods.is_some() {
+                    continue;
+                }
+                let StructBodyPlan::Codegen {
+                    segments, seq_opt, ..
+                } = &sp.body
+                else {
+                    continue;
+                };
+                if let Some(plan) = seq_window::plan_reg_window_container(
+                    model,
+                    ir,
+                    tid,
+                    s,
+                    segments,
+                    &seq_opt.zero_bit_opts,
+                    &seq_of_refs,
+                    &reg_window_elems,
+                ) {
+                    planned_containers.push((tid, plan));
+                }
+            }
+            for (tid, plan) in planned_containers {
+                if let Some(dec) = types.get_mut(&tid) {
+                    dec.decode_inline = InlineHint::Never;
+                    dec.encode_inline = InlineHint::Never;
+                    if let TypePlanKind::Struct(sp) = &mut dec.plan {
+                        sp.reg_window_container = Some(Box::new(plan));
+                    }
+                }
+            }
+        }
     }
 
     CodecDecisions {

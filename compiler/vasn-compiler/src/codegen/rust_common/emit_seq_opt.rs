@@ -745,7 +745,7 @@ pub(super) fn emit_uper_encode_packed_prefix(
                 tail.len_bits, tail.lb
             );
         }
-        let reg_win_seed = if !tail.is_static_cap
+        let reg_win_tail = if !tail.is_static_cap
             && ctx.rule() == CodegenRule::Uper
             && matches!(
                 ctx.decisions().seq_of_decision(ctx.ir(), tail.concrete_tid),
@@ -753,29 +753,55 @@ pub(super) fn emit_uper_encode_packed_prefix(
             )
             && let Some(LogicalType::SeqOf(so)) = ctx.model().logical_type(tail.concrete_tid)
             && so.elem_storage == EdgeStorage::Inline
-            && let Some(info) = ctx
+            && let Some(sp) = ctx
                 .decisions()
                 .decision(so.elem_concrete)
                 .and_then(|d| d.struct_plan())
-                .and_then(|sp| sp.emit_reg_window_methods)
-            && plan.max_total_bits <= 63 - info.max_bits
         {
-            Some((so.elem_concrete, info.max_bits))
+            if let Some(info) = sp.emit_reg_window_methods
+                && plan.max_total_bits <= 63 - info.max_bits
+            {
+                Some((so.elem_concrete, Some(info.max_bits)))
+            } else if sp.reg_window_container.is_some() {
+                Some((so.elem_concrete, None))
+            } else {
+                None
+            }
         } else {
             None
         };
-        if let Some((elem_concrete, max_b)) = reg_win_seed {
+        if let Some((elem_concrete, elem_max_opt)) = reg_win_tail {
             let elem_name = ctx.names().type_name(elem_concrete);
-            let n_expr = if plan.dynamic_n {
-                let _ = writeln!(out, "            __n += {};", tail.len_bits);
-                "__n".to_owned()
+            if let Some(max_b) = elem_max_opt {
+                if plan.dynamic_n {
+                    let _ = writeln!(out, "            __n += {};", tail.len_bits);
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "            let mut __n: u32 = {};",
+                        plan.max_total_bits
+                    );
+                }
+                let _ = writeln!(
+                    out,
+                    "            encode_reg_window_struct_slice_in_window::<_, {max_b}, _>(writer, predictor, __sl, &mut __w, &mut __n, {elem_name}::__encode_reg_window)?;"
+                );
+                let _ = writeln!(
+                    out,
+                    "            if __n != 0 {{ writer.write_bits(__w, __n)?; }}"
+                );
             } else {
-                format!("{}", plan.max_total_bits)
-            };
-            let _ = writeln!(
-                out,
-                "            encode_reg_window_struct_slice::<_, {max_b}, _>(writer, predictor, __sl, __w, {n_expr}, {elem_name}::__encode_reg_window)?;"
-            );
+                let n_expr = if plan.dynamic_n {
+                    let _ = writeln!(out, "            __n += {};", tail.len_bits);
+                    "__n".to_owned()
+                } else {
+                    format!("{}", plan.max_total_bits)
+                };
+                let _ = writeln!(
+                    out,
+                    "            encode_reg_window_container_slice(writer, predictor, __sl, __w, {n_expr}, {elem_name}::__encode_in_window)?;"
+                );
+            }
         } else {
             if plan.dynamic_n {
                 let _ = writeln!(out, "            __n += {};", tail.len_bits);

@@ -9,18 +9,20 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::codegen::decide::{
-    ColdOptOutlinePlan, EncodePackItem, NestedLeafPlan, RegWindowItem, SeqRootSegment,
-    UperDecodeWindowPlan, UperEncodePackPlan, UperSeqHdrKind,
+    ColdOptOutlinePlan, ContainerStep, EncodePackItem, NestedLeafPlan, RegWindowContainerPlan,
+    RegWindowItem, SeqOfDecision, SeqRootSegment, UperDecodeWindowPlan, UperEncodePackPlan,
+    UperSeqHdrKind,
 };
 use crate::codegen::ir_view::bit_string_scalar;
-use crate::codegen::model::{LogicalType, StructModel};
+use crate::codegen::model::{EdgeStorage, LogicalType, OptionalRepr, StructModel};
+use crate::codegen::profile::CodegenRule;
 use crate::codegen::rust_common::emit_seq_opt::{
     emit_ext_presence_binding, emit_opt_write_none_stmt, emit_u64_preamble_accumulate,
     emit_u64_preamble_binding, emit_zero_bit_opt_batch_writes, emit_zero_bit_opt_write,
     opt_pres_cond, render_zero_bit_val,
 };
 use crate::codegen::rust_common::{
-    SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode,
+    SharedEmitHooks, emit_fused_decode_value, emit_fused_field_encode, rust_type_expr,
 };
 
 // ===========================================================================
@@ -78,200 +80,251 @@ pub(super) fn emit_nested_leaf_encode(
         indent.to_owned()
     };
 
-    let v_var = format!("__lv{depth}");
     for item in &leaf.items {
-        match item {
-            RegWindowItem::ZeroBitOpt { .. }
-            | RegWindowItem::UnitVal { .. }
-            | RegWindowItem::FusedWindow { .. } => {}
-            RegWindowItem::Bool { m_idx, is_opt } => {
-                let fname = &cfields[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << 1) | (*{v_var} as u64); {n_var} += 1; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}{w_var} = ({w_var} << 1) | (({val_expr}).{fname} as u64);"
-                    );
-                    if dynamic_n {
-                        let _ = writeln!(out, "{body_indent}{n_var} += 1;");
-                    }
-                }
-            }
-            RegWindowItem::FixedBitString {
-                m_idx,
-                is_opt,
-                bits,
-            } => {
-                let fname = &cfields[*m_idx];
-                let mask = (1u64 << bits) - 1;
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u64) & 0x{mask:x}u64); {n_var} += {bits}; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}{w_var} = ({w_var} << {bits}) | ((({val_expr}).{fname} as u64) & 0x{mask:x}u64);"
-                    );
-                    if dynamic_n {
-                        let _ = writeln!(out, "{body_indent}{n_var} += {bits};");
-                    }
-                }
-            }
-            RegWindowItem::ConstrainedInt {
-                m_idx,
-                is_opt,
-                lb,
-                range,
-                bits,
-                ..
-            } => {
-                let fname = &cfields[*m_idx];
-                let emit_int = |expr: &str, ind: &str, out: &mut String| {
-                    let _ = writeln!(out, "{ind}let __v = {expr} as i64;");
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{ind}let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "{ind}if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
-                    );
-                    let _ = writeln!(out, "{ind}{w_var} = ({w_var} << {bits}) | __off;");
-                    if dynamic_n {
-                        let _ = writeln!(out, "{ind}{n_var} += {bits};");
-                    }
-                };
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
-                    );
-                    let ind = format!("{body_indent}    ");
-                    emit_int(&format!("*{v_var}"), &ind, out);
-                    let _ = writeln!(out, "{body_indent}}}");
-                } else {
-                    let _ = writeln!(out, "{body_indent}{{");
-                    let ind = format!("{body_indent}    ");
-                    emit_int(&format!("({val_expr}).{fname}"), &ind, out);
-                    let _ = writeln!(out, "{body_indent}}}");
-                }
-            }
-            RegWindowItem::NonExtEnum {
-                m_idx,
-                is_opt,
-                bits,
-                ..
-            } => {
-                let fname = &cfields[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u32) as u64); {n_var} += {bits}; }}"
-                    );
-                } else {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}{w_var} = ({w_var} << {bits}) | ((({val_expr}).{fname} as u32) as u64);"
-                    );
-                    if dynamic_n {
-                        let _ = writeln!(out, "{body_indent}{n_var} += {bits};");
-                    }
-                }
-            }
-            RegWindowItem::ExtEnum {
-                m_idx,
-                is_opt,
-                root_bits,
-                ..
-            } => {
-                let fname = &cfields[*m_idx];
-                let total_bits = 1 + root_bits;
-                let emit_ext = |expr: &str, ind: &str, out: &mut String| {
-                    let _ = writeln!(out, "{ind}if let Some(__ei) = {expr}.__root_index() {{");
-                    let _ = writeln!(
-                        out,
-                        "{ind}    {w_var} = ({w_var} << {total_bits}) | (__ei as u64);"
-                    );
-                    let _ = writeln!(out, "{ind}    {n_var} += {total_bits};");
-                    let _ = writeln!(out, "{ind}}} else {{");
-                    let _ = writeln!(out, "{ind}    if {n_var} != 0 {{");
-                    let _ = writeln!(out, "{ind}        writer.{flush_fn}({w_var}, {n_var})?;");
-                    let _ = writeln!(out, "{ind}        {w_var} = 0;");
-                    let _ = writeln!(out, "{ind}        {n_var} = 0;");
-                    let _ = writeln!(out, "{ind}    }}");
-                    let _ = writeln!(out, "{ind}    {expr}.encode(writer, predictor)?;");
-                    let _ = writeln!(out, "{ind}}}");
-                };
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
-                    );
-                    let ind = format!("{body_indent}    ");
-                    emit_ext(&v_var, &ind, out);
-                    let _ = writeln!(out, "{body_indent}}}");
-                } else {
-                    emit_ext(&format!("({val_expr}).{fname}"), &body_indent, out);
-                }
-            }
-            RegWindowItem::NestedLeaf {
-                m_idx,
-                is_opt,
-                leaf: sub,
-            } => {
-                let fname = &cfields[*m_idx];
-                if *is_opt {
-                    let _ = writeln!(
-                        out,
-                        "{body_indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
-                    );
-                    let ind = format!("{body_indent}    ");
-                    emit_nested_leaf_encode(
-                        out,
-                        ctx,
-                        &v_var,
-                        sub,
-                        w_var,
-                        n_var,
-                        dynamic_n,
-                        flush_fn,
-                        &ind,
-                        depth + 1,
-                    );
-                    let _ = writeln!(out, "{body_indent}}}");
-                } else {
-                    let _ = writeln!(out, "{body_indent}{{");
-                    let ind = format!("{body_indent}    ");
-                    emit_nested_leaf_encode(
-                        out,
-                        ctx,
-                        &format!("&({val_expr}).{fname}"),
-                        sub,
-                        w_var,
-                        n_var,
-                        dynamic_n,
-                        flush_fn,
-                        &ind,
-                        depth + 1,
-                    );
-                    let _ = writeln!(out, "{body_indent}}}");
-                }
-            }
-        }
+        emit_reg_window_encode_item(
+            out,
+            ctx,
+            val_expr,
+            cfields,
+            &[],
+            w_var,
+            n_var,
+            dynamic_n,
+            flush_fn,
+            item,
+            &body_indent,
+            depth,
+        );
     }
 
     if guard_mask != 0 {
         let _ = writeln!(out, "{indent}}}");
+    }
+}
+
+/// Packs one [`RegWindowItem`] from `val_expr` into caller-owned bit accumulator `(w_var, n_var)`.
+/// Shared by [`emit_nested_leaf_encode`] and [`emit_uper_encode_container_window`].
+#[allow(clippy::too_many_arguments)]
+fn emit_reg_window_encode_item(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    val_expr: &str,
+    field_names: &[String],
+    segments: &[SeqRootSegment],
+    w_var: &str,
+    n_var: &str,
+    dynamic_n: bool,
+    flush_fn: &str,
+    item: &RegWindowItem,
+    indent: &str,
+    depth: usize,
+) {
+    let v_var = format!("__lv{depth}");
+    match item {
+        RegWindowItem::ZeroBitOpt { .. } | RegWindowItem::UnitVal { .. } => {}
+        RegWindowItem::FusedWindow { seg_idx, width } => {
+            let SeqRootSegment::FusedBitWindow(run) = &segments[*seg_idx] else {
+                unreachable!();
+            };
+            let shift = 64 - width;
+            let _ = writeln!(out, "{indent}{{");
+            let _ = writeln!(out, "{indent}    let mut __win: u64 = 0;");
+            for f in &run.fields {
+                let fname = &field_names[f.member_offset];
+                emit_fused_field_encode(out, ctx, &format!("({val_expr}).{fname}"), f, 0);
+            }
+            let _ = writeln!(
+                out,
+                "{indent}    {w_var} = ({w_var} << {width}) | (__win >> {shift});"
+            );
+            if dynamic_n {
+                let _ = writeln!(out, "{indent}    {n_var} += {width};");
+            }
+            let _ = writeln!(out, "{indent}}}");
+        }
+        RegWindowItem::Bool { m_idx, is_opt } => {
+            let fname = &field_names[*m_idx];
+            if *is_opt {
+                let _ = writeln!(
+                    out,
+                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << 1) | (*{v_var} as u64); {n_var} += 1; }}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{indent}{w_var} = ({w_var} << 1) | (({val_expr}).{fname} as u64);"
+                );
+                if dynamic_n {
+                    let _ = writeln!(out, "{indent}{n_var} += 1;");
+                }
+            }
+        }
+        RegWindowItem::FixedBitString {
+            m_idx,
+            is_opt,
+            bits,
+        } => {
+            let fname = &field_names[*m_idx];
+            let mask = (1u64 << bits) - 1;
+            if *is_opt {
+                let _ = writeln!(
+                    out,
+                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u64) & 0x{mask:x}u64); {n_var} += {bits}; }}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{indent}{w_var} = ({w_var} << {bits}) | ((({val_expr}).{fname} as u64) & 0x{mask:x}u64);"
+                );
+                if dynamic_n {
+                    let _ = writeln!(out, "{indent}{n_var} += {bits};");
+                }
+            }
+        }
+        RegWindowItem::ConstrainedInt {
+            m_idx,
+            is_opt,
+            lb,
+            range,
+            bits,
+            ..
+        } => {
+            let fname = &field_names[*m_idx];
+            let emit_int = |expr: &str, ind: &str, out: &mut String| {
+                let _ = writeln!(out, "{ind}let __v = {expr} as i64;");
+                let _ = writeln!(
+                    out,
+                    "{ind}if __v < {lb} {{ return Err(CodecError::InvalidConstraint); }}"
+                );
+                let _ = writeln!(
+                    out,
+                    "{ind}let __off = (__v as u64).wrapping_sub({lb}i64 as u64);"
+                );
+                let _ = writeln!(
+                    out,
+                    "{ind}if __off >= {range} {{ return Err(CodecError::InvalidConstraint); }}"
+                );
+                let _ = writeln!(out, "{ind}{w_var} = ({w_var} << {bits}) | __off;");
+                if dynamic_n {
+                    let _ = writeln!(out, "{ind}{n_var} += {bits};");
+                }
+            };
+            if *is_opt {
+                let _ = writeln!(
+                    out,
+                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
+                );
+                let ind = format!("{indent}    ");
+                emit_int(&format!("*{v_var}"), &ind, out);
+                let _ = writeln!(out, "{indent}}}");
+            } else {
+                let _ = writeln!(out, "{indent}{{");
+                let ind = format!("{indent}    ");
+                emit_int(&format!("({val_expr}).{fname}"), &ind, out);
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
+        RegWindowItem::NonExtEnum {
+            m_idx,
+            is_opt,
+            bits,
+            ..
+        } => {
+            let fname = &field_names[*m_idx];
+            if *is_opt {
+                let _ = writeln!(
+                    out,
+                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{ {w_var} = ({w_var} << {bits}) | ((*{v_var} as u32) as u64); {n_var} += {bits}; }}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{indent}{w_var} = ({w_var} << {bits}) | ((({val_expr}).{fname} as u32) as u64);"
+                );
+                if dynamic_n {
+                    let _ = writeln!(out, "{indent}{n_var} += {bits};");
+                }
+            }
+        }
+        RegWindowItem::ExtEnum {
+            m_idx,
+            is_opt,
+            root_bits,
+            ..
+        } => {
+            let fname = &field_names[*m_idx];
+            let total_bits = 1 + root_bits;
+            let emit_ext = |expr: &str, ind: &str, out: &mut String| {
+                let _ = writeln!(out, "{ind}if let Some(__ei) = {expr}.__root_index() {{");
+                let _ = writeln!(
+                    out,
+                    "{ind}    {w_var} = ({w_var} << {total_bits}) | (__ei as u64);"
+                );
+                let _ = writeln!(out, "{ind}    {n_var} += {total_bits};");
+                let _ = writeln!(out, "{ind}}} else {{");
+                let _ = writeln!(out, "{ind}    if {n_var} != 0 {{");
+                let _ = writeln!(out, "{ind}        writer.{flush_fn}({w_var}, {n_var})?;");
+                let _ = writeln!(out, "{ind}        {w_var} = 0;");
+                let _ = writeln!(out, "{ind}        {n_var} = 0;");
+                let _ = writeln!(out, "{ind}    }}");
+                let _ = writeln!(out, "{ind}    {expr}.encode(writer, predictor)?;");
+                let _ = writeln!(out, "{ind}}}");
+            };
+            if *is_opt {
+                let _ = writeln!(
+                    out,
+                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
+                );
+                let ind = format!("{indent}    ");
+                emit_ext(&v_var, &ind, out);
+                let _ = writeln!(out, "{indent}}}");
+            } else {
+                emit_ext(&format!("({val_expr}).{fname}"), indent, out);
+            }
+        }
+        RegWindowItem::NestedLeaf {
+            m_idx,
+            is_opt,
+            leaf: sub,
+        } => {
+            let fname = &field_names[*m_idx];
+            if *is_opt {
+                let _ = writeln!(
+                    out,
+                    "{indent}if let Some({v_var}) = ({val_expr}).{fname}.as_ref() {{"
+                );
+                let ind = format!("{indent}    ");
+                emit_nested_leaf_encode(
+                    out,
+                    ctx,
+                    &v_var,
+                    sub,
+                    w_var,
+                    n_var,
+                    dynamic_n,
+                    flush_fn,
+                    &ind,
+                    depth + 1,
+                );
+                let _ = writeln!(out, "{indent}}}");
+            } else {
+                let _ = writeln!(out, "{indent}{{");
+                let ind = format!("{indent}    ");
+                emit_nested_leaf_encode(
+                    out,
+                    ctx,
+                    &format!("&({val_expr}).{fname}"),
+                    sub,
+                    w_var,
+                    n_var,
+                    dynamic_n,
+                    flush_fn,
+                    &ind,
+                    depth + 1,
+                );
+                let _ = writeln!(out, "{indent}}}");
+            }
+        }
     }
 }
 
@@ -1001,38 +1054,92 @@ pub(super) fn emit_uper_decode_window(
         let _ = writeln!(out, "        let __raw_len = {buf_var} >> {rshift};");
         let _ = writeln!(out, "        {buf_var} <<= {};", tail.len_bits);
         let _ = writeln!(out, "        {left_var} -= {};", tail.len_bits);
-        let _ = writeln!(
-            out,
-            "        if {left_var} < 0 {{ return Err(CodecError::UnexpectedEof); }}"
-        );
-        let _ = writeln!(
-            out,
-            "        reader.commit_window({buf_var}, {left_var} as u32);"
-        );
-        if (tail.len_range & (tail.len_range - 1)) != 0 {
+
+        let reg_win_tail = if ctx.rule() == CodegenRule::Uper
+            && matches!(
+                ctx.decisions().seq_of_decision(ctx.ir(), tail.concrete_tid),
+                SeqOfDecision::Standard
+            )
+            && let Some(LogicalType::SeqOf(so)) = ctx.model().logical_type(tail.concrete_tid)
+            && so.static_cap == 0
+            && so.elem_storage == EdgeStorage::Inline
+            && let Some(info) = ctx
+                .decisions()
+                .decision(so.elem_concrete)
+                .and_then(|d| d.struct_plan())
+                .and_then(|sp| sp.emit_reg_window_methods)
+        {
+            Some((so.elem_tid, so.elem_concrete, info))
+        } else {
+            None
+        };
+
+        if let Some((elem_tid, elem_concrete, info)) = reg_win_tail {
+            if (tail.len_range & (tail.len_range - 1)) != 0 {
+                let _ = writeln!(
+                    out,
+                    "        if __raw_len >= {} {{ return Err(if {left_var} < 0 {{ CodecError::UnexpectedEof }} else {{ CodecError::InvalidConstraint }}); }}",
+                    tail.len_range
+                );
+            }
             let _ = writeln!(
                 out,
-                "        if __raw_len >= {} {{ return Err(CodecError::InvalidConstraint); }}",
-                tail.len_range
+                "        let __cnt = {}usize + (__raw_len as usize);",
+                tail.lb
             );
+            let elem_ty = rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), elem_tid, false, "'a");
+            let elem_name = ctx.names().type_name(elem_concrete);
+            let _ = writeln!(
+                out,
+                "        let __v = /* SAFETY: `{elem_name}::__decode_reg_window` initializes every slot on `Ok(())`. */ unsafe {{ decode_reg_window_struct_slice_in_window::<{elem_ty}, {}, {}, _>(reader, arena, __cnt, &mut {buf_var}, &mut {left_var}, |r, a, s, b, l| {elem_name}::__decode_reg_window(r, a, s, b, l))? }};",
+                info.max_bits, info.min_bits
+            );
+            let _ = writeln!(
+                out,
+                "        /* SAFETY: `dst` is aligned and writable. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(__v); }}"
+            );
+            let _ = writeln!(
+                out,
+                "        if {left_var} < 0 {{ return Err(CodecError::UnexpectedEof); }}"
+            );
+            let _ = writeln!(
+                out,
+                "        reader.commit_window({buf_var}, {left_var} as u32);"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        if {left_var} < 0 {{ return Err(CodecError::UnexpectedEof); }}"
+            );
+            let _ = writeln!(
+                out,
+                "        reader.commit_window({buf_var}, {left_var} as u32);"
+            );
+            if (tail.len_range & (tail.len_range - 1)) != 0 {
+                let _ = writeln!(
+                    out,
+                    "        if __raw_len >= {} {{ return Err(CodecError::InvalidConstraint); }}",
+                    tail.len_range
+                );
+            }
+            let _ = writeln!(
+                out,
+                "        let __cnt = {}usize + (__raw_len as usize);",
+                tail.lb
+            );
+            let _ = writeln!(
+                out,
+                "        let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }};"
+            );
+            let body_stmt = ctx.emit_decode_seq_of_body_with_len_into_stmt(
+                tail.concrete_tid,
+                "__cnt",
+                "__slot",
+                "reader",
+                "arena",
+            );
+            let _ = writeln!(out, "        {body_stmt}");
         }
-        let _ = writeln!(
-            out,
-            "        let __cnt = {}usize + (__raw_len as usize);",
-            tail.lb
-        );
-        let _ = writeln!(
-            out,
-            "        let __slot = unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}) }};"
-        );
-        let body_stmt = ctx.emit_decode_seq_of_body_with_len_into_stmt(
-            tail.concrete_tid,
-            "__cnt",
-            "__slot",
-            "reader",
-            "arena",
-        );
-        let _ = writeln!(out, "        {body_stmt}");
     } else if standalone_prefix {
         let _ = writeln!(
             out,
@@ -1056,6 +1163,7 @@ pub(super) fn emit_uper_decode_window(
             } else {
                 Some((buf_var, left_var))
             },
+            "        ",
         );
     }
 }
@@ -1067,13 +1175,15 @@ pub(super) fn emit_cold_opt_decode_guard(
     field_names: &[String],
     cold: &ColdOptOutlinePlan,
     reg_window_vars: Option<(&str, &str)>,
+    indent: &str,
 ) {
     let _ = writeln!(
         out,
-        "        if (preamble & 0x{:x}u64) == 0 {{",
+        "{indent}if (preamble & 0x{:x}u64) == 0 {{",
         cold.cold_opt_mask
     );
-    let _ = writeln!(out, "            unsafe {{");
+    let _ = writeln!(out, "{indent}    unsafe {{");
+    let none_ind = format!("{indent}        ");
     for &m_idx in &cold.cold_members {
         let fname = &field_names[m_idx];
         emit_opt_write_none_stmt(
@@ -1081,34 +1191,34 @@ pub(super) fn emit_cold_opt_decode_guard(
             s.root_fields[m_idx].opt_repr,
             "dst",
             fname,
-            "                ",
+            &none_ind,
         );
     }
-    let _ = writeln!(out, "            }}");
-    let _ = writeln!(out, "        }} else {{");
+    let _ = writeln!(out, "{indent}    }}");
+    let _ = writeln!(out, "{indent}}} else {{");
     if let Some((buf_var, left_var)) = reg_window_vars {
         let _ = writeln!(
             out,
-            "            if {left_var} < 0 {{ return Err(CodecError::UnexpectedEof); }}"
+            "{indent}    if {left_var} < 0 {{ return Err(CodecError::UnexpectedEof); }}"
         );
         let _ = writeln!(
             out,
-            "            reader.commit_window({buf_var}, {left_var} as u32);"
+            "{indent}    reader.commit_window({buf_var}, {left_var} as u32);"
         );
         let _ = writeln!(
             out,
-            "            unsafe {{ Self::__decode_cold_opts(reader, arena, dst, preamble)?; }}"
+            "{indent}    unsafe {{ Self::__decode_cold_opts(reader, arena, dst, preamble)?; }}"
         );
-        let _ = writeln!(out, "            let (__rb, __rl) = reader.snapshot_window();");
-        let _ = writeln!(out, "            {buf_var} = __rb;");
-        let _ = writeln!(out, "            {left_var} = __rl as i32;");
+        let _ = writeln!(out, "{indent}    let (__rb, __rl) = reader.snapshot_window();");
+        let _ = writeln!(out, "{indent}    {buf_var} = __rb;");
+        let _ = writeln!(out, "{indent}    {left_var} = __rl as i32;");
     } else {
         let _ = writeln!(
             out,
-            "            unsafe {{ Self::__decode_cold_opts(reader, arena, dst, preamble)?; }}"
+            "{indent}    unsafe {{ Self::__decode_cold_opts(reader, arena, dst, preamble)?; }}"
         );
     }
-    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "{indent}}}");
 }
 
 // ===========================================================================
@@ -1369,6 +1479,489 @@ pub(super) fn emit_uper_encode_reg_window_body(
             out,
             "            self.__encode_cold_opts(writer, predictor)?;"
         );
+        let _ = writeln!(out, "        }}");
+    }
+}
+
+// ===========================================================================
+// 4. Two-Level Register-Window Container Body (`__decode_in_window` / `__encode_in_window`)
+// ===========================================================================
+
+/// Emits an inline register-window refill guard ensuring `{left_var} >= min_bits` (or stream EOF),
+/// checking `{left_var} < 0` before committing to `reader`.
+fn emit_window_refill_check(
+    out: &mut String,
+    min_bits: u32,
+    buf_var: &str,
+    left_var: &str,
+    indent: &str,
+) {
+    let _ = writeln!(out, "{indent}if {left_var} < {min_bits} {{");
+    let _ = writeln!(
+        out,
+        "{indent}    if {left_var} < 0 {{ return Err(CodecError::UnexpectedEof); }}"
+    );
+    let _ = writeln!(
+        out,
+        "{indent}    reader.commit_window({buf_var}, {left_var} as u32);"
+    );
+    let _ = writeln!(out, "{indent}    reader.refill_window_slow();");
+    let _ = writeln!(out, "{indent}    let (__rb, __rl) = reader.snapshot_window();");
+    let _ = writeln!(out, "{indent}    {buf_var} = __rb;");
+    let _ = writeln!(out, "{indent}    {left_var} = __rl as i32;");
+    let _ = writeln!(out, "{indent}}}");
+}
+
+/// Emits an inline bit-accumulator pre-flush guard ensuring `__n <= 63 - step_max_bits`.
+fn emit_encode_pre_flush(out: &mut String, step_max_bits: u32, indent: &str) {
+    debug_assert!((1..=63).contains(&step_max_bits));
+    let flush_at = 63 - step_max_bits;
+    let _ = writeln!(out, "{indent}if __n > {flush_at} {{");
+    let _ = writeln!(out, "{indent}    writer.write_bits_flush_cold(__w, __n)?;");
+    let _ = writeln!(out, "{indent}    __w = 0;");
+    let _ = writeln!(out, "{indent}    __n = 0;");
+    let _ = writeln!(out, "{indent}}}");
+}
+
+/// Emits the body of `__decode_in_window` for a verified [`RegWindowContainerPlan`], reusing
+/// caller's live `(buf_var, left_var)` register window across prefix fields, 1–2 hot
+/// `SEQUENCE OF <RegWindowStruct>` lists, light fields, and optional cold outlined tail fields.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_uper_decode_container_window(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    s: &StructModel,
+    segments: &[SeqRootSegment],
+    field_names: &[String],
+    opt_pos_map: &BTreeMap<usize, usize>,
+    plan: &RegWindowContainerPlan,
+    buf_var: &str,
+    left_var: &str,
+) {
+    let opt_count = s.opt_root_count;
+
+    // 1. Single upfront refill covering header + prefix items + first hot list's length determinant.
+    emit_window_refill_check(out, plan.initial_refill_bits, buf_var, left_var, "        ");
+
+    if plan.opt_count > 0 {
+        let rshift = 64 - plan.opt_count;
+        let _ = writeln!(out, "        let preamble: u64 = {buf_var} >> {rshift};");
+        let _ = writeln!(out, "        {buf_var} <<= {};", plan.opt_count);
+        let _ = writeln!(out, "        {left_var} -= {};", plan.opt_count);
+    }
+
+    // 2. Optional 2B all-optional fast-skip guard.
+    let use_fast_skip = plan.all_opt_payload_mask.count_ones() >= 2;
+    let body_ind = if use_fast_skip {
+        let mut all_zb = Vec::new();
+        for item in &plan.prefix_items {
+            if let RegWindowItem::ZeroBitOpt { m_idx, kind } = *item {
+                all_zb.push((m_idx, kind));
+            }
+        }
+        for step in &plan.steps {
+            if let ContainerStep::LightGroup { items, .. } = step {
+                for item in items {
+                    if let RegWindowItem::ZeroBitOpt { m_idx, kind } = *item {
+                        all_zb.push((m_idx, kind));
+                    }
+                }
+            }
+        }
+        all_zb.extend_from_slice(&plan.post_cold_zero_bit_opts);
+        emit_zero_bit_opt_batch_writes(
+            out,
+            "dst",
+            field_names,
+            "preamble",
+            opt_count,
+            opt_pos_map,
+            &all_zb,
+            "        ",
+        );
+        let _ = writeln!(
+            out,
+            "        if (preamble & 0x{:x}u64) == 0 {{",
+            plan.all_opt_payload_mask
+        );
+        let _ = writeln!(out, "            unsafe {{");
+        for f in &s.root_fields {
+            if !all_zb.iter().any(|&(m, _)| m == f.member_offset) {
+                let fname = &field_names[f.member_offset];
+                emit_opt_write_none_stmt(out, f.opt_repr, "dst", fname, "                ");
+            }
+        }
+        let _ = writeln!(out, "            }}");
+        let _ = writeln!(out, "        }} else {{");
+        "            "
+    } else {
+        "        "
+    };
+
+    // 3. Prefix items before the first hot list.
+    if !plan.prefix_items.is_empty() {
+        if use_fast_skip {
+            let filtered: Vec<RegWindowItem> = plan
+                .prefix_items
+                .iter()
+                .filter(|it| !matches!(it, RegWindowItem::ZeroBitOpt { .. }))
+                .cloned()
+                .collect();
+            if !filtered.is_empty() {
+                emit_reg_window_decode_items(
+                    out,
+                    ctx,
+                    "dst",
+                    field_names,
+                    segments,
+                    "preamble",
+                    opt_count,
+                    opt_pos_map,
+                    buf_var,
+                    left_var,
+                    &filtered,
+                    body_ind,
+                    0,
+                );
+            }
+        } else {
+            emit_reg_window_decode_items(
+                out,
+                ctx,
+                "dst",
+                field_names,
+                segments,
+                "preamble",
+                opt_count,
+                opt_pos_map,
+                buf_var,
+                left_var,
+                &plan.prefix_items,
+                body_ind,
+                0,
+            );
+        }
+    }
+
+    // 4. Ordered hot lists & interleaved/trailing light groups.
+    for (step_idx, step) in plan.steps.iter().enumerate() {
+        match step {
+            ContainerStep::HotList(hl) => {
+                let f = &s.root_fields[hl.m_idx];
+                let fname = &field_names[hl.m_idx];
+                let elem_name = ctx.names().type_name(hl.elem_concrete);
+                let Some(LogicalType::SeqOf(so)) = ctx.model().logical_type(hl.seq_of_tid) else {
+                    unreachable!("ContainerHotList seq_of_tid must be LogicalType::SeqOf");
+                };
+                let elem_ty =
+                    rust_type_expr(ctx.ir(), ctx.model(), ctx.names(), so.elem_tid, false, "'a");
+
+                let emit_list_decode = |ind: &str, out: &mut String| {
+                    if step_idx > 0 {
+                        emit_window_refill_check(out, hl.len_bits, buf_var, left_var, ind);
+                    }
+                    let rshift = 64 - hl.len_bits;
+                    let _ = writeln!(out, "{ind}let __raw_len = {buf_var} >> {rshift};");
+                    let _ = writeln!(out, "{ind}{buf_var} <<= {};", hl.len_bits);
+                    let _ = writeln!(out, "{ind}{left_var} -= {};", hl.len_bits);
+                    if (hl.len_range & (hl.len_range - 1)) != 0 {
+                        let _ = writeln!(
+                            out,
+                            "{ind}if __raw_len >= {} {{ return Err(if {left_var} < 0 {{ CodecError::UnexpectedEof }} else {{ CodecError::InvalidConstraint }}); }}",
+                            hl.len_range
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{ind}let __cnt = {}usize + (__raw_len as usize);",
+                        hl.lb
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{ind}let __v = /* SAFETY: `{elem_name}::__decode_reg_window` initializes every slot on `Ok(())`. */ unsafe {{ decode_reg_window_struct_slice_in_window::<{elem_ty}, {}, {}, _>(reader, arena, __cnt, &mut {buf_var}, &mut {left_var}, |r, a, s, b, l| {elem_name}::__decode_reg_window(r, a, s, b, l))? }};",
+                        hl.elem_info.max_bits, hl.elem_info.min_bits
+                    );
+                    if !hl.is_opt {
+                        let _ = writeln!(
+                            out,
+                            "{ind}/* SAFETY: `dst` is aligned and writable. */ unsafe {{ core::ptr::addr_of_mut!((*dst).{fname}).write(__v); }}"
+                        );
+                    } else if f.opt_repr == OptionalRepr::OptSlice {
+                        let _ = writeln!(
+                            out,
+                            "{ind}/* SAFETY: `dst` is aligned and writable. */ unsafe {{ OptSlice::write_some_at(core::ptr::addr_of_mut!((*dst).{fname}), __v); }}"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{ind}/* SAFETY: `dst` is aligned and writable. */ unsafe {{ let __s = core::ptr::addr_of_mut!((*dst).{fname}); AsnOpt::some_payload_ptr(__s).write(__v); AsnOpt::mark_some_at(__s); }}"
+                        );
+                    }
+                };
+
+                if hl.is_opt {
+                    let pres = named_opt_pres_cond("preamble", opt_count, opt_pos_map, hl.m_idx);
+                    let _ = writeln!(out, "{body_ind}if {pres} {{");
+                    let inner_ind = format!("{body_ind}    ");
+                    emit_list_decode(&inner_ind, out);
+                    let _ = writeln!(out, "{body_ind}}} else {{");
+                    let _ = writeln!(out, "{body_ind}    unsafe {{");
+                    let none_ind = format!("{body_ind}        ");
+                    emit_opt_write_none_stmt(out, f.opt_repr, "dst", fname, &none_ind);
+                    let _ = writeln!(out, "{body_ind}    }}");
+                    let _ = writeln!(out, "{body_ind}}}");
+                } else {
+                    let _ = writeln!(out, "{body_ind}{{");
+                    let inner_ind = format!("{body_ind}    ");
+                    emit_list_decode(&inner_ind, out);
+                    let _ = writeln!(out, "{body_ind}}}");
+                }
+            }
+            ContainerStep::LightGroup {
+                items, max_bits, ..
+            } => {
+                if use_fast_skip {
+                    let filtered: Vec<RegWindowItem> = items
+                        .iter()
+                        .filter(|it| !matches!(it, RegWindowItem::ZeroBitOpt { .. }))
+                        .cloned()
+                        .collect();
+                    if !filtered.is_empty() {
+                        if *max_bits > 0 {
+                            emit_window_refill_check(out, *max_bits, buf_var, left_var, body_ind);
+                        }
+                        emit_reg_window_decode_items(
+                            out,
+                            ctx,
+                            "dst",
+                            field_names,
+                            segments,
+                            "preamble",
+                            opt_count,
+                            opt_pos_map,
+                            buf_var,
+                            left_var,
+                            &filtered,
+                            body_ind,
+                            0,
+                        );
+                    }
+                } else {
+                    if *max_bits > 0 {
+                        emit_window_refill_check(out, *max_bits, buf_var, left_var, body_ind);
+                    }
+                    emit_reg_window_decode_items(
+                        out,
+                        ctx,
+                        "dst",
+                        field_names,
+                        segments,
+                        "preamble",
+                        opt_count,
+                        opt_pos_map,
+                        buf_var,
+                        left_var,
+                        items,
+                        body_ind,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Any zero-bit optionals following `first_cold_member` (when not already emitted in 2B skip).
+    if !use_fast_skip && !plan.post_cold_zero_bit_opts.is_empty() {
+        emit_zero_bit_opt_batch_writes(
+            out,
+            "dst",
+            field_names,
+            "preamble",
+            opt_count,
+            opt_pos_map,
+            &plan.post_cold_zero_bit_opts,
+            body_ind,
+        );
+    }
+
+    // 6. Cold outlined optional tail fields.
+    if let Some(cold) = &plan.cold_opt {
+        emit_cold_opt_decode_guard(
+            out,
+            s,
+            field_names,
+            cold,
+            Some((buf_var, left_var)),
+            body_ind,
+        );
+    }
+
+    if use_fast_skip {
+        let _ = writeln!(out, "        }}");
+    }
+}
+
+/// Emits the body of `__encode_in_window` for a verified [`RegWindowContainerPlan`], reusing
+/// caller's live 64-bit accumulator `(__w, __n)` (`0 <= __n <= 63` on entry and exit).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_uper_encode_container_window(
+    out: &mut String,
+    ctx: &impl SharedEmitHooks,
+    s: &StructModel,
+    segments: &[SeqRootSegment],
+    field_names: &[String],
+    opt_root_offsets: &[usize],
+    plan: &RegWindowContainerPlan,
+) {
+    // 1. Pre-flush so header + prefix items + first hot list's length determinant fit in `<= 63` bits.
+    emit_encode_pre_flush(out, plan.initial_refill_bits, "        ");
+
+    if plan.opt_count > 0 {
+        emit_u64_preamble_binding(out, s, field_names, opt_root_offsets, false);
+        let _ = writeln!(out, "        __w = (__w << {}) | preamble;", plan.opt_count);
+        let _ = writeln!(out, "        __n += {};", plan.opt_count);
+    }
+
+    // 2. Optional 2B all-optional fast-skip guard.
+    let use_fast_skip = plan.all_opt_payload_mask.count_ones() >= 2;
+    let body_ind = if use_fast_skip {
+        let _ = writeln!(
+            out,
+            "        if (preamble & 0x{:x}u64) != 0 {{",
+            plan.all_opt_payload_mask
+        );
+        "            "
+    } else {
+        "        "
+    };
+
+    // 3. Prefix items.
+    for item in &plan.prefix_items {
+        emit_reg_window_encode_item(
+            out,
+            ctx,
+            "self",
+            field_names,
+            segments,
+            "__w",
+            "__n",
+            true,
+            "write_bits_flush_cold",
+            item,
+            body_ind,
+            0,
+        );
+    }
+
+    // 4. Ordered hot lists & interleaved/trailing light groups.
+    for (step_idx, step) in plan.steps.iter().enumerate() {
+        match step {
+            ContainerStep::HotList(hl) => {
+                let f = &s.root_fields[hl.m_idx];
+                let fname = &field_names[hl.m_idx];
+                let elem_name = ctx.names().type_name(hl.elem_concrete);
+
+                let emit_list_encode = |ind: &str, out: &mut String| {
+                    if hl.lb == 0 {
+                        let _ = writeln!(
+                            out,
+                            "{ind}if __sl.len() > {} {{ return Err(CodecError::InvalidConstraint); }}",
+                            hl.ub
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{ind}if __sl.len() < {} || __sl.len() > {} {{ return Err(CodecError::InvalidConstraint); }}",
+                            hl.lb, hl.ub
+                        );
+                    }
+                    if step_idx > 0 {
+                        emit_encode_pre_flush(out, hl.len_bits, ind);
+                    }
+                    if hl.lb == 0 {
+                        let _ = writeln!(
+                            out,
+                            "{ind}__w = (__w << {}) | (__sl.len() as u64);",
+                            hl.len_bits
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "{ind}__w = (__w << {}) | ((__sl.len() - {}) as u64);",
+                            hl.len_bits, hl.lb
+                        );
+                    }
+                    let _ = writeln!(out, "{ind}__n += {};", hl.len_bits);
+                    let _ = writeln!(
+                        out,
+                        "{ind}encode_reg_window_struct_slice_in_window::<_, {}, _>(writer, predictor, __sl, &mut __w, &mut __n, {elem_name}::__encode_reg_window)?;",
+                        hl.elem_info.max_bits
+                    );
+                };
+
+                if hl.is_opt {
+                    if f.opt_repr == OptionalRepr::OptSlice {
+                        let _ = writeln!(out, "{body_ind}if let Some(ref __v) = self.{fname}.get() {{");
+                    } else {
+                        let _ = writeln!(out, "{body_ind}if let Some(__v) = self.{fname}.as_ref() {{");
+                    }
+                    let inner_ind = format!("{body_ind}    ");
+                    let _ = writeln!(out, "{inner_ind}let __sl = *__v;");
+                    emit_list_encode(&inner_ind, out);
+                    let _ = writeln!(out, "{body_ind}}}");
+                } else {
+                    let _ = writeln!(out, "{body_ind}{{");
+                    let inner_ind = format!("{body_ind}    ");
+                    let _ = writeln!(out, "{inner_ind}let __sl = self.{fname};");
+                    emit_list_encode(&inner_ind, out);
+                    let _ = writeln!(out, "{body_ind}}}");
+                }
+            }
+            ContainerStep::LightGroup {
+                items, max_bits, ..
+            } => {
+                if *max_bits > 0 {
+                    emit_encode_pre_flush(out, *max_bits, body_ind);
+                    for item in items {
+                        emit_reg_window_encode_item(
+                            out,
+                            ctx,
+                            "self",
+                            field_names,
+                            segments,
+                            "__w",
+                            "__n",
+                            true,
+                            "write_bits_flush_cold",
+                            item,
+                            body_ind,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Cold outlined optional tail fields.
+    if let Some(cold) = &plan.cold_opt {
+        let _ = writeln!(
+            out,
+            "{body_ind}if (preamble & 0x{:x}u64) != 0 {{",
+            cold.cold_opt_mask
+        );
+        let _ = writeln!(
+            out,
+            "{body_ind}    if __n != 0 {{ writer.write_bits_flush_cold(__w, __n)?; __w = 0; __n = 0; }}"
+        );
+        let _ = writeln!(
+            out,
+            "{body_ind}    self.__encode_cold_opts(writer, predictor)?;"
+        );
+        let _ = writeln!(out, "{body_ind}}}");
+    }
+
+    if use_fast_skip {
         let _ = writeln!(out, "        }}");
     }
 }

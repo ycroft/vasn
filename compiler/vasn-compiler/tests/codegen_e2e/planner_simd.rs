@@ -1837,10 +1837,10 @@ fn e2e_unrolled_seq_structural_opt_2a_2b_2c_2d_bit_exact() {
             let cm_impl = extract_impl_block(&gen_unr.source, "CaMimoLike");
             assert!(
                 cm_impl.contains("reader.refill_for_window(13);")
-                    && cm_impl.contains("decode_reg_window_struct_slice::<FeatureSetLike, 7, 3, _>")
+                    && cm_impl.contains("decode_reg_window_struct_slice_in_window::<FeatureSetLike, 7, 3, _>")
                     && cm_impl.contains(".__root_index()")
-                    && cm_impl.contains("encode_reg_window_struct_slice::<_, 7, _>"),
-                "CaMimoLike (Uper) must use 2E refill_for_window(13) + RegWindowStruct slice decode/encode:\n{cm_impl}"
+                    && cm_impl.contains("encode_reg_window_struct_slice_in_window::<_, 7, _>"),
+                "CaMimoLike (Uper) must use 2E refill_for_window(13) + in-window RegWindowStruct slice decode/encode:\n{cm_impl}"
             );
             let cmf_impl = extract_impl_block(&gen_unr.source, "CaMimoFastLike");
             assert!(
@@ -2160,13 +2160,24 @@ fn e2e_uper_2e_nested_leaf_cold_outline_and_reg_window_loop_bit_exact() {
     );
     let comb_impl = extract_impl_block(&gen_auto.source, "WinComb");
     assert!(
-        comb_impl.contains("decode_reg_window_struct_slice::<BandParam1430Like<'a>, 10, 4, _>")
-            && comb_impl.contains("decode_reg_window_struct_slice::<BandParam1530Like<'a>, 7, 7, _>")
+        comb_impl.contains("fn __decode_in_window")
+            && comb_impl.contains("fn __encode_in_window")
+            && comb_impl.contains("decode_reg_window_struct_slice_in_window::<BandParam1430Like<'a>, 10, 4, _>")
+            && comb_impl.contains("decode_reg_window_struct_slice_in_window::<BandParam1530Like<'a>, 7, 7, _>")
             && comb_impl.contains("decode_reg_window_struct_slice::<EnumElemLike, 5, 3, _>")
-            && comb_impl.contains("encode_reg_window_struct_slice::<_, 10, _>")
-            && comb_impl.contains("encode_reg_window_struct_slice::<_, 7, _>")
+            && comb_impl.contains("encode_reg_window_struct_slice_in_window::<_, 10, _>")
+            && comb_impl.contains("encode_reg_window_struct_slice_in_window::<_, 7, _>")
             && comb_impl.contains("encode_reg_window_struct_slice::<_, 5, _>"),
-        "WinComb must dispatch all 3 SeqOfs to reg-window struct slice helpers:\n{comb_impl}"
+        "WinComb must dispatch hot SeqOfs via in-window reg-window container continuation:\n{comb_impl}"
+    );
+    assert!(
+        gen_auto
+            .source
+            .contains("decode_reg_window_container_slice::<WinComb<'a>, 3, _>")
+            && gen_auto
+                .source
+                .contains("encode_reg_window_container_slice(writer, predictor, __sl, (__sl.len() - 1) as u64, 3, WinComb::__encode_in_window)"),
+        "Win2ABMod TableVm custom codecs must hoist outer WinComb loop via decode/encode_reg_window_container_slice"
     );
 
     let lib_tbl = compile_generated_lib(&tmp.path, "win2ab_tbl", &gen_tbl.source, CodegenRule::Uper, &rlib_dir);
@@ -2321,6 +2332,373 @@ fn main() {
         &[
             ("win2ab_tbl", lib_tbl.as_path()),
             ("win2ab_auto", lib_auto.as_path()),
+        ],
+    );
+}
+
+#[test]
+fn e2e_uper_reg_window_container_layer0_layer1_bit_exact() {
+    let asn = r#"
+        RegWinContMod DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+            FlagSup ::= ENUMERATED { supported }
+            ExtCls ::= ENUMERATED { a, b, c, ... }
+            SmallEnum ::= ENUMERATED { n1, n3, n4 }
+
+            LeafElem ::= SEQUENCE {
+                cls  ExtCls,
+                tag  INTEGER (1..16) OPTIONAL,
+                flag FlagSup OPTIONAL
+            }
+
+            LeafDl ::= SEQUENCE {
+                mimo SmallEnum OPTIONAL,
+                idx  INTEGER (0..7)
+            }
+
+            ColdSub ::= SEQUENCE {
+                a OCTET STRING (SIZE (1..8)),
+                b INTEGER (0..1023) OPTIONAL
+            }
+
+            -- Shape 1: opt hot list + 2 trailing cold opt variable BIT STRINGs (multi-call-site).
+            CombColdBits ::= SEQUENCE {
+                items   SEQUENCE (SIZE (1..16)) OF LeafElem OPTIONAL,
+                txBits  BIT STRING (SIZE (1..384)) OPTIONAL,
+                rxBits  BIT STRING (SIZE (1..384)) OPTIONAL
+            }
+
+            -- Shape 2: opt hot list + trailing cold opt composite SEQUENCE.
+            CombColdSeq ::= SEQUENCE {
+                items   SEQUENCE (SIZE (1..16)) OF LeafDl OPTIONAL,
+                coldSub ColdSub OPTIONAL
+            }
+
+            -- Shape 3: mandatory prefix (int + extensible enum) + dual optional hot lists + trailing light opt enum.
+            DualBandContainer ::= SEQUENCE {
+                bandId   INTEGER (1..256),
+                extCls   ExtCls,
+                ulList   SEQUENCE (SIZE (1..8)) OF LeafElem OPTIONAL,
+                dlList   SEQUENCE (SIZE (1..8)) OF LeafDl OPTIONAL,
+                csiProc  SmallEnum OPTIONAL
+            }
+
+            -- Shape 4: zero preamble, mandatory hot list (min_bits >= 1).
+            MandListContainer ::= SEQUENCE {
+                ccList SEQUENCE (SIZE (1..5)) OF LeafElem
+            }
+
+            -- Shape 5: opt hot list with lb = 0 (empty inner list coverage).
+            ZeroLbContainer ::= SEQUENCE {
+                optList SEQUENCE (SIZE (0..7)) OF LeafDl OPTIONAL
+            }
+
+            -- Root stays in TableVm (> 12 fields / container mix) so TableVm SeqOfUnrolledNominalSlice
+            -- dispatches both Layer 0 LeafElem slices AND Layer 1 RegWindowContainer slices.
+            ContRoot ::= SEQUENCE {
+                directLeaves SEQUENCE (SIZE (1..16)) OF LeafElem,
+                coldBitsA    SEQUENCE (SIZE (1..8)) OF CombColdBits OPTIONAL,
+                coldBitsB    SEQUENCE (SIZE (1..16)) OF CombColdBits OPTIONAL,
+                coldSeqs     SEQUENCE (SIZE (1..8)) OF CombColdSeq OPTIONAL,
+                dualBands    SEQUENCE (SIZE (1..16)) OF DualBandContainer OPTIONAL,
+                mandLists    SEQUENCE (SIZE (1..8)) OF MandListContainer OPTIONAL,
+                zeroLbs      SEQUENCE (SIZE (0..8)) OF ZeroLbContainer
+            }
+        END
+    "#;
+
+    let compiled = compile_sources(&[("reg_win_cont.asn", asn)], &CompilerConfig::default())
+        .expect("compile RegWinContMod");
+    let view = compiled.tables.as_view();
+    let rlib_dir = ensure_runtime_rlibs();
+    let tmp = TempDir::new("e2e_reg_win_cont");
+
+    let tbl_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["ContRoot".to_owned()],
+        profile: CodegenProfile::pure_table(),
+        no_std_header: true,
+    };
+    let auto_cfg = CodegenConfig {
+        rule: CodegenRule::Uper,
+        roots: vec!["ContRoot".to_owned()],
+        profile: CodegenProfile::auto_unroll(),
+        no_std_header: true,
+    };
+    let gen_tbl = generate_rust(&view, &tbl_cfg).expect("generate table");
+    let gen_auto = generate_rust(&view, &auto_cfg).expect("generate auto");
+
+    // Layer 0 #2: TableVm custom decode dispatches directLeaves to decode_reg_window_struct_slice.
+    assert!(
+        gen_auto
+            .source
+            .contains("decode_reg_window_struct_slice::<LeafElem,"),
+        "TableVm custom decode must dispatch directLeaves via decode_reg_window_struct_slice"
+    );
+
+    // Layer 1: all 5 container shapes must emit __decode_in_window / __encode_in_window.
+    for cname in [
+        "CombColdBits",
+        "CombColdSeq",
+        "DualBandContainer",
+        "MandListContainer",
+        "ZeroLbContainer",
+    ] {
+        let imp = extract_impl_block(&gen_auto.source, cname);
+        assert!(
+            imp.contains("fn __decode_in_window")
+                && imp.contains("fn __encode_in_window")
+                && imp.contains("decode_reg_window_struct_slice_in_window")
+                && imp.contains("encode_reg_window_struct_slice_in_window"),
+            "{cname} must emit two-level RegWindowContainer methods:\n{imp}"
+        );
+    }
+    // Trailing cold opt helpers on CombColdBits & CombColdSeq.
+    for cname in ["CombColdBits", "CombColdSeq"] {
+        let imp = extract_impl_block(&gen_auto.source, cname);
+        assert!(
+            imp.contains("fn __decode_cold_opts") && imp.contains("fn __encode_cold_opts"),
+            "{cname} must outline trailing cold optionals:\n{imp}"
+        );
+    }
+    // TableVm custom decode & encode must hoist outer loops via decode/encode_reg_window_container_slice.
+    for cname in [
+        "CombColdBits",
+        "CombColdSeq",
+        "DualBandContainer",
+        "MandListContainer",
+        "ZeroLbContainer",
+    ] {
+        assert!(
+            gen_auto
+                .source
+                .contains(&format!("{cname}::__decode_in_window"))
+                && gen_auto
+                    .source
+                    .contains(&format!("{cname}::__encode_in_window")),
+            "ContRoot TableVm must dispatch {cname} slices via container window helpers"
+        );
+    }
+
+    let lib_tbl = compile_generated_lib(
+        &tmp.path,
+        "rwc_tbl",
+        &gen_tbl.source,
+        CodegenRule::Uper,
+        &rlib_dir,
+    );
+    let lib_auto = compile_generated_lib(
+        &tmp.path,
+        "rwc_auto",
+        &gen_auto.source,
+        CodegenRule::Uper,
+        &rlib_dir,
+    );
+
+    let harness = r#"
+extern crate vasn_codec_uper;
+extern crate rwc_tbl;
+extern crate rwc_auto;
+
+use vasn_codec_uper::{
+    AsnOpt, BitSlice, BumpArena, CodecError, OpenTypeLenPredictor, OptBitSlice, OptSlice,
+    OptUnitFlag,
+};
+
+fn roundtrip_check(msg: &rwc_auto::ContRoot<'_>) -> Vec<u8> {
+    let mut pred = OpenTypeLenPredictor::new();
+    let mut buf_a = [0u8; 8192];
+    let enc_a = msg.encode_pdu(&mut buf_a, &mut pred).expect("auto encode");
+
+    let mut mem_t = [0u8; 65536];
+    let mut a_t = BumpArena::new(&mut mem_t);
+    let dec_t = rwc_tbl::ContRoot::decode_pdu(enc_a, &mut a_t).expect("table decode");
+    let mut buf_t = [0u8; 8192];
+    let enc_t = dec_t.encode_pdu(&mut buf_t, &mut pred).expect("table encode");
+    assert_eq!(enc_a, enc_t, "auto vs table wire mismatch");
+
+    let mut mem_a = [0u8; 65536];
+    let mut a_a = BumpArena::new(&mut mem_a);
+    let dec_a = rwc_auto::ContRoot::decode_pdu(enc_a, &mut a_a).expect("auto decode");
+    assert_eq!(dec_a, msg, "auto roundtrip structural mismatch");
+
+    let mut buf_a2 = [0u8; 8192];
+    let enc_a2 = dec_a.encode_pdu(&mut buf_a2, &mut pred).expect("auto re-encode");
+    assert_eq!(enc_a, enc_a2, "auto re-encode mismatch");
+    enc_a.to_vec()
+}
+
+fn main() {
+    let leaves = [
+        rwc_auto::LeafElem {
+            cls: rwc_auto::ExtCls::A,
+            tag: AsnOpt::None,
+            flag: OptUnitFlag::none(),
+        },
+        rwc_auto::LeafElem {
+            cls: rwc_auto::ExtCls::C,
+            tag: AsnOpt::Some(16),
+            flag: OptUnitFlag::some(rwc_auto::FlagSup::Supported),
+        },
+        rwc_auto::LeafElem {
+            cls: rwc_auto::ExtCls::UnknownExt(0),
+            tag: AsnOpt::Some(1),
+            flag: OptUnitFlag::none(),
+        },
+        rwc_auto::LeafElem {
+            cls: rwc_auto::ExtCls::UnknownExt(70),
+            tag: AsnOpt::None,
+            flag: OptUnitFlag::some(rwc_auto::FlagSup::Supported),
+        },
+    ];
+    let dls = [
+        rwc_auto::LeafDl { mimo: AsnOpt::None, idx: 0 },
+        rwc_auto::LeafDl { mimo: AsnOpt::Some(rwc_auto::SmallEnum::N3), idx: 5 },
+        rwc_auto::LeafDl { mimo: AsnOpt::Some(rwc_auto::SmallEnum::N4), idx: 7 },
+    ];
+    let tx_bits_raw = [0b1011_0101u8, 0b1100_0000u8];
+    let rx_bits_5_raw = [0b0101_1000u8];
+    let rx_bits_7_raw = [0b0101_1010u8];
+
+    // 1. Rich payload hitting all presence combos, cold opts present & absent, ext enum root & ext, empty inner list.
+    let cold_bits = [
+        // All absent (2B fast-skip)
+        rwc_auto::CombColdBits {
+            items: OptSlice::none(),
+            tx_bits: OptBitSlice::none(),
+            rx_bits: OptBitSlice::none(),
+        },
+        // Hot list only (cold absent fast path)
+        rwc_auto::CombColdBits {
+            items: OptSlice::some(&leaves[..2]),
+            tx_bits: OptBitSlice::none(),
+            rx_bits: OptBitSlice::none(),
+        },
+        // Hot list + both cold BIT STRINGs present
+        rwc_auto::CombColdBits {
+            items: OptSlice::some(&leaves),
+            tx_bits: OptBitSlice::some(BitSlice::from_bytes(&tx_bits_raw, 11)),
+            rx_bits: OptBitSlice::some(BitSlice::from_bytes(&rx_bits_5_raw, 5)),
+        },
+        // Hot list absent + one cold BIT STRING present
+        rwc_auto::CombColdBits {
+            items: OptSlice::none(),
+            tx_bits: OptBitSlice::none(),
+            rx_bits: OptBitSlice::some(BitSlice::from_bytes(&rx_bits_7_raw, 7)),
+        },
+    ];
+
+    let cold_seqs = [
+        rwc_auto::CombColdSeq { items: OptSlice::none(), cold_sub: AsnOpt::None },
+        rwc_auto::CombColdSeq { items: OptSlice::some(&dls), cold_sub: AsnOpt::None },
+        rwc_auto::CombColdSeq {
+            items: OptSlice::some(&dls[..1]),
+            cold_sub: AsnOpt::Some(rwc_auto::ColdSub { a: &[0xDE, 0xAD, 0xBE], b: AsnOpt::Some(511) }),
+        },
+        rwc_auto::CombColdSeq {
+            items: OptSlice::none(),
+            cold_sub: AsnOpt::Some(rwc_auto::ColdSub { a: &[0x42], b: AsnOpt::None }),
+        },
+    ];
+
+    let dual_bands = [
+        // (None, None) + root ExtCls + csiProc None
+        rwc_auto::DualBandContainer {
+            band_id: 1,
+            ext_cls: rwc_auto::ExtCls::A,
+            ul_list: OptSlice::none(),
+            dl_list: OptSlice::none(),
+            csi_proc: AsnOpt::None,
+        },
+        // (Some, None) + root ExtCls + csiProc Some
+        rwc_auto::DualBandContainer {
+            band_id: 66,
+            ext_cls: rwc_auto::ExtCls::B,
+            ul_list: OptSlice::some(&leaves[..2]),
+            dl_list: OptSlice::none(),
+            csi_proc: AsnOpt::Some(rwc_auto::SmallEnum::N1),
+        },
+        // (None, Some) + ext ExtCls (normally small <= 63) + csiProc Some
+        rwc_auto::DualBandContainer {
+            band_id: 128,
+            ext_cls: rwc_auto::ExtCls::UnknownExt(3),
+            ul_list: OptSlice::none(),
+            dl_list: OptSlice::some(&dls),
+            csi_proc: AsnOpt::Some(rwc_auto::SmallEnum::N4),
+        },
+        // (Some, Some) + ext ExtCls (> 63) + csiProc Some
+        rwc_auto::DualBandContainer {
+            band_id: 256,
+            ext_cls: rwc_auto::ExtCls::UnknownExt(99),
+            ul_list: OptSlice::some(&leaves),
+            dl_list: OptSlice::some(&dls[..2]),
+            csi_proc: AsnOpt::Some(rwc_auto::SmallEnum::N3),
+        },
+    ];
+
+    let mand_lists = [
+        rwc_auto::MandListContainer { cc_list: &leaves[..1] },
+        rwc_auto::MandListContainer { cc_list: &leaves },
+        rwc_auto::MandListContainer { cc_list: &leaves[1..3] },
+    ];
+
+    let zero_lbs = [
+        rwc_auto::ZeroLbContainer { opt_list: OptSlice::none() },
+        rwc_auto::ZeroLbContainer { opt_list: OptSlice::some(&[]) },
+        rwc_auto::ZeroLbContainer { opt_list: OptSlice::some(&dls) },
+    ];
+
+    let full_msg = rwc_auto::ContRoot {
+        direct_leaves: &leaves,
+        cold_bits_a: OptSlice::some(&cold_bits),
+        cold_bits_b: OptSlice::some(&cold_bits[..2]),
+        cold_seqs: OptSlice::some(&cold_seqs),
+        dual_bands: OptSlice::some(&dual_bands),
+        mand_lists: OptSlice::some(&mand_lists),
+        zero_lbs: &zero_lbs,
+    };
+    let full_wire = roundtrip_check(&full_msg);
+
+    // 2. Empty outer list (`zero_lbs = &[]`) and all optional outer lists absent.
+    let empty_msg = rwc_auto::ContRoot {
+        direct_leaves: &leaves[..1],
+        cold_bits_a: OptSlice::none(),
+        cold_bits_b: OptSlice::none(),
+        cold_seqs: OptSlice::none(),
+        dual_bands: OptSlice::none(),
+        mand_lists: OptSlice::none(),
+        zero_lbs: &[],
+    };
+    let _ = roundtrip_check(&empty_msg);
+
+    // 3. Exhaustive byte truncation sweep: every truncated prefix must fail identically to TableVm.
+    for trunc_len in 0..full_wire.len() {
+        let mut mem1 = [0u8; 65536];
+        let mut a1 = BumpArena::new(&mut mem1);
+        let mut mem2 = [0u8; 65536];
+        let mut a2 = BumpArena::new(&mut mem2);
+        let r_auto = rwc_auto::ContRoot::decode_pdu(&full_wire[..trunc_len], &mut a1);
+        let r_tbl = rwc_tbl::ContRoot::decode_pdu(&full_wire[..trunc_len], &mut a2);
+        assert_eq!(
+            r_auto.is_err(),
+            r_tbl.is_err(),
+            "trunc_len={trunc_len}: auto={r_auto:?} vs tbl={r_tbl:?}"
+        );
+        if let Err(e) = r_auto {
+            assert_eq!(e, CodecError::UnexpectedEof, "trunc_len={trunc_len} expected UnexpectedEof");
+        }
+    }
+}
+"#;
+
+    compile_and_run_driver(
+        &tmp.path,
+        "rwc_harness",
+        harness,
+        CodegenRule::Uper,
+        &rlib_dir,
+        &[
+            ("rwc_tbl", lib_tbl.as_path()),
+            ("rwc_auto", lib_auto.as_path()),
         ],
     );
 }

@@ -2604,6 +2604,94 @@ where
 }
 
 /// Decodes `count` variable-width small `SEQUENCE`/`SET` elements (`MIN_BITS..=MAX_BITS` fast-path
+/// wire bits per element, `1 <= MIN_BITS <= MAX_BITS <= 56`) directly into `arena`, reusing the
+/// caller's live register window `(buf, left)` without an upfront `snapshot_window()` or trailing
+/// `commit_window()`.
+///
+/// Pre-validates `count * MIN_BITS` using a register-only fast path (`min_total_bits <= left`)
+/// before consulting `reader.remaining_bits_in_window(*left)` and bumping `arena`.
+///
+/// # Safety
+/// `decode_elem` must fully initialize the `*mut T` slot it receives whenever it returns `Ok(())`.
+#[inline(always)]
+pub unsafe fn decode_reg_window_struct_slice_in_window<
+    'a,
+    T,
+    const MAX_BITS: i32,
+    const MIN_BITS: usize,
+    F,
+>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    buf: &mut u64,
+    left: &mut i32,
+    mut decode_elem: F,
+) -> Result<&'a [T], CodecError>
+where
+    F: FnMut(
+        &mut BitReader<'a>,
+        &mut BumpArena<'a>,
+        *mut T,
+        &mut u64,
+        &mut i32,
+    ) -> Result<(), CodecError>,
+{
+    debug_assert!((1..=56).contains(&MAX_BITS) && MIN_BITS >= 1 && MIN_BITS <= MAX_BITS as usize);
+    if count == 0 {
+        return Ok(&[]);
+    }
+    let min_total_bits = count
+        .checked_mul(MIN_BITS)
+        .ok_or(CodecError::UnexpectedEof)?;
+    let mut b = *buf;
+    let mut l = *left;
+    if (min_total_bits > (isize::MAX as usize) || (min_total_bits as i64) > (l as i64))
+        && (l < 0 || min_total_bits > reader.remaining_bits_in_window(l))
+    {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let elem_size = core::mem::size_of::<T>();
+    let total_size = count.checked_mul(elem_size).ok_or(CodecError::ArenaOom)?;
+    let align = core::mem::align_of::<T>();
+    let raw = if total_size == 0 {
+        core::ptr::NonNull::<T>::dangling().as_ptr()
+    } else {
+        arena.alloc_raw(total_size, align)?.cast::<T>()
+    };
+    let mut guard = SliceInitGuard {
+        ptr: raw,
+        initialized: 0,
+    };
+
+    for i in 0..count {
+        if l < MAX_BITS {
+            if l < 0 {
+                return Err(CodecError::UnexpectedEof);
+            }
+            reader.commit_window(b, l as u32);
+            reader.refill_window_slow();
+            let (nb, nl) = reader.snapshot_window();
+            b = nb;
+            l = nl as i32;
+        }
+        // SAFETY: `alloc_raw` reserved `count` aligned slots for `T` strictly before subsequent
+        // `decode_elem` bumps, and `i < count`.
+        let slot = unsafe { raw.add(i) };
+        decode_elem(reader, arena, slot, &mut b, &mut l)?;
+        guard.initialized = i + 1;
+    }
+    if l < 0 {
+        return Err(CodecError::UnexpectedEof);
+    }
+    *buf = b;
+    *left = l;
+    core::mem::forget(guard);
+    // SAFETY: Caller contract guarantees every slot `0..count` was initialized by `decode_elem`.
+    Ok(unsafe { core::slice::from_raw_parts(raw, count) })
+}
+
+/// Decodes `count` variable-width small `SEQUENCE`/`SET` elements (`MIN_BITS..=MAX_BITS` fast-path
 /// wire bits per element, `1 <= MIN_BITS <= MAX_BITS <= 56`) directly into `arena` while hoisting
 /// `reader`'s `(bit_buf, bits_left)` accumulator into local registers across the loop.
 ///
@@ -2617,7 +2705,7 @@ pub unsafe fn decode_reg_window_struct_slice<'a, T, const MAX_BITS: i32, const M
     reader: &mut BitReader<'a>,
     arena: &mut BumpArena<'a>,
     count: usize,
-    mut decode_elem: F,
+    decode_elem: F,
 ) -> Result<&'a [T], CodecError>
 where
     F: FnMut(
@@ -2629,6 +2717,213 @@ where
     ) -> Result<(), CodecError>,
 {
     debug_assert!((1..=56).contains(&MAX_BITS) && MIN_BITS >= 1 && MIN_BITS <= MAX_BITS as usize);
+    if count == 0 {
+        return Ok(&[]);
+    }
+    let (mut buf, left_u) = reader.snapshot_window();
+    let mut left = left_u as i32;
+    // SAFETY: Caller contract guarantees `decode_elem` initializes every slot on `Ok(())`.
+    let slice = unsafe {
+        decode_reg_window_struct_slice_in_window::<T, MAX_BITS, MIN_BITS, F>(
+            reader,
+            arena,
+            count,
+            &mut buf,
+            &mut left,
+            decode_elem,
+        )?
+    };
+    reader.commit_window(buf, left as u32);
+    Ok(slice)
+}
+
+/// Encodes `values` (small variable-width `SEQUENCE`/`SET` elements, `<= MAX_BITS <= 32` fast-path
+/// wire bits per element) reusing caller's live 64-bit bit accumulator `(acc_w, acc_n)` without a
+/// forced trailing flush.
+///
+/// Caller invariant: `*acc_n <= 63`. When `!values.is_empty() && *acc_n > 63 - MAX_BITS`, flushes
+/// upfront so every element starts with `*acc_n <= 63 - MAX_BITS`.
+#[inline(always)]
+pub fn encode_reg_window_struct_slice_in_window<T, const MAX_BITS: u32, F>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    values: &[T],
+    acc_w: &mut u64,
+    acc_n: &mut u32,
+    mut encode_elem: F,
+) -> Result<(), CodecError>
+where
+    F: FnMut(
+        &T,
+        &mut BitWriter<'_>,
+        &mut OpenTypeLenPredictor,
+        &mut u64,
+        &mut u32,
+    ) -> Result<(), CodecError>,
+{
+    debug_assert!((1..=32).contains(&MAX_BITS) && *acc_n <= 63);
+    let flush_at = 63 - MAX_BITS;
+    let mut w = *acc_w;
+    let mut n = *acc_n;
+    if !values.is_empty() && n > flush_at {
+        writer.write_bits_flush_cold(w, n)?;
+        w = 0;
+        n = 0;
+    }
+    for item in values {
+        encode_elem(item, writer, predictor, &mut w, &mut n)?;
+        if n > flush_at {
+            writer.write_bits_flush_cold(w, n)?;
+            w = 0;
+            n = 0;
+        }
+    }
+    *acc_w = w;
+    *acc_n = n;
+    Ok(())
+}
+
+/// Encodes `values` (small variable-width `SEQUENCE`/`SET` elements, `<= MAX_BITS <= 32` fast-path
+/// wire bits per element) using a loop-local 64-bit bit accumulator `(acc_w, acc_n)` seeded with
+/// any caller-provided leading bits (e.g., struct header + list length determinant, satisfying
+/// `acc_n <= 63 - MAX_BITS`).
+#[inline]
+pub fn encode_reg_window_struct_slice<T, const MAX_BITS: u32, F>(
+    writer: &mut BitWriter<'_>,
+    predictor: &mut OpenTypeLenPredictor,
+    values: &[T],
+    mut acc_w: u64,
+    mut acc_n: u32,
+    encode_elem: F,
+) -> Result<(), CodecError>
+where
+    F: FnMut(
+        &T,
+        &mut BitWriter<'_>,
+        &mut OpenTypeLenPredictor,
+        &mut u64,
+        &mut u32,
+    ) -> Result<(), CodecError>,
+{
+    debug_assert!((1..=32).contains(&MAX_BITS) && acc_n <= 63 - MAX_BITS);
+    encode_reg_window_struct_slice_in_window::<T, MAX_BITS, F>(
+        writer,
+        predictor,
+        values,
+        &mut acc_w,
+        &mut acc_n,
+        encode_elem,
+    )?;
+    if acc_n != 0 {
+        writer.write_bits(acc_w, acc_n)?;
+    }
+    Ok(())
+}
+
+/// Two-scalar (16-byte `ScalarPair`) return value for out-of-line register-window container
+/// decoders (`T::__decode_in_window`).
+///
+/// Guarantees a 2-register return (`rax:rdx` on x86-64, `x0:x1` on aarch64) with zero `sret`
+/// stack traffic across the outer container loop boundary:
+/// - `Ok(buf, left)`: `tag_left = (left as u32) as i64` (sign bit 0, `>= 0`; preserves negative
+///   `left` bits in the low 32 bits).
+/// - `Err(err)`: `tag_left = i64::MIN | (err.into_u8() as i64)` (sign bit 1, `< 0`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct RegWinDecodeState {
+    /// Active MSB-aligned 64-bit register window (`0` on error).
+    pub buf: u64,
+    /// Non-negative low-32-bit `left: i32` on success, or `i64::MIN | err_code` on error.
+    pub tag_left: i64,
+}
+
+const _: () = assert!(core::mem::size_of::<RegWinDecodeState>() == 16);
+
+impl RegWinDecodeState {
+    /// Constructs a successful register-window return carrying `(buf, left)`.
+    #[inline(always)]
+    pub const fn ok(buf: u64, left: i32) -> Self {
+        Self {
+            buf,
+            tag_left: (left as u32) as i64,
+        }
+    }
+
+    /// Constructs an error return carrying `err` in the sign-bit-tagged `tag_left` lane.
+    #[inline(always)]
+    pub const fn err(err: CodecError) -> Self {
+        Self {
+            buf: 0,
+            tag_left: i64::MIN | (err.into_u8() as i64),
+        }
+    }
+
+    /// Converts a `Result<(u64, i32), CodecError>` into [`RegWinDecodeState`].
+    #[inline(always)]
+    pub const fn from_result(res: Result<(u64, i32), CodecError>) -> Self {
+        match res {
+            Ok((buf, left)) => Self::ok(buf, left),
+            Err(e) => Self::err(e),
+        }
+    }
+
+    /// Returns `true` when this state carries a [`CodecError`].
+    #[inline(always)]
+    pub const fn is_err(self) -> bool {
+        self.tag_left < 0
+    }
+
+    /// Extracts the `left: i32` window counter (valid when `!self.is_err()`).
+    #[inline(always)]
+    pub const fn left(self) -> i32 {
+        self.tag_left as i32
+    }
+
+    /// Extracts the [`CodecError`] (valid when `self.is_err()`).
+    #[inline(always)]
+    pub const fn unwrap_err(self) -> CodecError {
+        CodecError::from_u8(self.tag_left as u8)
+    }
+
+    /// Converts back into `Result<(u64, i32), CodecError>`.
+    #[inline(always)]
+    pub const fn into_result(self) -> Result<(u64, i32), CodecError> {
+        if self.is_err() {
+            Err(self.unwrap_err())
+        } else {
+            Ok((self.buf, self.left()))
+        }
+    }
+}
+
+/// Decodes `count` register-window container `SEQUENCE`/`SET` elements (`>= MIN_BITS` guaranteed
+/// wire bits per element) directly into `arena`, hoisting `reader.snapshot_window()` /
+/// `commit_window()` outside the outer loop so consecutive container elements and their nested
+/// `RegWindowStruct` lists share one continuous `(buf, left)` register window passed in registers.
+///
+/// Kept `#[inline]` because `T::__decode_in_window` itself is `#[inline(never)]`: each container
+/// body exists once in `.text` while avoiding double-frame overhead on short outer lists.
+///
+/// # Safety
+/// `decode_elem` must fully initialize the `&mut MaybeUninit<T>` slot whenever it returns a
+/// non-error [`RegWinDecodeState`].
+#[inline]
+pub unsafe fn decode_reg_window_container_slice<'a, T, const MIN_BITS: usize, F>(
+    reader: &mut BitReader<'a>,
+    arena: &mut BumpArena<'a>,
+    count: usize,
+    mut decode_elem: F,
+) -> Result<&'a [T], CodecError>
+where
+    F: FnMut(
+        &mut BitReader<'a>,
+        &mut BumpArena<'a>,
+        &mut core::mem::MaybeUninit<T>,
+        u64,
+        i32,
+    ) -> RegWinDecodeState,
+{
+    debug_assert!(MIN_BITS >= 1);
     if count == 0 {
         return Ok(&[]);
     }
@@ -2653,22 +2948,21 @@ where
 
     let (mut buf, left_u) = reader.snapshot_window();
     let mut left = left_u as i32;
-    for i in 0..count {
-        if left < MAX_BITS {
-            if left < 0 {
-                return Err(CodecError::UnexpectedEof);
-            }
-            reader.commit_window(buf, left as u32);
-            reader.refill_window_slow();
-            let (nb, nl) = reader.snapshot_window();
-            buf = nb;
-            left = nl as i32;
+    let mut cur = raw;
+    // SAFETY: `alloc_raw` reserved `count` contiguous elements starting at `raw`.
+    let end = unsafe { raw.add(count) };
+    while cur < end {
+        // SAFETY: `cur < end` points to an aligned, exclusive, uninitialized `T` slot.
+        let slot = unsafe { &mut *cur.cast::<core::mem::MaybeUninit<T>>() };
+        let st = decode_elem(reader, arena, slot, buf, left);
+        if st.is_err() {
+            return Err(st.unwrap_err());
         }
-        // SAFETY: `alloc_raw` reserved `count` aligned slots for `T` strictly before subsequent
-        // `decode_elem` bumps, and `i < count`.
-        let slot = unsafe { raw.add(i) };
-        decode_elem(reader, arena, slot, &mut buf, &mut left)?;
-        guard.initialized = i + 1;
+        buf = st.buf;
+        left = st.left();
+        guard.initialized += 1;
+        // SAFETY: `cur < end`, so `cur.add(1) <= end` stays within the allocated slice.
+        cur = unsafe { cur.add(1) };
     }
     if left < 0 {
         return Err(CodecError::UnexpectedEof);
@@ -2679,12 +2973,14 @@ where
     Ok(unsafe { core::slice::from_raw_parts(raw, count) })
 }
 
-/// Encodes `values` (small variable-width `SEQUENCE`/`SET` elements, `<= MAX_BITS <= 32` fast-path
-/// wire bits per element) using a loop-local 64-bit bit accumulator `(acc_w, acc_n)` seeded with
-/// any caller-provided leading bits (e.g., struct header + list length determinant, satisfying
-/// `acc_n <= 63 - MAX_BITS`).
-#[inline]
-pub fn encode_reg_window_struct_slice<T, const MAX_BITS: u32, F>(
+/// Encodes `values` (register-window container `SEQUENCE`/`SET` elements) using a hoisted
+/// loop-local 64-bit bit accumulator `(acc_w, acc_n)` seeded with any caller-provided leading bits
+/// (`acc_n <= 63`, e.g., list length determinant), performing one final `writer.write_bits` flush.
+///
+/// Marked `#[inline(never)]` so each container type `T` monomorphizes at most one outer slice loop
+/// in `.text` when callers pass the container's `fn` item `T::__encode_in_window`.
+#[inline(never)]
+pub fn encode_reg_window_container_slice<T, F>(
     writer: &mut BitWriter<'_>,
     predictor: &mut OpenTypeLenPredictor,
     values: &[T],
@@ -2701,15 +2997,9 @@ where
         &mut u32,
     ) -> Result<(), CodecError>,
 {
-    debug_assert!((1..=32).contains(&MAX_BITS) && acc_n <= 63 - MAX_BITS);
-    let flush_at = 63 - MAX_BITS;
+    debug_assert!(acc_n <= 63);
     for item in values {
         encode_elem(item, writer, predictor, &mut acc_w, &mut acc_n)?;
-        if acc_n > flush_at {
-            writer.write_bits_flush_cold(acc_w, acc_n)?;
-            acc_w = 0;
-            acc_n = 0;
-        }
     }
     if acc_n != 0 {
         writer.write_bits(acc_w, acc_n)?;
@@ -4150,5 +4440,267 @@ mod batch_int_tests {
         .unwrap();
         assert_eq!(zdec.len(), 8);
         assert_eq!(z_arena.used(), 0);
+    }
+
+    #[test]
+    fn reg_window_in_window_and_container_slice_roundtrip_eof_and_drop_safety() {
+        use core::cell::Cell;
+        use core::mem::MaybeUninit;
+
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct LeafItem {
+            flag: bool,
+            val: u8, // 3-bit value when present
+        }
+
+        #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+        struct ContainerItem<'a> {
+            tag: u8, // 2-bit mandatory tag
+            list: Option<&'a [LeafItem]>,
+        }
+
+        fn enc_leaf(
+            item: &LeafItem,
+            _w: &mut BitWriter<'_>,
+            _p: &mut OpenTypeLenPredictor,
+            acc_w: &mut u64,
+            acc_n: &mut u32,
+        ) -> Result<(), CodecError> {
+            *acc_w = (*acc_w << 1) | u64::from(item.flag);
+            *acc_n += 1;
+            if item.flag {
+                *acc_w = (*acc_w << 3) | u64::from(item.val & 0x7);
+                *acc_n += 3;
+            }
+            Ok(())
+        }
+
+        fn dec_leaf<'a>(
+            _r: &mut BitReader<'a>,
+            _a: &mut BumpArena<'a>,
+            slot: *mut LeafItem,
+            buf: &mut u64,
+            left: &mut i32,
+        ) -> Result<(), CodecError> {
+            let flag = (*buf as i64) < 0;
+            *buf <<= 1;
+            *left -= 1;
+            let val = if flag {
+                let v = (*buf >> 61) as u8;
+                *buf <<= 3;
+                *left -= 3;
+                v
+            } else {
+                0
+            };
+            // SAFETY: `slot` is aligned and writable for `LeafItem`.
+            unsafe { slot.write(LeafItem { flag, val }) };
+            Ok(())
+        }
+
+        fn enc_container(
+            item: &ContainerItem<'_>,
+            w: &mut BitWriter<'_>,
+            p: &mut OpenTypeLenPredictor,
+            acc_w: &mut u64,
+            acc_n: &mut u32,
+        ) -> Result<(), CodecError> {
+            // Pre-flush for 1-bit opt + 2-bit tag + 3-bit len = 6 bits.
+            if *acc_n > 63 - 6 {
+                w.write_bits_flush_cold(*acc_w, *acc_n)?;
+                *acc_w = 0;
+                *acc_n = 0;
+            }
+            let has_list = item.list.is_some();
+            *acc_w = (*acc_w << 3) | (u64::from(has_list) << 2) | u64::from(item.tag & 0x3);
+            *acc_n += 3;
+            if let Some(sl) = item.list {
+                *acc_w = (*acc_w << 3) | (sl.len() as u64);
+                *acc_n += 3;
+                encode_reg_window_struct_slice_in_window::<LeafItem, 4, _>(
+                    w, p, sl, acc_w, acc_n, enc_leaf,
+                )?;
+            }
+            Ok(())
+        }
+
+        fn dec_container<'a>(
+            r: &mut BitReader<'a>,
+            a: &mut BumpArena<'a>,
+            slot: &mut MaybeUninit<ContainerItem<'a>>,
+            mut buf: u64,
+            mut left: i32,
+        ) -> RegWinDecodeState {
+            let res: Result<(u64, i32), CodecError> = (|| {
+                if left < 6 {
+                    if left < 0 {
+                        return Err(CodecError::UnexpectedEof);
+                    }
+                    r.commit_window(buf, left as u32);
+                    r.refill_window_slow();
+                    let (nb, nl) = r.snapshot_window();
+                    buf = nb;
+                    left = nl as i32;
+                }
+                let has_list = (buf as i64) < 0;
+                buf <<= 1;
+                left -= 1;
+                let tag = (buf >> 62) as u8;
+                buf <<= 2;
+                left -= 2;
+                let list = if has_list {
+                    let len = (buf >> 61) as usize;
+                    buf <<= 3;
+                    left -= 3;
+                    // SAFETY: `dec_leaf` initializes every `LeafItem` slot on `Ok(())`.
+                    Some(unsafe {
+                        decode_reg_window_struct_slice_in_window::<LeafItem, 4, 1, _>(
+                            r, a, len, &mut buf, &mut left, dec_leaf,
+                        )?
+                    })
+                } else {
+                    None
+                };
+                slot.write(ContainerItem { tag, list });
+                Ok((buf, left))
+            })();
+            RegWinDecodeState::from_result(res)
+        }
+
+        // 1. Two-level roundtrip across empty and multi-element container slices with leading seed bits.
+        let leaves_a = [
+            LeafItem { flag: true, val: 5 },
+            LeafItem { flag: false, val: 0 },
+            LeafItem { flag: true, val: 7 },
+        ];
+        let leaves_b: [LeafItem; 0] = [];
+        let leaves_c = [
+            LeafItem { flag: false, val: 0 },
+            LeafItem { flag: true, val: 2 },
+            LeafItem { flag: true, val: 6 },
+            LeafItem { flag: false, val: 0 },
+            LeafItem { flag: true, val: 1 },
+        ];
+        let mut containers: alloc::vec::Vec<ContainerItem<'_>> = alloc::vec::Vec::new();
+        for i in 0..25usize {
+            let list = match i % 4 {
+                0 => Some(&leaves_a[..]),
+                1 => None,
+                2 => Some(&leaves_b[..]),
+                _ => Some(&leaves_c[..]),
+            };
+            containers.push(ContainerItem {
+                tag: (i & 3) as u8,
+                list,
+            });
+        }
+        for count in [0usize, 1, 2, 7, 16, 25] {
+            let mut wire = [0u8; 256];
+            let mut w = BitWriter::new(&mut wire);
+            let mut pred = OpenTypeLenPredictor::new();
+            encode_reg_window_container_slice(
+                &mut w,
+                &mut pred,
+                &containers[..count],
+                count as u64,
+                5,
+                enc_container,
+            )
+            .unwrap();
+            let (enc_bytes, bit_len) = w.finish_bit_len().unwrap();
+
+            let mut abuf = [0u8; 4096];
+            let mut arena = BumpArena::new(&mut abuf);
+            let mut r = BitReader::from_bit_slice(BitSlice::from_bytes(enc_bytes, bit_len as u32));
+            let dec_cnt = r.read_bits(5).unwrap() as usize;
+            assert_eq!(dec_cnt, count);
+            // SAFETY: `dec_container` initializes every `ContainerItem` slot on `Ok(())`.
+            let got = unsafe {
+                decode_reg_window_container_slice::<ContainerItem<'_>, 3, _>(
+                    &mut r,
+                    &mut arena,
+                    dec_cnt,
+                    dec_container,
+                )
+            }
+            .unwrap();
+            assert_eq!(got, &containers[..count]);
+            assert_eq!(r.remaining_bits(), 0);
+
+            // Every truncated prefix `5..bit_len` must return `UnexpectedEof`.
+            for trunc_bits in 5..bit_len {
+                let tb = trunc_bits.div_ceil(8);
+                let mut r_tr = BitReader::from_bit_slice(BitSlice::from_bytes(
+                    &enc_bytes[..tb],
+                    trunc_bits as u32,
+                ));
+                let _ = r_tr.read_bits(5).unwrap();
+                let mut tbuf = [0u8; 4096];
+                let mut ta = BumpArena::new(&mut tbuf);
+                // SAFETY: `dec_container` initializes every slot on `Ok(())`.
+                let res = unsafe {
+                    decode_reg_window_container_slice::<ContainerItem<'_>, 3, _>(
+                        &mut r_tr,
+                        &mut ta,
+                        count,
+                        dec_container,
+                    )
+                };
+                assert_eq!(
+                    res,
+                    Err(CodecError::UnexpectedEof),
+                    "count={count} trunc_bits={trunc_bits}/{bit_len}"
+                );
+            }
+        }
+
+        // 2. Register-only EOF precheck rejects negative `left` before bumping `BumpArena`.
+        let mut r_neg = BitReader::from_bit_slice(BitSlice::from_bytes(&[0xFF], 2));
+        let mut abuf = [0u8; 128];
+        let mut arena = BumpArena::new(&mut abuf);
+        let mut b = 0u64;
+        let mut l = -1i32;
+        // SAFETY: closure initializes slot on `Ok(())`.
+        let err_neg = unsafe {
+            decode_reg_window_struct_slice_in_window::<LeafItem, 4, 1, _>(
+                &mut r_neg, &mut arena, 1, &mut b, &mut l, dec_leaf,
+            )
+        };
+        assert_eq!(err_neg, Err(CodecError::UnexpectedEof));
+        assert_eq!(arena.used(), 0);
+
+        // 3. Container slice drops already-initialized `Drop` elements cleanly on mid-loop error.
+        struct DropC<'c>(&'c Cell<usize>);
+        impl Drop for DropC<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let drops = Cell::new(0usize);
+        let wire = [0u8; 16];
+        let mut rd = BitReader::new(&wire);
+        let mut dbuf = [0u8; 512];
+        let mut darena = BumpArena::new(&mut dbuf);
+        let mut idx = 0usize;
+        // SAFETY: writes `DropC` whenever returning `Ok(())`.
+        let err_drop: Result<&[DropC<'_>], CodecError> = unsafe {
+            decode_reg_window_container_slice::<DropC<'_>, 2, _>(
+                &mut rd,
+                &mut darena,
+                8,
+                |_r, _a, slot, mut buf, mut left| {
+                    buf <<= 2;
+                    left -= 2;
+                    if idx == 3 {
+                        return RegWinDecodeState::err(CodecError::InvalidConstraint);
+                    }
+                    idx += 1;
+                    slot.write(DropC(&drops));
+                    RegWinDecodeState::ok(buf, left)
+                },
+            )
+        };
+        assert_eq!(err_drop.err(), Some(CodecError::InvalidConstraint));
+        assert_eq!(drops.get(), 3);
     }
 }

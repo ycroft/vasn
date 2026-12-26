@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use vasn_ir::TypeId;
 
 use crate::codegen::decide::{
-    FusedBitField, RegWindowElemInfo, SeqCodegenOptPlan, SeqRootSegment, StructBodyPlan,
-    ZeroBitOptKind, ZeroBitOptSet,
+    FusedBitField, RegWindowContainerPlan, RegWindowElemInfo, SeqCodegenOptPlan, SeqRootSegment,
+    StructBodyPlan, ZeroBitOptKind, ZeroBitOptSet,
 };
 use crate::codegen::model::{EdgeStorage, ExtItemModel, FieldModel, LogicalType, StructModel};
 use crate::codegen::profile::CodegenRule;
@@ -23,7 +23,8 @@ use crate::codegen::rust_common::emit_seq_opt::{
     format_opt_decode_present_block, opt_if_let_some_head, opt_pres_cond, render_zero_bit_val,
 };
 use crate::codegen::rust_common::emit_seq_window::{
-    emit_uper_decode_window, emit_uper_encode_reg_window_body,
+    emit_uper_decode_container_window, emit_uper_decode_window, emit_uper_encode_container_window,
+    emit_uper_encode_reg_window_body,
 };
 use crate::codegen::rust_common::{
     SharedEmitHooks, emit_decode_pdu_methods, emit_fused_decode_value, emit_fused_field_decode,
@@ -129,6 +130,7 @@ pub fn emit_seq_codec(
         has_sparse,
         header_fusion_bits: sp.header_fusion_bits,
         reg_window_elem: sp.emit_reg_window_methods,
+        reg_window_container: sp.reg_window_container.as_deref(),
     };
 
     if !export_pub {
@@ -159,6 +161,7 @@ struct SeqEmitMeta<'a> {
     has_sparse: bool,
     header_fusion_bits: Option<u32>,
     reg_window_elem: Option<RegWindowElemInfo>,
+    reg_window_container: Option<&'a RegWindowContainerPlan>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,7 +259,10 @@ fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
     let opt_count = meta.opt_root_offsets.len();
     let uper_dec_prefix = meta.seq_opt.uper_decode_prefix.as_ref();
     let uper_dec_window = meta.seq_opt.uper_decode_window.as_ref();
-    let cold_opt = meta.seq_opt.cold_opt_outline.as_ref();
+    let cold_opt = meta
+        .reg_window_container
+        .and_then(|c| c.cold_opt.as_ref())
+        .or(meta.seq_opt.cold_opt_outline.as_ref());
     let lt_gen = if meta.has_lt { "" } else { "<'a>" };
 
     // --- PRIMARY ZERO-COPY IN-PLACE `__decode_into` ---
@@ -306,6 +312,52 @@ fn emit_seq_unrolled_decode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
         let _ = writeln!(out, "        *__buf_ref = __buf;");
         let _ = writeln!(out, "        *__left_ref = __left;");
         let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
+    } else if let Some(container) = meta.reg_window_container {
+        let _ = writeln!(out, "        let (__buf, __left_u) = reader.snapshot_window();");
+        let _ = writeln!(
+            out,
+            "        // SAFETY: Caller contract guarantees `dst` is aligned, writable, and exclusive for `Self`."
+        );
+        let _ = writeln!(
+            out,
+            "        let (__buf, __left) = Self::__decode_in_window(reader, arena, unsafe {{ &mut *dst.cast::<core::mem::MaybeUninit<Self>>() }}, __buf, __left_u as i32).into_result()?;"
+        );
+        let _ = writeln!(
+            out,
+            "        if __left < 0 {{ return Err(CodecError::UnexpectedEof); }}"
+        );
+        let _ = writeln!(out, "        reader.commit_window(__buf, __left as u32);");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
+
+        // Two-level register-window container decoder (`__decode_in_window`): kept `#[inline(never)]`
+        // returning 16-byte `#[repr(C)] RegWinDecodeState` (two-register `ScalarPair`, zero `sret`)
+        // so nested `RegWindowStruct` inner loops get the full callee-saved register budget with zero
+        // outer-loop register spills and a single `.text` body shared with `__decode_into`.
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    #[inline(never)]");
+        let _ = writeln!(
+            out,
+            "    fn __decode_in_window{lt_gen}(reader: &mut BitReader<'a>, arena: &mut BumpArena<'a>, __dst: &mut core::mem::MaybeUninit<Self>, mut __buf: u64, mut __left: i32) -> RegWinDecodeState {{"
+        );
+        let _ = writeln!(out, "        let dst: *mut Self = __dst.as_mut_ptr();");
+        let _ = writeln!(out, "        let _ = (&reader, &arena, dst);");
+        let _ = writeln!(out, "        let __res: Result<(u64, i32), CodecError> = (|| {{");
+        emit_uper_decode_container_window(
+            out,
+            ctx,
+            s,
+            meta.segments,
+            meta.field_names,
+            &meta.opt_pos_map,
+            container,
+            "__buf",
+            "__left",
+        );
+        let _ = writeln!(out, "            Ok((__buf, __left))");
+        let _ = writeln!(out, "        }})();");
+        let _ = writeln!(out, "        RegWinDecodeState::from_result(__res)");
         let _ = writeln!(out, "    }}\n");
     } else {
         if meta.is_recursive {
@@ -555,7 +607,10 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
     let s = meta.s;
     let opt_count = meta.opt_root_offsets.len();
     let uper_enc_pack = meta.seq_opt.uper_encode_pack.as_ref();
-    let cold_opt = meta.seq_opt.cold_opt_outline.as_ref();
+    let cold_opt = meta
+        .reg_window_container
+        .and_then(|c| c.cold_opt.as_ref())
+        .or(meta.seq_opt.cold_opt_outline.as_ref());
 
     // --- ENCODE ---
     let _ = writeln!(out, "    {}", meta.enc_inline_attr);
@@ -596,6 +651,41 @@ fn emit_seq_unrolled_encode(out: &mut String, ctx: &impl SharedEmitHooks, meta: 
             &meta.opt_root_offsets,
             pack,
             cold_opt,
+        );
+        let _ = writeln!(out, "        *__w_ref = __w;");
+        let _ = writeln!(out, "        *__n_ref = __n;");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}");
+    } else if let Some(container) = meta.reg_window_container {
+        let _ = writeln!(out, "        let mut __w: u64 = 0;");
+        let _ = writeln!(out, "        let mut __n: u32 = 0;");
+        let _ = writeln!(
+            out,
+            "        self.__encode_in_window(writer, predictor, &mut __w, &mut __n)?;"
+        );
+        let _ = writeln!(out, "        if __n != 0 {{");
+        let _ = writeln!(out, "            writer.write_bits(__w, __n)?;");
+        let _ = writeln!(out, "        }}");
+        let _ = writeln!(out, "        Ok(())");
+        let _ = writeln!(out, "    }}\n");
+
+        let _ = writeln!(out, "    #[allow(dead_code)]");
+        let _ = writeln!(out, "    #[inline]");
+        let _ = writeln!(
+            out,
+            "    fn __encode_in_window(&self, writer: &mut BitWriter<'_>, predictor: &mut OpenTypeLenPredictor, __w_ref: &mut u64, __n_ref: &mut u32) -> Result<(), CodecError> {{"
+        );
+        let _ = writeln!(out, "        let _ = (&writer, &predictor);");
+        let _ = writeln!(out, "        let mut __w: u64 = *__w_ref;");
+        let _ = writeln!(out, "        let mut __n: u32 = *__n_ref;");
+        emit_uper_encode_container_window(
+            out,
+            ctx,
+            s,
+            meta.segments,
+            meta.field_names,
+            &meta.opt_root_offsets,
+            container,
         );
         let _ = writeln!(out, "        *__w_ref = __w;");
         let _ = writeln!(out, "        *__n_ref = __n;");

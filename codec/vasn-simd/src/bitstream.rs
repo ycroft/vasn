@@ -156,6 +156,14 @@ impl<'a> BitReader<'a> {
         (self.total_bits - self.loaded_bits) + (self.bits_left as usize)
     }
 
+    /// Returns the number of unread bits remaining in the stream given an active register-window
+    /// `left` count snapshotted via [`Self::snapshot_window`] (negative `left` clamps to `0`).
+    #[inline(always)]
+    pub const fn remaining_bits_in_window(&self, left: i32) -> usize {
+        let in_reg = if left > 0 { left as usize } else { 0 };
+        (self.total_bits - self.loaded_bits) + in_reg
+    }
+
     /// Returns `true` if the reader is currently positioned on an octet boundary.
     #[inline]
     pub const fn is_octet_aligned(&self) -> bool {

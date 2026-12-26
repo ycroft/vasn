@@ -47,6 +47,51 @@ pub enum CodecError {
     DuplicateIe,
 }
 
+impl CodecError {
+    /// Encodes this error variant into a compact discriminant byte (`0..=13`).
+    #[inline(always)]
+    pub const fn into_u8(self) -> u8 {
+        match self {
+            Self::UnexpectedEof => 0,
+            Self::BufferTooSmall => 1,
+            Self::ArenaOom => 2,
+            Self::CapacityExceeded => 3,
+            Self::InvalidConstraint => 4,
+            Self::UnknownNonExtensibleKey => 5,
+            Self::InvalidChoiceIndex => 6,
+            Self::InvalidEnumIndex => 7,
+            Self::InvalidCharacter => 8,
+            Self::InvalidFragmentation => 9,
+            Self::DepthExceeded => 10,
+            Self::InvalidLayout => 11,
+            Self::MissingMandatoryIe => 12,
+            Self::DuplicateIe => 13,
+        }
+    }
+
+    /// Decodes a discriminant byte produced by [`Self::into_u8`].
+    #[inline(always)]
+    pub const fn from_u8(code: u8) -> Self {
+        match code {
+            0 => Self::UnexpectedEof,
+            1 => Self::BufferTooSmall,
+            2 => Self::ArenaOom,
+            3 => Self::CapacityExceeded,
+            4 => Self::InvalidConstraint,
+            5 => Self::UnknownNonExtensibleKey,
+            6 => Self::InvalidChoiceIndex,
+            7 => Self::InvalidEnumIndex,
+            8 => Self::InvalidCharacter,
+            9 => Self::InvalidFragmentation,
+            10 => Self::DepthExceeded,
+            11 => Self::InvalidLayout,
+            12 => Self::MissingMandatoryIe,
+            13 => Self::DuplicateIe,
+            _ => Self::InvalidLayout,
+        }
+    }
+}
+
 impl fmt::Display for CodecError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let msg = match self {
